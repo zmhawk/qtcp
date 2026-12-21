@@ -30,9 +30,13 @@ impl Queue {
         self.budget
     }
 
+    pub(super) fn budgets(&self) -> [usize; 2] {
+        [self.budget - self.resident, self.span_limit.saturating_sub(self.len())]
+    }
+
     pub(super) fn room(&self) -> usize {
-        let limit = if self.enabled { self.span_limit } else { self.budget };
-        (self.budget - self.resident).min(limit.saturating_sub(self.len()))
+        let [bytes, span] = self.budgets();
+        bytes.min(span)
     }
 
     pub(super) fn has_freed_holes(&self) -> bool {

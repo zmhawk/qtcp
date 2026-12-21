@@ -1,5 +1,6 @@
 // Experimental per-socket Brutal policy. TCP recovery and pacing stay in TcpSocket.
 use super::{Duration, Instant, TcpSeqNumber};
+use alloc::{boxed::Box, collections::VecDeque};
 
 const SLOTS: usize = 4;
 
@@ -10,13 +11,60 @@ struct Bin {
     lost: u64,
 }
 
+const ONE_MILLION: u128 = 1_000_000;
+
+/// IID planning model for this lab's 0 through 10% range. Integer arithmetic
+/// compares against the configured probability of the original and all extras
+/// being lost, inclusively (e.g. 10%^6 == 1 ppm).
+fn second_copy_budget(loss_ppm: u32, target_ppm: u32) -> Option<u8> {
+    if loss_ppm > 100_000 { return None; }
+    feedback_copy_budget(loss_ppm, target_ppm)
+}
+
+fn feedback_copy_budget(loss_ppm: u32, target_ppm: u32) -> Option<u8> {
+    if loss_ppm > 1_000_000 || !(1..=1_000_000).contains(&target_ppm) {
+        return None;
+    }
+    let mut loss_power = 1u128;
+    let mut unit_power = 1u128;
+    for sends in 1u8..=6 {
+        loss_power *= u128::from(loss_ppm);
+        unit_power *= ONE_MILLION;
+        if loss_power <= (unit_power / ONE_MILLION) * u128::from(target_ppm) {
+            return Some(sends - 1);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SecondCopyPlan {
+    loss_ppm: u32,
+    target_ppm: u32,
+    extras: u8,
+    lifetime: Option<Duration>,
+    recover_late_head: bool,
+    online_loss: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct HeadCopy {
     enabled: bool,
-    // Only the current cumulative head; retries of the same head never get another copy.
+    // Copies never outlive the current cumulative head.
     pending: Option<(TcpSeqNumber, usize, Instant)>,
     sent: Option<(TcpSeqNumber, usize, Instant)>,
     expires: Option<Instant>,
+    staged_spacing: Option<Duration>,
+    second_plan: Option<SecondCopyPlan>,
+    second_groups: u64,
+    second_planned: u64,
+    second_canceled_by_ack: u64,
+    copy_armed_through: Option<TcpSeqNumber>,
+    late_head_counts: [u64; 2],
+    staged_is_late_head: bool,
+    staged_remaining: u8,
+    staged_attempt: u8,
+    staged_sent: [u64; 2],
     packets: u64,
     wire_bytes: u64,
 }
@@ -26,9 +74,61 @@ impl HeadCopy {
         self.enabled = true;
     }
 
+    pub(super) fn enable_staged(&mut self, spacing: Duration) {
+        assert!(spacing > Duration::ZERO);
+        self.enabled = true;
+        self.staged_spacing = Some(spacing);
+    }
+
+    pub(super) fn enable_second_plan(
+        &mut self, loss_ppm: u32, target_ppm: u32, spacing: Duration, lifetime: Option<Duration>,
+    ) -> bool {
+        let Some(extras) = second_copy_budget(loss_ppm, target_ppm) else { return false };
+        if lifetime.is_some_and(|t| t <= spacing * u32::from(extras)) { return false; }
+        self.enable_staged(spacing);
+        self.second_plan = Some(SecondCopyPlan { loss_ppm, target_ppm, extras, lifetime, recover_late_head: false, online_loss: false });
+        true
+    }
+
+    pub(super) fn cap_second_plan_extras(&mut self, cap: u8) {
+        assert!((1..=5).contains(&cap));
+        let plan = self.second_plan.as_mut().expect("enable second-copy plan first");
+        plan.extras = plan.extras.min(cap);
+    }
+
+    pub(super) fn enable_late_head(&mut self) {
+        self.second_plan.as_mut().expect("enable second-copy plan first").recover_late_head = true;
+    }
+
+    /// Groups first armed on attempt 3+, and their actual extra packets.
+    pub(super) fn late_head_counts(&self) -> Option<[u64; 2]> {
+        self.second_plan.filter(|p| p.recover_late_head).map(|_| self.late_head_counts)
+    }
+
+    pub(super) fn plan_target(&self) -> Option<[u32; 2]> {
+        self.second_plan.map(|p| [p.loss_ppm, p.target_ppm])
+    }
+
+    // Input ppm, extra copies per batch, activated batches, planned copies,
+    // and not-yet-sent copies canceled by a timely advancing ACK.
+    pub(super) fn second_plan_stats(&self) -> Option<[u64; 5]> {
+        self.second_plan.map(|p| [u64::from(p.loss_ppm), u64::from(p.extras),
+            self.second_groups, self.second_planned, self.second_canceled_by_ack])
+    }
+
+    pub(super) fn is_staged(&self) -> bool {
+        self.staged_spacing.is_some()
+    }
+
+    pub(super) fn staged_counts(&self) -> [u64; 2] {
+        self.staged_sent
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self {
             enabled: self.enabled,
+            staged_spacing: self.staged_spacing,
+            second_plan: self.second_plan,
             ..Self::default()
         };
     }
@@ -48,6 +148,57 @@ impl HeadCopy {
         self.expires = expires;
     }
 
+    pub(super) fn arm_staged(&mut self, head: TcpSeqNumber, len: usize, now: Instant, attempt: u8) {
+        let Some(spacing) = self.staged_spacing else { return };
+        let recover_late_head = self.second_plan.is_some_and(|p| p.recover_late_head);
+        if recover_late_head && (attempt < 2 || len == 0
+            || self.copy_armed_through.is_some_and(|end| head < end))
+        {
+            // A later ordinary repair never replaces an existing train or
+            // re-arms covered bytes, even after expiration or a partial ACK.
+            return;
+        }
+        self.pending = None;
+        self.expires = None;
+        self.staged_remaining = 0;
+        if len == 0 || (!recover_late_head && !(2..=3).contains(&attempt)) { return; }
+        let (extras, lifetime) = if let Some(plan) = self.second_plan {
+            if (!recover_late_head && attempt != 2) || plan.extras == 0 { return; }
+            if recover_late_head {
+                self.copy_armed_through = Some(head + len);
+                self.late_head_counts[0] += u64::from(attempt > 2);
+            }
+            self.second_groups += 1;
+            self.second_planned += u64::from(plan.extras);
+            (plan.extras, plan.lifetime.unwrap_or(spacing * (u32::from(plan.extras) + 2)))
+        } else {
+            // Keep the previous 0/1/2-copy experiment unchanged.
+            (attempt - 1, spacing * 4)
+        };
+        // Preserve the historical two-slot telemetry for existing second / third plans.
+        self.staged_attempt = if self.second_plan.is_some() { 2 } else { attempt };
+        self.staged_is_late_head = recover_late_head && attempt > 2;
+        self.staged_remaining = extras;
+        self.pending = Some((head, len, now + spacing));
+        // Ignore pending copies that couldn't get pacing/window credit in time.
+        self.expires = Some(now + lifetime);
+    }
+
+    pub(super) fn on_cumulative_ack(&mut self, ack: TcpSeqNumber, now: Instant) {
+        if self.copy_armed_through.is_some_and(|end| ack >= end) {
+            self.copy_armed_through = None;
+        }
+        if self.second_plan.is_none() || !self.pending.is_some_and(|(head, _, _)| ack > head) {
+            return;
+        }
+        if self.expires.is_some_and(|at| now < at) {
+            self.second_canceled_by_ack += u64::from(self.staged_remaining);
+        }
+        self.pending = None;
+        self.expires = None;
+        self.staged_remaining = 0;
+    }
+
     pub(super) fn pending(&self, head: TcpSeqNumber, now: Instant) -> Option<(usize, Instant)> {
         if self.expires.is_some_and(|at| now >= at) { return None; }
         self.pending
@@ -56,9 +207,22 @@ impl HeadCopy {
     }
 
     pub(super) fn sent(&mut self, head: TcpSeqNumber, len: usize, wire: usize, now: Instant) {
-        self.pending = None;
-        self.expires = None;
-        self.sent = Some((head, len, now));
+        if let Some(spacing) = self.staged_spacing {
+            self.staged_sent[usize::from(self.staged_attempt - 2)] += 1;
+            self.late_head_counts[1] += u64::from(self.staged_is_late_head);
+            self.staged_remaining -= 1;
+            if self.staged_remaining == 0 {
+                self.pending = None;
+                self.expires = None;
+            } else {
+                self.pending = Some((head, len, now + spacing));
+            }
+            self.sent = Some((head, self.outstanding(head) + len, now));
+        } else {
+            self.pending = None;
+            self.expires = None;
+            self.sent = Some((head, len, now));
+        }
         self.packets += 1;
         self.wire_bytes += wire as u64;
     }
@@ -74,6 +238,96 @@ impl HeadCopy {
     }
 }
 
+// One independent train per ordinary retry. Later retries can create new
+// trains for the same range; selective/cumulative receipt cancels stale work.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RepairTrain {
+    pub(super) seq: TcpSeqNumber,
+    pub(super) len: usize,
+    pub(super) due: Instant,
+    pub(super) expires: Instant,
+    remaining: u8,
+}
+
+#[derive(Debug)]
+pub(super) struct RepairCopies {
+    extras: u8,
+    spacing: Duration,
+    lifetime: Duration,
+    pub(super) feedback_target: Option<u32>,
+    pub(super) feedback_budgets: [u64; 8], // trains by extras 0..=5, warmup omissions, target saturated
+    pub(super) pending: VecDeque<RepairTrain>,
+    flight: VecDeque<(Instant, usize)>,
+    flight_bytes: usize,
+    pub(super) stats: [u64; 7], // groups, nonhead, retry >=3, planned, sent, wire bytes, discarded extras
+}
+
+impl RepairCopies {
+    fn new(extras: u8, spacing: Duration, lifetime: Duration) -> Self {
+        Self { extras, spacing, lifetime, feedback_target: None, feedback_budgets: [0;8], pending: VecDeque::new(),
+            flight: VecDeque::new(), flight_bytes: 0, stats: [0; 7] }
+    }
+
+    pub(super) fn arm(&mut self, seq: TcpSeqNumber, len: usize, ack: TcpSeqNumber,
+                      attempt: u8, now: Instant, feedback_ppm: Option<u32>) {
+        if attempt < 2 || len == 0 { return; }
+        let extras = if let Some(target) = self.feedback_target {
+            let Some(ppm) = feedback_ppm else {
+                self.feedback_budgets[6] += 1;
+                return;
+            };
+            let n = feedback_copy_budget(ppm,target).unwrap_or_else(|| {
+                // An estimate above the validated copy budget is not a
+                // guarantee. Report its saturation rather than clipping p.
+                self.feedback_budgets[7] += 1;
+                5
+            });
+            self.feedback_budgets[usize::from(n)] += 1;
+            n
+        } else { self.extras };
+        if extras == 0 { return; }
+        self.pending.push_back(RepairTrain { seq, len, due: now + self.spacing,
+            expires: now + self.lifetime, remaining: extras });
+        self.stats[0] += 1;
+        self.stats[1] += u64::from(seq != ack);
+        self.stats[2] += u64::from(attempt >= 3);
+        self.stats[3] += u64::from(extras);
+    }
+
+    pub(super) fn prune(&mut self, now: Instant, mut useful: impl FnMut(RepairTrain) -> bool) {
+        while self.pending.front().is_some_and(|t| t.expires <= now || !useful(*t)) {
+            self.stats[6] += u64::from(self.pending.pop_front().unwrap().remaining);
+        }
+        while self.flight.front().is_some_and(|(at, _)| *at <= now) {
+            self.flight_bytes -= self.flight.pop_front().unwrap().1;
+        }
+    }
+
+    pub(super) fn outstanding(&self, now: Instant) -> usize {
+        self.flight_bytes.saturating_sub(self.flight.iter().take_while(|(at, _)| *at <= now)
+                                          .map(|(_, len)| *len).sum::<usize>())
+    }
+
+    pub(super) fn sent(&mut self, len: usize, wire: usize, now: Instant, rtt: Duration) {
+        let mut t = self.pending.pop_front().expect("selected copy train");
+        assert_eq!(len, t.len);
+        let until = self.flight.back().map_or(now + rtt, |x| x.0.max(now + rtt));
+        self.flight.push_back((until, len));
+        self.flight_bytes += len;
+        t.remaining -= 1;
+        if t.remaining > 0 {
+            t.due = now + self.spacing;
+            if t.due < t.expires {
+                self.pending.push_back(t);
+            } else {
+                self.stats[6] += u64::from(t.remaining);
+            }
+        }
+        self.stats[4] += 1;
+        self.stats[5] += wire as u64;
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Brutal {
     target_bps: u64,
@@ -83,6 +337,7 @@ pub(super) struct Brutal {
     last_loss_bytes: u64,
     ack_percent: u64,
     pub(super) head_copy: HeadCopy,
+    pub(super) repair_copies: Option<Box<RepairCopies>>,
 }
 
 impl Brutal {
@@ -96,16 +351,37 @@ impl Brutal {
             last_loss_bytes: 0,
             ack_percent: 100,
             head_copy: HeadCopy::default(),
+            repair_copies: None,
         }
     }
 
+    pub(super) fn enable_every_repair_copy(&mut self) {
+        let plan = self.head_copy.second_plan.expect("enable the copy budget first");
+        assert!(!plan.recover_late_head);
+        let spacing = self.head_copy.staged_spacing.unwrap();
+        let mut q = RepairCopies::new(plan.extras, spacing,
+            plan.lifetime.unwrap_or(spacing * if plan.online_loss { 7 } else { u32::from(plan.extras) + 2 }));
+        q.feedback_target = plan.online_loss.then_some(plan.target_ppm);
+        self.repair_copies = Some(Box::new(q));
+    }
+
+    pub(super) fn enable_online_repair_loss(&mut self) {
+        let plan = self.head_copy.second_plan.as_mut().expect("enable the copy budget first");
+        let spacing = self.head_copy.staged_spacing.unwrap();
+        assert!(plan.lifetime.is_none_or(|t| t > spacing * 5), "online mode needs room for five copies");
+        plan.online_loss = true;
+        self.enable_every_repair_copy();
+    }
+
     pub(super) fn reset(&mut self) {
+        let every = self.repair_copies.is_some();
         let mut copy = core::mem::take(&mut self.head_copy);
         copy.reset();
         let cap = self.wire_cap_bps;
         *self = Self::new(self.target_bps, self.gain_tenths);
         self.wire_cap_bps = cap;
         self.head_copy = copy;
+        if every { self.enable_every_repair_copy(); }
     }
 
     pub(super) fn observe(
@@ -174,6 +450,210 @@ impl Brutal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_copy_budget_obeys_inclusive_probability_target() {
+        assert_eq!(second_copy_budget(0, 1), Some(0));
+        assert_eq!(second_copy_budget(1, 1), Some(0));
+        assert_eq!(second_copy_budget(10_000, 1), Some(2));
+        assert_eq!(second_copy_budget(20_000, 1), Some(3));
+        assert_eq!(second_copy_budget(50_000, 1), Some(4));
+        assert_eq!(second_copy_budget(100_000, 1), Some(5));
+        assert_eq!(second_copy_budget(100_001, 1), None);
+        for p in (0..=100_000).step_by(101) {
+            let n = u32::from(second_copy_budget(p, 1).unwrap()) + 1;
+            assert!(u128::from(p).pow(n) * ONE_MILLION <= ONE_MILLION.pow(n));
+            if n > 1 {
+                assert!(u128::from(p).pow(n-1) * ONE_MILLION > ONE_MILLION.pow(n-1));
+            }
+        }
+    }
+
+    #[test]
+    fn feedback_budget_uses_observed_rate_not_the_static_seed() {
+        let mut b = Brutal::new(100_000_000, 15);
+        assert!(b.head_copy.enable_second_plan(0,10,Duration::from_millis(40),None));
+        b.enable_online_repair_loss();
+        b.reset();
+        let q=b.repair_copies.as_mut().unwrap();
+        for estimate in [None,Some(0),Some(20_000),Some(100_000),Some(200_000)] {
+            q.arm(TcpSeqNumber(100),100,TcpSeqNumber(50),2,Instant::from_millis(0),estimate);
+        }
+        assert_eq!(q.feedback_budgets,[1,0,1,0,1,1,1,1]);
+        assert_eq!(q.stats[3],11);
+    }
+
+    #[test]
+    fn configurable_copy_target_uses_minimum_budget_and_survives_reset() {
+        assert_eq!(second_copy_budget(100_000, 100), Some(3));
+        assert_eq!(second_copy_budget(100_000, 10), Some(4));
+        assert_eq!(second_copy_budget(100_000, 1), Some(5));
+        assert_eq!(second_copy_budget(20_000, 10), Some(2));
+        assert_eq!(second_copy_budget(10, 10), Some(0));
+        assert_eq!(second_copy_budget(100_000, 1_000_000), Some(0));
+        assert_eq!(second_copy_budget(100_000, 0), None);
+        assert_eq!(second_copy_budget(100_000, 1_000_001), None);
+        let mut b = Brutal::new(100_000_000, 15);
+        assert!(b.head_copy.enable_second_plan(100_000, 10, Duration::from_millis(40),
+                                               Some(Duration::from_millis(280))));
+        b.enable_every_repair_copy();
+        b.reset();
+        assert_eq!(b.head_copy.plan_target(), Some([100_000,10]));
+        let q = b.repair_copies.as_mut().unwrap();
+        q.arm(TcpSeqNumber(7), 1, TcpSeqNumber(5), 3, Instant::from_millis(0), None);
+        assert_eq!(q.stats[3], 4);
+    }
+
+    #[test]
+    fn every_repair_uses_segment_retry_count_not_head_and_never_consumes_normal_retry() {
+        let ms = Instant::from_millis;
+        let mut q = RepairCopies::new(1, Duration::from_millis(40), Duration::from_millis(280));
+        let ack = TcpSeqNumber(5);
+        for (seq, attempt) in [(5, 2), (5, 3), (8, 2), (9, 2), (13, 2), (17, 1), (20, 1)] {
+            q.arm(TcpSeqNumber(seq), 1, ack, attempt, ms(0), None);
+        }
+        assert_eq!(q.pending.iter().map(|t| t.seq.0).collect::<alloc::vec::Vec<_>>(),
+                   [5,5,8,9,13]);
+        q.prune(ms(40), |t| t.seq.0 != 5 && t.seq.0 != 8);
+        assert_eq!(q.pending.front().unwrap().seq, TcpSeqNumber(9));
+        q.sent(1, 41, ms(40), Duration::from_millis(300));
+        assert_eq!(q.pending.front().unwrap().seq, TcpSeqNumber(13));
+        assert_eq!(q.outstanding(ms(339)), 1);
+        q.prune(ms(340), |_| true);
+        assert_eq!(q.outstanding(ms(340)), 0);
+        assert!(q.pending.is_empty());
+        assert_eq!(q.stats, [5,3,1,5,1,41,4]);
+    }
+
+    #[test]
+    fn late_head_cap_keeps_the_same_trigger_and_pacing_for_first_copy() {
+        let mut c = HeadCopy::default();
+        let head = TcpSeqNumber(100);
+        let ms = Instant::from_millis;
+        assert!(c.enable_second_plan(100_000, 1, Duration::from_millis(40),
+                                     Some(Duration::from_millis(280))));
+        c.enable_late_head();
+        c.cap_second_plan_extras(1);
+        c.arm_staged(head, 100, ms(100), 3);
+        assert_eq!(c.pending(head, ms(100)), Some((100, ms(140))));
+        c.sent(head, 100, 140, ms(140));
+        c.arm_staged(head, 100, ms(500), 4);
+        assert_eq!(c.pending(head, ms(500)), None);
+        assert_eq!(c.second_plan_stats(), Some([100_000, 1, 1, 1, 0]));
+        c.reset();
+        assert_eq!(c.second_plan_stats(), Some([100_000, 1, 0, 0, 0]));
+    }
+
+    #[test]
+    fn late_head_gets_one_train_even_after_expiry_or_partial_ack() {
+        let head = TcpSeqNumber(1000);
+        let ms = Instant::from_millis;
+        let mut c = HeadCopy::default();
+        assert!(c.enable_second_plan(100_000, 1, Duration::from_millis(40),
+                                     Some(Duration::from_millis(280))));
+        c.enable_late_head();
+        c.arm_staged(head, 100, ms(0), 1);
+        assert_eq!(c.pending(head, ms(0)), None);
+        c.arm_staged(head, 100, ms(10), 4);
+        assert_eq!(c.pending(head, ms(20)), Some((100, ms(50))));
+        c.arm_staged(head, 100, ms(25), 5);
+        assert_eq!(c.pending(head, ms(30)), Some((100, ms(50))));
+        c.sent(head, 100, 140, ms(50));
+        assert_eq!(c.late_head_counts(), Some([1, 1]));
+        c.on_cumulative_ack(head + 50, ms(100));
+        assert_eq!(c.pending(head, ms(100)), None);
+        c.arm_staged(head + 50, 50, ms(350), 6);
+        assert_eq!(c.pending(head + 50, ms(350)), None);
+        c.on_cumulative_ack(head + 100, ms(360));
+        c.arm_staged(head + 100, 100, ms(400), 2);
+        assert_eq!(c.pending(head + 100, ms(400)), Some((100, ms(440))));
+        c.arm_staged(head + 100, 100, ms(900), 3);
+        assert_eq!(c.pending(head + 100, ms(900)), None);
+        assert_eq!(c.second_plan_stats(), Some([100_000, 5, 2, 10, 4]));
+        c.reset();
+        assert_eq!(c.late_head_counts(), Some([0, 0]));
+        c.arm_staged(head, 100, ms(1000), u8::MAX);
+        assert_eq!(c.late_head_counts(), Some([1, 0]));
+    }
+
+    #[test]
+    fn second_plan_can_share_an_absolute_lifetime_across_spacings() {
+        let head = TcpSeqNumber(10);
+        let ms = Instant::from_millis;
+        for spacing in [5, 20, 40] {
+            let mut c = HeadCopy::default();
+            assert!(c.enable_second_plan(100_000, 1, Duration::from_millis(spacing),
+                                         Some(Duration::from_millis(280))));
+            c.arm_staged(head, 100, ms(100), 2);
+            assert_eq!(c.pending(head, ms(379)), Some((100, ms(100 + spacing as i64))));
+            assert_eq!(c.pending(head, ms(380)), None);
+        }
+        let mut c = HeadCopy::default();
+        assert!(!c.enable_second_plan(100_000, 1, Duration::from_millis(40),
+                                      Some(Duration::from_millis(200))));
+    }
+
+    #[test]
+    fn second_plan_spreads_five_copies_only_after_second_repair_and_cancels_on_ack() {
+        let mut c = HeadCopy::default();
+        let seq = TcpSeqNumber(100);
+        let ms = Instant::from_millis;
+        assert!(c.enable_second_plan(100_000, 1, Duration::from_millis(5), None));
+        c.arm_staged(seq, 1000, ms(0), 1);
+        assert_eq!(c.pending(seq, ms(0)), None);
+        c.arm_staged(seq, 1000, ms(100), 2);
+        for at in [105, 110, 115, 120, 125] {
+            assert_eq!(c.pending(seq, ms(at - 1)), Some((1000, ms(at))));
+            c.sent(seq, 1000, 1040, ms(at));
+        }
+        assert_eq!(c.pending(seq, ms(126)), None);
+        assert_eq!(c.outstanding(seq), 5000);
+        assert_eq!(c.counts(), [5, 5200]);
+        c.arm_staged(seq, 1000, ms(200), 3);
+        assert_eq!(c.pending(seq, ms(205)), None);
+        let next = seq + 1000;
+        c.arm_staged(next, 1000, ms(400), 2);
+        c.sent(next, 1000, 1040, ms(405));
+        c.on_cumulative_ack(next, ms(409)); // duplicate ACK does not cancel
+        assert!(c.pending(next, ms(409)).is_some());
+        c.on_cumulative_ack(next + 1, ms(409));
+        assert_eq!(c.pending(next, ms(410)), None);
+        assert_eq!(c.second_plan_stats(), Some([100_000, 5, 2, 10, 4]));
+        c.reset();
+        assert_eq!(c.second_plan_stats(), Some([100_000, 5, 0, 0, 0]));
+    }
+
+    #[test]
+    fn staged_copies_keep_spacing_budget_and_head_scope() {
+        let mut c = HeadCopy::default();
+        c.enable_staged(Duration::from_millis(5));
+        let seq = TcpSeqNumber(100);
+        let ms = Instant::from_millis;
+        c.arm_staged(seq, 1000, ms(0), 1);
+        assert_eq!(c.pending(seq, ms(10)), None);
+        c.arm_staged(seq, 1000, ms(300), 2);
+        assert_eq!(c.pending(seq, ms(300)), Some((1000, ms(305))));
+        c.sent(seq, 1000, 1040, ms(306));
+        assert_eq!(c.pending(seq, ms(306)), None);
+        c.arm_staged(seq, 1000, ms(600), 3);
+        assert_eq!(c.pending(seq, ms(604)), Some((1000, ms(605))));
+        assert_eq!(c.pending(seq + 1000, ms(605)), None);
+        c.sent(seq, 1000, 1040, ms(607));
+        assert_eq!(c.pending(seq, ms(607)), Some((1000, ms(612))));
+        c.sent(seq, 1000, 1040, ms(613));
+        assert_eq!(c.pending(seq, ms(613)), None);
+        assert_eq!(c.counts(), [3, 3120]);
+        assert_eq!(c.staged_counts(), [1, 2]);
+        assert_eq!(c.outstanding(seq), 3000);
+        assert_eq!(c.outstanding(seq + 1000), 0);
+        c.arm_staged(seq, 1000, ms(900), 4);
+        assert_eq!(c.pending(seq, ms(901)), None);
+        c.arm_staged(seq + 1000, 1000, ms(1000), 3);
+        assert_eq!(c.pending(seq + 1000, ms(1020)), None);
+        c.reset();
+        assert!(c.is_staged());
+        assert_eq!(c.counts(), [0, 0]);
+    }
 
     #[test]
     fn one_copy_per_head_and_cooldown() {

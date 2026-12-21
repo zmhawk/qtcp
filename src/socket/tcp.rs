@@ -596,6 +596,9 @@ struct LabPacer {
     late_us: [u64; 9],
     bypass_lab_gate: bool,
     lab_credit_train: bool,
+    lab_debt_cap_us: u16,
+    // Scheduled send time, discarded phase time, discard count; microseconds.
+    lab_clock_ledger: [u64; 3],
 }
 
 impl LabPacer {
@@ -643,9 +646,11 @@ impl LabPacer {
         let now = now.total_micros();
         let prev = next.total_micros();
         let age = now.saturating_sub(prev);
-        if age > 2 * q { return 1; }
+        if self.lab_debt_cap_us == 0 && age > 2 * q { return 1; }
         let grid = now.saturating_sub(now.rem_euclid(q));
-        let available = grid.saturating_sub(prev).max(0) as u64;
+        let available = grid.saturating_sub(prev).max(0);
+        let available = if self.lab_debt_cap_us == 0 { available }
+            else { available.min(i64::from(self.lab_debt_cap_us)) } as u64;
         let cost = (wire_bytes as u64).saturating_mul(8_000_000).max(1);
         (available.saturating_mul(bps.max(1)) / cost + 1).min(44) as usize
     }
@@ -698,6 +703,13 @@ impl LabPacer {
                 let limit = train_period.unwrap().saturating_mul(4);
                 if late >= 0 { prev.max(now.saturating_sub(limit)) } else { now }
             }
+            // Experimental: keep only the most recent credit after a late
+            // wake rather than discarding all credit at the threshold.
+            (Some(prev), Some(late)) if q > 0 && self.lab_debt_cap_us != 0 && late >= 0
+                && matches!(self.mode, LabPacing::Fixed(_)) =>
+            {
+                prev.max(now.saturating_sub(i64::from(self.lab_debt_cap_us)))
+            }
             // Preserve the virtual send clock across a normal late wake.
             // Discard credit after two quanta, rather than banking an idle burst.
             (Some(prev), Some(late)) if q > 0 && (0..=2 * q).contains(&late) => prev,
@@ -707,6 +719,12 @@ impl LabPacer {
             }
             _ => now,
         };
+        if self.trace {
+            let skipped = prev.map_or(0, |p| base.saturating_sub(p).max(0) as u64);
+            self.lab_clock_ledger[0] = self.lab_clock_ledger[0].saturating_add(delay as u64);
+            self.lab_clock_ledger[1] = self.lab_clock_ledger[1].saturating_add(skipped);
+            self.lab_clock_ledger[2] = self.lab_clock_ledger[2].saturating_add(u64::from(skipped != 0));
+        }
         self.next = Some(Instant::from_micros(base.saturating_add(delay)));
         self.packets += 1;
         self.wire_bytes += bytes as u64;
@@ -1367,8 +1385,20 @@ impl<'a> Socket<'a> {
                 (m.preserve_on_rto, m.head_rescue, m.rto_head_only, m.rto_head_bounded);
             let (rack_sack_threshold, rack_retrans_evidence) = (m.rack_sack_threshold, m.rack_retrans_evidence);
             let (rack_rto_age, rack_rto_zero_reo) = (m.rack_rto_age, m.rack_rto_zero_reo);
+            let cache_pipe = m.cache_pipe;
+            let indexed_rack = m.unsacked_index.is_some();
+            let bitmap_rack = m.unsacked_bits.is_some();
+            let sack_cursor = m.sack_cursor;
+            let sack_delta = m.sack_history.is_some();
+            let copy_loss_feedback = m.copy_loss_feedback.is_some();
             let (copy_stall_enabled, copy_stall_first_send) = (m.copy_stall_enabled, m.copy_stall_first_send);
             **m = lab_mature::Engine::default();
+            m.cache_pipe = cache_pipe;
+            m.unsacked_index = indexed_rack.then(alloc::boxed::Box::default);
+            m.unsacked_bits = bitmap_rack.then(alloc::boxed::Box::default);
+            m.sack_cursor = sack_cursor;
+            m.sack_history = sack_delta.then(alloc::boxed::Box::default);
+            m.copy_loss_feedback = copy_loss_feedback.then(alloc::boxed::Box::default);
             m.copy_stall_enabled = copy_stall_enabled;
             m.copy_stall_first_send = copy_stall_first_send;
             m.rack_rto_age = rack_rto_age;
@@ -1389,6 +1419,7 @@ impl<'a> Socket<'a> {
             phase: self.lab_pacer.phase,
             phase_after_startup: self.lab_pacer.phase_after_startup,
             quantum_us: self.lab_pacer.quantum_us,
+            lab_debt_cap_us: self.lab_pacer.lab_debt_cap_us,
             trace: self.lab_pacer.trace,
             ..LabPacer::default()
         };
@@ -1789,8 +1820,6 @@ impl<'a> Socket<'a> {
         }
     }
 
-    /// Lab entry point: call only after an explicitly configured controlled
-    /// peer promised never to discard SACKed bytes before cumulative ACK.
     /// Offer irrevocable SACK for data this socket receives from a controlled peer.
     ///
     /// Put the returned version in the application's existing, connection-bound
@@ -1828,11 +1857,13 @@ impl<'a> Socket<'a> {
         if verified_peer_version != Some(IRREVOCABLE_SACK_V1) {
             return false;
         }
-        self.lab_confirm_irrevocable_sack(self.tx_buffer.capacity(), span_limit)
+        self.lab_confirm_irrevocable_sack(self.tx_buffer.capacity(), span_limit, true)
     }
 
+    /// Lab entry point: call only after an explicitly configured controlled
+    /// peer promised never to discard SACKed bytes before cumulative ACK.
     #[cfg(feature = "alloc")]
-    pub fn lab_confirm_irrevocable_sack(&mut self, budget: usize, span_limit: usize) -> bool {
+    pub fn lab_confirm_irrevocable_sack(&mut self, budget: usize, span_limit: usize, reclaim: bool) -> bool {
         if self.state != State::Established || !self.remote_has_sack
             || !self.lab_board_enabled || self.lab_brutal.is_none()
             || self.tx_queued() != 0
@@ -1844,7 +1875,7 @@ impl<'a> Socket<'a> {
             return false;
         }
         let mut q = lab_sparse_tx::Queue::new(budget, span_limit);
-        q.enabled = true;
+        q.enabled = reclaim;
         self.tx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
         self.lab_sparse_tx = Some(q);
         true
@@ -1853,6 +1884,79 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     pub fn lab_sparse_summary(&self) -> Option<(bool, usize, usize)> {
         self.lab_sparse_tx.as_ref().map(|q| (q.enabled, q.peak, q.early))
+    }
+
+    /// Lab diagnostic only: remaining physical payload budget, remaining
+    /// sequence span, and whether recovery has repairs queued.
+    #[cfg(feature = "alloc")]
+    pub fn lab_sparse_gate(&self) -> Option<([usize; 2], bool)> {
+        let q = self.lab_sparse_tx.as_ref()?;
+        Some((q.budgets(), self.lab_mature.as_ref().is_some_and(|m| m.has_loss())))
+    }
+
+    /// Set an experiment-only journal budget after controlled-peer negotiation,
+    /// before sending any payload. Does not allocate records up front.
+    #[cfg(feature = "alloc")]
+    pub fn lab_set_sparse_rack_record_budget(&mut self, records: usize) -> bool {
+        if !self.lab_sparse_tx.as_ref().is_some_and(|queue| queue.peak == 0) || records == 0 {
+            return false;
+        }
+        let Some(engine) = self.lab_mature.as_mut() else {
+            return false;
+        };
+        engine.lab_track_limit = Some(records);
+        true
+    }
+
+    /// Use an unsacked-record index for RACK, without changing its decisions.
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_indexed_rack(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(m) = self.lab_mature.as_mut() else { return false };
+        if m.unsacked_bits.is_some() || m.sack_cursor { return false; }
+        m.unsacked_index = Some(alloc::boxed::Box::default());
+        true
+    }
+
+    /// Lab optimization: skip SACKed records using a packed per-record bitmap.
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_bitmap_rack(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(m) = self.lab_mature.as_mut() else { return false };
+        if m.unsacked_index.is_some() { return false; }
+        m.unsacked_bits = Some(alloc::boxed::Box::default());
+        true
+    }
+
+    /// Lab-only: traverse current receipt ranges in sequence order.
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_sack_cursor(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(m) = self.lab_mature.as_mut() else { return false };
+        // retain() on the separate tree index need not be part of this experiment.
+        if m.unsacked_index.is_some() { return false; }
+        m.sack_cursor = true;
+        true
+    }
+
+    /// Lab-only: revisit only records touched by new scoreboard coverage.
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_sack_delta(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(m) = self.lab_mature.as_mut() else { return false };
+        if !m.sack_cursor || m.unsacked_bits.is_none() { return false; }
+        m.sack_history = Some(alloc::boxed::Box::default());
+        true
+    }
+
+    /// Lab optimization for unchanged RACK pipe accounting.
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_cached_rack_pipe(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        if let Some(m) = self.lab_mature.as_mut() {
+            m.cache_pipe = true;
+            true
+        } else { false }
     }
 
     /// Call `f` with the largest contiguous slice of octets in the transmit buffer,
@@ -2038,6 +2142,16 @@ impl<'a> Socket<'a> {
 
     pub fn set_lab_pacing_quantum(&mut self, micros: u16) {
         self.lab_pacer.quantum_us = micros.min(2500);
+    }
+
+    /// Lab-only: cap late pacing credit rather than fully resetting it.
+    pub fn set_lab_pacing_debt_cap(&mut self, micros: u16) {
+        self.lab_pacer.lab_debt_cap_us = micros;
+    }
+
+    /// Scheduled and discarded phase microseconds, and number of discards.
+    pub fn lab_pacing_clock_ledger(&self) -> [u64; 3] {
+        self.lab_pacer.lab_clock_ledger
     }
 
     #[cfg(feature = "alloc")]
@@ -2551,6 +2665,41 @@ impl<'a> Socket<'a> {
         self.lab_mature = enabled.then(|| alloc::boxed::Box::new(lab_mature::Engine::default()));
     }
 
+    /// Benchmark-only sampling clock. It is called once per timestamp on
+    /// 1 in 64 ACKs and does not affect recovery decisions.
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_ack_profile(&mut self, clock: fn() -> u64) -> bool {
+        if self.state != State::Established { return false; }
+        let Some(m) = self.lab_mature.as_mut() else { return false };
+        m.ack_profile = Some(alloc::boxed::Box::new(lab_mature::AckProfile::new(clock)));
+        true
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_ack_profile(&self) -> Option<(u64, u64, [u64; 3])> {
+        let profile = self.lab_mature.as_ref()?.ack_profile.as_ref()?;
+        Some((profile.seen, profile.samples, profile.ns))
+    }
+
+    /// Trace RACK marks in the lab, after the handshake and before sending data.
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_loss_trace(&mut self) -> bool {
+        if self.state != State::Established || self.tx_queued() != 0 {
+            return false;
+        }
+        let Some(m) = self.lab_mature.as_mut() else { return false };
+        m.loss_trace = Some(alloc::boxed::Box::default());
+        true
+    }
+
+    /// Rows contain monotonic mark time, [lo, hi) TCP sequence, prior send
+    /// time, and cause (1 RACK, 2 RTO, 3 RTO escalation, 4 head rescue).
+    #[cfg(feature = "alloc")]
+    pub fn lab_loss_trace(&self) -> Option<(&[[i64; 5]], usize)> {
+        let trace = self.lab_mature.as_ref()?.loss_trace.as_ref()?;
+        Some((&trace.events, trace.dropped))
+    }
+
     #[cfg(feature = "alloc")]
     pub fn lab_mature_counts(&self) -> [u64; 7] {
         self.lab_mature.as_ref().map_or([0; 7], |m| m.counts)
@@ -2606,6 +2755,112 @@ impl<'a> Socket<'a> {
         self.lab_brutal.as_mut().expect("enable Brutal first").head_copy.enable();
     }
 
+    /// Lab-only: stage copies after the second and third repairs of the
+    /// current head, using the same pacing and congestion budget.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_staged_head_copy(&mut self, spacing_ms: u64) {
+        assert!(self.state == State::Closed && (1..=100).contains(&spacing_ms));
+        self.lab_brutal.as_mut().expect("enable Brutal first").head_copy
+            .enable_staged(Duration::from_millis(spacing_ms));
+    }
+
+    /// Lab-only: use an explicit IID loss estimate to budget copies for the
+    /// second retransmission of the current head. No on-wire format changes.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_second_head_copy(&mut self, loss_ppm: u32, spacing_ms: u64) -> bool {
+        self.set_lab_second_head_copy_lifetime(loss_ppm, spacing_ms, None)
+    }
+
+    /// Lab-only: pin the expiry to a fixed time after the ordinary repair.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_second_head_copy_lifetime(
+        &mut self, loss_ppm: u32, spacing_ms: u64, lifetime_ms: Option<u64>,
+    ) -> bool {
+        self.set_lab_second_copy_target(loss_ppm, 1, spacing_ms, lifetime_ms)
+    }
+
+    /// Lab-only: separate the loss input and the whole-train residual target.
+    /// Both arguments are in ppm. This does not measure on-path loss.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_second_copy_target(
+        &mut self, loss_ppm: u32, target_ppm: u32, spacing_ms: u64, lifetime_ms: Option<u64>,
+    ) -> bool {
+        assert!(self.state == State::Closed && (1..=100).contains(&spacing_ms));
+        assert!(lifetime_ms.is_none_or(|ms| (1..=700).contains(&ms)));
+        self.lab_brutal.as_mut().expect("enable Brutal first").head_copy
+            .enable_second_plan(loss_ppm, target_ppm, Duration::from_millis(spacing_ms),
+                                lifetime_ms.map(Duration::from_millis))
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_second_copy_probability_inputs(&self) -> Option<[u32; 2]> {
+        self.lab_brutal.as_ref()?.head_copy.plan_target()
+    }
+
+    /// Lab-only: reduce the number of extras without changing eligibility.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_second_copy_cap(&mut self, cap: u8) {
+        assert!(self.state == State::Closed);
+        self.lab_brutal.as_mut().expect("enable Brutal first").head_copy.cap_second_plan_extras(cap);
+    }
+
+    /// Lab-only: try once on the first eligible ordinary repair as head,
+    /// even if the exact second repair happened before this range was head.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_second_copy_late_head(&mut self) {
+        assert!(self.state == State::Closed);
+        self.lab_brutal.as_mut().expect("enable Brutal first").head_copy.enable_late_head();
+    }
+
+    /// Lab-only: give each journaled ordinary retry numbered 2 or higher
+    /// a fresh copy train, including ranges beyond the cumulative head.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_every_repair_copy(&mut self) {
+        assert!(self.state == State::Closed);
+        self.lab_brutal.as_mut().expect("enable Brutal first").enable_every_repair_copy();
+    }
+
+    /// Lab-only: derive new copy budgets from the ordinary ACK/SACK
+    /// journal without changing the receiver or TCP wire format.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_every_repair_feedback(&mut self) {
+        assert!(self.state == State::Closed);
+        self.lab_brutal.as_mut().expect("enable Brutal first").enable_online_repair_loss();
+        self.lab_mature.as_mut().expect("enable mature recovery").copy_loss_feedback =
+            Some(alloc::boxed::Box::default());
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_copy_loss_feedback(&self, now: Instant) -> Option<(Option<u32>, [u64; 4], [u64; 4])> {
+        Some(self.lab_mature.as_ref()?.copy_loss_feedback.as_ref()?.snapshot(now))
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_feedback_copy_budgets(&self) -> Option<[u64; 8]> {
+        let q = self.lab_brutal.as_ref()?.repair_copies.as_ref()?;
+        q.feedback_target.map(|_| q.feedback_budgets)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_every_repair_copy_stats(&self) -> Option<[u64; 7]> {
+        Some(self.lab_brutal.as_ref()?.repair_copies.as_ref()?.stats)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_second_copy_late_head_counts(&self) -> Option<[u64; 2]> {
+        self.lab_brutal.as_ref()?.head_copy.late_head_counts()
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_second_head_copy_stats(&self) -> Option<[u64; 5]> {
+        self.lab_brutal.as_ref()?.head_copy.second_plan_stats()
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_staged_head_copies(&self) -> [u64; 2] {
+        self.lab_brutal.as_ref().map_or([0; 2], |b| b.head_copy.staged_counts())
+    }
+
     /// Lab-only: copy only a repeated repair of an old head with fresh SACK progress.
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal_stalled_head_copy(&mut self, first_send: bool) {
@@ -2628,7 +2883,35 @@ impl<'a> Socket<'a> {
     /// Extra packets and their IP-layer wire bytes (included in the common pacer totals).
     #[cfg(feature = "alloc")]
     pub fn lab_brutal_head_copies(&self) -> [u64; 2] {
-        self.lab_brutal.as_ref().map_or([0; 2], |b| b.head_copy.counts())
+        self.lab_brutal.as_ref().map_or([0; 2], |b| {
+            if let Some(q) = &b.repair_copies { [q.stats[4],q.stats[5]] }
+            else { b.head_copy.counts() }
+        })
+    }
+
+    #[cfg(feature = "alloc")]
+    fn lab_pending_repair_copy(&self, now: Instant, max_len: usize) -> Option<lab_brutal::RepairTrain> {
+        if !self.lab_mature_head() || self.pending_fast_retransmit ||
+            self.lab_waiting_rto_head() || self.lab_pacer.mode == LabPacing::Disabled {
+            return None;
+        }
+        let q = self.lab_brutal.as_ref()?.repair_copies.as_ref()?;
+        let m = self.lab_mature.as_ref()?;
+        let t = *q.pending.front()?;
+        if t.expires <= now || t.seq < self.local_seq_no ||
+            m.next_exact_retransmit_number(t.seq, t.len).is_none() {
+            // Dispatch prunes acknowledged or expired work before selecting.
+            return None;
+        }
+        let offset = t.seq - self.local_seq_no;
+        let credit = self.lab_recovery_window()?.saturating_sub(m.pipe())
+            .saturating_sub(q.outstanding(now));
+        if t.len > max_len || t.len > credit ||
+            offset + t.len > self.remote_win_len.min(self.tx_queued()) ||
+            lab_tx_payload!(self, offset, t.len).len() != t.len {
+            return None;
+        }
+        Some(t)
     }
 
     #[cfg(feature = "alloc")]
@@ -2639,6 +2922,7 @@ impl<'a> Socket<'a> {
             return None;
         }
         let b = self.lab_brutal.as_ref()?;
+        if b.repair_copies.is_some() { return None; }
         let (len, at) = b.head_copy.pending(self.local_seq_no, now)?;
         let recovery = self.lab_mature.as_ref()?;
         let window = self.lab_recovery_window()?;
@@ -3580,6 +3864,7 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "alloc")]
             if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_ref()) {
                 b.observe(cx.now(), brutal_delivered, m.declared_loss_bytes, self.remote_mss);
+                b.head_copy.on_cumulative_ack(ack_number, cx.now());
             }
             self.local_seq_no = ack_number;
 
@@ -4106,8 +4391,22 @@ impl<'a> Socket<'a> {
             && multi.is_none()
             && rack_repair.is_none()
             && self.lab_tlp_deadline().is_some_and(|at| at <= cx.now());
+        #[cfg(feature = "alloc")]
+        if let (Some(q), Some(m)) = (self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut()),
+                                     self.lab_mature.as_ref()) {
+            let ack = self.local_seq_no;
+            q.prune(cx.now(), |t| t.seq >= ack && m.next_exact_retransmit_number(t.seq, t.len).is_some());
+        }
+        #[cfg(feature = "alloc")]
+        let repair_copy = (!data_gated && multi.is_none() && rack_repair.is_none() && !tlp_due
+            && self.lab_pending_repair == 0)
+            .then(|| self.lab_pending_repair_copy(cx.now(), self.remote_mss)).flatten()
+            .filter(|t| t.due <= cx.now()).map(|t| (t.seq, t.len));
+        #[cfg(not(feature = "alloc"))]
+        let repair_copy: Option<(TcpSeqNumber, usize)> = None;
         if multi.is_some()
             || head_copy.is_some()
+            || repair_copy.is_some()
             || rack_repair.is_some()
             || tlp_due
             || (!data_gated && self.seq_to_transmit(cx))
@@ -4173,10 +4472,10 @@ impl<'a> Socket<'a> {
         let mut is_zero_window_probe = false;
 
         #[cfg_attr(
-            not(feature = "segmentation-offload"),
+            not(any(feature = "segmentation-offload", feature = "packetmeta-id")),
             expect(
                 unused_mut,
-                reason = "The default is not mutated if the segmentation offload feature is not enabled."
+                reason = "Only optional packet metadata changes the default."
             )
         )]
         let mut packet_meta = PacketMeta::default();
@@ -4260,6 +4559,21 @@ impl<'a> Socket<'a> {
                     repr.seq_number = self.local_seq_no;
                     repr.payload = lab_tx_payload!(self, 0, len.min(effective_mss));
                     0
+                } else if let Some((seq, len)) = repair_copy {
+                    let offset = seq - self.local_seq_no;
+                    // A path-MTU change must not convert a range into a copy
+                    // of a different range or leave it spinning in the queue.
+                    if len > effective_mss {
+                        #[cfg(feature = "alloc")]
+                        {
+                            let q = self.lab_brutal.as_mut().unwrap().repair_copies.as_mut().unwrap();
+                            q.prune(cx.now(), |t| t.len <= effective_mss);
+                        }
+                        return Ok(());
+                    }
+                    repr.seq_number = seq;
+                    repr.payload = lab_tx_payload!(self, offset, len);
+                    offset
                 } else if tlp_due {
                     let in_flight = self.flight_size();
                     let new_len = self
@@ -4468,7 +4782,21 @@ impl<'a> Socket<'a> {
         let wire_mss = packet_meta.segmentation_offload_size.map_or(repr.payload.len().max(1), |x| x.get() as usize);
         #[cfg(not(feature = "segmentation-offload"))]
         let wire_mss = repr.payload.len().max(1);
+        // Metadata only; ordinary Device implementations ignore this trace hint.
+        #[cfg(feature = "packetmeta-id")]
+        if (head_copy.is_some() || repair_copy.is_some()) && !repr.payload.is_empty() {
+            packet_meta.id = 0x5843;
+        }
         emit(cx, packet_meta, (ip_repr, repr))?;
+        #[cfg(feature = "alloc")]
+        if repair_copy.is_some() {
+            let bytes = ip_header_len + repr.buffer_len();
+            self.lab_pacer.sent(cx.now(), bytes, 0, self.rtte.srtt, false);
+            self.lab_brutal.as_mut().unwrap().repair_copies.as_mut().unwrap().sent(
+                repr.payload.len(), bytes, cx.now(), Duration::from_millis(self.rtte.srtt.max(1) as u64),
+            );
+            return Ok(());
+        }
         #[cfg(feature = "alloc")]
         if head_copy.is_some() {
             if !repr.payload.is_empty() {
@@ -4488,13 +4816,21 @@ impl<'a> Socket<'a> {
             && let Some(b) = self.lab_brutal.as_mut()
         {
             let m = self.lab_mature.as_mut().unwrap(); // multi is a journal repair.
-            let expires = if m.copy_stall_enabled {
-                m.copy_stall_expiry(self.local_seq_no, cx.now())
+            if b.repair_copies.is_some() {
+                // All-range trains are armed by the exact retry journal below.
+            } else if b.head_copy.is_staged() {
+                if let Some(attempt) = m.next_head_retransmit_number(self.local_seq_no) {
+                    b.head_copy.arm_staged(repr.seq_number, repr.payload.len(), cx.now(), attempt);
+                }
             } else {
-                None
-            };
-            if !m.copy_stall_enabled || expires.is_some() {
-                b.head_copy.arm(repr.seq_number, repr.payload.len(), cx.now(), expires);
+                let expires = if m.copy_stall_enabled {
+                    m.copy_stall_expiry(self.local_seq_no, cx.now())
+                } else {
+                    None
+                };
+                if !m.copy_stall_enabled || expires.is_some() {
+                    b.head_copy.arm(repr.seq_number, repr.payload.len(), cx.now(), expires);
+                }
             }
         }
         #[cfg(feature = "alloc")]
@@ -4527,7 +4863,18 @@ impl<'a> Socket<'a> {
                 }
                 for (i, part) in repr.payload.chunks(wire_mss).enumerate() {
                     let lo = repr.seq_number + i * wire_mss;
-                    m.sent(lo, lo + part.len(), self.remote_last_seq + i * wire_mss, cx.now(), self.local_seq_no);
+                    let frontier = self.remote_last_seq + i * wire_mss;
+                    let q = self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut());
+                    let prior = if q.is_some() && lo < frontier {
+                        m.next_exact_retransmit_number(lo, part.len())
+                    } else { None };
+                    m.sent(lo, lo + part.len(), frontier, cx.now(), self.local_seq_no);
+                    if let (Some(q), Some(attempt)) = (q, prior) {
+                        let feedback = if attempt >= 2 && q.feedback_target.is_some() {
+                            m.copy_loss_feedback.as_ref().and_then(|f| f.snapshot(cx.now()).0)
+                        } else { None };
+                        q.arm(lo, part.len(), self.local_seq_no, attempt, cx.now(), feedback);
+                    }
                 }
             }
         }
@@ -4777,6 +5124,9 @@ impl<'a> Socket<'a> {
                 gated(self.lab_mature_poll()),
                 #[cfg(feature = "alloc")]
                 gated(self.lab_brutal_head_copy(cx.now()).map_or(PollAt::Ingress, |(_, at)| PollAt::Time(at))),
+                #[cfg(feature = "alloc")]
+                gated(self.lab_pending_repair_copy(cx.now(), self.remote_mss)
+                      .map_or(PollAt::Ingress, |t| PollAt::Time(t.due))),
                 gated(
                     self.lab_tlp_deadline()
                         .map_or(PollAt::Ingress, PollAt::Time),
@@ -4968,12 +5318,14 @@ fn lab_rack_ignores_ambiguous_samples_until_the_old_flight_drains() {
     assert!(rack.tx.is_empty());
 }
 
+const LAB_SACK_RANGE_CAPACITY: usize = 32;
+
 // Bounded SACK scoreboard. Endpoints are offsets from the last cumulative ACK.
 // The data send buffer is intentionally independent: SACK never releases bytes.
 #[derive(Debug, Default)]
 struct LabSackBoard {
     ack: Option<TcpSeqNumber>,
-    spans: [(u32, u32); 32],
+    spans: [(u32, u32); LAB_SACK_RANGE_CAPACITY],
     len: usize,
 }
 
@@ -7079,16 +7431,22 @@ mod test {
         let cap = s.send_capacity();
         s.set_lab_brutal(80_000_000, 15);
         s.set_lab_brutal_rack_rto(true);
-        assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2)); // before handshake
+        assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2, true)); // before handshake
         s.state = State::Established;
-        assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2)); // no peer SACK
+        assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2, true)); // no peer SACK
+        assert!(!s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), cap * 2));
         s.remote_has_sack = true;
         assert!(s.lab_sparse_summary().is_none()); // ordinary SACK alone is insufficient
-        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2));
+        assert!(!s.negotiate_irrevocable_sack(None, cap * 2));
+        assert!(!s.lab_set_sparse_rack_record_budget(32768));
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
         assert_eq!(s.lab_sparse_summary(), Some((true, 0, 0)));
+        assert!(!s.lab_set_sparse_rack_record_budget(0));
+        assert!(s.lab_set_sparse_rack_record_budget(32768));
         assert_eq!(s.send_slice(b"payload").unwrap(), 7);
         assert_eq!(s.send_queue(), 7);
         assert_eq!(lab_tx_payload!(s, 0, 7), b"payload");
+        assert!(!s.lab_set_sparse_rack_record_budget(16384));
         s.reset();
         assert!(s.lab_sparse_summary().is_none());
         assert_eq!(s.send_capacity(), cap);
@@ -9519,6 +9877,29 @@ mod test {
         p.sent(us(2000), 1000, 0, 0, false);
         assert_eq!(p.next, Some(us(2010)));
         assert_eq!(p.deadline(false), Some(us(2200)));
+    }
+
+    #[test]
+    fn lab_pacing_retains_bounded_credit_after_late_wake() {
+        let mut p = LabPacer {
+            quantum_us: 200,
+            lab_debt_cap_us: 400,
+            trace: true,
+            mode: LabPacing::Fixed(80_000_000),
+            ..LabPacer::default()
+        };
+        let us = Instant::from_micros;
+        p.sent(us(0), 1000, 0, 0, false);
+        assert_eq!(p.deadline(false), Some(us(200)));
+        for next in [1700, 1800, 1900, 2000, 2100] {
+            assert!(p.deadline(false).unwrap() <= us(2000));
+            p.sent(us(2000), 1000, 0, 0, false);
+            assert_eq!(p.next, Some(us(next)));
+        }
+        assert_eq!(p.deadline(false), Some(us(2200)));
+        assert_eq!(p.lab_clock_ledger, [600, 1500, 1]);
+        p.sent(us(6000), 1000, 0, 0, true);
+        assert_eq!(p.next, Some(us(6100)));
     }
 
     #[test]
