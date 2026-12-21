@@ -8,6 +8,7 @@ const TRACKED: usize = 8192;
 struct Segment {
     lo: TcpSeqNumber,
     hi: TcpSeqNumber,
+    first_sent: Instant,
     sent: Instant,
     sacked: bool,
     lost: bool,
@@ -63,13 +64,36 @@ pub(super) struct Engine {
     latest: Option<(Instant, TcpSeqNumber, Duration)>,
     min_rtt: Option<Duration>,
     srtt: Option<Duration>,
+    last_rack_rtt: Option<Duration>,
     until: Option<TcpSeqNumber>,
     episode: Option<Episode>,
     mature_at: Option<Instant>,
     lost: bool,
     reo_gain: u32,
     reo_episodes: u8,
+    pub(super) copy_stall_enabled: bool,
+    pub(super) copy_stall_first_send: bool,
+    // Among repairs meeting the non-age gates: head-clock and first-send-clock eligibility.
+    pub(super) copy_clock_counts: [u64; 2],
+    copy_stall_head: Option<(TcpSeqNumber, Instant)>,
+    copy_sack_progress: Option<Instant>,
+    pub(super) copy_stall_counts: [u64; 2],
     pub(super) preserve_on_rto: bool,
+    pub(super) rack_rto_age: bool,
+    pub(super) rack_rto_zero_reo: bool,
+    rto_reo_fack: Option<TcpSeqNumber>,
+    rto_reo_seen: bool,
+    // Last window (microseconds), zero-window RTOs, nonzero-window RTOs.
+    pub(super) rack_rto_reo: [u64; 3],
+    pub(super) rto_first_repair: Option<TcpSeqNumber>,
+    // RTOs handled, additional segments newly declared lost, recent segments left alone.
+    pub(super) rack_rto_counts: [u64; 3],
+    pub(super) rto_head_only: bool,
+    pub(super) rto_head_bounded: bool,
+    rto_head_end: Option<TcpSeqNumber>,
+    rto_head_deadline: Option<Instant>,
+    pub(super) rto_head_escalations: u64,
+    pub(super) rto_head_probes: u64,
     pub(super) head_rescue: bool,
     pub(super) rack_sack_threshold: bool,
     pub(super) rack_retrans_evidence: bool,
@@ -80,10 +104,67 @@ pub(super) struct Engine {
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
     pub(super) counts: [u64; 7],
+    // RACK classified repairs beyond the old three-retry gate: head, other.
+    pub(super) rack_late_retries: [u64; 2],
     pub(super) declared_loss_bytes: u64,
 }
 
 impl Engine {
+    // Sender-only diagnostics; sampled by the lab, never by the transmit path.
+    pub(super) fn head_snapshot(&self, ack: TcpSeqNumber, now: Instant) -> Option<[u64; 6]> {
+        if !self.has_head(ack) {
+            return None;
+        }
+        let head = self.tx.front()?;
+        Some([
+            (now - head.sent).total_micros(),
+            u64::from(head.retries),
+            u64::from(head.lost),
+            self.tx.iter().filter(|s| s.sacked).count() as u64,
+            self.mature_at.map_or(0, |at| {
+                if at > now { (at - now).total_micros() } else { 0 }
+            }),
+            u64::from(self.in_recovery()),
+        ])
+    }
+
+    fn update_copy_stall_head(&mut self, ack: TcpSeqNumber, now: Instant) {
+        if !self.copy_stall_enabled {
+            return;
+        }
+        let head = self.tx.front().filter(|seg| seg.lo == ack).map(|x| x.lo);
+        if self.copy_stall_head.map(|(old, _)| old) != head {
+            self.copy_stall_head = head.map(|seq| (seq, now));
+            self.copy_sack_progress = None;
+        }
+    }
+
+    // Called only once a normal head retransmission has been emitted,
+    // before sent() updates its timestamp/retry count.
+    pub(super) fn copy_stall_expiry(&mut self, ack: TcpSeqNumber, now: Instant) -> Option<Instant> {
+        self.copy_stall_counts[0] += 1;
+        let (head, since) = self.copy_stall_head?;
+        let rtt = self.srtt.filter(|rtt| *rtt != Duration::ZERO)?;
+        let progress = self.copy_sack_progress?;
+        let seg = self.tx.front()?;
+        let expires = progress + rtt;
+        if head != ack || seg.lo != ack || seg.retries == 0
+            || progress <= seg.sent || now >= expires
+        {
+            return None;
+        }
+        let cutoff = rtt + rtt / 2;
+        let eligible = [now - since > cutoff, now - seg.first_sent > cutoff];
+        for (count, passes) in self.copy_clock_counts.iter_mut().zip(eligible) {
+            *count += u64::from(passes);
+        }
+        if !eligible[usize::from(self.copy_stall_first_send)] {
+            return None;
+        }
+        self.copy_stall_counts[1] += 1;
+        Some(expires)
+    }
+
     pub(super) fn has_head(&self, ack: TcpSeqNumber) -> bool {
         self.until.is_none() && self.tx.front().is_some_and(|x| x.lo == ack)
     }
@@ -112,7 +193,13 @@ impl Engine {
         self.lost && self.episode.is_none()
     }
 
-    pub(super) fn preserve_rto(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber, win: usize) -> bool {
+    pub(super) fn waiting_for_rto_head(&self) -> bool {
+        self.rto_head_end.is_some()
+    }
+
+    pub(super) fn preserve_rto(
+        &mut self, ack: TcpSeqNumber, high: TcpSeqNumber, win: usize, count_sweep_as_loss: bool, now: Instant,
+    ) -> bool {
         if !self.preserve_on_rto || !self.has_head(ack)
             || self.tx.front().is_none_or(|x| x.sacked || x.len() > win)
             || self.tx.back().is_none_or(|x| x.hi != high)
@@ -120,13 +207,50 @@ impl Engine {
             return false;
         }
         // Keep known SACKed data unless the cumulative head looks reneged.
-        // RTO still lowers cwnd to one MSS; classify outstanding unsacked
-        // segments outside pipe so its first repair has room immediately.
-        for x in &mut self.tx {
-            if !x.sacked && !x.lost {
-                self.declared_loss_bytes += x.len() as u64;
+        // Classify outstanding unsacked segments outside pipe so recovery can start.
+        // A Brutal timeout does not prove every outstanding unsacked packet was
+        // lost. Don't let the repair sweep inflate its loss-compensation rate.
+        self.rto_head_end = None;
+        self.rto_head_deadline = None;
+        self.rto_first_repair = None;
+        if self.rack_rto_age {
+            // RFC 8985 §6.3: classify by age at the time of the RTO,
+            // not by the time since the new head repair.
+            let min_rtt = self.min_rtt.unwrap_or(Duration::ZERO);
+            let reo = if self.rack_rto_zero_reo && !self.rto_reo_seen {
+                Duration::ZERO
+            } else {
+                ((min_rtt / 4) * self.reo_gain.max(1)).min(self.srtt.unwrap_or(min_rtt))
+            };
+            self.rack_rto_reo[0] = reo.total_micros();
+            self.rack_rto_reo[if reo == Duration::ZERO { 1 } else { 2 }] += 1;
+            let age = self.last_rack_rtt.map(|rtt| rtt + reo);
+            self.rack_rto_counts[0] += 1;
+            for (i, x) in self.tx.iter_mut().enumerate() {
+                if x.sacked { continue; }
+                if i == 0 {
+                    x.lost = true;
+                    self.rto_first_repair = Some(x.hi);
+                } else if !x.lost {
+                    if age.is_some_and(|threshold| now - x.sent >= threshold) {
+                        x.lost = true;
+                        self.rack_rto_counts[1] += 1;
+                    } else {
+                        self.rack_rto_counts[2] += 1;
+                    }
+                }
             }
-            x.lost = !x.sacked;
+        } else if self.rto_head_only && (!self.rto_head_bounded || self.srtt.is_some()) {
+            let head = self.tx.front_mut().unwrap();
+            head.lost = true;
+            self.rto_head_end = Some(head.hi);
+        } else {
+            for x in &mut self.tx {
+                if count_sweep_as_loss && !x.sacked && !x.lost {
+                    self.declared_loss_bytes += x.len() as u64;
+                }
+                x.lost = !x.sacked;
+            }
         }
         self.latest = None;
         self.mature_at = None;
@@ -139,7 +263,12 @@ impl Engine {
 
     pub(super) fn rto(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber) {
         let old = self.until;
+        self.rto_head_end = None;
+        self.rto_head_deadline = None;
+        self.rto_first_repair = None;
         self.tx.clear();
+        self.copy_stall_head = None;
+        self.copy_sack_progress = None;
         self.head_rescue_probe = None;
         self.episode = None;
         self.latest = None;
@@ -168,6 +297,7 @@ impl Engine {
             self.tx.push_back(Segment {
                 lo,
                 hi,
+                first_sent: now,
                 sent: now,
                 retries: 0,
                 lost: false,
@@ -195,6 +325,15 @@ impl Engine {
                 self.counts[6] += 1;
                 return;
             }
+            if self.rto_head_end == Some(tx.hi) && tx.lo == ack && tx.lost {
+                self.rto_head_probes += 1;
+                if self.rto_head_bounded {
+                    self.rto_head_deadline = self.srtt.map(|rtt| now + rtt.max(Duration::from_millis(1)));
+                }
+            }
+            if self.rto_first_repair == Some(tx.hi) && tx.lo == ack {
+                self.rto_first_repair = None;
+            }
             tx.sent = now;
             tx.retries = tx.retries.saturating_add(1);
             tx.lost = false;
@@ -204,6 +343,7 @@ impl Engine {
             self.counts[6] += 1;
             return;
         }
+        self.update_copy_stall_head(ack, now);
         if let Some(p) = self.episode.as_mut() {
             if p.prr {
                 p.sent += hi - lo;
@@ -234,6 +374,13 @@ impl Engine {
     ) {
         if ack < prev_ack {
             return;
+        }
+        if self.rto_head_end.is_some_and(|end| ack >= end) {
+            self.rto_head_end = None;
+            self.rto_head_deadline = None;
+        }
+        if self.rto_first_repair.is_some_and(|end| ack >= end) {
+            self.rto_first_repair = None;
         }
         if self.head_rescue_probe.is_some_and(|seq| ack > seq) {
             self.head_rescue_probe = None;
@@ -266,7 +413,20 @@ impl Engine {
         let mut best: Option<(Instant, TcpSeqNumber)> = None;
         let min_rtt = self.min_rtt;
         let retrans_evidence = self.rack_retrans_evidence;
+        // RFC 8985 §6.2 step 3: a gap below a SACK is not itself
+        // proof of reordering. It is evidence only if a lower segment is
+        // later acknowledged without ever having been retransmitted.
+        let mut fack = self.rto_reo_fack;
+        let mut reordered = self.rto_reo_seen;
+        let track_reordering = self.rack_rto_zero_reo;
         let mut consider = |x: &Segment| {
+            if track_reordering {
+                if fack.is_none_or(|end| x.hi > end) {
+                    fack = Some(x.hi);
+                } else if x.retries == 0 && fack.is_some_and(|end| x.hi < end) {
+                    reordered = true;
+                }
+            }
             // Never mistake a quick ACK of the older copy for evidence
             // about when a retransmission sent later left the network.
             let plausible_repair_ack = retrans_evidence
@@ -290,6 +450,8 @@ impl Engine {
             }
             x.lo = ack;
         }
+        self.update_copy_stall_head(ack, now);
+        let mut fresh_sack = false;
         if reports.iter().any(Option::is_some) && board.ack == Some(ack) {
             // The bounded scoreboard favors the oldest ranges. Record a fresh
             // valid report even if its farther block did not fit in the board.
@@ -311,6 +473,7 @@ impl Engine {
                     },
                 );
                 if delivered {
+                    fresh_sack = true;
                     x.sacked = true;
                     x.lost = false;
                     bytes += x.len();
@@ -318,6 +481,11 @@ impl Engine {
                 }
             }
         }
+        if fresh_sack && self.copy_stall_head.is_some() {
+            self.copy_sack_progress = Some(now);
+        }
+        self.rto_reo_fack = fack;
+        self.rto_reo_seen = reordered;
         if let Some((sent, end)) = best {
             let rtt = now - sent;
             if rtt > Duration::ZERO {
@@ -328,6 +496,7 @@ impl Engine {
                     .is_none_or(|(t, n, _)| sent > t || (sent == t && end > n))
                 {
                     self.latest = Some((sent, end, rtt));
+                    self.last_rack_rtt = Some(rtt);
                 }
             }
         }
@@ -358,6 +527,22 @@ impl Engine {
     pub(super) fn mark(&mut self, now: Instant) {
         self.mature_at = None;
         self.lost = false;
+        if let Some(end) = self.rto_head_end {
+            if self.rto_head_deadline.is_some_and(|at| now >= at) {
+                self.rto_head_end = None;
+                self.rto_head_deadline = None;
+                self.rto_head_escalations += 1;
+                // Retry the head and up to three more unsacked segments.
+                // These are not new loss declarations for Brutal's rate estimator.
+                for x in self.tx.iter_mut().filter(|x| !x.sacked).take(4) {
+                    x.lost = true;
+                }
+            } else {
+                self.mature_at = self.rto_head_deadline;
+                self.lost = self.tx.front().is_some_and(|x| x.hi == end && x.lost && !x.sacked);
+                return;
+            }
+        }
         let evidence =
             self.latest
                 .zip(self.min_rtt)
@@ -393,6 +578,7 @@ impl Engine {
                 }
             }
         }
+        let head = self.tx.front().map(|x| x.lo);
         let mut later_sacked = 0usize;
         for x in self.tx.iter_mut().rev() {
             if x.sacked {
@@ -405,7 +591,9 @@ impl Engine {
                 } else {
                     reo
                 };
-                if !x.lost && x.retries < 3 && (sent > x.sent || (sent == x.sent && end > x.hi)) {
+                // A newly delivered later transmission can also prove loss of
+                // a retransmission, regardless of its previous retry count.
+                if !x.lost && (sent > x.sent || (sent == x.sent && end > x.hi)) {
                     let at = x.sent + rtt + reo;
                     if now >= at {
                         x.lost = true;
@@ -413,6 +601,9 @@ impl Engine {
                         self.declared_loss_bytes += x.len() as u64;
                         if x.retries > 0 {
                             self.counts[4] += 1;
+                        }
+                        if x.retries >= 3 {
+                            self.rack_late_retries[usize::from(head != Some(x.lo))] += 1;
                         }
                     } else {
                         self.mature_at = Some(self.mature_at.map_or(at, |old| old.min(at)));
@@ -473,6 +664,13 @@ impl Engine {
         &self, ack: TcpSeqNumber, win: usize, credit: usize
     ) -> Option<(TcpSeqNumber, usize)> {
         self.episode.as_ref()?;
+        if let Some(end) = self.rto_head_end.or(self.rto_first_repair) {
+            // Like the first repair after an RTO, replace the timed-out head
+            // even when the old flight fills cwnd. Never send past rwnd.
+            return self.tx.front().filter(|x| {
+                x.lo == ack && x.hi == end && x.lost && !x.sacked && x.len() <= win
+            }).map(|x| (x.lo, x.len()));
+        }
         if credit == 0 || !self.lost {
             return None;
         }
@@ -506,6 +704,46 @@ mod tests {
             e.acknowledge(start, start, ms(303), &board, blocks, 100);
             assert_eq!(e.has_loss(), expected_loss);
         }
+    }
+
+    #[test]
+    fn rack_keeps_recovering_past_three_retries_only_with_later_delivery() {
+        let head = TcpSeqNumber(100);
+        let high = head + 300;
+        let mut e = Engine::default();
+        let mut board = LabSackBoard::default();
+        e.sent(head, head + 100, head, ms(0), head);
+        e.sent(head, head + 100, head + 100, ms(100), head);
+        e.sent(head, head + 100, head + 100, ms(200), head);
+        e.sent(head + 100, head + 200, head + 100, ms(250), head);
+        e.sent(head, head + 100, head + 200, ms(300), head);
+        e.sent(head + 200, high, head + 200, ms(310), head);
+
+        let old_sack = [Some((200, 300)), None, None];
+        board.observe(head, high, old_sack);
+        e.acknowledge(head, head, ms(350), &board, old_sack, 100);
+        e.mark(ms(409));
+        assert!(!e.tx.front().unwrap().lost); // evidence predates the last repair
+        assert_eq!(e.rack_late_retries, [0, 0]);
+
+        let later_sack = [Some((200, 400)), None, None];
+        board.observe(head, high, later_sack);
+        e.acknowledge(head, head, ms(410), &board, later_sack, 100);
+        assert_eq!(e.due(), Some(ms(425)));
+        e.mark(ms(424));
+        assert!(!e.tx.front().unwrap().lost); // honor the existing reorder timer
+        e.mark(ms(425));
+        assert!(e.tx.front().unwrap().lost);
+        e.mark(ms(426));
+        assert_eq!(e.rack_late_retries, [1, 0]); // no double accounting
+        e.enter_model_window(high);
+        assert_eq!(e.next_with_credit(head, 300, 99), None);
+        assert_eq!(e.next_with_credit(head, 99, 100), None);
+        assert_eq!(e.next_with_credit(head, 300, 100), Some((head, 100)));
+        e.sent(head, head + 100, high, ms(426), head);
+        e.mark(ms(700));
+        assert!(!e.tx.front().unwrap().lost); // cannot reuse evidence from before this repair
+        assert_eq!(e.rack_late_retries, [1, 0]);
     }
 
     #[test]
@@ -563,9 +801,9 @@ mod tests {
         let sack = [Some((200,400)), None, None];
         board.observe(start, high, sack);
         engine.acknowledge(start, start, ms(300), &board, sack, 100);
-        assert!(!engine.preserve_rto(start, high, 99));
-        assert!(!engine.preserve_rto(start, high + 100, 300));
-        assert!(engine.preserve_rto(start, high, 400));
+        assert!(!engine.preserve_rto(start, high, 99, true, ms(400)));
+        assert!(!engine.preserve_rto(start, high + 100, 300, true, ms(400)));
+        assert!(engine.preserve_rto(start, high, 400, true, ms(400)));
         assert_eq!(engine.pipe(), 0);
         assert_eq!(engine.next_with_credit(start, 400, 100), Some((start, 100)));
         engine.sent(start, start + 100, high, ms(350), start);
@@ -574,8 +812,278 @@ mod tests {
         assert_eq!(engine.next_with_credit(start, 399, 100), None);
         // An apparently SACKed head is a reneging risk: use classic fallback.
         engine.tx.front_mut().unwrap().sacked = true;
-        assert!(!engine.preserve_rto(start, high, 400));
+        assert!(!engine.preserve_rto(start, high, 400, true, ms(400)));
     }
+    #[test]
+    fn brutal_rto_keeps_sack_without_charging_unconfirmed_losses() {
+        let start = TcpSeqNumber(100);
+        let high = start + 300;
+        let mut e = Engine { preserve_on_rto: true, ..Engine::default() };
+        let mut baseline = Engine::default();
+        for engine in [&mut e, &mut baseline] {
+            for i in 0..3 {
+                let lo = start + i * 100;
+                engine.sent(lo, lo + 100, lo, ms(i as i64), start);
+            }
+            let mut board = LabSackBoard::default();
+            let report = [Some((200, 300)), None, None];
+            board.observe(start, high, report);
+            engine.acknowledge(start, start, ms(310), &board, report, 100);
+        }
+        let prior = e.declared_loss_bytes;
+        baseline.rto(start, high);
+        assert!(baseline.head_snapshot(start, ms(400)).is_none());
+        assert!(e.preserve_rto(start, high, 300, false, ms(400)));
+        assert!(e.head_snapshot(start, ms(400)).is_some());
+        assert_eq!(e.declared_loss_bytes, prior);
+        assert_eq!(e.next_with_credit(start, 300, 100), Some((start, 100)));
+        e.sent(start, start + 100, high, ms(400), start);
+        assert_eq!(e.next_with_credit(start, 300, 100), Some((start + 200, 100)));
+    }
+
+    #[test]
+    fn rto_head_only_waits_for_cumulative_ack_and_can_retry() {
+        let start = TcpSeqNumber(100);
+        let high = start + 400;
+        let mut e = Engine { preserve_on_rto: true, rto_head_only: true, ..Engine::default() };
+        let mut board = LabSackBoard::default();
+        for i in 0..4 {
+            let lo = start + i * 100;
+            e.sent(lo, lo + 100, lo, ms(i as i64), start);
+        }
+        let reports = [Some((300, 400)), None, None];
+        board.observe(start, high, reports);
+        e.acknowledge(start, start, ms(300), &board, reports, 100);
+        e.mark(ms(390));
+        assert!(e.tx[1].lost); // Another confirmed hole is queued, but must wait.
+        assert!(e.preserve_rto(start, high, 400, false, ms(400)));
+        assert!(e.waiting_for_rto_head());
+        assert_eq!(e.next_with_credit(start, 99, 1000), None);
+        assert_eq!(e.next_with_credit(start, 400, 0), Some((start, 100)));
+        e.sent(start, start + 100, high, ms(400), start);
+        assert_eq!(e.rto_head_probes, 1);
+        e.acknowledge(start, start, ms(750), &board, reports, 100);
+        assert!(e.waiting_for_rto_head());
+        assert_eq!(e.next_with_credit(start, 400, 1000), None);
+        assert!(e.preserve_rto(start, high, 400, false, ms(400)));
+        assert_eq!(e.next_with_credit(start, 400, 0), Some((start, 100)));
+        e.sent(start, start + 100, high, ms(800), start);
+        assert_eq!(e.rto_head_probes, 2);
+        board.observe(start + 100, high, reports);
+        e.acknowledge(start + 100, start, ms(1100), &board, reports, 100);
+        assert!(!e.waiting_for_rto_head());
+        assert_eq!(e.next_with_credit(start + 100, 300, 100), Some((start + 100, 100)));
+    }
+
+    #[test]
+    fn rack_rto_repairs_aged_holes_without_waiting_for_the_head_ack() {
+        let head = TcpSeqNumber(100);
+        let high = head + 600;
+        let mut e = Engine {
+            preserve_on_rto: true,
+            rack_rto_age: true,
+            min_rtt: Some(Duration::from_millis(240)),
+            srtt: Some(Duration::from_millis(300)),
+            last_rack_rtt: Some(Duration::from_millis(300)),
+            ..Engine::default()
+        };
+        for (i, sent_ms) in [300, 640, 641, 660, 680, 700].into_iter().enumerate() {
+            let lo = head + i * 100;
+            e.sent(lo, lo + 100, lo, ms(sent_ms), head);
+        }
+        e.tx[3].sacked = true;
+        e.tx[4].lost = true;
+        assert!(e.preserve_rto(head, high, 600, false, ms(1000)));
+        assert!(!e.waiting_for_rto_head());
+        assert_eq!(e.rack_rto_counts, [1, 1, 2]); // Cutoff 360 ms; 359 ms is too recent.
+        assert_eq!(e.tx.iter().map(|x| x.lost).collect::<alloc::vec::Vec<_>>(),
+            [true, true, false, false, true, false]);
+        assert_eq!(e.next_with_credit(head, 99, 100), None);
+        assert_eq!(e.next_with_credit(head, 600, 0), Some((head, 100)));
+        e.sent(head, head + 100, high, ms(1000), head);
+        assert_eq!(e.rto_first_repair, None);
+        assert_eq!(e.next_with_credit(head, 600, 0), None);
+        assert_eq!(e.next_with_credit(head, 600, 100), Some((head + 100, 100)));
+        e.sent(head + 100, head + 200, high, ms(1001), head);
+        assert_eq!(e.next_with_credit(head, 600, 100), Some((head + 400, 100)));
+        assert_eq!(e.declared_loss_bytes, 0);
+    }
+
+    #[test]
+    fn stalled_head_copy_needs_a_repeat_and_fresh_sack_after_the_prior_repair() {
+        let head = TcpSeqNumber(100);
+        let high = head + 400;
+        let mut e = Engine { copy_stall_enabled: true, ..Engine::default() };
+        let mut board = LabSackBoard::default();
+        for i in 0..4 {
+            let lo = head + i * 100;
+            e.sent(lo, lo + 100, lo, ms(0), head);
+        }
+        let sack = [Some((200, 300)), None, None];
+        board.observe(head, high, sack);
+        e.acknowledge(head, head, ms(300), &board, sack, 100);
+        assert_eq!(e.copy_stall_expiry(head, ms(460)), None); // first normal repair
+        e.sent(head, head + 100, high, ms(460), head);
+        e.acknowledge(head, head, ms(470), &board, sack, 100);
+        assert_eq!(e.copy_stall_expiry(head, ms(490)), None); // duplicate SACK
+        let later_sack = [Some((200, 400)), None, None];
+        board.observe(head, high, later_sack);
+        e.acknowledge(head, head, ms(480), &board, later_sack, 100);
+        let rtt = e.srtt.unwrap();
+        let expires = ms(480) + rtt;
+        assert_eq!(e.copy_stall_expiry(head, ms(600)), Some(expires));
+        assert_eq!(e.copy_stall_expiry(head, expires), None); // no recent progress
+        e.acknowledge(head + 100, head, ms(650), &board, [None; 3], 100);
+        assert_eq!(e.copy_stall_expiry(head + 100, ms(700)), None);
+        assert_eq!(e.copy_stall_counts, [5, 1]);
+    }
+
+    #[test]
+    fn first_send_copy_clock_survives_repair_and_late_promotion_to_head() {
+        let old = TcpSeqNumber(100);
+        let new = old + 100;
+        let high = old + 300;
+        let mut e = Engine { copy_stall_enabled: true, ..Engine::default() };
+        let mut board = LabSackBoard::default();
+        e.sent(old, new, old, ms(0), old);
+        e.sent(new, new + 100, new, ms(10), old);
+        e.sent(new + 100, high, new + 100, ms(120), old);
+        e.sent(new, new + 100, high, ms(300), old); // Repair while still behind the head.
+        e.acknowledge(new, old, ms(400), &board, [None; 3], 100);
+        let sack = [Some((300, 400)), None, None];
+        board.observe(new, high, sack);
+        e.acknowledge(new, new, ms(420), &board, sack, 100);
+        e.srtt = Some(Duration::from_millis(300));
+        assert_eq!(e.copy_stall_head, Some((new, ms(400))));
+        assert_eq!(e.tx.front().unwrap().first_sent, ms(10));
+        assert_eq!(e.tx.front().unwrap().sent, ms(300));
+        assert_eq!(e.copy_stall_expiry(new, ms(510)), None);
+        e.copy_stall_first_send = true;
+        assert_eq!(e.copy_stall_expiry(new, ms(460)), None); // Exactly 1.5 RTT.
+        assert_eq!(e.copy_stall_expiry(new, ms(510)), Some(ms(720)));
+        assert_eq!(e.copy_clock_counts, [0, 2]);
+        assert_eq!(e.copy_stall_counts, [3, 1]);
+    }
+
+    #[test]
+    fn rack_rto_zero_reo_requires_no_observed_reordering() {
+        let head = TcpSeqNumber(100);
+        let high = head + 500;
+        for (late_delivery, retransmitted, expected_reo) in
+            [(false, false, 0), (true, false, 75_000), (true, true, 0)]
+        {
+            let mut e = Engine {
+                preserve_on_rto: true,
+                rack_rto_age: true,
+                rack_rto_zero_reo: true,
+                ..Engine::default()
+            };
+            let mut board = LabSackBoard::default();
+            for (i, sent_ms) in [0, 1, 50, 680, 710].into_iter().enumerate() {
+                let lo = head + i * 100;
+                e.sent(lo, lo + 100, lo, ms(sent_ms), head);
+            }
+            let reports = [Some((300, 400)), None, None];
+            board.observe(head, high, reports);
+            e.acknowledge(head, head, ms(350), &board, reports, 100);
+            assert!(!e.rto_reo_seen, "a SACK gap alone proves nothing");
+            if late_delivery {
+                if retransmitted {
+                    e.sent(head, head + 100, high, ms(380), head);
+                }
+                e.acknowledge(head + 100, head, ms(400), &board, reports, 100);
+            }
+            let head = if late_delivery { head + 100 } else { head };
+            assert!(e.preserve_rto(head, high, 500, false, ms(1000)));
+            assert_eq!(e.rack_rto_reo[0], expected_reo);
+            let marginal = e.tx.iter().find(|x| x.hi == high - 100).unwrap();
+            assert_eq!(marginal.lost, expected_reo == 0); // 320 ms elapsed.
+            assert!(!e.tx.back().unwrap().lost); // Only 290 ms elapsed.
+        }
+    }
+
+    #[test]
+    fn rack_rto_without_rtt_evidence_retries_head_without_a_hold() {
+        let head = TcpSeqNumber(100);
+        let high = head + 200;
+        let mut e = Engine {
+            preserve_on_rto: true,
+            rack_rto_age: true,
+            ..Engine::default()
+        };
+        e.sent(head, head + 100, head, ms(0), head);
+        e.sent(head + 100, high, head + 100, ms(1), head);
+        assert!(e.preserve_rto(head, high, 200, false, ms(1000)));
+        assert_eq!(e.rack_rto_counts, [1, 0, 1]);
+        assert!(!e.waiting_for_rto_head());
+        e.acknowledge(head + 100, head, ms(1001), &LabSackBoard::default(), [None; 3], 100);
+        assert_eq!(e.rto_first_repair, None);
+        assert_eq!(e.next_with_credit(head + 100, 100, 100), None);
+    }
+
+    #[test]
+    fn bounded_rto_wait_starts_on_send_and_escalates_once() {
+        let start = TcpSeqNumber(100);
+        let high = start + 700;
+        let mut e = Engine {
+            preserve_on_rto: true,
+            rto_head_only: true,
+            rto_head_bounded: true,
+            ..Engine::default()
+        };
+        let mut board = LabSackBoard::default();
+        for i in 0..7 {
+            let lo = start + i * 100;
+            e.sent(lo, lo + 100, lo, ms(0), start);
+        }
+        let reports = [Some((200, 300)), None, None];
+        board.observe(start, high, reports);
+        e.acknowledge(start, start, ms(300), &board, reports, 100);
+        let declared = e.declared_loss_bytes;
+        assert!(e.preserve_rto(start, high, 700, false, ms(400)));
+        e.mark(ms(799)); // Polling before the device sends does not start the clock.
+        assert_eq!(e.due(), None);
+        e.sent(start, start + 100, high, ms(800), start);
+        assert_eq!(e.due(), Some(ms(1100)));
+        e.mark(ms(1099));
+        assert!(e.waiting_for_rto_head());
+        assert_eq!(e.next_with_credit(start, 700, 100), None);
+        e.mark(ms(1100));
+        assert!(!e.waiting_for_rto_head());
+        assert_eq!(e.rto_head_escalations, 1);
+        assert_eq!(e.tx.iter().map(|x| x.lost).collect::<alloc::vec::Vec<_>>(),
+            [true, false, true, true, true, false, false]);
+        assert_eq!(e.next_with_credit(start, 99, 100), None);
+        assert_eq!(e.next_with_credit(start, 700, 99), None);
+        assert_eq!(e.next_with_credit(start, 700, 100), Some((start, 100)));
+        assert_eq!(e.declared_loss_bytes, declared);
+        e.mark(ms(1200));
+        assert_eq!(e.rto_head_escalations, 1);
+        assert_eq!(e.due(), None);
+    }
+
+    #[test]
+    fn bounded_rto_cumulative_ack_cancels_escalation() {
+        let start = TcpSeqNumber(100);
+        let high = start + 200;
+        let mut e = Engine {
+            preserve_on_rto: true,
+            rto_head_only: true,
+            rto_head_bounded: true,
+            srtt: Some(Duration::from_millis(300)),
+            ..Engine::default()
+        };
+        e.sent(start, start + 100, start, ms(0), start);
+        e.sent(start + 100, high, start + 100, ms(1), start);
+        assert!(e.preserve_rto(start, high, 200, false, ms(400)));
+        e.sent(start, start + 100, high, ms(500), start);
+        e.acknowledge(start + 100, start, ms(799), &LabSackBoard::default(), [None; 3], 100);
+        assert!(!e.waiting_for_rto_head());
+        assert_eq!(e.due(), None);
+        e.mark(ms(800));
+        assert_eq!(e.rto_head_escalations, 0);
+    }
+
     #[test]
     fn a_fresh_tail_sack_is_not_lost_when_scoreboard_is_full() {
         let start = TcpSeqNumber(100);
