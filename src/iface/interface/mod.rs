@@ -1388,6 +1388,25 @@ impl InterfaceInner {
                 } else {
                     tx_token.set_meta(meta);
 
+                    #[cfg(all(feature = "medium-ethernet", feature = "socket-tcp", feature = "segmentation-offload"))]
+                    if meta.segmentation_offload_size.is_some() && caps.medium == Medium::Ethernet
+                        && !caps.checksum.tcp.tx() && caps.max_burst_size.is_none()
+                    {
+                        if let IpPayload::Tcp(mut tcp) = *packet.payload() {
+                            let data = tcp.payload;
+                            assert_eq!(total_len, 14 + ip_repr.header_len() + tcp.header_len() + data.len());
+                            tcp.payload = &[];
+                            tx_token.lab_consume_split(total_len - data.len(), data, |hdr| {
+                                emit_ethernet(&ip_repr, hdr);
+                                let hdr = &mut hdr[14..];
+                                ip_repr.emit(&mut *hdr, &caps.checksum);
+                                tcp.emit(&mut TcpPacket::new_unchecked(&mut hdr[ip_repr.header_len()..]),
+                                    &ip_repr.src_addr(), &ip_repr.dst_addr(), &caps.checksum);
+                            });
+                            return Ok(());
+                        }
+                    }
+
                     // No fragmentation is required.
                     tx_token.consume(total_len, |mut tx_buffer| {
                         #[cfg(feature = "medium-ethernet")]

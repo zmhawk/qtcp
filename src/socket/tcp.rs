@@ -182,6 +182,7 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    sample_count: u64,
 }
 
 impl Default for RttEstimator {
@@ -196,6 +197,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            sample_count: 0,
         }
     }
 }
@@ -225,6 +227,7 @@ impl RttEstimator {
     }
 
     fn sample(&mut self, new_rtt: u32) {
+        self.sample_count += 1;
         if self.have_measurement {
             // RFC 6298 (2.3) When a subsequent RTT measurement R' is made, a host MUST set (...)
             let diff = (self.srtt as i32 - new_rtt as i32).unsigned_abs();
@@ -300,6 +303,82 @@ impl RttEstimator {
             tcp_trace!("rtte: abort sampling due to retransmit");
         }
         self.timestamp = None;
+    }
+}
+
+// Maximum delayed-ACK allowance for a one-segment flight in this experiment.
+const LAB_TLP_ACK_DELAY: Duration = Duration::from_millis(40);
+
+#[derive(Debug, Default)]
+struct LabTlp {
+    enabled: bool,
+    anchor: Option<Instant>,
+    tail: Option<(TcpSeqNumber, TcpSeqNumber)>,
+    sacked_end: Option<TcpSeqNumber>,
+    recovery_end: Option<TcpSeqNumber>,
+    probe: Option<(TcpSeqNumber, TcpSeqNumber, bool)>,
+    last_sample: u64,
+    new_probes: u64,
+    retrans_probes: u64,
+    loss_signals: u64,
+}
+
+impl LabTlp {
+    fn enter_recovery(&mut self, high: TcpSeqNumber) {
+        self.recovery_end = Some(self.recovery_end.map_or(high, |old| old.max(high)));
+        self.probe = None;
+    }
+
+    fn ack(
+        &mut self,
+        now: Instant,
+        una: TcpSeqNumber,
+        high: TcpSeqNumber,
+        ack: TcpSeqNumber,
+        repr: &TcpRepr,
+        is_window_update: bool,
+    ) -> bool {
+        if ack > una {
+            self.anchor = Some(now);
+            if self.recovery_end.is_some_and(|end| ack >= end) {
+                self.recovery_end = None;
+            }
+            if self.sacked_end.is_some_and(|end| ack >= end) {
+                self.sacked_end = None;
+            }
+        }
+
+        // A newer SACK means this is a hole rather than silent flight. Let RACK/SACK handle it.
+        for span in repr.sack_ranges.iter().flatten() {
+            if lab_sack_offsets(ack, high, *span).is_some() {
+                let end = TcpSeqNumber(span.1 as i32);
+                self.sacked_end = Some(self.sacked_end.map_or(end, |old| old.max(end)));
+            }
+        }
+
+        if let Some((start, end, retransmitted)) = self.probe {
+            if ack < end {
+                return false;
+            }
+            // D-SACK in the first report covers the retransmitted range below cumulative ACK.
+            let dsack = repr.sack_ranges[0].is_some_and(|(lo, hi)| {
+                let (lo, hi) = (TcpSeqNumber(lo as i32), TcpSeqNumber(hi as i32));
+                lo <= start && hi >= end && hi <= ack && hi > lo
+            });
+            let duplicate = ack == end
+                && ack == una
+                && !is_window_update
+                && repr.payload.is_empty()
+                && repr.sack_ranges.iter().all(Option::is_none);
+            if !retransmitted || dsack || duplicate {
+                self.probe = None;
+            } else if ack > end {
+                self.probe = None;
+                self.loss_signals += 1;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -493,6 +572,210 @@ pub enum CongestionControl {
 
 /// A Transmission Control Protocol socket.
 ///
+/// Experimental sender pacing. Disabled by default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LabPacing {
+    #[default]
+    Disabled,
+    /// Rate is 1.25 × congestion window / smoothed RTT.
+    Model,
+    /// Fixed IPv4/IPv6 wire bits per second, excluding link-layer overhead.
+    Fixed(u64),
+}
+
+#[derive(Debug, Default)]
+struct LabPacer {
+    mode: LabPacing,
+    next: Option<Instant>,
+    packets: u64,
+    wire_bytes: u64,
+    phase: bool,
+    phase_after_startup: bool,
+    quantum_us: u16,
+    trace: bool,
+    late_us: [u64; 9],
+    bypass_lab_gate: bool,
+    lab_credit_train: bool,
+}
+
+impl LabPacer {
+    fn quantum(&self, startup: bool) -> i64 {
+        if startup { 0 } else { i64::from(self.quantum_us) }
+    }
+
+    fn credit_train_period(&self, startup: bool) -> Option<i64> {
+        if !self.lab_credit_train || startup { return None; }
+        let LabPacing::Fixed(bps) = self.mode else { return None; };
+        // Aim for one ~64 KiB software-GSO record per wake.
+        Some((64_000u64 * 8_000_000).div_ceil(bps.max(1)).clamp(1, 2500) as i64)
+    }
+
+    fn deadline(&self, startup: bool) -> Option<Instant> {
+        if self.bypass_lab_gate && !startup { return None; }
+        if let Some(period) = self.credit_train_period(startup) {
+            return self.next.map(|next| Instant::from_micros(next.total_micros().saturating_add(period)));
+        }
+        let quantum = self.quantum(startup);
+        self.next.map(|next| {
+            if quantum == 0 {
+                return next;
+            }
+            let t = next.total_micros();
+            let remainder = t.rem_euclid(quantum);
+            Instant::from_micros(t.saturating_add((quantum - remainder) % quantum))
+        })
+    }
+
+    #[cfg(feature = "segmentation-offload")]
+    fn segment_credit(&self, now: Instant, wire_bytes: usize, startup: bool) -> usize {
+        if self.bypass_lab_gate && !startup { return 44; }
+        if let Some(period) = self.credit_train_period(startup) {
+            let LabPacing::Fixed(bps) = self.mode else { return 1; };
+            let Some(next) = self.next else { return 1; };
+            let debt = now.total_micros().saturating_sub(next.total_micros());
+            let credit = debt.max(0).min(period.saturating_mul(4)) as u64;
+            return (credit.saturating_mul(bps) / (wire_bytes as u64).saturating_mul(8_000_000).max(1) + 1).min(44) as usize;
+        }
+        let q = self.quantum(startup);
+        if q == 0 { return 1; }
+        let LabPacing::Fixed(bps) = self.mode else { return 1 };
+        let Some(next) = self.next else { return 1 };
+        let now = now.total_micros();
+        let prev = next.total_micros();
+        let age = now.saturating_sub(prev);
+        if age > 2 * q { return 1; }
+        let grid = now.saturating_sub(now.rem_euclid(q));
+        let available = grid.saturating_sub(prev).max(0) as u64;
+        let cost = (wire_bytes as u64).saturating_mul(8_000_000).max(1);
+        (available.saturating_mul(bps.max(1)) / cost + 1).min(44) as usize
+    }
+
+    fn sent(&mut self, now: Instant, bytes: usize, cwnd: usize, srtt_ms: u32, startup: bool) {
+        // Use 10 ms until the first RTT observation, then a 1 ms model floor.
+        let delay_us = match self.mode {
+            LabPacing::Disabled => return,
+            LabPacing::Fixed(bits) => (bytes as u64)
+                .saturating_mul(8_000_000)
+                .div_ceil(bits.max(1)),
+            LabPacing::Model => {
+                let rtt = if srtt_ms == 0 {
+                    10_000
+                } else {
+                    srtt_ms as u64 * 1_000
+                };
+                (bytes as u64)
+                    .saturating_mul(4)
+                    .saturating_mul(rtt)
+                    .div_ceil((cwnd as u64).max(1).saturating_mul(5))
+            }
+        };
+        let delay = delay_us.clamp(1, i64::MAX as u64) as i64;
+        let now = now.total_micros();
+        let prev = self.next.map(|deadline| deadline.total_micros());
+        let late = prev.map(|deadline| now.saturating_sub(deadline));
+        if self.trace {
+            if let Some(late) = late {
+                let bin = match late {
+                    ..=0 => 0,
+                    1..=9 => 1,
+                    10..=24 => 2,
+                    25..=49 => 3,
+                    50..=74 => 4,
+                    75..=99 => 5,
+                    100..=249 => 6,
+                    250..=999 => 7,
+                    _ => 8,
+                };
+                self.late_us[bin] += 1;
+            }
+        }
+        // Preserve the slot phase for a short wake-up overshoot. Keep at
+        // most one packet's debt and discard it after a longer interruption.
+        let q = self.quantum(startup);
+        let train_period = self.credit_train_period(startup);
+        let base = match (prev, late) {
+            (Some(prev), Some(late)) if train_period.is_some() => {
+                let limit = train_period.unwrap().saturating_mul(4);
+                if late >= 0 { prev.max(now.saturating_sub(limit)) } else { now }
+            }
+            // Preserve the virtual send clock across a normal late wake.
+            // Discard credit after two quanta, rather than banking an idle burst.
+            (Some(prev), Some(late)) if q > 0 && (0..=2 * q).contains(&late) => prev,
+            _ if q > 0 => now,
+            (Some(prev), Some(late)) if self.phase && !(startup && self.phase_after_startup) && (0..=delay.saturating_mul(2)).contains(&late) => {
+                prev.max(now.saturating_sub(delay))
+            }
+            _ => now,
+        };
+        self.next = Some(Instant::from_micros(base.saturating_add(delay)));
+        self.packets += 1;
+        self.wire_bytes += bytes as u64;
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+struct LabOwnedRange {
+    seq: u64,
+    start: usize,
+    end: usize,
+    bytes: alloc::sync::Arc<[u8]>,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug, Default)]
+struct LabOwnedTx {
+    base: u64,
+    end: u64,
+    ranges: alloc::collections::VecDeque<LabOwnedRange>,
+}
+
+#[cfg(feature = "alloc")]
+impl LabOwnedTx {
+    fn append(&mut self, bytes: alloc::sync::Arc<[u8]>, start: usize, count: usize) {
+        let new_end = self.end.checked_add(count as u64).expect("TX stream offset overflow");
+        if let Some(tail) = self.ranges.back_mut().filter(|r| {
+            r.end == start && r.seq + (r.end - r.start) as u64 == self.end
+                && alloc::sync::Arc::ptr_eq(&r.bytes, &bytes)
+        }) {
+            tail.end = start + count;
+        } else {
+            self.ranges.push_back(LabOwnedRange { seq: self.end, start, end: start + count, bytes });
+        }
+        self.end = new_end;
+    }
+
+    fn release(&mut self, count: usize) {
+        self.base += count as u64;
+        assert!(self.base <= self.end);
+        while self.ranges.front().is_some_and(|r| r.seq + (r.end-r.start) as u64 <= self.base) {
+            self.ranges.pop_front();
+        }
+        if self.ranges.is_empty() { self.base = 0; self.end = 0; }
+    }
+
+    fn bytes(&self, offset: usize, size: usize) -> &[u8] {
+        let pos = self.base.saturating_add(offset as u64);
+        if pos >= self.end || size == 0 { return &[]; }
+        let i = self.ranges.partition_point(|r| r.seq <= pos);
+        let r = &self.ranges[i - 1];
+        let from = r.start + (pos-r.seq) as usize;
+        &r.bytes[from..r.end.min(from.saturating_add(size))]
+    }
+}
+
+macro_rules! lab_tx_payload {
+    ($s:ident, $offset:expr, $len:expr) => {{
+        #[cfg(feature = "alloc")]
+        {
+            if let Some(owned) = &$s.lab_owned_tx { owned.bytes($offset, $len) }
+            else { $s.tx_buffer.get_allocated($offset, $len) }
+        }
+        #[cfg(not(feature = "alloc"))]
+        { $s.tx_buffer.get_allocated($offset, $len) }
+    }};
+}
+
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
 /// Note that, for listening sockets, there is no "backlog"; to be able to simultaneously
 /// accept several connections, as many sockets must be allocated, or any new connection
@@ -506,6 +789,8 @@ pub struct Socket<'a> {
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
+    #[cfg(feature = "alloc")]
+    lab_owned_tx: Option<LabOwnedTx>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -554,6 +839,28 @@ pub struct Socket<'a> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    lab_sack_followup: bool,
+    lab_sack_start: bool,
+    lab_board_enabled: bool,
+    lab_board: LabSackBoard,
+    lab_board_extra: [u64; 2],
+    lab_board_changed: [u64; 2],
+    lab_tlp: LabTlp,
+    lab_rack_enabled: bool,
+    lab_rack: LabRack,
+    lab_rack_repairs: u64,
+    #[cfg(feature = "alloc")]
+    lab_mature: Option<alloc::boxed::Box<lab_mature::Engine>>,
+    #[cfg(feature = "alloc")]
+    lab_delivery: Option<alloc::boxed::Box<lab_delivery::Sampler>>,
+    #[cfg(feature = "alloc")]
+    lab_bbr: Option<lab_bbr::Bbr>,
+    lab_pacer: LabPacer,
+    lab_sack_starts: u64,
+    lab_window_update_evidence: u64,
+    lab_recovery_end: Option<TcpSeqNumber>,
+    lab_pending_repair: usize,
+    lab_recovery_counts: [u64; 3], // fast loss, timeout, follow-up sent
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -623,6 +930,8 @@ impl<'a> Socket<'a> {
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
             tx_buffer,
+            #[cfg(feature = "alloc")]
+            lab_owned_tx: None,
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
@@ -645,6 +954,28 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            lab_sack_followup: false,
+            lab_sack_start: false,
+            lab_board_enabled: false,
+            lab_board: LabSackBoard::default(),
+            lab_board_extra: [0; 2],
+            lab_board_changed: [0; 2],
+            lab_tlp: LabTlp::default(),
+            lab_rack_enabled: false,
+            lab_rack: LabRack::default(),
+            lab_rack_repairs: 0,
+            #[cfg(feature = "alloc")]
+            lab_mature: None,
+            #[cfg(feature = "alloc")]
+            lab_delivery: None,
+            #[cfg(feature = "alloc")]
+            lab_bbr: None,
+            lab_pacer: LabPacer::default(),
+            lab_sack_starts: 0,
+            lab_window_update_evidence: 0,
+            lab_recovery_end: None,
+            lab_pending_repair: 0,
+            lab_recovery_counts: [0; 3],
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -995,8 +1326,75 @@ impl<'a> Socket<'a> {
         self.rtte.reset();
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
+        #[cfg(feature = "alloc")]
+        if let Some(q) = self.lab_owned_tx.as_mut() { *q = LabOwnedTx::default(); }
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.lab_recovery_end = None;
+        self.lab_pending_repair = 0;
+        self.lab_recovery_counts = [0; 3];
+        self.lab_sack_starts = 0;
+        self.lab_board_extra = [0; 2];
+        self.lab_board_changed = [0; 2];
+        self.lab_rack = LabRack::default();
+        self.lab_rack_repairs = 0;
+        #[cfg(feature = "alloc")]
+        if let Some(m) = self.lab_mature.as_mut() {
+            let (preserve_on_rto, head_rescue) = (m.preserve_on_rto, m.head_rescue);
+            let (rack_sack_threshold, rack_retrans_evidence) = (m.rack_sack_threshold, m.rack_retrans_evidence);
+            **m = lab_mature::Engine::default();
+            m.preserve_on_rto = preserve_on_rto;
+            m.head_rescue = head_rescue;
+            m.rack_sack_threshold = rack_sack_threshold;
+            m.rack_retrans_evidence = rack_retrans_evidence;
+        }
+        self.lab_tlp = LabTlp {
+            enabled: self.lab_tlp.enabled,
+            ..LabTlp::default()
+        };
+        self.lab_pacer = LabPacer {
+            mode: self.lab_pacer.mode,
+            phase: self.lab_pacer.phase,
+            phase_after_startup: self.lab_pacer.phase_after_startup,
+            quantum_us: self.lab_pacer.quantum_us,
+            trace: self.lab_pacer.trace,
+            ..LabPacer::default()
+        };
+        #[cfg(feature = "alloc")]
+        if let Some(obs) = self.lab_delivery.as_mut() {
+            let (large, skip, budget) = (obs.large_sack, obs.skip_full_sack, obs.journal_budget);
+            let fifo = obs.fifo_enabled;
+            let train = obs.lab_fifo_train;
+            **obs = lab_delivery::Sampler::default();
+            obs.journal_budget = budget;
+            obs.select_fifo(fifo);
+            obs.lab_fifo_train = train;
+            obs.large_sack = large;
+            obs.skip_full_sack = skip;
+        }
+        #[cfg(feature = "alloc")]
+        if let Some(b) = self.lab_bbr.as_mut() {
+            let startup_window_gain = b.startup_window_gain;
+            let rate_is_payload = b.rate_is_payload;
+            let probe_bw_multiplier = b.probe_bw_multiplier;
+            let probe_down_gain = b.probe_down_gain;
+            let (ack_aggregation, conserve_recovery_window) =
+                (b.ack_aggregation, b.conserve_recovery_window);
+            let defer_loss_plateau = b.defer_loss_plateau;
+            let lab_bdp_floor_us = b.lab_bdp_floor_us;
+            *b = lab_bbr::Bbr::default();
+            b.lab_bdp_floor_us = lab_bdp_floor_us;
+            b.defer_loss_plateau = defer_loss_plateau;
+            b.ack_aggregation = ack_aggregation;
+            b.conserve_recovery_window = conserve_recovery_window;
+            b.startup_window_gain = startup_window_gain;
+            b.rate_is_payload = rate_is_payload;
+            b.probe_bw_multiplier = probe_bw_multiplier;
+            b.probe_down_gain = probe_down_gain;
+        }
+        self.lab_board.clear();
+        self.lab_window_update_evidence = 0;
+        self.pending_fast_retransmit = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
@@ -1368,6 +1766,8 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
+        #[cfg(feature = "alloc")]
+        if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
@@ -1378,10 +1778,35 @@ impl<'a> Socket<'a> {
     ///
     /// See also [send](#method.send).
     pub fn send_slice(&mut self, data: &[u8]) -> Result<usize, SendError> {
+        #[cfg(feature = "alloc")]
+        if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
         self.send_impl(|tx_buffer| {
             let size = tx_buffer.enqueue_slice(data);
             (size, size)
         })
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_enable_owned_tx(&mut self) -> bool {
+        if !self.tx_buffer.is_empty() { return false; }
+        self.lab_owned_tx = Some(LabOwnedTx::default());
+        true
+    }
+
+    /// Borrow a bounded range of shared immutable application storage until it is ACKed.
+    /// The caller keeps ownership of its Arc. Retransmissions see the original range.
+    #[cfg(feature = "alloc")]
+    pub fn lab_send_owned(&mut self, bytes: &alloc::sync::Arc<[u8]>, start: usize, len: usize) -> Result<usize, SendError> {
+        if self.lab_owned_tx.is_none() || start > bytes.len() || len > bytes.len()-start {
+            return Err(SendError::InvalidState);
+        }
+        let count = self.send_impl(|tx_buffer| {
+            let count = len.min(tx_buffer.window());
+            tx_buffer.enqueue_unallocated(count);
+            (count,count)
+        })?;
+        if count != 0 { self.lab_owned_tx.as_mut().unwrap().append(bytes.clone(),start,count); }
+        Ok(count)
     }
 
     fn recv_error_check(&mut self) -> Result<(), RecvError> {
@@ -1483,7 +1908,253 @@ impl<'a> Socket<'a> {
         self.remote_last_seq - self.local_seq_no
     }
 
+    /// Select opt-in pacing and clear the scheduling state.
+    pub fn set_lab_pacing(&mut self, mode: LabPacing) {
+        self.lab_pacer = LabPacer {
+            mode,
+            ..LabPacer::default()
+        };
+    }
+
+    /// Paced payload-bearing packets and associated IP wire bytes.
+    pub fn lab_pacing_counts(&self) -> [u64; 2] {
+        [self.lab_pacer.packets, self.lab_pacer.wire_bytes]
+    }
+
+    /// Configure opt-in wake-up measurement and bounded slot-phase pacing.
+    pub fn set_lab_pacing_clock(&mut self, phase: bool, trace: bool, after_startup: bool) {
+        self.lab_pacer.phase_after_startup = after_startup;
+        self.lab_pacer.phase = phase;
+        self.lab_pacer.trace = trace;
+    }
+
+    pub fn set_lab_pacing_quantum(&mut self, micros: u16) {
+        self.lab_pacer.quantum_us = micros.min(2500);
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_set_bdp_floor(&mut self, us: u64) {
+        if let Some(b) = self.lab_bbr.as_mut() { b.lab_bdp_floor_us = us; }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_startup_window_gain(&mut self) {
+        if let Some(b) = self.lab_bbr.as_mut() {
+            b.startup_window_gain = true;
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_wire_rate(&mut self) {
+        if let Some(b) = self.lab_bbr.as_mut() {
+            b.rate_is_payload = true;
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_probe_multiplier(&mut self, multiplier: u16) {
+        if let Some(b) = self.lab_bbr.as_mut() { b.probe_bw_multiplier = multiplier.clamp(990,1020); }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_ack_aggregation(&mut self) {
+        if let Some(b) = self.lab_bbr.as_mut() { b.ack_aggregation = true; }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_conserve_recovery_window(&mut self) {
+        if let Some(b) = self.lab_bbr.as_mut() { b.conserve_recovery_window = true; }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_rack_loss_options(&mut self, threshold: bool, repair_evidence: bool) {
+        if let Some(m) = self.lab_mature.as_mut() {
+            m.rack_sack_threshold = threshold;
+            m.rack_retrans_evidence = repair_evidence;
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_rack_loss_options(&self) -> [bool; 3] {
+        let [threshold, evidence] = self.lab_mature.as_ref().map_or([false; 2], |m| [m.rack_sack_threshold, m.rack_retrans_evidence]);
+        [threshold, evidence, self.lab_bbr.as_ref().is_some_and(|b| b.defer_loss_plateau)]
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_defer_loss_plateau(&mut self) {
+        if let Some(b) = self.lab_bbr.as_mut() { b.defer_loss_plateau = true; }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_startup_deferrals(&self) -> u64 {
+        self.lab_bbr.as_ref().map_or(0, |b| b.startup_deferrals_total)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_head_rescue(&mut self) {
+        if self.lab_bbr.is_some() {
+            if let Some(m) = self.lab_mature.as_mut() { m.head_rescue = true; }
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_loss_options(&self) -> [bool; 4] {
+        [
+            self.lab_bbr.as_ref().is_some_and(|b| b.ack_aggregation),
+            self.lab_bbr.as_ref().is_some_and(|b| b.conserve_recovery_window),
+            self.lab_mature.as_ref().is_some_and(|m| m.preserve_on_rto),
+            self.lab_mature.as_ref().is_some_and(|m| m.head_rescue),
+        ]
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_head_rescues(&self) -> u64 {
+        self.lab_mature.as_ref().map_or(0, |m| m.head_rescues)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_preserve_on_rto(&mut self) {
+        if let Some(m) = self.lab_mature.as_mut() { m.preserve_on_rto = true; }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_preserved_rtos(&self) -> u64 {
+        self.lab_mature.as_ref().map_or(0, |m| m.preserved_rtos)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_probe_down_gain(&mut self, gain: u16) {
+        if let Some(b) = self.lab_bbr.as_mut() { b.probe_down_gain = gain.clamp(750,950); }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_delivery_sack_policy(&mut self, large: bool, skip_full: bool) {
+        if let Some(obs) = self.lab_delivery.as_mut() {
+            obs.large_sack = large;
+            obs.skip_full_sack = skip_full;
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_delivery_journal(&mut self, enabled: bool) {
+        if let Some(obs) = self.lab_delivery.as_mut() {
+            if enabled {
+                obs.configure_journal(self.tx_buffer.capacity());
+            } else {
+                obs.select_fifo(false);
+                obs.journal_budget = None;
+            }
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_delivery_train(&mut self) {
+        if let Some(obs) = self.lab_delivery.as_mut() { obs.lab_fifo_train = true; }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_delivery_train_count(&self) -> u64 {
+        self.lab_delivery.as_ref().map_or(0, |obs| obs.fifo_trains)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_delivery_fifo(&mut self) {
+        if let Some(obs) = self.lab_delivery.as_mut() {
+            obs.select_fifo(true);
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_delivery_fifo_active(&self) -> bool {
+        self.lab_delivery.as_ref().is_some_and(|obs| obs.fifo_active())
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_delivery_guard_snap(&self) -> [usize; 3] {
+        self.lab_delivery.as_ref().map_or([0; 3], |obs| obs.guard_snap())
+    }
+
+    /// Isolated pacing ablation; keep the BBR model, bypass its pacing gate only after Startup.
+    pub fn lab_bypass_pacing_after_startup(&mut self) {
+        self.lab_pacer.bypass_lab_gate = true;
+    }
+
+    /// Isolated probe: amortize wake-up across one GSO record instead of a global time grid.
+    pub fn lab_set_credit_train(&mut self) {
+        self.lab_pacer.lab_credit_train = true;
+    }
+
+    /// Bytes queued by the application but not yet emitted by TCP.
+    pub fn lab_tx_unsent(&self) -> usize {
+        self.tx_buffer.len().saturating_sub(self.flight_size())
+    }
+
+    /// Benchmark-only wait classification. Credits are measured after the current service pass.
+    pub fn lab_tx_gate(&self, now: Instant) -> ([usize; 4], usize) {
+        let flight = self.flight_size();
+        let unsent = self.tx_buffer.len().saturating_sub(flight);
+        let cwnd = self.cwnd_remaining();
+        let rwnd = self.remote_win_len.saturating_sub(flight);
+        let paced = self.lab_pace_data_deadline().is_some_and(|x| x > now);
+        let bin = if unsent == 0 { 0 } else if cwnd == 0 && rwnd == 0 { 1 }
+             else if cwnd == 0 { 2 } else if rwnd == 0 { 3 }
+             else if paced { 4 } else { 5 };
+        ([flight, unsent, cwnd, rwnd], bin)
+    }
+
+    pub fn lab_pacing_lateness(&self) -> [u64; 9] {
+        self.lab_pacer.late_us
+    }
+
+    // Control-only timers (SYN, FIN-only, zero-window probe) are not paced.
+    fn lab_pace_data_deadline(&self) -> Option<Instant> {
+        if !self.tx_buffer.is_empty()
+            && matches!(
+                self.state,
+                State::Established
+                    | State::FinWait1
+                    | State::Closing
+                    | State::CloseWait
+                    | State::LastAck
+            )
+        {
+            #[cfg(feature = "alloc")]
+            let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
+            #[cfg(not(feature = "alloc"))]
+            let startup = false;
+            self.lab_pacer.deadline(startup)
+        } else {
+            None
+        }
+    }
+
+    fn lab_pace_fin_only(&self) -> bool {
+        matches!(
+            self.state,
+            State::FinWait1 | State::Closing | State::LastAck
+        ) && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len()
+            && !self.pending_fast_retransmit
+            && self.lab_pending_repair == 0
+    }
+
     fn cwnd_remaining(&self) -> usize {
+        #[cfg(feature = "alloc")]
+        if let Some(b) = self.lab_bbr.as_ref() {
+            if self.lab_mature_head() {
+                let m = self.lab_mature.as_ref().unwrap();
+                if m.in_recovery() || m.waiting_to_enter() {
+                    return if m.has_loss() { 0 } else { b.window(self.remote_mss).saturating_sub(m.pipe()) };
+                }
+            }
+            let flight = self.lab_delivery.as_ref().map_or(self.flight_size(), |s| {
+                self.flight_size().min(s.feedback().1 as usize)
+            });
+            return b.window(self.remote_mss).saturating_sub(flight);
+        }
+        #[cfg(feature = "alloc")]
+        if let Some(credit) = self.lab_mature.as_ref().and_then(|m| m.new_data_budget()) {
+            return credit;
+        }
         self.congestion_controller
             .inner()
             .window()
@@ -1665,6 +2336,264 @@ impl<'a> Socket<'a> {
             };
             addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
         }
+    }
+
+    /// Lab-only: try one oldest-hole repair per advancing ACK during fast recovery.
+    pub fn set_lab_sack_followup(&mut self, enabled: bool) {
+        self.lab_sack_followup = enabled;
+    }
+
+    /// Lab-only: permit SACK evidence to trigger the initial fast retransmit.
+    pub fn set_lab_sack_start(&mut self, enabled: bool) {
+        self.lab_sack_start = enabled;
+    }
+
+    pub fn set_lab_board(&mut self, enabled: bool) {
+        self.lab_board_enabled = enabled;
+        self.lab_board.clear();
+    }
+
+    pub fn lab_board_extra(&self) -> [u64; 2] {
+        self.lab_board_extra
+    }
+
+    pub fn lab_board_changed(&self) -> [u64; 2] {
+        self.lab_board_changed
+    }
+
+    pub fn set_lab_rack(&mut self, enabled: bool) {
+        self.lab_rack_enabled = enabled;
+        self.lab_rack = LabRack::default();
+    }
+
+    pub fn lab_rack_counts(&self) -> [u64; 2] {
+        [self.lab_rack_repairs, self.lab_rack.overflow]
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_mature(&mut self, enabled: bool) {
+        self.lab_mature = enabled.then(|| alloc::boxed::Box::new(lab_mature::Engine::default()));
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_mature_counts(&self) -> [u64; 7] {
+        self.lab_mature.as_ref().map_or([0; 7], |m| m.counts)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr(&mut self, enabled: bool) {
+        self.lab_bbr = enabled.then(lab_bbr::Bbr::default);
+        if enabled {
+            self.set_lab_delivery(true);
+            self.set_congestion_control(CongestionControl::None);
+            self.set_lab_pacing(LabPacing::Fixed(1));
+        }
+    }
+    #[cfg(feature = "alloc")]
+    pub fn lab_bbr_snap(&self) -> Option<[u64; 13]> {
+        self.lab_bbr
+            .as_ref()
+            .map(|b| b.snap(self.remote_mss, self.rtte.srtt))
+    }
+    fn lab_bbr_loss(&mut self, flight: usize, timeout: bool) {
+        #[cfg(feature = "alloc")]
+        if let Some(b) = self.lab_bbr.as_mut() {
+            b.loss(flight, self.remote_mss, timeout);
+        }
+        #[cfg(not(feature = "alloc"))]
+        let _ = (flight, timeout);
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_delivery(&mut self, enabled: bool) {
+        self.lab_delivery =
+            enabled.then(|| alloc::boxed::Box::new(lab_delivery::Sampler::default()));
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_delivery_report(&mut self) -> Option<[[u64; 10]; 2]> {
+        self.lab_delivery.as_mut().map(|obs| obs.report())
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_delivery_workload(&mut self, app_ready: bool) {
+        if self.state != State::Established || self.lab_delivery.is_none() {
+            return;
+        }
+        let flight = self.flight_size();
+        let rwnd = flight >= self.remote_win_len;
+        let cwnd = self.cwnd_remaining() == 0;
+        let empty = self.tx_buffer.len() <= flight;
+        let reliable = !self.pending_fast_retransmit
+            && self.lab_pending_repair == 0
+            && self.lab_recovery_end.is_none()
+            && !self.lab_mature_in_recovery()
+            && self.lab_board.len == 0;
+        let obs = self.lab_delivery.as_mut().unwrap();
+        obs.limit(!empty && rwnd, !empty && cwnd);
+        if !app_ready && empty && !rwnd && !cwnd && reliable {
+            obs.mark_app();
+        }
+    }
+
+    fn lab_mature_head(&self) -> bool {
+        #[cfg(feature = "alloc")]
+        if let Some(m) = self.lab_mature.as_ref() {
+            return self.state == State::Established
+                && self.remote_has_sack
+                && self.lab_board_enabled
+                && self.remote_win_len > 0
+                && m.has_head(self.local_seq_no);
+        }
+        false
+    }
+
+    // The journal owns recovery while it tracks SND.UNA in BBR mode.
+    // A fresh hint can mark the head, but must not re-arm/clear the legacy
+    // timer for each SACK. Ignore duplicates for a repair already in flight.
+    fn lab_bbr_mature_fast_head(&mut self) -> bool {
+        #[cfg(feature = "alloc")]
+        if self.lab_bbr.is_some() && self.lab_mature_head() {
+            if self.lab_mature.as_mut().unwrap().force_head() {
+                self.lab_sack_starts += 1;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn lab_mature_in_recovery(&self) -> bool {
+        #[cfg(feature = "alloc")]
+        if let Some(m) = self.lab_mature.as_ref() {
+            return m.in_recovery();
+        }
+        false
+    }
+
+    fn lab_mature_poll(&self) -> PollAt {
+        #[cfg(feature = "alloc")]
+        if self.lab_mature_head() {
+            let m = self.lab_mature.as_ref().unwrap();
+            let next = if !m.in_recovery() || !m.has_loss() {
+                None
+            } else if let Some(b) = self.lab_bbr.as_ref() {
+                m.next_with_credit(self.local_seq_no, self.remote_win_len,
+                    b.window(self.remote_mss).saturating_sub(m.pipe()))
+            } else {
+                m.next(self.local_seq_no, self.remote_win_len)
+            };
+            if m.waiting_to_enter() || next.is_some() {
+                return PollAt::Now;
+            }
+            return m.due().map_or(PollAt::Ingress, PollAt::Time);
+        }
+        PollAt::Ingress
+    }
+
+    pub fn set_lab_tlp(&mut self, enabled: bool) {
+        self.lab_tlp = LabTlp {
+            enabled,
+            ..LabTlp::default()
+        };
+    }
+
+    pub fn lab_tlp_counts(&self) -> [u64; 3] {
+        [
+            self.lab_tlp.new_probes,
+            self.lab_tlp.retrans_probes,
+            self.lab_tlp.loss_signals,
+        ]
+    }
+
+    fn lab_tlp_deadline(&self) -> Option<Instant> {
+        let t = &self.lab_tlp;
+        let Timer::Retransmit { expires_at } = self.timer else {
+            return None;
+        };
+        if !t.enabled
+            || self.state != State::Established
+            || !self.remote_has_sack
+            || self.pending_fast_retransmit
+            || self.lab_pending_repair != 0
+            || self.lab_recovery_end.is_some()
+            || self.lab_mature_in_recovery()
+            || t.recovery_end.is_some()
+            || t.sacked_end.is_some()
+            || self.lab_board.len != 0
+            || t.probe.is_some()
+            || !self.rtte.have_measurement
+            || self.rtte.sample_count <= t.last_sample
+            || self.remote_win_len == 0
+            || self.local_seq_no >= self.remote_last_seq
+        {
+            return None;
+        }
+        let (last_start, last_end) = t.tail?;
+        if last_end != self.remote_last_seq {
+            return None;
+        }
+        let in_flight = self.flight_size();
+        let have_new = self.tx_buffer.len() > in_flight && self.remote_win_len > in_flight;
+        if !have_new && self.remote_win_len < in_flight {
+            return None; // do not probe outside a shrunken receive window
+        }
+        let mut delay = Duration::from_millis((u64::from(self.rtte.srtt) * 2).max(1));
+        if self.local_seq_no >= last_start {
+            delay += LAB_TLP_ACK_DELAY;
+        }
+        let at = t.anchor? + delay;
+        // Preserve this stack's RTO at ties / until a valid RTT exists.
+        (at < expires_at).then_some(at)
+    }
+
+    fn lab_rack_deadline(&self) -> Option<(Instant, usize)> {
+        if self.lab_mature_head() {
+            return None;
+        }
+        if self.lab_rack_enabled
+            && self.lab_board_enabled
+            && self.remote_has_sack
+            && self.state == State::Established
+            && self.remote_win_len > 0
+            && !self.tx_buffer.is_empty()
+            && !self.pending_fast_retransmit
+            && self.lab_pending_repair == 0
+            && matches!(self.timer, Timer::Retransmit { .. })
+        {
+            self.lab_rack.deadline(self.local_seq_no)
+        } else {
+            None
+        }
+    }
+
+    fn lab_sack_hint(
+        &mut self,
+        ack: TcpSeqNumber,
+        end: TcpSeqNumber,
+        ranges: [Option<(u32, u32)>; 3],
+        slot: usize,
+    ) -> usize {
+        if self.lab_board_enabled {
+            let size = self.lab_board.oldest_hole(ack, end, self.remote_mss);
+            let snapshot = lab_oldest_hole(ack, end, ranges, self.remote_mss);
+            if size != snapshot {
+                self.lab_board_changed[slot] += 1;
+            }
+            if size != 0 && snapshot == 0 {
+                self.lab_board_extra[slot] += 1;
+            }
+            size
+        } else {
+            lab_oldest_hole(ack, end, ranges, self.remote_mss)
+        }
+    }
+
+    pub fn lab_sack_start_counts(&self) -> [u64; 2] {
+        [self.lab_sack_starts, self.lab_window_update_evidence]
+    }
+
+    pub fn lab_recovery_counts(&self) -> [u64; 3] {
+        self.lab_recovery_counts
     }
 
     pub(crate) fn process(
@@ -2158,6 +3087,43 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .set_remote_window(new_remote_win_len);
 
+        #[cfg(feature = "alloc")]
+        if self.state == State::Established && !sent_syn && !sent_fin {
+            if let (Some(obs), Some(ack)) = (self.lab_delivery.as_mut(), repr.ack_number) {
+                let reports = if self.remote_has_sack {
+                    repr.sack_ranges
+                } else {
+                    [None; 3]
+                };
+                let before = obs.feedback().0;
+                obs.ack(ack, reports, cx.now());
+                if let Some(b) = self.lab_bbr.as_mut() {
+                    let (delivered, mut flight, sample) = obs.feedback();
+                    if b.defer_loss_plateau {
+                        b.startup_repair_rtt = self.lab_mature.as_ref().and_then(|m| m.repair_rtt());
+                    }
+                    if b.conserve_recovery_window {
+                        if let Some(m) = self.lab_mature.as_ref()
+                            .filter(|m| m.in_recovery() && m.has_head(self.local_seq_no))
+                        {
+                            flight = flight.min((m.pipe() as u64).saturating_sub(delivered.saturating_sub(before)));
+                        }
+                    }
+                    b.ack(
+                        cx.now(),
+                        delivered,
+                        delivered.saturating_sub(before),
+                        sample,
+                        flight as usize,
+                        self.remote_mss,
+                        self.rtte.srtt,
+                    );
+                    if b.snap(self.remote_mss, self.rtte.srtt)[0] == 3 {
+                        obs.probe_limited();
+                    }
+                }
+            }
+        }
         if ack_len > 0 {
             // Dequeue acknowledged octets.
             debug_assert!(self.tx_buffer.len() >= ack_len);
@@ -2167,6 +3133,8 @@ impl<'a> Socket<'a> {
                 self.tx_buffer.len() - ack_len
             );
             self.tx_buffer.dequeue_allocated(ack_len);
+            #[cfg(feature = "alloc")]
+            if let Some(q) = self.lab_owned_tx.as_mut() { q.release(ack_len); }
 
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
@@ -2174,6 +3142,23 @@ impl<'a> Socket<'a> {
         }
 
         if let Some(ack_number) = repr.ack_number {
+            if self.lab_tlp.enabled
+                && self.state == State::Established
+                && self.lab_tlp.ack(
+                    cx.now(),
+                    self.local_seq_no,
+                    self.remote_last_seq,
+                    ack_number,
+                    repr,
+                    is_window_update,
+                )
+            {
+                let in_flight = self.flight_size();
+                self.congestion_controller
+                    .inner_mut()
+                    .on_loss(cx.now(), in_flight);
+                self.lab_bbr_loss(in_flight, false);
+            }
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
@@ -2201,7 +3186,7 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    if self.local_rx_dup_acks == 3 && !self.lab_bbr_mature_fast_head() {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2238,6 +3223,51 @@ impl<'a> Socket<'a> {
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
+            if self.lab_board_enabled && self.state == State::Established && self.remote_has_sack {
+                self.lab_board
+                    .observe(ack_number, self.remote_last_seq, repr.sack_ranges);
+                #[cfg(feature = "alloc")]
+                if let Some(m) = self.lab_mature.as_mut() {
+                    if m.head_rescue {
+                        m.rwnd_stall = self.remote_win_len != 0
+                            && (self.remote_last_seq - ack_number.min(self.remote_last_seq))
+                                >= self.remote_win_len * 9 / 10;
+                    }
+                    m.acknowledge_shared(
+                        ack_number,
+                        self.local_seq_no,
+                        cx.now(),
+                        &self.lab_board,
+                        repr.sack_ranges,
+                        self.remote_mss,
+                        self.lab_delivery.as_deref().filter(|obs| obs.shares_receipts()),
+                    );
+                }
+                if self.lab_rack_enabled {
+                    self.lab_rack.ack(
+                        cx.now(),
+                        ack_number,
+                        &self.lab_board,
+                        repr.sack_ranges.iter().any(Option::is_some),
+                    );
+                }
+            }
+            if (self.lab_sack_followup || self.lab_sack_start) && ack_len > 0 {
+                self.lab_pending_repair = 0;
+                if let Some(end) = self.lab_recovery_end {
+                    if ack_number >= end {
+                        self.lab_recovery_end = None;
+                    } else if self.lab_sack_followup
+                        && !self.lab_mature_head()
+                        && self.state == State::Established
+                        && self.remote_has_sack
+                        && self.remote_win_len > 0
+                    {
+                        self.lab_pending_repair =
+                            self.lab_sack_hint(ack_number, end, repr.sack_ranges, 1);
+                    }
+                }
+            }
             self.local_seq_no = ack_number;
 
             // During retransmission, if an earlier segment got lost but later was
@@ -2272,6 +3302,26 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
             _ => {}
+        }
+
+        // Preserve duplicate-ACK accounting, but do not let a window change hide
+        // an explicit report with sufficient data above SND.UNA.
+        if self.state == State::Established
+            && self.remote_has_sack
+            && self.remote_win_len > 0
+            && !self.pending_fast_retransmit
+            && self.lab_recovery_end.is_none()
+            && matches!(self.timer, Timer::Retransmit { .. })
+            && repr.ack_number.is_some()
+            && self.lab_sack_hint(self.local_seq_no, self.remote_last_seq, repr.sack_ranges, 0) > 0
+        {
+            if is_window_update {
+                self.lab_window_update_evidence += 1;
+            }
+            if self.lab_sack_start && !self.lab_bbr_mature_fast_head() {
+                self.lab_sack_starts += 1;
+                self.timer.set_for_fast_retransmit();
+            }
         }
 
         // start/stop the Zero Window Probe timer.
@@ -2385,6 +3435,13 @@ impl<'a> Socket<'a> {
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
+        if self.lab_pending_repair > 0
+            && self.state == State::Established
+            && self.remote_win_len > 0
+            && !self.tx_buffer.is_empty()
+        {
+            return true;
+        }
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
             return true;
         }
@@ -2553,29 +3610,60 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .pre_transmit(cx.now());
 
+        let pace_hold = self
+            .lab_pace_data_deadline()
+            .is_some_and(|at| at > cx.now());
+
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
-        } else if self.timer.should_retransmit(cx.now()) {
+        } else if !pace_hold && self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 net_debug!("retransmitting after rto");
+                self.lab_recovery_counts[1] += 1;
+                #[cfg(feature = "alloc")]
+                let preserve = self.lab_bbr.is_some() && self.lab_mature_head()
+                    && self.lab_mature.as_mut().unwrap().preserve_rto(self.local_seq_no, self.remote_last_seq, self.remote_win_len);
+                #[cfg(not(feature = "alloc"))]
+                let preserve = false;
+                #[cfg(feature = "alloc")]
+                if !preserve {
+                    if let Some(m) = self.lab_mature.as_mut() {
+                        m.rto(self.local_seq_no, self.remote_last_seq);
+                    }
+                }
+                if self.lab_tlp.enabled {
+                    self.lab_tlp.enter_recovery(self.remote_last_seq);
+                }
+                if self.lab_rack_enabled {
+                    self.lab_rack
+                        .on_rto(self.local_seq_no, self.remote_last_seq);
+                }
+                if !preserve { self.lab_board.clear(); }
+                self.lab_recovery_end = None;
+                self.lab_pending_repair = 0;
 
                 // Inform the congestion controller that we're retransmitting and should enter the slow start state
                 let in_flight = self.flight_size();
                 self.congestion_controller
                     .inner_mut()
                     .on_rto(cx.now(), in_flight);
+                self.lab_bbr_loss(in_flight, true);
 
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
-                self.remote_last_seq = self.local_seq_no;
+                if !preserve { self.remote_last_seq = self.local_seq_no; }
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
+            } else if self.lab_mature_head() {
+                #[cfg(feature = "alloc")]
+                self.lab_mature.as_mut().unwrap().force_head();
+                self.lab_pending_repair = 0;
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -2585,8 +3673,19 @@ impl<'a> Socket<'a> {
                 self.congestion_controller
                     .inner_mut()
                     .on_loss(cx.now(), in_flight);
+                self.lab_bbr_loss(in_flight, false);
 
+                self.lab_recovery_counts[0] += 1;
+                if self.lab_tlp.enabled {
+                    self.lab_tlp.enter_recovery(self.remote_last_seq);
+                }
                 self.pending_fast_retransmit = true;
+                self.lab_pending_repair = 0;
+                if (self.lab_sack_followup || self.lab_sack_start)
+                    && self.state == State::Established
+                {
+                    self.lab_recovery_end.get_or_insert(self.remote_last_seq);
+                }
             }
 
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
@@ -2611,8 +3710,66 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        let data_gated = pace_hold
+            && !self.lab_pace_fin_only()
+            && !self.timer.should_zero_window_probe(cx.now());
+        #[cfg(feature = "alloc")]
+        let multi = if !pace_hold && self.lab_mature_head() {
+            let m = self.lab_mature.as_mut().unwrap();
+            if m.due().is_some_and(|due| due <= cx.now()) {
+                m.mark(cx.now());
+            }
+            if m.waiting_to_enter() {
+                if let Some(b) = self.lab_bbr.as_mut() {
+                    b.loss(m.pipe(), self.remote_mss, false);
+                    m.enter_bbr(self.remote_last_seq);
+                } else {
+                    let flight = self.remote_last_seq - self.local_seq_no;
+                    self.congestion_controller.inner_mut().on_loss(cx.now(), flight);
+                    // CUBIC supplies its own PRR target.
+                    m.enter(
+                        self.remote_last_seq,
+                        (flight * 7 / 10).max(self.remote_mss * 2),
+                        self.remote_mss,
+                    );
+                }
+                if self.lab_tlp.enabled {
+                    self.lab_tlp.enter_recovery(self.remote_last_seq);
+                }
+            }
+            if !m.in_recovery() || !m.has_loss() {
+                None
+            } else if let Some(b) = self.lab_bbr.as_ref() {
+                m.next_with_credit(
+                    self.local_seq_no,
+                    self.remote_win_len,
+                    b.window(self.remote_mss).saturating_sub(m.pipe()),
+                )
+            } else {
+                m.next(self.local_seq_no, self.remote_win_len)
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "alloc"))]
+        let multi: Option<(TcpSeqNumber, usize)> = None;
+
+        let rack_repair = self
+            .lab_rack_deadline()
+            .filter(|_| !pace_hold)
+            .filter(|&(at, _)| at <= cx.now())
+            .map(|(_, len)| len);
+
         // Decide whether we're sending a packet.
-        if self.seq_to_transmit(cx) {
+        let tlp_due = !pace_hold
+            && multi.is_none()
+            && rack_repair.is_none()
+            && self.lab_tlp_deadline().is_some_and(|at| at <= cx.now());
+        if multi.is_some()
+            || rack_repair.is_some()
+            || tlp_due
+            || (!data_gated && self.seq_to_transmit(cx))
+        {
             // If we have data to transmit and it fits into partner's window, do it.
             tcp_trace!("outgoing segment will send data or flags");
         } else if self.ack_to_transmit() && self.delayed_ack_expired(cx.now()) {
@@ -2638,6 +3795,9 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        let mut sent_lab_repair = false;
+        let mut sent_lab_rack = false;
+        let mut sent_lab_tlp = None;
         // Construct the lowered IP representation.
         // We might need this to calculate the MSS, so do it early.
         let mut ip_repr = IpRepr::new(
@@ -2706,6 +3866,14 @@ impl<'a> Socket<'a> {
                 }
             }
 
+            // An ACK/window update remains eligible while queued payload is paced.
+            State::Established
+            | State::FinWait1
+            | State::Closing
+            | State::CloseWait
+            | State::LastAck
+                if data_gated => {}
+
             // We transmit data in all states where we may have data in the buffer,
             // or the transmit half of the connection is still open.
             State::Established
@@ -2728,8 +3896,66 @@ impl<'a> Socket<'a> {
                 let offset = if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
-                    repr.payload = self.tx_buffer.get_allocated(0, size);
+                    repr.payload = lab_tx_payload!(self, 0, size);
 
+                    0
+                } else if let Some((seq, len)) = multi {
+                    let offset = seq - self.local_seq_no;
+                    repr.seq_number = seq;
+                    repr.payload = lab_tx_payload!(self, offset, len.min(effective_mss));
+                    self.rtte.on_retransmit();
+                    offset
+                } else if let Some(len) = rack_repair {
+                    let size = len
+                        .min(effective_mss)
+                        .min(self.remote_win_len)
+                        .min(self.tx_buffer.len());
+                    repr.seq_number = self.local_seq_no;
+                    repr.payload = lab_tx_payload!(self, 0, size);
+                    sent_lab_rack = !repr.payload.is_empty();
+                    0
+                } else if tlp_due {
+                    let in_flight = self.flight_size();
+                    let new_len = self
+                        .tx_buffer
+                        .len()
+                        .saturating_sub(in_flight)
+                        .min(self.remote_win_len.saturating_sub(in_flight))
+                        .min(effective_mss);
+                    let (seq, offset, size, retransmitted) = if new_len > 0 {
+                        (self.remote_last_seq, in_flight, new_len, false)
+                    } else {
+                        let start = self.lab_tlp.tail.unwrap().0.max(self.local_seq_no);
+                        (
+                            start,
+                            start - self.local_seq_no,
+                            self.remote_last_seq - start,
+                            true,
+                        )
+                    };
+                    repr.seq_number = seq;
+                    repr.payload = lab_tx_payload!(self, offset, size.min(effective_mss));
+                    if !repr.payload.is_empty() && (!retransmitted || repr.payload.len() == size) {
+                        sent_lab_tlp = Some(retransmitted);
+                    } else {
+                        // An exact tail retransmit is not representable (e.g. PMTU shrank).
+                        // Skip on this RTT sample and let RTO proceed.
+                        self.lab_tlp.last_sample = self.rtte.sample_count;
+                        return Ok(());
+                    }
+                    offset
+                } else if self.lab_pending_repair > 0
+                    && self.state == State::Established
+                    && self.remote_win_len > 0
+                {
+                    let size = self
+                        .lab_pending_repair
+                        .min(effective_mss)
+                        .min(self.remote_win_len)
+                        .min(self.tx_buffer.len());
+                    repr.seq_number = self.local_seq_no;
+                    repr.payload = lab_tx_payload!(self, 0, size);
+                    sent_lab_repair = !repr.payload.is_empty();
                     0
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
@@ -2768,6 +3994,17 @@ impl<'a> Socket<'a> {
 
                     #[cfg(feature = "segmentation-offload")]
                     let device_limit = {
+                        #[cfg(feature = "alloc")]
+                        let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
+                        #[cfg(not(feature = "alloc"))]
+                        let startup = false;
+                        // Charge and journal original wire segments, not the aggregate.
+                        let aggr = if self.lab_pacer.mode == LabPacing::Disabled {
+                            usize::MAX
+                        } else {
+                            effective_mss.saturating_mul(self.lab_pacer.segment_credit(
+                                cx.now(), effective_mss + ip_repr.header_len() + TCP_HEADER_LEN + options_len, startup))
+                        };
                         let segmentation_caps = cx.segmentation_caps();
                         match ip_repr.version() {
                             #[cfg(feature = "proto-ipv4")]
@@ -2784,6 +4021,7 @@ impl<'a> Socket<'a> {
                                 - options_len
                         })
                         .unwrap_or(effective_mss)
+                        .min(aggr)
                     };
 
                     let size = if is_zero_window_probe {
@@ -2798,7 +4036,7 @@ impl<'a> Socket<'a> {
                     };
 
                     let offset = self.flight_size();
-                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    repr.payload = lab_tx_payload!(self, offset, size);
 
                     #[cfg(feature = "segmentation-offload")]
                     if repr.payload.len() > effective_mss {
@@ -2880,7 +4118,144 @@ impl<'a> Socket<'a> {
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
+        let ip_header_len = ip_repr.header_len();
+        #[cfg(feature = "segmentation-offload")]
+        let wire_mss = packet_meta.segmentation_offload_size.map_or(repr.payload.len().max(1), |x| x.get() as usize);
+        #[cfg(not(feature = "segmentation-offload"))]
+        let wire_mss = repr.payload.len().max(1);
         emit(cx, packet_meta, (ip_repr, repr))?;
+        #[cfg(feature = "alloc")]
+        if self.state == State::Established
+            && !is_keep_alive
+            && !is_zero_window_probe
+            && !repr.payload.is_empty()
+        {
+            if let Some(obs) = self.lab_delivery.as_mut() {
+                if !obs.sent_train(repr.seq_number, repr.payload.len(), wire_mss, cx.now()) {
+                    for (i, part) in repr.payload.chunks(wire_mss).enumerate() {
+                        obs.sent(repr.seq_number + i * wire_mss, part.len(), cx.now());
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "alloc")]
+        if self.state == State::Established
+            && self.remote_has_sack
+            && !is_zero_window_probe
+            && !is_keep_alive
+            && !repr.payload.is_empty()
+        {
+            if let Some(m) = self.lab_mature.as_mut() {
+                if m.head_rescue_probe == Some(repr.seq_number) {
+                    m.head_rescue_probe = None;
+                    // Like a TLP, a sent rescue needs one fresh ACK window.
+                    // Do this only once and only after successful emission.
+                    self.timer.set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+                }
+                for (i, part) in repr.payload.chunks(wire_mss).enumerate() {
+                    let lo = repr.seq_number + i * wire_mss;
+                    m.sent(lo, lo + part.len(), self.remote_last_seq + i * wire_mss, cx.now(), self.local_seq_no);
+                }
+            }
+        }
+        if !repr.payload.is_empty()
+            && !is_zero_window_probe
+            && !is_keep_alive
+            && self.lab_pacer.mode != LabPacing::Disabled
+        {
+            let wire_headers = repr.buffer_len() + ip_header_len - repr.payload.len();
+            #[cfg(feature = "alloc")]
+            if let Some(b) = self.lab_bbr.as_mut() {
+                let restarting = matches!(repr.control, TcpControl::None | TcpControl::Psh)
+                    && repr.seq_number == self.remote_last_seq
+                    && self.local_seq_no == self.remote_last_seq;
+                let rate = if restarting {
+                    b.note_idle_restart(self.remote_mss, self.rtte.srtt)
+                } else {
+                    b.rate(self.remote_mss, self.rtte.srtt)
+                };
+                let wire_rate = if b.rate_is_payload {
+                    let headers = wire_headers;
+                    let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(headers)).max(1) as u64;
+                    rate.saturating_mul(mss.saturating_add(headers as u64)).div_ceil(mss)
+                } else {
+                    rate
+                };
+                self.lab_pacer.mode = LabPacing::Fixed(wire_rate);
+            }
+            #[cfg(feature = "alloc")]
+            let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
+            #[cfg(not(feature = "alloc"))]
+            let startup = false;
+            let segments = repr.payload.len().div_ceil(wire_mss);
+            self.lab_pacer.sent(
+                cx.now(), wire_headers * segments + repr.payload.len(),
+                self.congestion_controller.inner().window(), self.rtte.srtt, startup,
+            );
+            self.lab_pacer.packets += (segments - 1) as u64;
+        }
+        if sent_lab_rack {
+            if self.lab_tlp.enabled {
+                self.lab_tlp.enter_recovery(self.remote_last_seq);
+            }
+            if self.lab_recovery_end.is_none() {
+                let in_flight = self.flight_size();
+                self.congestion_controller
+                    .inner_mut()
+                    .on_loss(cx.now(), in_flight);
+                #[cfg(feature = "alloc")]
+                if let Some(b) = self.lab_bbr.as_mut() {
+                    b.loss(in_flight, self.remote_mss, false);
+                }
+                self.lab_recovery_end = Some(self.remote_last_seq);
+            }
+            self.lab_rack_repairs += 1;
+            self.rtte.on_retransmit();
+        }
+        if self.lab_rack_enabled
+            && self.lab_board_enabled
+            && self.state == State::Established
+            && !is_zero_window_probe
+            && !is_keep_alive
+            && !repr.payload.is_empty()
+        {
+            self.lab_rack.sent(
+                repr.seq_number,
+                repr.seq_number + repr.payload.len(),
+                cx.now(),
+                self.remote_last_seq,
+            );
+        }
+        if sent_lab_repair {
+            self.lab_pending_repair = 0;
+            self.lab_recovery_counts[2] += 1;
+            self.rtte.on_retransmit();
+        }
+
+        if self.lab_tlp.enabled
+            && self.state == State::Established
+            && !is_zero_window_probe
+            && !is_keep_alive
+            && !repr.payload.is_empty()
+        {
+            let end = repr.seq_number + repr.payload.len();
+            if repr.seq_number == self.remote_last_seq {
+                self.lab_tlp.tail = Some((repr.seq_number, end));
+                self.lab_tlp.anchor = Some(cx.now());
+            }
+            if let Some(retransmitted) = sent_lab_tlp {
+                self.lab_tlp.probe = Some((repr.seq_number, end, retransmitted));
+                self.lab_tlp.last_sample = self.rtte.sample_count;
+                if retransmitted {
+                    self.lab_tlp.retrans_probes += 1;
+                    self.rtte.on_retransmit();
+                } else {
+                    self.lab_tlp.new_probes += 1;
+                }
+                self.timer
+                    .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+            }
+        }
 
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
         self.pending_fast_retransmit = false;
@@ -2954,6 +4329,7 @@ impl<'a> Socket<'a> {
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.
+        let pace_hold = self.lab_pace_data_deadline().filter(|&at| at > cx.now());
         if self.tuple.is_none() {
             // No one to talk to, nothing to transmit.
             PollAt::Ingress
@@ -2963,7 +4339,7 @@ impl<'a> Socket<'a> {
         } else if self.state == State::Closed {
             // Socket was aborted, we have an RST packet to transmit.
             PollAt::Now
-        } else if self.seq_to_transmit(cx) {
+        } else if (pace_hold.is_none() || self.lab_pace_fin_only()) && self.seq_to_transmit(cx) {
             // We have a data or flag packet to transmit.
             PollAt::Now
         } else if self.window_to_update() {
@@ -2988,12 +4364,414 @@ impl<'a> Socket<'a> {
             };
 
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]
-                .iter()
-                .min()
-                .unwrap_or(&PollAt::Ingress)
+            let rack_poll_at = self.lab_rack_deadline().map_or(PollAt::Ingress, |(at, _)| {
+                PollAt::Time(pace_hold.map_or(at, |pace| pace.max(at)))
+            });
+            let (pace_poll_at, timer_poll_at) = if let Some(pace) = pace_hold {
+                let pace_poll_at = if self.seq_to_transmit(cx) {
+                    PollAt::Time(pace)
+                } else {
+                    PollAt::Ingress
+                };
+                let timer_poll_at = match (self.timer.is_retransmit(), self.timer.poll_at()) {
+                    (true, PollAt::Now) => PollAt::Time(pace),
+                    (true, PollAt::Time(at)) => PollAt::Time(at.max(pace)),
+                    (_, at) => at,
+                };
+                (pace_poll_at, timer_poll_at)
+            } else {
+                (PollAt::Ingress, self.timer.poll_at())
+            };
+            let gated = |at: PollAt| match (pace_hold, at) {
+                (Some(pace), PollAt::Now) => PollAt::Time(pace),
+                (Some(pace), PollAt::Time(t)) => PollAt::Time(t.max(pace)),
+                (_, at) => at,
+            };
+            *[
+                timer_poll_at,
+                pace_poll_at,
+                timeout_poll_at,
+                delayed_ack_poll_at,
+                rack_poll_at,
+                gated(self.lab_mature_poll()),
+                gated(
+                    self.lab_tlp_deadline()
+                        .map_or(PollAt::Ingress, PollAt::Time),
+                ),
+            ]
+            .iter()
+            .min()
+            .unwrap_or(&PollAt::Ingress)
         }
     }
+}
+
+#[cfg(feature = "alloc")]
+#[path = "lab_bbr.rs"]
+mod lab_bbr;
+#[cfg(feature = "alloc")]
+#[path = "lab_delivery.rs"]
+mod lab_delivery;
+#[cfg(feature = "alloc")]
+#[path = "lab_mature.rs"]
+mod lab_mature;
+
+#[derive(Debug)]
+struct LabRackTx {
+    start: TcpSeqNumber,
+    end: TcpSeqNumber,
+    sent: Instant,
+    selective: bool,
+    retransmitted: bool,
+}
+
+// Head-only RFC 8985 experiment. A bounded timestamp queue is scanned only
+// on SACK input. No TLP and no timestamp-based retransmit of retransmissions.
+#[derive(Debug, Default)]
+struct LabRack {
+    tx: heapless::Deque<LabRackTx, 256>,
+    delivered: Option<(Instant, TcpSeqNumber, Duration)>,
+    min_rtt: Option<Duration>,
+    busy_until: Option<TcpSeqNumber>,
+    overflow: u64,
+}
+
+impl LabRack {
+    fn restart(&mut self) {
+        self.tx.clear();
+        self.delivered = None;
+        self.busy_until = None;
+    }
+
+    fn on_rto(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber) {
+        let prior = self.busy_until;
+        self.restart();
+        self.busy_until = [prior, Some(high)]
+            .into_iter()
+            .flatten()
+            .filter(|&end| end > ack)
+            .reduce(|a, b| a.max(b));
+    }
+
+    fn sent(
+        &mut self,
+        start: TcpSeqNumber,
+        end: TcpSeqNumber,
+        now: Instant,
+        frontier: TcpSeqNumber,
+    ) {
+        if self.busy_until.is_some() {
+            return;
+        }
+        if start != frontier {
+            // Never use ambiguous RTT samples from a segment overlapped by a retransmit.
+            for tx in self.tx.iter_mut() {
+                if tx.start < end && tx.end > start {
+                    tx.retransmitted = true;
+                }
+            }
+        } else if self
+            .tx
+            .push_back(LabRackTx {
+                start,
+                end,
+                sent: now,
+                selective: false,
+                retransmitted: false,
+            })
+            .is_err()
+        {
+            self.restart();
+            self.busy_until = Some(end);
+            self.overflow += 1;
+        }
+    }
+
+    fn sample(&mut self, sent: Instant, end: TcpSeqNumber, now: Instant) {
+        let rtt = now - sent;
+        if rtt == Duration::ZERO {
+            return;
+        }
+        self.min_rtt = Some(self.min_rtt.map_or(rtt, |v| v.min(rtt)));
+        if self
+            .delivered
+            .is_none_or(|(ts, seq, _)| sent > ts || (sent == ts && end > seq))
+        {
+            self.delivered = Some((sent, end, rtt));
+        }
+    }
+
+    fn ack(&mut self, now: Instant, ack: TcpSeqNumber, board: &LabSackBoard, has_report: bool) {
+        if let Some(until) = self.busy_until {
+            if ack >= until {
+                self.busy_until = None;
+            }
+            return;
+        }
+        let mut newest: Option<(Instant, TcpSeqNumber)> = None;
+        while self.tx.front().is_some_and(|tx| tx.end <= ack) {
+            let tx = self.tx.pop_front().unwrap();
+            if !tx.selective && !tx.retransmitted {
+                newest = Some((tx.sent, tx.end));
+            }
+        }
+        if has_report && board.ack == Some(ack) {
+            for tx in self.tx.iter_mut() {
+                if tx.selective || tx.start <= ack {
+                    continue;
+                }
+                let (left, right) = ((tx.start - ack) as u32, (tx.end - ack) as u32);
+                let i = board.spans[..board.len].partition_point(|&(_, b)| b < right);
+                if i < board.len && board.spans[i].0 <= left {
+                    tx.selective = true;
+                    if !tx.retransmitted {
+                        newest = Some((tx.sent, tx.end));
+                    }
+                }
+            }
+        }
+        if let Some((sent, end)) = newest {
+            self.sample(sent, end, now);
+        }
+    }
+
+    fn deadline(&self, ack: TcpSeqNumber) -> Option<(Instant, usize)> {
+        let tx = self.tx.front()?;
+        let (sent, end, rtt) = self.delivered?;
+        if tx.start > ack
+            || tx.end <= ack
+            || tx.selective
+            || tx.retransmitted
+            || !(sent > tx.sent || (sent == tx.sent && end > tx.end))
+        {
+            return None;
+        }
+        // Fixed conservative initial reordering allowance; no DSACK adaptation yet.
+        let reo = (self.min_rtt? / 4).max(Duration::from_millis(1));
+        Some((tx.sent + rtt + reo, tx.end - ack))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lab_rack_ignores_ambiguous_samples_until_the_old_flight_drains() {
+    let start = TcpSeqNumber(-3);
+    let t = Instant::from_millis(10);
+    let mut rack = LabRack::default();
+    let mut board = LabSackBoard::default();
+    rack.sent(start, start + 4, t, start);
+    rack.sent(start + 4, start + 8, t, start + 4);
+    let u = |n: usize| (start + n).0 as u32;
+    board.observe(start, start + 8, [Some((u(4), u(8))), None, None]);
+    rack.ack(Instant::from_millis(310), start, &board, true);
+    assert_eq!(rack.deadline(start), Some((Instant::from_millis(385), 4)));
+    rack.on_rto(start, start + 8);
+    rack.sent(start, start + 4, t, start);
+    rack.ack(Instant::from_millis(1010), start + 4, &board, true);
+    assert!(rack.tx.is_empty());
+    assert_eq!(rack.busy_until, Some(start + 8));
+    rack.ack(Instant::from_millis(1011), start + 8, &board, false);
+    rack.sent(start + 8, start + 12, t, start + 8);
+    assert_eq!(rack.tx.len(), 1);
+    assert!(rack.deadline(start + 8).is_none());
+    for i in 3..=258 {
+        rack.sent(start + i * 4, start + (i + 1) * 4, t, start + i * 4);
+    }
+    assert_eq!(rack.overflow, 1);
+    assert_eq!(rack.busy_until, Some(start + 1036));
+    assert!(rack.tx.is_empty());
+}
+
+// Bounded SACK scoreboard. Endpoints are offsets from the last cumulative ACK.
+// The data send buffer is intentionally independent: SACK never releases bytes.
+#[derive(Debug, Default)]
+struct LabSackBoard {
+    ack: Option<TcpSeqNumber>,
+    spans: [(u32, u32); 32],
+    len: usize,
+}
+
+impl LabSackBoard {
+    fn clear(&mut self) {
+        self.ack = None;
+        self.len = 0;
+    }
+
+    fn observe(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber, reports: [Option<(u32, u32)>; 3]) {
+        if let Some(prev) = self.ack {
+            if ack < prev {
+                return;
+            }
+            if ack > prev {
+                let n = (ack - prev) as u32;
+                let mut j = 0;
+                for i in 0..self.len {
+                    let (a, b) = self.spans[i];
+                    // If the cumulative frontier is inside a previously reported
+                    // block, do not assume it is still buffered (possible reneging).
+                    if a > n {
+                        self.spans[j] = (a - n, b - n);
+                        j += 1;
+                    }
+                }
+                self.len = j;
+            }
+        }
+        self.ack = Some(ack);
+        if high <= ack {
+            self.len = 0;
+            return;
+        }
+        for range in reports.into_iter().flatten() {
+            if let Some((a, b)) = lab_sack_offsets(ack, high, range) {
+                self.insert(a, b);
+            }
+        }
+    }
+
+    fn insert(&mut self, mut left: u32, mut right: u32) {
+        let i = self.spans[..self.len].partition_point(|&(_, end)| end < left);
+        let mut j = i;
+        while j < self.len && self.spans[j].0 <= right {
+            left = left.min(self.spans[j].0);
+            right = right.max(self.spans[j].1);
+            j += 1;
+        }
+        if j == i && self.len == self.spans.len() {
+            if i == self.len {
+                return;
+            }
+            // Prefer retaining the ranges closest to the head of the flight.
+            self.len -= 1;
+        }
+        self.spans.copy_within(j..self.len, i + 1);
+        self.len = self.len + 1 + i - j;
+        self.spans[i] = (left, right);
+    }
+
+    fn oldest_hole(&self, ack: TcpSeqNumber, end: TcpSeqNumber, mss: usize) -> usize {
+        if mss == 0 || self.ack != Some(ack) || end <= ack || self.len == 0 {
+            return 0;
+        }
+        let end = (end - ack) as u32;
+        let mut blocks = 0;
+        let mut bytes = 0;
+        for &(left, right) in &self.spans[..self.len] {
+            if left >= end {
+                break;
+            }
+            blocks += 1;
+            bytes += (right.min(end) - left) as usize;
+            if blocks >= 3 || bytes > mss.saturating_mul(2) {
+                return mss.min(self.spans[0].0 as usize);
+            }
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lab_scoreboard_accumulates_bounded_ranges_without_double_counting() {
+    let mut board = LabSackBoard::default();
+    let ack = TcpSeqNumber(-5);
+    let high = ack + 1000;
+    let u = |n: usize| (ack + n).0 as u32;
+    board.observe(ack, high, [Some((u(4), u(8))), None, None]);
+    board.observe(ack, high, [Some((u(12), u(16))), Some((u(4), u(8))), None]);
+    assert_eq!(board.oldest_hole(ack, high, 4), 0);
+    board.observe(ack, high, [Some((u(20), u(24))), None, None]);
+    assert_eq!(board.oldest_hole(ack, high, 4), 4);
+    assert_eq!(board.oldest_hole(ack, ack + 16, 4), 0);
+    board.observe(ack + 8, high, [None; 3]);
+    assert_eq!(board.spans[..board.len], [(4, 8), (12, 16)]);
+    board.observe(ack, high, [Some((u(28), u(32))), None, None]);
+    assert_eq!(board.len, 2);
+    board.clear();
+    assert_eq!(board.oldest_hole(ack + 8, high, 4), 0);
+    for l in (100..=400).step_by(3) {
+        board.observe(ack, high, [Some((u(l), u(l + 1))), None, None]);
+    }
+    assert_eq!(board.len, 32);
+    board.observe(ack, high, [Some((u(3), u(101))), None, None]);
+    assert_eq!(board.spans[0], (3, 101));
+    assert_eq!(board.oldest_hole(ack, high, 4), 3);
+    board.observe(ack, high, [Some((u(101), u(103))), None, None]);
+    assert_eq!(board.spans[0], (3, 104));
+    assert_eq!(board.len, 31);
+}
+
+// Validate the entire report against one bounded flight before comparing
+// endpoints; raw serial ordering alone is not transitive over a 32-bit circle.
+fn lab_sack_offsets(
+    ack: TcpSeqNumber,
+    high: TcpSeqNumber,
+    (a, b): (u32, u32),
+) -> Option<(u32, u32)> {
+    let max = high.0.wrapping_sub(ack.0);
+    let a = (a as i32).wrapping_sub(ack.0);
+    let b = (b as i32).wrapping_sub(ack.0);
+    (a > 0 && b > a && b <= max).then_some((a as u32, b as u32))
+}
+
+// A narrow RFC 6675-inspired check, not a full scoreboard. Ignore DSACK,
+// duplicate/overlapping bytes and reports outside the original recovery flight.
+fn lab_oldest_hole(
+    ack: TcpSeqNumber,
+    end: TcpSeqNumber,
+    reports: [Option<(u32, u32)>; 3],
+    mss: usize,
+) -> usize {
+    let mut spans = [(usize::MAX, usize::MAX); 3];
+    for (slot, range) in spans
+        .iter_mut()
+        .zip(reports)
+        .filter_map(|(s, r)| Some((s, r?)))
+    {
+        if let Some((a, b)) = lab_sack_offsets(ack, end, range) {
+            *slot = (a as usize, b as usize);
+        }
+    }
+    spans.sort_unstable();
+    let mut right = 0;
+    let mut bytes = 0;
+    let mut runs = 0;
+    for (left, hi) in spans.into_iter().take_while(|(l, _)| *l != usize::MAX) {
+        if left > right {
+            runs += 1;
+        }
+        bytes += hi.saturating_sub(left.max(right));
+        right = right.max(hi);
+    }
+    if mss > 0 && (runs >= 3 || bytes > 2 * mss) {
+        spans[0].0.min(mss)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lab_sack_followup_uses_unique_evidence() {
+    let ack = TcpSeqNumber(10);
+    let end = TcpSeqNumber(1000);
+    assert_eq!(
+        lab_oldest_hole(ack, end, [Some((30, 90)), None, None], 25),
+        20
+    );
+    assert_eq!(
+        lab_oldest_hole(ack, end, [Some((30, 55)), Some((35, 60)), None], 25),
+        0
+    );
+    assert_eq!(
+        lab_oldest_hole(ack, end, [Some((1, 8)), Some((500, 1001)), None], 25),
+        0
+    );
+    let ack = TcpSeqNumber(-8);
+    assert_eq!(
+        lab_oldest_hole(ack, TcpSeqNumber(80), [Some((0, 31)), None, None], 12),
+        8
+    );
 }
 
 impl<'a> fmt::Write for Socket<'a> {
@@ -3012,6 +4790,25 @@ impl<'a> fmt::Write for Socket<'a> {
 // tests in here, which I didn't had the time for at the moment.
 #[cfg(all(test, feature = "medium-ip"))]
 mod test {
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn loss_candidate_configuration_survives_connection_reset() {
+        let mut s = socket();
+        s.set_lab_bbr(true);
+        s.set_lab_mature(true);
+        s.set_lab_ack_aggregation();
+        s.set_lab_conserve_recovery_window();
+        s.set_lab_preserve_on_rto();
+        s.set_lab_head_rescue();
+        s.set_lab_rack_loss_options(true, true);
+        s.set_lab_defer_loss_plateau();
+        assert_eq!(s.lab_loss_options(), [true; 4]);
+        s.reset();
+        assert_eq!(s.lab_loss_options(), [true; 4]);
+        assert_eq!(s.lab_rack_loss_options(), [true; 3]);
+        assert_eq!(s.lab_head_rescues(), 0);
+    }
+
     use super::*;
     use crate::config::IFACE_MAX_ADDR_COUNT;
     use crate::wire::{IpCidr, IpRepr};
@@ -4846,6 +6643,70 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn lab_owned_tx_combines_only_adjacent_slices_with_identical_owner() {
+        let a: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(&b"abcdef"[..]);
+        let b: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(&b"uvwxyz"[..]);
+        let mut q = LabOwnedTx::default();
+        q.append(a.clone(), 0, 2);
+        q.release(1);
+        q.append(a.clone(), 2, 3);
+        assert_eq!(q.bytes(0, 40), b"bcde");
+        assert_eq!(q.ranges.len(), 1);
+        q.append(a.clone(), 0, 2);
+        q.append(b.clone(), 2, 2);
+        assert_eq!(q.ranges.len(), 3);
+        assert_eq!(q.bytes(4, 40), b"ab");
+        assert_eq!(q.bytes(6, 40), b"wx");
+        q.release(6);
+        assert_eq!(q.bytes(0, 40), b"wx");
+        q.release(2);
+        assert!(q.bytes(0, 1).is_empty());
+        assert!(q.ranges.is_empty());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn lab_owned_tx_keeps_bytes_until_ack_and_crosses_leases_without_corruption() {
+        let mut s = socket_established();
+        assert!(s.lab_enable_owned_tx());
+        s.set_nagle_enabled(false);
+        let first: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(&b"xabcdy"[..]);
+        let second: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(&b"efg"[..]);
+        assert_eq!(s.lab_send_owned(&first, 1, 4), Ok(4));
+        assert_eq!(s.lab_send_owned(&second, 0, 3), Ok(3));
+        drop(first); drop(second);
+        assert_eq!(s.send_slice(b"not allowed"), Err(SendError::InvalidState));
+        // Both leases can be dispatched back-to-back with Nagle disabled.
+        // Only check for an empty dispatch after receiving both segments.
+        recv!(s, [
+            TcpRepr {
+                seq_number: LOCAL_SEQ + 1, ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"abcd", control: TcpControl::None, ..RECV_TEMPL
+            },
+            TcpRepr {
+                seq_number: LOCAL_SEQ + 5, ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"efg", ..RECV_TEMPL
+            }
+        ]);
+        send!(s, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(LOCAL_SEQ + 3),
+            ..SEND_TEMPL
+        });
+        assert_eq!(lab_tx_payload!(s, 0, 999), b"cd");
+        assert_eq!(lab_tx_payload!(s, 2, 999), b"efg");
+        assert_eq!(s.tx_buffer.len(), 5);
+        send!(s, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(LOCAL_SEQ + 8),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.tx_buffer.len(), 0);
+        assert!(s.lab_owned_tx.as_ref().unwrap().ranges.is_empty());
+        assert_eq!(s.lab_send_owned(&alloc::sync::Arc::from(&b"new"[..]), 0, 3), Ok(3));
+        assert_eq!(lab_tx_payload!(s, 0, 999), b"new");
     }
 
     #[test]
@@ -7025,6 +8886,466 @@ mod test {
             payload:    &b"ABCDEF"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn lab_tlp_uses_one_rtt_gated_tail_probe_and_preserves_rto_fallback() {
+        for enabled in [false, true] {
+            let mut s = socket_established();
+            s.set_lab_tlp(enabled);
+            s.remote_has_sack = true;
+            s.remote_mss = 3;
+            s.rtte.sample(300);
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            s.send_slice(b"aaaBBB").unwrap();
+            recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"aaa", ..RECV_TEMPL }));
+            recv!(s, time 101, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"BBB", ..RECV_TEMPL }));
+            send!(s, time 400, TcpRepr { seq_number:peer, ack_number:Some(start+3), ..SEND_TEMPL });
+            let timeout = if enabled { 2040 } else { 1400 };
+            if enabled {
+                assert_eq!(s.lab_tlp_deadline(), Some(Instant::from_millis(1040)));
+                assert_eq!(
+                    s.socket.poll_at(&mut s.cx),
+                    PollAt::Time(Instant::from_millis(1040))
+                );
+                recv_nothing!(s, time 1039);
+                recv!(s, time 1040, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"BBB", ..RECV_TEMPL }));
+                assert_eq!(s.lab_tlp_counts(), [0, 1, 0]);
+                assert_eq!(s.lab_recovery_counts()[1], 0);
+                recv_nothing!(s, time 1640);
+            } else {
+                recv_nothing!(s, time 1040);
+            }
+            assert_eq!(s.lab_tlp_deadline(), None);
+            recv_nothing!(s, time timeout-1);
+            recv!(s, time timeout, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"BBB", ..RECV_TEMPL }));
+            assert_eq!(s.lab_recovery_counts()[1], 1);
+            assert_eq!(s.lab_tlp_counts()[1], u64::from(enabled));
+        }
+    }
+
+    #[test]
+    fn lab_tlp_timely_ack_disarms_and_sack_hole_defers_to_recovery() {
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        let mut s = socket_established();
+        s.set_lab_tlp(true);
+        s.remote_has_sack = true;
+        s.remote_mss = 3;
+        s.rtte.sample(300);
+
+        // Timely cumulative ACK of a single segment, with no false probe.
+        s.send_slice(b"foo").unwrap();
+        recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"foo", ..RECV_TEMPL }));
+        assert_eq!(s.lab_tlp_deadline(), Some(Instant::from_millis(740)));
+        send!(s, time 450, TcpRepr { seq_number:peer, ack_number:Some(start+3), ..SEND_TEMPL });
+        recv_nothing!(s, time 740);
+        assert_eq!(s.lab_tlp_counts(), [0, 0, 0]);
+
+        // Report of a higher segment means this is not silent tail loss.
+        s.send_slice(b"barBAZ").unwrap();
+        recv!(s, time 900, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"bar", ..RECV_TEMPL }));
+        recv!(s, time 901, Ok(TcpRepr { seq_number:start+6, ack_number:Some(peer), payload:b"BAZ", ..RECV_TEMPL }));
+        send!(s, time 1200, TcpRepr {
+            seq_number:peer, ack_number:Some(start+3),
+            sack_ranges:[Some(((start+6).0 as u32,(start+9).0 as u32)),None,None],
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.lab_tlp_deadline(), None);
+        recv_nothing!(s, time 1580);
+        assert_eq!(s.lab_tlp_counts(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn lab_tlp_prefers_one_new_segment_if_the_receive_window_allows_it() {
+        let mut s = socket_established();
+        s.set_lab_tlp(true);
+        s.remote_has_sack = true;
+        s.remote_mss = 3;
+        s.rtte.sample(300);
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        s.send_slice(b"foo").unwrap();
+        recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"foo", ..RECV_TEMPL }));
+        s.send_slice(b"bar").unwrap();
+        recv!(s, time 740, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"bar", ..RECV_TEMPL }));
+        assert_eq!(s.lab_tlp_counts(), [1, 0, 0]);
+        assert_eq!(s.remote_last_seq, start + 6);
+        assert_eq!(s.lab_tlp_deadline(), None);
+        send!(s, time 1040, TcpRepr { seq_number:peer, ack_number:Some(start+6), ..SEND_TEMPL });
+        assert!(s.lab_tlp.probe.is_none());
+    }
+
+    #[test]
+    fn lab_tlp_does_not_delay_the_existing_rto_when_pto_is_no_earlier() {
+        for srtt in [None, Some(500), Some(700)] {
+            let mut s = socket_established();
+            s.set_lab_tlp(true);
+            s.remote_has_sack = true;
+            s.remote_mss = 3;
+            if let Some(srtt) = srtt {
+                s.rtte.sample(srtt);
+            }
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            s.send_slice(b"foo").unwrap();
+            recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"foo", ..RECV_TEMPL }));
+            // Give this already-running timer priority over TLP.
+            s.timer = Timer::Retransmit {
+                expires_at: Instant::from_millis(1100),
+            };
+            assert_eq!(s.lab_tlp_deadline(), None);
+            recv_nothing!(s, time 1099);
+            recv!(s, time 1100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"foo", ..RECV_TEMPL }));
+            assert_eq!(s.lab_tlp_counts(), [0, 0, 0]);
+            assert_eq!(s.lab_recovery_counts()[1], 1);
+        }
+    }
+
+    #[test]
+    fn lab_tlp_dsack_cancels_tentative_loss_signal() {
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        for dsack in [false, true] {
+            let mut s = socket_established();
+            s.set_lab_tlp(true);
+            s.remote_has_sack = true;
+            s.remote_mss = 3;
+            s.rtte.sample(300);
+            s.send_slice(b"foo").unwrap();
+            recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"foo", ..RECV_TEMPL }));
+            recv!(s, time 740, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"foo", ..RECV_TEMPL }));
+            let duplicate_report = dsack.then_some((start.0 as u32, (start + 3).0 as u32));
+            send!(s, time 1040, TcpRepr { seq_number:peer, ack_number:Some(start+3),
+                sack_ranges:[duplicate_report,None,None], ..SEND_TEMPL });
+            s.send_slice(b"bar").unwrap();
+            recv!(s, time 1100, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"bar", ..RECV_TEMPL }));
+            send!(s, time 1400, TcpRepr { seq_number:peer, ack_number:Some(start+6), ..SEND_TEMPL });
+            assert_eq!(s.lab_tlp_counts(), [0, 1, u64::from(!dsack)]);
+        }
+    }
+
+    #[test]
+    fn lab_pacing_defers_a_due_tlp_without_spinning_or_sending_twice() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.remote_mss = 3;
+        s.rtte.sample(300);
+        s.set_lab_tlp(true);
+        s.set_lab_pacing(LabPacing::Fixed(500));
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        s.send_slice(b"fooBAR").unwrap();
+        recv!(s,time 100,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"foo",..RECV_TEMPL}));
+        let at = Instant::from_millis(788);
+        assert_eq!(s.lab_pacer.next, Some(at));
+        s.cx.set_now(Instant::from_millis(740));
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Time(at));
+        recv_nothing!(s,time 740);
+        recv!(s,time 788,Ok(TcpRepr{seq_number:start+3,ack_number:Some(peer),payload:b"BAR",..RECV_TEMPL}));
+        assert_eq!(s.lab_tlp_counts(), [1, 0, 0]);
+        assert_eq!(s.lab_pacing_counts(), [2, 86]);
+        recv_nothing!(s,time 789);
+    }
+
+    #[test]
+    fn lab_pacing_slot_phase_compensates_short_late_wakes_but_not_idle() {
+        let mut p = LabPacer {
+            phase: true,
+            trace: true,
+            mode: LabPacing::Fixed(80_000_000),
+            ..LabPacer::default()
+        };
+        // 1000 payload-bearing IP bytes take 100 us.
+        p.sent(Instant::from_micros(0), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(Instant::from_micros(100)));
+        p.sent(Instant::from_micros(145), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(Instant::from_micros(200)));
+        p.sent(Instant::from_micros(345), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(Instant::from_micros(345)));
+        p.sent(Instant::from_micros(345), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(Instant::from_micros(445)));
+        p.sent(Instant::from_micros(2000), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(Instant::from_micros(2100)));
+        assert_eq!(p.late_us, [1, 0, 0, 1, 0, 0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn lab_pacing_quantum_groups_due_bytes_without_spending_future_credit() {
+        let mut p = LabPacer {
+            phase: true,
+            phase_after_startup: true,
+            quantum_us: 200,
+            mode: LabPacing::Fixed(800_000_000),
+            ..LabPacer::default()
+        };
+        let us = Instant::from_micros;
+        // At this rate each 1000-byte IP packet costs 10 us.
+        p.sent(us(0), 1000, 0, 0, false);
+        assert_eq!(p.deadline(false), Some(us(200)));
+        assert_eq!(p.deadline(true), Some(us(10)));
+        for _ in 0..20 {
+            assert_eq!(p.deadline(false), Some(us(200)));
+            p.sent(us(260), 1000, 0, 0, false);
+        }
+        assert_eq!(p.deadline(false), Some(us(400)));
+        p.sent(us(2000), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(us(2010)));
+        assert_eq!(p.deadline(false), Some(us(2200)));
+    }
+
+    #[test]
+    fn lab_pacing_can_leave_bbr_startup_on_actual_transmit_time() {
+        let mut p = LabPacer {
+            phase: true,
+            phase_after_startup: true,
+            mode: LabPacing::Fixed(80_000_000),
+            ..LabPacer::default()
+        };
+        p.sent(Instant::from_micros(0), 1000, 0, 0, true);
+        p.sent(Instant::from_micros(145), 1000, 0, 0, true);
+        assert_eq!(p.next, Some(Instant::from_micros(245)));
+        p.sent(Instant::from_micros(292), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(Instant::from_micros(345)));
+    }
+
+    #[test]
+    fn lab_pacing_respects_eligibility_and_leaves_ack_immediate() {
+        let mut s = socket_established();
+        s.set_lab_pacing(LabPacing::Fixed(34400)); // 43 IPv4 bytes take 10 ms.
+        s.remote_mss = 3;
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        send!(s, time 0, TcpRepr { seq_number: peer, ack_number: Some(start), ..SEND_TEMPL });
+        s.send_slice(b"aaaBBB").unwrap();
+        recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"aaa", ..RECV_TEMPL }));
+        assert_eq!(s.lab_pacer.next, Some(Instant::from_millis(110)));
+        s.cx.set_now(Instant::from_millis(101));
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(110))
+        );
+        recv_nothing!(s, time 101);
+
+        let rwnd = s.remote_win_len;
+        s.remote_win_len = 3;
+        // The pacing deadline alone must not wake a flow-window blocked socket.
+        assert_eq!(s.socket.poll_at(&mut s.cx), s.timer.poll_at());
+        s.remote_win_len = rwnd;
+
+        s.remote_last_ack = Some(peer - 1);
+        s.ack_delay_timer = AckDelayTimer::Immediate;
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(s, time 102, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), ..RECV_TEMPL }));
+        assert_eq!(s.lab_pacing_counts(), [1, 43]);
+
+        // Loss remains pending, but can't cause a poll spin or escape the send rate.
+        s.timer.set_for_fast_retransmit();
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(110))
+        );
+        recv_nothing!(s, time 109);
+        recv!(s, time 110, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"aaa", ..RECV_TEMPL }));
+        assert_eq!(s.lab_pacing_counts(), [2, 86]);
+        recv_nothing!(s, time 119);
+        recv!(s, time 120, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"BBB", ..RECV_TEMPL }));
+    }
+
+    #[test]
+    fn lab_pacing_uses_model_rtt_and_does_not_bank_idle_credit() {
+        let mut p = LabPacer {
+            mode: LabPacing::Model,
+            ..LabPacer::default()
+        };
+        p.sent(Instant::from_millis(100), 1000, 5000, 0, false);
+        assert_eq!(
+            p.next,
+            Some(Instant::from_millis(100) + Duration::from_micros(1600))
+        );
+        p.sent(Instant::from_millis(500), 1000, 5000, 50, false);
+        assert_eq!(p.next, Some(Instant::from_millis(508)));
+        assert_eq!(p.packets, 2);
+        assert_eq!(p.wire_bytes, 2000);
+    }
+
+    #[test]
+    fn lab_rack_uses_a_single_sack_and_allows_short_reordering() {
+        for (enabled, reordered) in [(false, false), (true, false), (true, true)] {
+            let mut s = socket_established();
+            s.set_lab_board(true);
+            s.set_lab_sack_start(true);
+            s.set_lab_sack_followup(true);
+            s.set_lab_rack(enabled);
+            s.remote_has_sack = true;
+            s.remote_mss = 3;
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            let u = |n: usize| (start + n).0 as u32;
+            send!(s, time 0, TcpRepr { seq_number: peer, ack_number: Some(start), ..SEND_TEMPL });
+            s.send_slice(b"aaaBBB").unwrap();
+            recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"aaa", ..RECV_TEMPL }));
+            recv!(s, time 101, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"BBB", ..RECV_TEMPL }));
+            send!(s, time 401, TcpRepr {
+                seq_number:peer, ack_number:Some(start),
+                sack_ranges:[Some((u(3),u(6))),None,None], ..SEND_TEMPL
+            });
+            if enabled {
+                assert_eq!(s.lab_rack_deadline(), Some((Instant::from_millis(475), 3)));
+                assert_eq!(
+                    s.socket.poll_at(&mut s.cx),
+                    PollAt::Time(Instant::from_millis(475))
+                );
+            } else {
+                assert_eq!(s.lab_rack_deadline(), None);
+            }
+            if reordered {
+                send!(s, time 431, TcpRepr { seq_number:peer, ack_number:Some(start+6), ..SEND_TEMPL });
+                assert_eq!(s.lab_rack_deadline(), None);
+                assert_eq!(s.lab_rack_counts(), [0, 0]);
+                assert!(s.tx_buffer.is_empty());
+            } else if enabled {
+                recv_nothing!(s, time 474);
+                let timer = s.timer;
+                recv!(s, time 475, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"aaa", ..RECV_TEMPL }));
+                assert_eq!(s.lab_rack_counts(), [1, 0]);
+                assert_eq!(s.lab_rack_deadline(), None);
+                assert_eq!(s.timer, timer);
+            } else {
+                recv_nothing!(s, time 475);
+                assert_eq!(s.lab_rack_counts(), [0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn lab_scoreboard_recovers_from_rotating_sack_blocks_and_clears_at_rto() {
+        for enabled in [false, true] {
+            let mut s = socket_established();
+            s.set_lab_sack_start(true);
+            s.set_lab_board(enabled);
+            s.remote_has_sack = true;
+            s.remote_mss = 3;
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            send!(s, time 0, TcpRepr { seq_number: peer, ack_number: Some(start), ..SEND_TEMPL });
+            s.send_slice(b"aaaBBBcccDDDeeefffGGG").unwrap();
+            for (i, payload) in b"aaaBBBcccDDDeeefffGGG".chunks(3).enumerate() {
+                recv!(s, time 10 + i as i64, Ok(TcpRepr {
+                    seq_number: start + (i * 3), ack_number: Some(peer), payload, ..RECV_TEMPL
+                }));
+            }
+            let u = |n: usize| (start + n).0 as u32;
+            for (i, n) in [3usize, 9, 15].into_iter().enumerate() {
+                send!(s, time 30+i as i64, TcpRepr {
+                    seq_number: peer, ack_number: Some(start),
+                    window_len: 100+i as u16,
+                    sack_ranges: [Some((u(n),u(n+3))),None,None],
+                    ..SEND_TEMPL
+                });
+                assert_eq!(s.tx_buffer.len(), 21);
+            }
+            if enabled {
+                recv!(s, time 33, Ok(TcpRepr {
+                    seq_number: start, ack_number: Some(peer), payload: b"aaa", ..RECV_TEMPL
+                }));
+                assert_eq!(s.lab_board_extra(), [1, 0]);
+                assert_eq!(s.lab_board.len, 3);
+                s.timer
+                    .set_for_retransmit(Instant::from_millis(34), Duration::from_millis(10));
+                recv!(s, time 45, Ok(TcpRepr {
+                    seq_number: start, ack_number: Some(peer), payload: b"aaa", ..RECV_TEMPL
+                }));
+                assert_eq!(s.lab_board.len, 0);
+                assert_eq!(s.tx_buffer.len(), 21);
+            } else {
+                assert!(!s.timer.should_retransmit(Instant::from_millis(33)));
+                assert_eq!(s.lab_sack_start_counts(), [0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn lab_sack_starts_when_a_window_update_hides_the_duplicate_ack() {
+        for enabled in [false, true] {
+            let mut s = socket_established();
+            s.set_lab_sack_start(enabled);
+            s.remote_has_sack = true;
+            s.remote_mss = 3;
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            send!(s, time 0, TcpRepr { seq_number: peer, ack_number: Some(start), ..SEND_TEMPL });
+            s.send_slice(b"aaaBBBcccDDD").unwrap();
+            for (i, payload) in b"aaaBBBcccDDD".chunks(3).enumerate() {
+                recv!(s, time 10 + i as i64, Ok(TcpRepr {
+                    seq_number: start + (i * 3), ack_number: Some(peer), payload, ..RECV_TEMPL
+                }));
+            }
+            let to_u32 = |seq: TcpSeqNumber| seq.0 as u32;
+            send!(s, time 20, TcpRepr {
+                seq_number: peer, ack_number: Some(start), window_len: 100,
+                sack_ranges: [Some((to_u32(start + 3), to_u32(start + 12))), None, None],
+                ..SEND_TEMPL
+            });
+            if enabled {
+                recv!(s, time 21, Ok(TcpRepr {
+                    seq_number: start, ack_number: Some(peer), payload: b"aaa", ..RECV_TEMPL
+                }));
+                assert_eq!(s.lab_recovery_counts(), [1, 0, 0]);
+                assert_eq!(s.lab_sack_start_counts(), [1, 1]);
+            } else {
+                assert!(!s.timer.should_retransmit(Instant::from_millis(21)));
+                assert_eq!(s.lab_recovery_counts(), [0, 0, 0]);
+                assert_eq!(s.lab_sack_start_counts(), [0, 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn lab_partial_ack_repairs_only_the_next_hole() {
+        for enabled in [false, true] {
+            let mut s = socket_established();
+            s.set_lab_sack_followup(enabled);
+            s.remote_has_sack = true;
+            s.remote_mss = 3;
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            send!(s, time 0, TcpRepr { seq_number: peer, ack_number: Some(start), ..SEND_TEMPL });
+            s.send_slice(b"aaaBBBcccDDDeeeFFF").unwrap();
+            for (i, payload) in b"aaaBBBcccDDDeeeFFF".chunks(3).enumerate() {
+                recv!(s, time 10 + i as i64, Ok(TcpRepr {
+                    seq_number: start + (i * 3), ack_number: Some(peer), payload, ..RECV_TEMPL
+                }));
+            }
+            for i in 0..3 {
+                send!(s, time 20 + i, TcpRepr { seq_number: peer, ack_number: Some(start), ..SEND_TEMPL });
+            }
+            recv!(s, time 25, Ok(TcpRepr {
+                seq_number: start, ack_number: Some(peer), payload: b"aaa", ..RECV_TEMPL
+            }));
+            let to_u32 = |seq: TcpSeqNumber| seq.0 as u32;
+            send!(s, time 50, TcpRepr {
+                seq_number: peer,
+                ack_number: Some(start + 6),
+                sack_ranges: [Some((to_u32(start + 9), to_u32(start + 18))), None, None],
+                ..SEND_TEMPL
+            });
+            if enabled {
+                recv!(s, time 51, Ok(TcpRepr {
+                    seq_number: start + 6, ack_number: Some(peer), payload: b"ccc", ..RECV_TEMPL
+                }));
+                assert_eq!(s.lab_recovery_counts(), [1, 0, 1]);
+                assert_eq!(s.remote_last_seq, start + 18);
+                assert_eq!(s.tx_buffer.len(), 12);
+                send!(s, time 80, TcpRepr { seq_number: peer, ack_number: Some(start + 18), ..SEND_TEMPL });
+                assert!(s.lab_recovery_end.is_none());
+                assert!(s.tx_buffer.is_empty());
+            } else {
+                assert_eq!(s.lab_recovery_counts(), [1, 0, 0]);
+                assert_eq!(s.lab_pending_repair, 0);
+            }
+        }
     }
 
     #[test]

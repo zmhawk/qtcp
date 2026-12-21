@@ -450,6 +450,17 @@ pub trait TxToken {
     where
         F: FnOnce(&mut [u8]) -> R;
 
+    /// Lab-only: emit headers and preserve the data as a separate borrowed span.
+    #[doc(hidden)]
+    fn lab_consume_split(self, header_len: usize, data: &[u8], f: impl FnOnce(&mut [u8]))
+    where Self: Sized {
+        self.consume(header_len + data.len(), |buf| {
+            let (h, p) = buf.split_at_mut(header_len);
+            f(h);
+            p.copy_from_slice(data);
+        });
+    }
+
     /// The Packet ID to be associated with the frame to be transmitted by this [`TxToken`].
     #[allow(unused_variables)]
     fn set_meta(&mut self, meta: PacketMeta) {}
