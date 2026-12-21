@@ -80,6 +80,7 @@ pub(super) struct Engine {
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
     pub(super) counts: [u64; 7],
+    pub(super) declared_loss_bytes: u64,
 }
 
 impl Engine {
@@ -122,6 +123,9 @@ impl Engine {
         // RTO still lowers cwnd to one MSS; classify outstanding unsacked
         // segments outside pipe so its first repair has room immediately.
         for x in &mut self.tx {
+            if !x.sacked && !x.lost {
+                self.declared_loss_bytes += x.len() as u64;
+            }
             x.lost = !x.sacked;
         }
         self.latest = None;
@@ -129,7 +133,7 @@ impl Engine {
         self.head_rescue_probe = None;
         self.lost = true;
         self.preserved_rtos += 1;
-        self.enter_bbr(high);
+        self.enter_model_window(high);
         true
     }
 
@@ -380,6 +384,7 @@ impl Engine {
                         + (min / 8).max(Duration::from_millis(1));
                     if at <= now {
                         head.lost = true;
+                        self.declared_loss_bytes += head.len() as u64;
                         self.head_rescues += 1;
                         self.head_rescue_probe = Some(head.lo);
                     } else {
@@ -405,6 +410,7 @@ impl Engine {
                     if now >= at {
                         x.lost = true;
                         self.counts[3] += 1;
+                        self.declared_loss_bytes += x.len() as u64;
                         if x.retries > 0 {
                             self.counts[4] += 1;
                         }
@@ -421,6 +427,7 @@ impl Engine {
         if let Some(x) = self.tx.front_mut().filter(|x| !x.sacked && !x.lost && x.retries == 0) {
             x.lost = true;
             self.lost = true;
+            self.declared_loss_bytes += x.len() as u64;
             true
         } else {
             false
@@ -445,9 +452,9 @@ impl Engine {
         });
         self.counts[0] += 1;
     }
-    // In BBR mode the episode only tracks which repairs belong together.
-    // Both repairs and new segments are charged to BBR's window, not PRR.
-    pub(super) fn enter_bbr(&mut self, high: TcpSeqNumber) {
+    // In model-window modes an episode tracks which repairs belong together.
+    // Repairs and new segments are charged to the controller window, not PRR.
+    pub(super) fn enter_model_window(&mut self, high: TcpSeqNumber) {
         self.episode = Some(Episode {
             end: high,
             size: 0,
@@ -525,7 +532,7 @@ mod tests {
         let head = TcpSeqNumber(100);
         let mut engine = Engine { head_rescue: true, ..Engine::default() };
         engine.sent(head, head + 100, head, ms(5), head);
-        engine.enter_bbr(head + 100);
+        engine.enter_model_window(head + 100);
         engine.sent(head, head + 100, head + 100, ms(100), head);
         engine.min_rtt = Some(Duration::from_millis(100));
         engine.srtt = Some(Duration::from_millis(170));
@@ -609,7 +616,7 @@ mod tests {
         engine.mark(ms(377));
         assert_eq!(engine.pipe(), 0);
         assert!(!engine.force_head(), "already marked");
-        engine.enter_bbr(hi);
+        engine.enter_model_window(hi);
         assert_eq!(engine.next_with_credit(start, 600, 99), None);
         assert_eq!(engine.next_with_credit(start, 600, 200), Some((start, 100)));
         engine.sent(start, start + 100, hi, ms(377), start);

@@ -855,6 +855,8 @@ pub struct Socket<'a> {
     lab_delivery: Option<alloc::boxed::Box<lab_delivery::Sampler>>,
     #[cfg(feature = "alloc")]
     lab_bbr: Option<lab_bbr::Bbr>,
+    #[cfg(feature = "alloc")]
+    lab_brutal: Option<alloc::boxed::Box<lab_brutal::Brutal>>,
     lab_pacer: LabPacer,
     lab_sack_starts: u64,
     lab_window_update_evidence: u64,
@@ -970,6 +972,8 @@ impl<'a> Socket<'a> {
             lab_delivery: None,
             #[cfg(feature = "alloc")]
             lab_bbr: None,
+            #[cfg(feature = "alloc")]
+            lab_brutal: None,
             lab_pacer: LabPacer::default(),
             lab_sack_starts: 0,
             lab_window_update_evidence: 0,
@@ -1391,6 +1395,11 @@ impl<'a> Socket<'a> {
             b.rate_is_payload = rate_is_payload;
             b.probe_bw_multiplier = probe_bw_multiplier;
             b.probe_down_gain = probe_down_gain;
+        }
+        #[cfg(feature = "alloc")]
+        if let Some(brutal) = self.lab_brutal.as_mut() {
+            brutal.reset();
+            self.lab_pacer.mode = LabPacing::Fixed(brutal.rate());
         }
         self.lab_board.clear();
         self.lab_window_update_evidence = 0;
@@ -2139,17 +2148,17 @@ impl<'a> Socket<'a> {
 
     fn cwnd_remaining(&self) -> usize {
         #[cfg(feature = "alloc")]
-        if let Some(b) = self.lab_bbr.as_ref() {
+        if let Some(window) = self.lab_recovery_window() {
             if self.lab_mature_head() {
                 let m = self.lab_mature.as_ref().unwrap();
                 if m.in_recovery() || m.waiting_to_enter() {
-                    return if m.has_loss() { 0 } else { b.window(self.remote_mss).saturating_sub(m.pipe()) };
+                    return if m.has_loss() { 0 } else { window.saturating_sub(m.pipe()) };
                 }
             }
             let flight = self.lab_delivery.as_ref().map_or(self.flight_size(), |s| {
                 self.flight_size().min(s.feedback().1 as usize)
             });
-            return b.window(self.remote_mss).saturating_sub(flight);
+            return window.saturating_sub(flight);
         }
         #[cfg(feature = "alloc")]
         if let Some(credit) = self.lab_mature.as_ref().and_then(|m| m.new_data_budget()) {
@@ -2384,11 +2393,42 @@ impl<'a> Socket<'a> {
     pub fn set_lab_bbr(&mut self, enabled: bool) {
         self.lab_bbr = enabled.then(lab_bbr::Bbr::default);
         if enabled {
+            self.lab_brutal = None;
             self.set_lab_delivery(true);
             self.set_congestion_control(CongestionControl::None);
             self.set_lab_pacing(LabPacing::Fixed(1));
         }
     }
+    /// Enable experimental per-connection Brutal. Configure before connect/listen.
+    /// The target is TCP payload bits/s before loss compensation.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_brutal(&mut self, target_bps: u64, gain_tenths: u16) {
+        assert_eq!(self.state, State::Closed);
+        self.lab_brutal = Some(alloc::boxed::Box::new(lab_brutal::Brutal::new(target_bps, gain_tenths)));
+        self.lab_bbr = None;
+        self.set_lab_delivery(true);
+        self.set_lab_mature(true);
+        self.set_lab_board(true);
+        self.set_lab_tlp(true);
+        self.set_congestion_control(CongestionControl::None);
+        self.set_lab_pacing(LabPacing::Fixed(target_bps));
+    }
+
+    /// Target, compensated payload bits/s, ACK percentage, declared lost bytes.
+    #[cfg(feature = "alloc")]
+    pub fn lab_brutal_snap(&self) -> Option<[u64; 4]> {
+        self.lab_brutal.as_deref().map(lab_brutal::Brutal::snapshot)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn lab_recovery_window(&self) -> Option<usize> {
+        if let Some(b) = self.lab_bbr.as_ref() {
+            Some(b.window(self.remote_mss))
+        } else {
+            self.lab_brutal.as_ref().map(|b| b.window(self.remote_mss, Duration::from_millis(self.rtte.srtt as u64)))
+        }
+    }
+
     #[cfg(feature = "alloc")]
     pub fn lab_bbr_snap(&self) -> Option<[u64; 13]> {
         self.lab_bbr
@@ -2448,12 +2488,12 @@ impl<'a> Socket<'a> {
         false
     }
 
-    // The journal owns recovery while it tracks SND.UNA in BBR mode.
+    // The journal owns recovery while it tracks SND.UNA in model-window modes.
     // A fresh hint can mark the head, but must not re-arm/clear the legacy
     // timer for each SACK. Ignore duplicates for a repair already in flight.
-    fn lab_bbr_mature_fast_head(&mut self) -> bool {
+    fn lab_model_mature_fast_head(&mut self) -> bool {
         #[cfg(feature = "alloc")]
-        if self.lab_bbr.is_some() && self.lab_mature_head() {
+        if (self.lab_bbr.is_some() || self.lab_brutal.is_some()) && self.lab_mature_head() {
             if self.lab_mature.as_mut().unwrap().force_head() {
                 self.lab_sack_starts += 1;
             }
@@ -2476,9 +2516,9 @@ impl<'a> Socket<'a> {
             let m = self.lab_mature.as_ref().unwrap();
             let next = if !m.in_recovery() || !m.has_loss() {
                 None
-            } else if let Some(b) = self.lab_bbr.as_ref() {
+            } else if let Some(window) = self.lab_recovery_window() {
                 m.next_with_credit(self.local_seq_no, self.remote_win_len,
-                    b.window(self.remote_mss).saturating_sub(m.pipe()))
+                    window.saturating_sub(m.pipe()))
             } else {
                 m.next(self.local_seq_no, self.remote_win_len)
             };
@@ -3070,6 +3110,9 @@ impl<'a> Socket<'a> {
             }
         }
 
+        #[cfg(feature = "alloc")]
+        let mut brutal_delivered = ack_len as u64;
+
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
 
@@ -3097,6 +3140,7 @@ impl<'a> Socket<'a> {
                 };
                 let before = obs.feedback().0;
                 obs.ack(ack, reports, cx.now());
+                brutal_delivered = obs.feedback().0.saturating_sub(before);
                 if let Some(b) = self.lab_bbr.as_mut() {
                     let (delivered, mut flight, sample) = obs.feedback();
                     if b.defer_loss_plateau {
@@ -3186,7 +3230,7 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 && !self.lab_bbr_mature_fast_head() {
+                    if self.local_rx_dup_acks == 3 && !self.lab_model_mature_fast_head() {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -3268,6 +3312,10 @@ impl<'a> Socket<'a> {
                     }
                 }
             }
+            #[cfg(feature = "alloc")]
+            if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_ref()) {
+                b.observe(cx.now(), brutal_delivered, m.declared_loss_bytes, self.remote_mss);
+            }
             self.local_seq_no = ack_number;
 
             // During retransmission, if an earlier segment got lost but later was
@@ -3318,7 +3366,7 @@ impl<'a> Socket<'a> {
             if is_window_update {
                 self.lab_window_update_evidence += 1;
             }
-            if self.lab_sack_start && !self.lab_bbr_mature_fast_head() {
+            if self.lab_sack_start && !self.lab_model_mature_fast_head() {
                 self.lab_sack_starts += 1;
                 self.timer.set_for_fast_retransmit();
             }
@@ -3714,6 +3762,9 @@ impl<'a> Socket<'a> {
             && !self.lab_pace_fin_only()
             && !self.timer.should_zero_window_probe(cx.now());
         #[cfg(feature = "alloc")]
+        let model_window = (!pace_hold && self.lab_mature_head())
+            .then(|| self.lab_recovery_window()).flatten();
+        #[cfg(feature = "alloc")]
         let multi = if !pace_hold && self.lab_mature_head() {
             let m = self.lab_mature.as_mut().unwrap();
             if m.due().is_some_and(|due| due <= cx.now()) {
@@ -3722,7 +3773,9 @@ impl<'a> Socket<'a> {
             if m.waiting_to_enter() {
                 if let Some(b) = self.lab_bbr.as_mut() {
                     b.loss(m.pipe(), self.remote_mss, false);
-                    m.enter_bbr(self.remote_last_seq);
+                    m.enter_model_window(self.remote_last_seq);
+                } else if self.lab_brutal.is_some() {
+                    m.enter_model_window(self.remote_last_seq);
                 } else {
                     let flight = self.remote_last_seq - self.local_seq_no;
                     self.congestion_controller.inner_mut().on_loss(cx.now(), flight);
@@ -3739,11 +3792,11 @@ impl<'a> Socket<'a> {
             }
             if !m.in_recovery() || !m.has_loss() {
                 None
-            } else if let Some(b) = self.lab_bbr.as_ref() {
+            } else if let Some(window) = model_window {
                 m.next_with_credit(
                     self.local_seq_no,
                     self.remote_win_len,
-                    b.window(self.remote_mss).saturating_sub(m.pipe()),
+                    window.saturating_sub(m.pipe()),
                 )
             } else {
                 m.next(self.local_seq_no, self.remote_win_len)
@@ -4182,6 +4235,14 @@ impl<'a> Socket<'a> {
                     rate
                 };
                 self.lab_pacer.mode = LabPacing::Fixed(wire_rate);
+            } else if let Some(b) = self.lab_brutal.as_mut() {
+                let lost = self.lab_mature.as_ref().map_or(0, |m| m.declared_loss_bytes);
+                b.observe(cx.now(), 0, lost, self.remote_mss);
+                // The common pacer charges IP/TCP headers. Convert the payload target
+                // using full-size data segments; tiny packets still pay their headers.
+                let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(wire_headers)).max(1) as u64;
+                let wire_rate = b.rate().saturating_mul(mss + wire_headers as u64).div_ceil(mss);
+                self.lab_pacer.mode = LabPacing::Fixed(wire_rate);
             }
             #[cfg(feature = "alloc")]
             let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
@@ -4409,6 +4470,9 @@ impl<'a> Socket<'a> {
 #[cfg(feature = "alloc")]
 #[path = "lab_bbr.rs"]
 mod lab_bbr;
+#[cfg(feature = "alloc")]
+#[path = "lab_brutal.rs"]
+mod lab_brutal;
 #[cfg(feature = "alloc")]
 #[path = "lab_delivery.rs"]
 mod lab_delivery;
@@ -4807,6 +4871,24 @@ mod test {
         assert_eq!(s.lab_loss_options(), [true; 4]);
         assert_eq!(s.lab_rack_loss_options(), [true; 3]);
         assert_eq!(s.lab_head_rescues(), 0);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn brutal_is_opt_in_and_keeps_its_config_after_reset() {
+        let mut s = socket();
+        assert_eq!(s.lab_brutal_snap(), None);
+        s.set_lab_brutal(80_000_000, 15);
+        assert!(s.lab_mature.is_some() && s.lab_board_enabled && s.lab_tlp.enabled);
+        let b = s.lab_brutal.as_mut().unwrap();
+        b.observe(Instant::ZERO, 90_000, 10_000, 1000);
+        assert_eq!(b.snapshot()[2], 90);
+        s.reset();
+        assert_eq!(s.lab_brutal_snap(), Some([80_000_000, 80_000_000, 100, 0]));
+        assert_eq!(s.lab_pacer.mode, LabPacing::Fixed(80_000_000));
+        s.set_lab_bbr(true);
+        assert_eq!(s.lab_brutal_snap(), None);
+        assert!(s.lab_bbr_snap().is_some());
     }
 
     use super::*;
