@@ -1,3 +1,6 @@
 /target
 Cargo.lock
 *.pcap
+
+# Local TCP Brutal lab reports; keep run output outside the checkout.
+/tools/rust-tcp-sender/brutal-lab/sandbox-*.json

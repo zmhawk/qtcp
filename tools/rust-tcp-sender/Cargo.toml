@@ -1,0 +1,10 @@
+[package]
+name = "smoltcp-cost"
+version = "0.1.0"
+edition = "2021"
+default-run = "smoltcp-cost"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+smoltcp = { path = "../..", default-features = false, features = ["std", "medium-ethernet", "phy-raw_socket", "proto-ipv4", "socket-tcp", "socket-tcp-cubic", "segmentation-offload", "proto-ipv6", "packetmeta-id"] }
