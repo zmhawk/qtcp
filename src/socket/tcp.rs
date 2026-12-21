@@ -861,6 +861,8 @@ pub struct Socket<'a> {
     lab_owned_tx: Option<LabOwnedTx>,
     #[cfg(feature = "alloc")]
     lab_sparse_tx: Option<lab_sparse_tx::Queue>,
+    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+    lab_sparse_gso_train: bool,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -1016,6 +1018,8 @@ impl<'a> Socket<'a> {
             lab_owned_tx: None,
             #[cfg(feature = "alloc")]
             lab_sparse_tx: None,
+            #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+            lab_sparse_gso_train: false,
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
@@ -1426,6 +1430,8 @@ impl<'a> Socket<'a> {
         if let Some(q) = self.lab_owned_tx.as_mut() { *q = LabOwnedTx::default(); }
         #[cfg(feature = "alloc")]
         if let Some(q) = self.lab_sparse_tx.take() {
+            #[cfg(feature = "segmentation-offload")]
+            { self.lab_sparse_gso_train = false; }
             self.tx_buffer = SocketBuffer::new(alloc::vec![0; q.capacity()]);
         }
         #[cfg(feature = "alloc")]
@@ -1453,6 +1459,7 @@ impl<'a> Socket<'a> {
             let (rack_rto_age, rack_rto_zero_reo) = (m.rack_rto_age, m.rack_rto_zero_reo);
             let fast_head = m.fast_head;
             let cache_pipe = m.cache_pipe;
+            let defer_ack_marks = m.defer_ack_marks;
             let indexed_rack = m.unsacked_index.is_some();
             let bitmap_rack = m.unsacked_bits.is_some();
             let sack_cursor = m.sack_cursor;
@@ -1461,6 +1468,7 @@ impl<'a> Socket<'a> {
             let (copy_stall_enabled, copy_stall_first_send) = (m.copy_stall_enabled, m.copy_stall_first_send);
             **m = lab_mature::Engine::default();
             m.cache_pipe = cache_pipe;
+            m.defer_ack_marks = defer_ack_marks;
             m.unsacked_index = indexed_rack.then(alloc::boxed::Box::default);
             m.unsacked_bits = bitmap_rack.then(alloc::boxed::Box::default);
             m.sack_cursor = sack_cursor;
@@ -1961,6 +1969,16 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     pub fn lab_sparse_summary(&self) -> Option<(bool, usize, usize)> {
         self.lab_sparse_tx.as_ref().map(|q| (q.enabled, q.peak, q.early))
+    }
+
+    /// Build GSO trains from small, individually reclaimable sparse blocks.
+    /// A device without segmentation offload retains the normal path.
+    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+    pub fn set_lab_sparse_gso_train(&mut self, enable: bool) -> bool {
+        if self.lab_brutal.is_none() || !self.lab_sparse_tx.as_ref().is_some_and(|q| q.enabled)
+            || self.tx_queued() != 0 { return false; }
+        self.lab_sparse_gso_train = enable;
+        true
     }
 
     /// Lab diagnostic only: remaining physical payload budget, remaining
@@ -2802,6 +2820,24 @@ impl<'a> Socket<'a> {
     pub fn lab_ack_profile(&self) -> Option<(u64, u64, [u64; 3])> {
         let profile = self.lab_mature.as_ref()?.ack_profile.as_ref()?;
         Some((profile.seen, profile.samples, profile.ns))
+    }
+
+    /// Coalesce Brutal's RACK scans across ACKs already queued in one poll.
+    /// No ACK is dropped: window, delivery and SACK evidence still update immediately.
+    /// Set before sending; the next egress always settles pending loss first.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_brutal_defer_ack_marks(&mut self, enabled: bool) -> bool {
+        if !enabled || self.lab_brutal.is_none() || self.lab_bbr.is_some() || self.tx_queued() != 0 {
+            return false;
+        }
+        let Some(m) = self.lab_mature.as_mut() else { return false; };
+        m.defer_ack_marks = true;
+        true
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_ack_mark_counts(&self) -> [u64; 2] {
+        self.lab_mature.as_ref().map_or([0; 2], |m| m.ack_mark_counts)
     }
 
     /// Trace RACK marks in the lab, after the handshake and before sending data.
@@ -4479,8 +4515,41 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
+        #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+        if self.lab_sparse_gso_train {
+            return self.dispatch_with_sparse_train(cx, emit);
+        }
+        self.dispatch_inner(cx, emit, #[cfg(all(feature = "alloc", feature = "segmentation-offload"))] None)
+    }
+
+    // Keep the bounded scratch space off the stack of conventional sockets.
+    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+    #[inline(never)]
+    fn dispatch_with_sparse_train<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+    where
+        F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
+    {
+        let mut scratch = None;
+        self.dispatch_inner(cx, emit, Some(&mut scratch))
+    }
+
+    fn dispatch_inner<F, E>(
+        &mut self, cx: &mut Context, emit: F,
+        #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+        sparse_scratch: Option<&mut Option<[u8; lab_sparse_tx::TRAIN_BYTES]>>,
+    ) -> Result<(), E>
+    where
+        F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
+    {
         if self.tuple.is_none() {
             return Ok(());
+        }
+
+        #[cfg(feature = "alloc")]
+        if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_mut()) {
+            if m.flush_ack_mark(cx.now()) {
+                b.observe(cx.now(), 0, m.declared_loss_bytes, self.remote_mss);
+            }
         }
 
         // NOTE(unwrap): we check tuple is not None above.
@@ -4961,6 +5030,16 @@ impl<'a> Socket<'a> {
                     // to comply with the latter two will be handled by the device based on the
                     // metadata we provide.
 
+                    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+                    let train = sparse_scratch.is_some() && self.state == State::Established
+                        && !is_zero_window_probe;
+                    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+                    let offload_mss = if train {
+                        effective_mss.min(lab_sparse_tx::BLOCK_BYTES)
+                    } else { effective_mss };
+                    #[cfg(all(not(feature = "alloc"), feature = "segmentation-offload"))]
+                    let offload_mss = effective_mss;
+
                     #[cfg(not(feature = "segmentation-offload"))]
                     let device_limit = effective_mss;
 
@@ -4974,8 +5053,8 @@ impl<'a> Socket<'a> {
                         let aggr = if self.lab_pacer.mode == LabPacing::Disabled {
                             usize::MAX
                         } else {
-                            effective_mss.saturating_mul(self.lab_pacer.segment_credit(
-                                cx.now(), effective_mss + ip_repr.header_len() + TCP_HEADER_LEN + options_len, startup))
+                            offload_mss.saturating_mul(self.lab_pacer.segment_credit(
+                                cx.now(), offload_mss + ip_repr.header_len() + TCP_HEADER_LEN + options_len, startup))
                         };
                         let segmentation_caps = cx.segmentation_caps();
                         match ip_repr.version() {
@@ -5009,11 +5088,21 @@ impl<'a> Socket<'a> {
 
                     let offset = self.flight_size();
                     repr.payload = lab_tx_payload!(self, offset, size);
+                    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+                    if train && offload_mss > 0 && size / offload_mss >= 2
+                        && let (Some(q), Some(scratch)) = (self.lab_sparse_tx.as_ref(), sparse_scratch)
+                    {
+                        let bytes = scratch.insert([0; lab_sparse_tx::TRAIN_BYTES]);
+                        let count = q.copy_train(offset, size, offload_mss, bytes);
+                        if count / offload_mss >= 2 {
+                            repr.payload = &bytes[..count];
+                        }
+                    }
 
                     #[cfg(feature = "segmentation-offload")]
-                    if repr.payload.len() > effective_mss {
+                    if repr.payload.len() > offload_mss {
                         packet_meta.segmentation_offload_size =
-                            core::num::NonZeroU16::try_from(u16::try_from(effective_mss).unwrap())
+                            core::num::NonZeroU16::try_from(u16::try_from(offload_mss).unwrap())
                                 .unwrap()
                                 .into();
                     }
@@ -5380,6 +5469,10 @@ impl<'a> Socket<'a> {
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.
+        #[cfg(feature = "alloc")]
+        if self.tuple.is_some() && self.lab_mature.as_ref().is_some_and(|m| m.ack_mark_pending()) {
+            return PollAt::Now;
+        }
         let pace_hold = self.lab_pace_data_deadline().filter(|&at| at > cx.now());
         if self.tuple.is_none() {
             // No one to talk to, nothing to transmit.

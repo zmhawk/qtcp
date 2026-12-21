@@ -1,10 +1,22 @@
 // Test-only payload backing for an explicitly negotiated irrevocable receipt.
 use alloc::{boxed::Box, collections::BTreeMap};
-use super::LabSackBoard;
+use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard};
+
+pub(super) const BLOCK_BYTES: usize = 1400;
+#[cfg(feature = "segmentation-offload")]
+pub(super) const TRAIN_BYTES: usize = 8 * BLOCK_BYTES;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReleaseCursor {
+    start: u64,
+    end: u64,
+    resume_at: u64,
+}
 
 #[derive(Debug)]
 pub(super) struct Queue {
     blocks: BTreeMap<u64, Box<[u8]>>,
+    release_cursors: Box<[ReleaseCursor; LAB_SACK_RANGE_CAPACITY]>,
     budget: usize,
     span_limit: usize,
     pub(super) enabled: bool,
@@ -18,7 +30,7 @@ pub(super) struct Queue {
 
 impl Queue {
     pub(super) fn new(budget: usize, span_limit: usize) -> Self {
-        Self { blocks: BTreeMap::new(), budget, span_limit, enabled: false, base: 0,
+        Self { blocks: BTreeMap::new(), release_cursors: Box::new(Default::default()), budget, span_limit, enabled: false, base: 0,
             end: 0, freed_end: 0, resident: 0, peak: 0, early: 0 }
     }
 
@@ -45,7 +57,7 @@ impl Queue {
 
     pub(super) fn append(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.room());
-        for chunk in data[..n].chunks(1400) {
+        for chunk in data[..n].chunks(BLOCK_BYTES) {
             self.blocks.insert(self.end, chunk.into());
             self.end += chunk.len() as u64;
         }
@@ -69,18 +81,71 @@ impl Queue {
         let before = self.resident;
         // The scoreboard validated ranges against the sent frontier.
         // Visit only allocations inside those ranges, not the entire queue.
-        for &(lo, hi) in &board.spans[..board.len] {
+        for (cursor, &(lo, hi)) in self.release_cursors.iter_mut().zip(&board.spans[..board.len]) {
             let lo = self.base + u64::from(lo);
-            let hi = self.base + u64::from(hi);
-            while let Some((&start, data)) = self.blocks.range(lo..hi).next() {
+            let hi = (self.base + u64::from(hi)).min(self.end);
+            if lo >= hi {
+                continue;
+            }
+            // The absolute offsets do not change when the cumulative ACK advances.
+            // Appends never populate an earlier offset, and removed blocks cannot
+            // return. An identical span has nothing new to reclaim. A right-growing
+            // span only needs to revisit its former partial tail and the extension.
+            let mut next = lo;
+            if cursor.start == lo {
+                if hi <= cursor.end {
+                    continue;
+                }
+                next = cursor.resume_at;
+            }
+            let mut resume_at = hi;
+            while let Some((&start, data)) = self.blocks.range(next..hi).next() {
                 let end = start + data.len() as u64;
-                if end > hi { break; }
+                if end > hi {
+                    resume_at = start;
+                    break;
+                }
                 self.resident -= self.blocks.remove(&start).unwrap().len();
                 self.freed_end = self.freed_end.max(end);
+                next = end;
             }
+            *cursor = ReleaseCursor { start: lo, end: hi, resume_at };
         }
         self.early += before - self.resident;
         before != self.resident
+    }
+
+    /// Copy a train only when every wire segment is contained in one
+    /// existing allocation. A subsequent exact retransmission can still
+    /// borrow its original segment directly. Stop at holes or short tails.
+    #[cfg(feature = "segmentation-offload")]
+    pub(super) fn copy_train(&self, offset: usize, limit: usize, mss: usize, out: &mut [u8]) -> usize {
+        if mss == 0 { return 0; }
+        let limit = limit.min(out.len()) / mss * mss;
+        if limit < 2 * mss { return 0; }
+        let pos = self.base + offset as u64;
+        let Some((&start, first)) = self.blocks.range(..=pos).next_back() else { return 0; };
+        let offset = (pos - start) as usize;
+        let Some(bytes) = first.get(offset..) else { return 0; };
+        let n = (bytes.len().min(limit) / mss) * mss;
+        if n == 0 { return 0; }
+        // Don't gather a lone segment with a short remainder before the next
+        // allocation or an actual hole: ordinary dispatch already borrows it.
+        let end = pos + bytes.len() as u64;
+        if n == mss && (n < bytes.len() || !self.blocks.get(&end).is_some_and(|b| b.len() >= mss)) {
+            return 0;
+        }
+        out[..n].copy_from_slice(&bytes[..n]);
+        let mut used = n;
+        if n < bytes.len() { return used; }
+        for (&start, block) in self.blocks.range(end..) {
+            if start != pos + used as u64 || used == limit { break; }
+            let count = (block.len().min(limit - used) / mss) * mss;
+            out[used..used + count].copy_from_slice(&block[..count]);
+            used += count;
+            if count < block.len() { break; }
+        }
+        used
     }
 
     pub(super) fn bytes(&self, offset: usize, limit: usize) -> &[u8] {
@@ -98,6 +163,77 @@ impl Queue {
 mod tests {
     use super::*;
     use crate::wire::TcpSeqNumber;
+
+    #[cfg(feature = "segmentation-offload")]
+    #[test]
+    fn train_joins_independent_blocks_without_crossing_holes_or_short_tails() {
+        let mut q = Queue::new(20_000, 30_000);
+        for byte in 1..=4 { q.append(&[byte; BLOCK_BYTES]); }
+        q.append(&[5; 119]);
+        q.append(&[6; BLOCK_BYTES]);
+        let mut out = [0; TRAIN_BYTES];
+        assert_eq!(q.copy_train(0, TRAIN_BYTES, BLOCK_BYTES, &mut out), 4 * BLOCK_BYTES);
+        for i in 0..4 {
+            assert_eq!(&out[i * BLOCK_BYTES..(i + 1) * BLOCK_BYTES], &[1 + i as u8; BLOCK_BYTES]);
+        }
+        assert_eq!(q.copy_train(1, TRAIN_BYTES, BLOCK_BYTES, &mut out), 0);
+        assert_eq!(q.copy_train(0, 2 * BLOCK_BYTES - 1, BLOCK_BYTES, &mut out), 0);
+        q.enabled = true;
+        let mut board = LabSackBoard::default();
+        board.observe(TcpSeqNumber(0), TcpSeqNumber(q.len() as i32),
+            [Some((1400, 2800)), None, None]);
+        assert!(q.selective_release(&board));
+        assert_eq!(q.copy_train(0, TRAIN_BYTES, BLOCK_BYTES, &mut out), 0);
+        assert_eq!(q.copy_train(2800, TRAIN_BYTES, BLOCK_BYTES, &mut out), 2800);
+        assert_eq!(q.bytes(2800, BLOCK_BYTES), &[3; BLOCK_BYTES]);
+        assert_eq!(q.room(), 20_000 - 4 * BLOCK_BYTES - 119);
+    }
+
+    #[test]
+    fn reclaim_cursor_matches_full_scan_across_shifting_and_growing_spans() {
+        let mut q = Queue::new(100_000, 100_000);
+        let mut expected = BTreeMap::new();
+        for i in 0..64u64 {
+            let len = 83 + (i as usize * 613) % BLOCK_BYTES;
+            let mut offset = q.end;
+            let data = vec![i as u8; len];
+            for bytes in data.chunks(BLOCK_BYTES) {
+                expected.insert(offset, bytes.len());
+                offset += bytes.len() as u64;
+            }
+            assert_eq!(q.append(&data), len);
+        }
+        let mut base = 0;
+        let mut board = LabSackBoard::default();
+        // Start offsets shift, old spans shrink, resume with an extended
+        // right edge, and slots are reused after an empty ACK.
+        for step in 0..256u64 {
+            if step % 8 == 0 {
+                let n = 44;
+                q.release(n);
+                base += n as u64;
+                expected.retain(|start, len| start + *len as u64 > base);
+            }
+            let lo = 1000 + (step / 17) * 219;
+            let hi = lo + 400 + step % 17 * 317;
+            let mid = 12_000 - (step / 16) * 152;
+            let spans = if step % 11 == 0 { vec![] }
+                else if step % 7 == 0 { vec![(mid, mid + 1800)] }
+                else { vec![(lo, hi), (mid, mid + 1800)] };
+            board.len = spans.len();
+            for (slot, &(a,b)) in board.spans.iter_mut().zip(&spans) {
+                *slot = ((a - base) as u32, (b - base) as u32);
+            }
+            expected.retain(|start, len| !spans.iter().any(|&(a,b)| {
+                a <= *start && start + *len as u64 <= b
+            }));
+            q.enabled = true;
+            q.selective_release(&board);
+            assert!(q.blocks.iter().map(|(start, b)| (*start, b.len()))
+                .eq(expected.iter().map(|(start, len)| (*start, *len))));
+            assert_eq!(q.resident, expected.values().sum());
+        }
+    }
 
     #[test]
     fn only_negotiated_whole_sacked_blocks_release_storage_behind_head() {

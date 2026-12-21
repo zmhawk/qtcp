@@ -288,13 +288,23 @@ pub(super) struct Engine {
     pub(super) copy_loss_feedback: Option<Box<CopyLossFeedback>>,
     pub(super) lab_track_limit: Option<usize>,
     latest: Option<(Instant, TcpSeqNumber, Duration)>,
+    // Device time normally advances monotonically. If a caller steps it
+    // backwards, the sequence-ordered journal can no longer bound the scan.
+    first_send_unordered: bool,
     min_rtt: Option<Duration>,
     srtt: Option<Duration>,
     last_rack_rtt: Option<Duration>,
     until: Option<TcpSeqNumber>,
     episode: Option<Episode>,
     mature_at: Option<Instant>,
+    pub(super) defer_ack_marks: bool,
+    pending_ack_mark: Option<Instant>,
+    /// ACKs requiring a scan / actual scans settling those ACKs.
+    pub(super) ack_mark_counts: [u64; 2],
     lost: bool,
+    // A lower bound, not a cached decision. Clearing loss can make it
+    // stale toward the head, but cannot skip an eligible repair.
+    repair_floor: usize,
     reo_gain: u32,
     reo_episodes: u8,
     pub(super) copy_stall_enabled: bool,
@@ -436,6 +446,17 @@ impl Engine {
     pub(super) fn due(&self) -> Option<Instant> {
         self.mature_at
     }
+
+    pub(super) fn ack_mark_pending(&self) -> bool {
+        self.pending_ack_mark.is_some()
+    }
+
+    pub(super) fn flush_ack_mark(&mut self, now: Instant) -> bool {
+        if !self.ack_mark_pending() { return false; }
+        let previous_loss = self.declared_loss_bytes;
+        self.mark(now);
+        self.declared_loss_bytes != previous_loss
+    }
     pub(super) fn waiting_to_enter(&self) -> bool {
         self.lost && self.episode.is_none()
     }
@@ -509,8 +530,10 @@ impl Engine {
         }
         if self.cache_pipe { self.pipe_bytes = self.scan_pipe(); }
         self.latest = None;
+        self.pending_ack_mark = None;
         self.mature_at = None;
         self.head_rescue_probe = None;
+        self.repair_floor = 0;
         self.lost = true;
         self.preserved_rtos += 1;
         self.enter_model_window(high);
@@ -522,7 +545,9 @@ impl Engine {
         self.rto_head_end = None;
         self.rto_head_deadline = None;
         self.rto_first_repair = None;
+        self.repair_floor = 0;
         self.tx.clear();
+        self.first_send_unordered = false;
         if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
         if let Some(bits) = self.unsacked_bits.as_mut() { bits.clear(); }
         if let Some(history) = self.sack_history.as_mut() { history.ack = None; }
@@ -532,6 +557,7 @@ impl Engine {
         self.head_rescue_probe = None;
         self.episode = None;
         self.latest = None;
+        self.pending_ack_mark = None;
         self.mature_at = None;
         self.lost = false;
         self.until = [old, Some(high)]
@@ -554,6 +580,7 @@ impl Engine {
         }
         let is_new = lo == frontier;
         if is_new && self.tx.len() < self.lab_track_limit.unwrap_or(TRACKED) {
+            self.first_send_unordered |= self.tx.back().is_some_and(|seg| seg.first_sent > now);
             if self.cache_pipe { self.pipe_bytes += hi - lo; }
             if let Some(index) = self.unsacked_index.as_mut() {
                 index.ordinals.insert(index.front + self.tx.len() as u64);
@@ -625,8 +652,17 @@ impl Engine {
                 self.counts[2] += 1;
             }
         }
-        // Refresh dirty state after retransmit or while waiting for a timer.
-        if !is_new || self.episode.is_some() {
+        // A newly appended unsacked tail has no newer delivery evidence and
+        // cannot change any existing segment's later-SACK count. During
+        // recovery, revisit the journal here only if a timer became due or a
+        // head-specific path needs its existing per-send handling. ACKs and
+        // retransmissions still refresh the journal immediately.
+        if !is_new || (self.episode.is_some() && (
+            self.mature_at.is_some_and(|at| now >= at)
+            || self.rto_head_end.is_some()
+            || (self.head_rescue && self.rwnd_stall)
+            || self.latest.is_some_and(|(sent, end, _)| sent > now || (sent == now && end > hi))
+        )) {
             self.mark(now);
         }
     }
@@ -718,6 +754,7 @@ impl Engine {
         let mut feedback_sample = [0; 4];
         while self.tx.front().is_some_and(|x| x.hi <= ack) {
             let mut x = self.tx.pop_front().unwrap();
+            self.repair_floor = self.repair_floor.saturating_sub(1);
             if tracking_feedback && !x.sacked {
                 x.sample_feedback(&mut feedback_sample, Some(false));
             }
@@ -856,9 +893,21 @@ impl Engine {
         }
         let prior = self.counts[3];
         let mark_begin = clock.map_or(0, |clock| clock());
-        if self.episode.is_some() || self.mature_at.is_some() || reports.iter().any(Option::is_some)
+        if self.episode.is_some() || self.mature_at.is_some() || self.ack_mark_pending()
+            || reports.iter().any(Option::is_some)
         {
-            self.mark(now);
+            if self.defer_ack_marks
+                && self.preserved_rtos == 0 && self.rto_head_end.is_none() && !self.head_rescue
+                && self.episode.as_ref().is_none_or(|p| !p.prr)
+            {
+                self.ack_mark_counts[0] += 1;
+                let first = *self.pending_ack_mark.get_or_insert(now);
+                if now >= first + Duration::from_micros(250) {
+                    self.mark(now);
+                }
+            } else {
+                self.mark(now);
+            }
         }
         let mark_ns = clock.map_or(0, |clock| clock().saturating_sub(mark_begin));
         if self.episode.as_ref().is_some_and(|p| p.prr) {
@@ -893,8 +942,10 @@ impl Engine {
     }
 
     pub(super) fn mark(&mut self, now: Instant) {
+        if self.pending_ack_mark.take().is_some() { self.ack_mark_counts[1] += 1; }
         self.mature_at = None;
         self.lost = false;
+        self.repair_floor = 0;
         if let Some(end) = self.rto_head_end {
             if self.rto_head_deadline.is_some_and(|at| now >= at) {
                 self.rto_head_end = None;
@@ -951,7 +1002,21 @@ impl Engine {
             }
         }
         let head = self.tx.front().map(|x| x.lo);
-        let mut mark_one = |x: &mut Segment, later_sacked: usize| {
+        let len = self.tx.len();
+        let scan_end = if self.unsacked_bits.is_some() && !self.first_send_unordered
+            && self.preserved_rtos == 0
+        {
+            // A segment first sent strictly after the latest delivered send
+            // cannot be declared lost by this or any earlier RACK evidence.
+            // Always include the head (which can be marked without evidence).
+            // A preserved RTO can mark other segments by separate criteria;
+            // keep scanning the whole journal on that path.
+            evidence.map_or(len, |(latest, _, _, _)| {
+                self.tx.partition_point(|seg| seg.first_sent <= latest).max(1).min(len)
+            })
+        } else { len };
+        let mut earliest = usize::MAX;
+        let mut mark_one = |i: usize, x: &mut Segment, later_sacked: usize| {
             if let Some((sent, end, rtt, reo)) = evidence {
                 let reo = if self.rack_sack_threshold && self.reo_gain <= 1 && later_sacked >= 3 {
                     Duration::ZERO
@@ -979,36 +1044,52 @@ impl Engine {
                     }
                 }
             }
-            self.lost |= x.lost;
+            if x.lost {
+                self.lost = true;
+                earliest = earliest.min(i);
+            }
         };
         if let Some(index) = self.unsacked_index.as_ref() {
             let len = self.tx.len();
             for (later_unsacked, ordinal) in index.ordinals.iter().rev().enumerate() {
                 let i = (ordinal - index.front) as usize;
-                mark_one(&mut self.tx[i], len - 1 - i - later_unsacked);
+                mark_one(i, &mut self.tx[i], len - 1 - i - later_unsacked);
             }
         } else if let Some(bits) = self.unsacked_bits.as_ref() {
-            let len = self.tx.len();
+            let limit = bits.front + scan_end;
             let mut later_unsacked = 0;
-            for (word_i, word) in bits.words.iter().enumerate().rev() {
-                let mut remaining = *word;
+            for (word_i, &word) in bits.words.iter().enumerate().rev() {
+                let base = word_i * 64;
+                let mask = match limit.saturating_sub(base) {
+                    0 => 0,
+                    n if n < 64 => (1u64 << n) - 1,
+                    _ => u64::MAX,
+                };
+                // Newer SACKed records still count towards the segment
+                // threshold, even though we needn't load their journal slots.
+                later_unsacked += (word & !mask).count_ones() as usize;
+                let mut remaining = word & mask;
                 while remaining != 0 {
                     let bit = 63 - remaining.leading_zeros() as usize;
                     remaining &= !(1 << bit);
                     let i = word_i * 64 + bit - bits.front;
-                    mark_one(&mut self.tx[i], len - 1 - i - later_unsacked);
+                    mark_one(i, &mut self.tx[i], len - 1 - i - later_unsacked);
                     later_unsacked += 1;
                 }
             }
         } else {
             let mut later_sacked = 0;
-            for x in self.tx.iter_mut().rev() {
+            for (i, x) in self.tx.iter_mut().enumerate().rev() {
                 if x.sacked {
                     later_sacked += 1;
                 } else {
-                    mark_one(x, later_sacked);
+                    mark_one(i, x, later_sacked);
                 }
             }
+        }
+        if earliest != usize::MAX {
+            // Any omitted records were SACKed or later than the scan frontier.
+            self.repair_floor = earliest;
         }
     }
 
@@ -1017,6 +1098,7 @@ impl Engine {
             if self.cache_pipe { self.pipe_bytes -= x.len(); }
             x.lost = true;
             self.lost = true;
+            self.repair_floor = 0;
             self.declared_loss_bytes += x.len() as u64;
             true
         } else {
@@ -1083,7 +1165,7 @@ impl Engine {
         if credit == 0 || !self.lost {
             return None;
         }
-        let x = self.tx.iter().find(|x| x.lost && !x.sacked)?;
+        let x = self.tx.range(self.repair_floor..).find(|x| x.lost && !x.sacked)?;
         (x.hi - ack <= win && x.len() <= credit).then_some((x.lo, x.len()))
     }
 }
@@ -1096,6 +1178,158 @@ mod tests {
         Instant::from_millis(n)
     }
 
+
+    #[test]
+    fn repair_lower_bound_tracks_ack_and_is_invalidated_by_new_older_loss() {
+        for bitmap in [false, true] {
+            let start = TcpSeqNumber(i32::MAX - 90);
+            let mut e = Engine { defer_ack_marks: true, unsacked_bits: bitmap.then(|| Box::default()), ..Engine::default() };
+            for i in 0..150 {
+                let lo = start + i * 100;
+                e.sent(lo, lo + 100, lo, ms(i as i64), start);
+            }
+            let high = start + 15_000;
+            e.enter_model_window(high);
+            e.tx[111].lost = true;
+            e.tx[130].lost = true;
+            e.mark(ms(300));
+            assert_eq!(e.repair_floor, 111);
+            assert_eq!(e.next_with_credit(start, 15_000, 100), Some((start + 11_100, 100)));
+            let ack = start + 6600;
+            e.acknowledge(ack, start, ms(301), &LabSackBoard::default(), [None; 3], 100);
+            assert_eq!(e.repair_floor, 45);
+            e.tx[45].lost = false; // a successful normal re-send cleared the flag
+            assert_eq!(e.next_with_credit(ack, 15_000, 100), Some((start + 13_000, 100)));
+            assert!(e.force_head());
+            assert_eq!(e.repair_floor, 0);
+            assert_eq!(e.next_with_credit(ack, 15_000, 100), Some((ack, 100)));
+        }
+    }
+
+    #[test]
+    fn appending_new_data_preserves_rack_state_and_still_services_due_timers() {
+        let seq = TcpSeqNumber(i32::MAX - 80);
+        for bitmap in [false, true] {
+            let make = || {
+                let mut e = Engine {
+                    cache_pipe: true,
+                    unsacked_bits: bitmap.then(|| Box::default()),
+                    ..Engine::default()
+                };
+                e.sent(seq, seq + 100, seq, ms(0), seq);
+                e.sent(seq + 100, seq + 200, seq + 100, ms(10), seq);
+                e.min_rtt = Some(Duration::from_millis(100));
+                e.srtt = e.min_rtt;
+                e.latest = Some((ms(10), seq + 200, Duration::from_millis(100)));
+                e.mark(ms(110));
+                e.enter_model_window(seq + 200);
+                e
+            };
+            let mut fast = make();
+            let mut reference = make();
+            assert_eq!(fast.due(), Some(ms(125)));
+            for (i, now) in [110, 124, 125, 126].into_iter().enumerate() {
+                let lo = seq + 200 + i * 100;
+                fast.sent(lo, lo + 100, lo, ms(now), seq);
+                reference.sent(lo, lo + 100, lo, ms(now), seq);
+                reference.mark(ms(now)); // Old unconditional recovery scan.
+                assert_eq!(fast.pipe(), reference.pipe());
+                assert_eq!(fast.due(), reference.due());
+                assert_eq!(fast.counts, reference.counts);
+                assert_eq!(fast.declared_loss_bytes, reference.declared_loss_bytes);
+                assert_eq!(fast.next_with_credit(seq, 2000, 2000),
+                           reference.next_with_credit(seq, 2000, 2000));
+            }
+            assert_eq!(fast.next_with_credit(seq, 2000, 2000), Some((seq, 100)));
+        }
+    }
+
+    #[test]
+    fn ack_batch_updates_sack_now_but_settles_loss_before_egress() {
+        let seq = TcpSeqNumber(i32::MAX - 32);
+        let mut e = Engine { defer_ack_marks: true, cache_pipe: true,
+            rack_sack_threshold: true, ..Engine::default() };
+        for k in 0..5 {
+            let lo = seq + k * 100;
+            e.sent(lo, lo + 100, lo, ms(20 * k as i64), seq);
+        }
+        let mut board = LabSackBoard::default();
+        for k in [2, 3, 4] {
+            let reports = [Some(((seq + k * 100).0 as u32, (seq + k * 100 + 100).0 as u32)), None, None];
+            board.observe(seq, seq + 500, reports);
+            e.acknowledge(seq, seq, Instant::from_micros(200_000 + k as i64 * 10), &board, reports, 100);
+        }
+        assert_eq!(e.pipe(), 200);
+        assert!(e.ack_mark_pending());
+        assert!(!e.has_loss());
+        assert!(e.flush_ack_mark(ms(201)));
+        assert!(e.has_loss());
+        assert!(!e.ack_mark_pending());
+        assert_eq!(e.ack_mark_counts, [3, 1]);
+        assert!(!e.flush_ack_mark(ms(202)));
+
+        let reports = [Some(((seq + 300).0 as u32, (seq + 500).0 as u32)), None, None];
+        e.acknowledge(seq, seq, ms(205), &board, reports, 100);
+        assert!(e.ack_mark_pending());
+        e.acknowledge(seq, seq, Instant::from_micros(205_250), &board, reports, 100);
+        assert!(!e.ack_mark_pending());
+        assert_eq!(e.ack_mark_counts, [5, 2]);
+    }
+
+    #[test]
+    fn bitmap_rack_keeps_later_sack_threshold_when_skipping_newer_transmissions() {
+        let seq = TcpSeqNumber(i32::MAX - 180);
+        for preserved in [false, true] {
+            let make = |bitmap| {
+                let mut e = Engine {
+                    cache_pipe: true,
+                    rack_sack_threshold: true,
+                    unsacked_bits: if bitmap { Some(Box::default()) } else { None },
+                    ..Engine::default()
+                };
+                for k in 0..150 {
+                    let lo = seq + k * 100;
+                    e.sent(lo, lo + 100, lo, ms(k as i64), seq);
+                }
+                let ack = seq + 300;
+                e.acknowledge(ack, seq, ms(160), &LabSackBoard::default(), [None; 3], 100);
+                // Model selective receipts for retransmitted records, which
+                // need not update the latest non-ambiguous send timestamp.
+                for k in [70, 90, 132] {
+                    e.tx[k].sacked = true;
+                    e.pipe_bytes -= e.tx[k].len();
+                    if let Some(bits) = e.unsacked_bits.as_mut() { bits.remove(k); }
+                }
+                e.latest = Some((ms(64), seq + 6500, Duration::from_millis(100)));
+                e.min_rtt = Some(Duration::from_millis(100));
+                e.srtt = e.min_rtt;
+                if preserved {
+                    e.preserved_rtos = 1;
+                    e.tx[141].lost = true;
+                    e.pipe_bytes -= e.tx[141].len();
+                }
+                e
+            };
+            let mut full = make(false);
+            let mut fast = make(true);
+            let ack = seq + 300;
+            for now in [160, 164, 190] {
+                fast.mark(ms(now));
+                full.mark(ms(now));
+                assert_eq!(fast.pipe(), full.pipe());
+                assert_eq!(fast.due(), full.due());
+                assert_eq!(fast.counts, full.counts);
+                assert_eq!(fast.declared_loss_bytes, full.declared_loss_bytes);
+                assert_eq!(fast.lost, full.lost);
+                assert!(fast.tx.iter().zip(&full.tx).all(|(a,b)| a.lost == b.lost));
+            }
+            assert!(fast.tx[60].lost);
+            fast.enter_model_window(seq + 15_000);
+            full.enter_model_window(seq + 15_000);
+            assert_eq!(fast.next_with_credit(ack, 20_000, 20_000),
+                       full.next_with_credit(ack, 20_000, 20_000));
+        }
+    }
 
     #[test]
     fn lost_head_exception_respects_the_remaining_window_and_never_sends_new_data() {

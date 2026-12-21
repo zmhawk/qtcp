@@ -94,15 +94,22 @@ pub(super) struct Sampler {
     anchor: Option<TcpSeqNumber>,
     cum: u64,
     high: u64,
-    records: BTreeMap<u64, Packet>,
+    // Payload records are append-only in absolute byte order. Cumulative
+    // ACKs retire a prefix; selective ACKs only mutate record coverage.
+    records: VecDeque<(u64, Packet)>,
     pub(super) fifo_enabled: bool,
     pub(super) lab_fifo_train: bool,
     pub(super) fifo_trains: u64,
     fifo_units: usize,
     fifo: Option<VecDeque<(u64, Packet)>>,
     partial_receipts: BTreeMap<u64, PartialCoverage>,
+    // The journal retains covered bytes until cumulative retirement; reuse
+    // the last valid wire SACK ranges as hints, not as the receipt authority.
+    previous_journal_sacks: [(u64, u64); 3],
     pub(super) journal_budget: Option<usize>,
     selectively_delivered: BTreeMap<u64, u64>,
+    #[cfg(test)]
+    walk_all_nonjournal: bool,
     delivered: u64,
     delivered_us: i64,
     first_send_us: i64,
@@ -208,7 +215,9 @@ impl Sampler {
             self.materialize_fifo();
             self.retrans += new_start.min(end) - start;
             self.counters[2] = self.retrans;
-            for (_, p) in self.records.range_mut(..new_start.min(end)).rev()
+            let upper = new_start.min(end);
+            let count = self.records.partition_point(|(lo, _)| *lo < upper);
+            for (_, p) in self.records.range_mut(..count).rev()
                 .take_while(|(_, p)| p.end > start)
             {
                 p.ambiguous = true;
@@ -245,7 +254,8 @@ impl Sampler {
             fifo.push_back((new_start, packet));
             if self.lab_fifo_train { self.fifo_units += units; }
         } else {
-            self.records.insert(new_start, packet);
+            debug_assert!(self.records.back().is_none_or(|(_, p)| p.end <= new_start));
+            self.records.push_back((new_start, packet));
         }
         self.high = end;
         self.counters[0] = self.high;
@@ -254,7 +264,7 @@ impl Sampler {
     /// On overflow, skip only a fresh disjoint report, without changing
     /// delivered bytes. A future cumulative ACK still counts it once.
     /// Reports that merge with old ranges cannot make us exceed the bound.
-    fn sack_range(&mut self, a: u64, b: u64, max: usize) -> Option<u64> {
+    fn sack_range(&mut self, a: u64, b: u64, max: usize) -> Option<(u64, u64, u64)> {
         if self.skip_full_sack && self.selectively_delivered.len() >= max {
             let overlaps_old = self.selectively_delivered.range(..=a).next_back()
                 .is_some_and(|(_, &hi)| hi >= a)
@@ -267,24 +277,41 @@ impl Sampler {
         Some(self.insert_range(a, b))
     }
 
-    /// Add SACK coverage and return only bytes first reported on this ACK.
-    fn insert_range(&mut self, mut a: u64, mut b: u64) -> u64 {
-        let mut fresh = b - a;
+    /// Return the unique bytes and the bounds of new coverage only. Any old
+    /// coverage between the bounds is harmless: records deduplicate it.
+    fn insert_range(&mut self, mut a: u64, mut b: u64) -> (u64, u64, u64) {
+        let report_end = b;
+        let mut cursor = a;
+        let mut fresh = 0;
+        let mut first_new = b;
+        let mut last_new = a;
+        let mut add = |lo, hi| {
+            if lo < hi {
+                fresh += hi - lo;
+                first_new = first_new.min(lo);
+                last_new = hi;
+            }
+        };
         if let Some((&lo, &hi)) = self.selectively_delivered.range(..=a).next_back() {
+            if hi >= b {
+                // Exact duplicates and narrower reports don't change the tree.
+                return (0, a, a);
+            }
             if hi >= a {
-                fresh -= hi.min(b) - a;
+                cursor = hi;
                 self.selectively_delivered.remove(&lo);
                 a = lo;
-                b = b.max(hi);
             }
         }
         while let Some((&lo, &hi)) = self.selectively_delivered.range(a..=b).next() {
-            fresh -= b.min(hi) - lo;
+            add(cursor, lo.min(report_end));
+            cursor = cursor.max(hi);
             b = b.max(hi);
             self.selectively_delivered.remove(&lo);
         }
+        add(cursor, report_end);
         self.selectively_delivered.insert(a, b);
-        fresh
+        (fresh, first_new, last_new)
     }
 
     pub(super) fn configure_journal(&mut self, tx_bytes: usize) {
@@ -310,16 +337,17 @@ impl Sampler {
         if let Some(fifo) = self.fifo.take() {
             if self.lab_fifo_train {
                 for (mut start, packet) in fifo {
-                    if packet.stride == 0 { self.records.insert(start, packet); continue; }
+                    if packet.stride == 0 { self.records.push_back((start, packet)); continue; }
                     while start < packet.end {
                         let end = packet.end.min(start + u64::from(packet.stride));
-                        self.records.insert(start, Packet { end, stride: 0, ..packet });
+                        self.records.push_back((start, Packet { end, stride: 0, ..packet }));
                         start = end;
                     }
                 }
                 self.fifo_units = 0;
             } else {
-                self.records.extend(fifo);
+                debug_assert!(self.records.is_empty());
+                self.records = fifo;
             }
         }
     }
@@ -377,17 +405,11 @@ impl Sampler {
             return true;
         }
         a = a.max(self.cum);
-        if let Some(p) = self.records.get(&a).filter(|p| p.end >= b) {
-            return p.has(&self.partial_receipts, a, a, b);
-        }
-        let first = self.records.range(..=a).next_back().map_or(a, |(&start, _)| start);
-        for (&start, p) in self.records.range(first..b) {
-            if start > a || p.end <= a {
-                if start > a { return false; }
-                continue;
-            }
+        let first = self.records.partition_point(|(_, p)| p.end <= a);
+        for (start, p) in self.records.range(first..) {
+            if *start > a { return false; }
             let next = p.end.min(b);
-            if !p.has(&self.partial_receipts, start, a, next) {
+            if !p.has(&self.partial_receipts, *start, a, next) {
                 return false;
             }
             a = next;
@@ -399,7 +421,7 @@ impl Sampler {
     }
 
     fn journal_cover(
-        records: &mut BTreeMap<u64, Packet>,
+        records: &mut VecDeque<(u64, Packet)>,
         partial: &mut BTreeMap<u64, PartialCoverage>,
         a: u64,
         b: u64,
@@ -409,12 +431,12 @@ impl Sampler {
         min_rtt: &mut Option<u64>,
     ) -> u64 {
         if a >= b { return 0; }
-        let first = records.range(..=a).next_back().map_or(a, |(&start, _)| start);
+        let first = records.partition_point(|(_, p)| p.end <= a);
         let mut fresh = 0;
-        for (&start, p) in records.range_mut(first..b) {
-            let lo = a.max(start);
+        for (start, p) in records.range_mut(first..).take_while(|(start, _)| *start < b) {
+            let lo = a.max(*start);
             let hi = b.min(p.end);
-            let (added, full) = p.cover(partial, start, lo, hi);
+            let (added, full) = p.cover(partial, *start, lo, hi);
             fresh += added;
             if full {
                 p.used = true;
@@ -441,8 +463,8 @@ impl Sampler {
         let mut chosen = None;
         let mut cursor = self.cum;
         let mut unique = 0;
-        while self.records.first_key_value().is_some_and(|(_, p)| p.end <= ack) {
-            let (start, p) = self.records.pop_first().unwrap();
+        while self.records.front().is_some_and(|(_, p)| p.end <= ack) {
+            let (start, p) = self.records.pop_front().unwrap();
             cursor = cursor.max(p.end);
             let partial = self.partial_receipts.remove(&start).map_or(0, |p| p.covered);
             if !p.used {
@@ -468,15 +490,43 @@ impl Sampler {
         }
         self.cum = ack;
         self.anchor = Some(wire_ack);
-        for (a, b) in reports.into_iter().flatten() {
-            if let (Some(a), Some(b)) = (self.offset(TcpSeqNumber(a as i32)), self.offset(TcpSeqNumber(b as i32))) {
-                if a >= ack && b > a && b <= self.high {
+        if reports.iter().any(Option::is_some) {
+            let mut current = [(0, 0); 3];
+            let mut count = 0;
+            for (a, b) in reports.into_iter().flatten() {
+                let (Some(a), Some(b)) =
+                    (self.offset(TcpSeqNumber(a as i32)), self.offset(TcpSeqNumber(b as i32)))
+                else { continue };
+                if a < ack || b <= a || b > self.high { continue; }
+                current[count] = (a, b);
+                count += 1;
+
+                // Visit only bytes not previously reported. New records are
+                // append-only above high, while ACK and retransmit cannot
+                // invalidate receipts for outstanding bytes. The per-record
+                // bitmap still deduplicates older coverage and partial edges.
+                let mut cursor = a;
+                for (lo, hi) in self.previous_journal_sacks {
+                    if hi <= cursor { continue; }
+                    if lo >= b { break; }
+                    if cursor < lo {
+                        unique += Self::journal_cover(
+                            &mut self.records, &mut self.partial_receipts, cursor, lo, at,
+                            &mut chosen, &mut self.counters[7], &mut self.min_rtt_us,
+                        );
+                    }
+                    cursor = cursor.max(hi);
+                    if cursor >= b { break; }
+                }
+                if cursor < b {
                     unique += Self::journal_cover(
-                        &mut self.records, &mut self.partial_receipts, a, b, at, &mut chosen,
-                        &mut self.counters[7], &mut self.min_rtt_us,
+                        &mut self.records, &mut self.partial_receipts, cursor, b, at,
+                        &mut chosen, &mut self.counters[7], &mut self.min_rtt_us,
                     );
                 }
             }
+            current[..count].sort_unstable();
+            self.previous_journal_sacks = current;
         }
         if unique != 0 {
             self.delivered += unique;
@@ -511,6 +561,15 @@ impl Sampler {
             return;
         }
         let mut unique = ack - self.cum;
+        // Only a record overlapping a newly covered byte can become fully
+        // delivered. At most one cumulative advance and three SACK blocks
+        // can introduce new coverage on this ACK.
+        let mut work = [(0, 0); 4];
+        let mut work_len = 0;
+        if ack > self.cum {
+            work[0] = (self.cum, ack);
+            work_len = 1;
+        }
         while let Some((&lo, &hi)) = self.selectively_delivered.first_key_value() {
             if lo >= ack {
                 break;
@@ -524,6 +583,7 @@ impl Sampler {
         }
         self.cum = ack;
         self.anchor = Some(wire_ack);
+        #[cfg(test)]
         let mut last = ack;
         let max_ranges = if self.large_sack { 8192 } else { MAX_RANGES };
         for (a, b) in reports.into_iter().flatten() {
@@ -533,9 +593,14 @@ impl Sampler {
             );
             if let (Some(a), Some(b)) = (a, b) {
                 if a >= ack && b > a && b <= self.high {
-                    if let Some(fresh) = self.sack_range(a, b, max_ranges) {
+                    if let Some((fresh, lo, hi)) = self.sack_range(a, b, max_ranges) {
                         unique += fresh;
-                        last = last.max(b);
+                        if fresh != 0 {
+                            work[work_len] = (lo, hi);
+                            work_len += 1;
+                        }
+                        #[cfg(test)]
+                        { last = last.max(b); }
                     }
                 }
             }
@@ -553,17 +618,23 @@ impl Sampler {
         let at = now.total_micros();
         self.delivered_us = at;
         let mut chosen = None;
-        for (&lo, p) in self.records.range_mut(..last) {
-            if p.used {
-                continue;
-            }
-            let covered = p.end <= ack
-                || self
-                    .selectively_delivered
-                    .range(..=lo.max(ack))
-                    .next_back()
-                    .is_some_and(|(_, hi)| *hi >= p.end);
-            if covered {
+        #[cfg(test)]
+        if self.walk_all_nonjournal {
+            work[0] = (0, last);
+            work_len = 1;
+        }
+        work[..work_len].sort_unstable();
+        let mut scanned = 0;
+        for &(a, b) in &work[..work_len] {
+            let first = self.records.partition_point(|(_, p)| p.end <= a).max(scanned);
+            scanned = first;
+            for (lo, p) in self.records.range_mut(first..).take_while(|(lo, _)| *lo < b) {
+                scanned += 1;
+                if p.used { continue; }
+                let covered = p.end <= ack
+                    || self.selectively_delivered.range(..=(*lo).max(ack))
+                        .next_back().is_some_and(|(_, hi)| *hi >= p.end);
+                if !covered { continue; }
                 p.used = true;
                 if p.ambiguous {
                     self.counters[7] += 1;
@@ -573,10 +644,7 @@ impl Sampler {
                     let rtt = (at - p.sent_us) as u64;
                     self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |v| v.min(rtt)));
                 }
-                if chosen
-                    .as_ref()
-                    .is_none_or(|q: &Packet| (p.sent_us, p.end) > (q.sent_us, q.end))
-                {
+                if chosen.as_ref().is_none_or(|q: &Packet| (p.sent_us, p.end) > (q.sent_us, q.end)) {
                     chosen = Some(*p);
                 }
             }
@@ -630,10 +698,10 @@ impl Sampler {
     fn retire(&mut self, ack: u64) {
         while self
             .records
-            .first_key_value()
+            .front()
             .is_some_and(|(_, p)| p.end <= ack)
         {
-            self.records.pop_first();
+            self.records.pop_front();
         }
     }
 }
@@ -646,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_and_tree_agree_until_and_after_promoting_on_sack() {
+    fn fifo_and_full_journal_agree_until_and_after_promoting_on_sack() {
         let mut fifo = Sampler::default();
         let mut tree = Sampler::default();
         for s in [&mut fifo, &mut tree] { s.configure_journal(1 << 20); }
@@ -694,7 +762,7 @@ mod tests {
                 assert_eq!(s.feedback().0,40);
             } else {
                 s.sent(base+5,10,us(400));
-                assert!(s.records.get(&0).unwrap().ambiguous);
+                assert!(s.records.front().is_some_and(|(start, p)| *start == 0 && p.ambiguous));
             }
             assert!(s.fifo.is_none());
             s.ack(base+100,[None;3],us(500));
@@ -767,6 +835,114 @@ mod tests {
         s.ack(start + N, [None; 3], us(20000));
         assert_eq!(s.feedback().0, N as u64);
         assert!(s.records.is_empty() && s.partial_receipts.is_empty());
+    }
+
+    #[test]
+    fn journal_sack_delta_preserves_rate_samples_and_receipts() {
+        fn sample(s: &Sampler) -> Option<(u64, u64, u64, bool)> {
+            s.feedback().2.map(|r| (r.bps, r.prior, r.rtt_us, r.app_limited))
+        }
+        let origin = TcpSeqNumber(i32::MAX - 290);
+        let range = |a: usize, b: usize| Some(((origin + a).0 as u32, (origin + b).0 as u32));
+        let make = || {
+            let mut s = Sampler::default();
+            s.configure_journal(1 << 20);
+            for i in 0..18 {
+                s.sent(origin + i * 100, 100, us(i as i64 * 1000));
+            }
+            s
+        };
+        let mut fast = make();
+        let mut full = make();
+        for (k, (ack, reports)) in [
+            (0, [range(315, 510), range(606, 981), range(1415, 1684)]),
+            (0, [range(302, 530), range(586, 991), range(1415, 1690)]),
+            (0, [range(302, 530), range(586, 991), range(1415, 1690)]),
+            (360, [range(420, 999), range(1400, 1690), range(1701, 3001)]),
+            (399, [None; 3]),
+            (399, [range(501, 999), range(877, 1432), range(1690, 1756)]),
+            (550, [range(553, 620), range(778, 1432), range(1301, 1725)]),
+            (1800, [None; 3]),
+        ].into_iter().enumerate() {
+            if k == 2 {
+                for s in [&mut fast, &mut full] {
+                    s.sent(origin + 550, 120, us(100_000));
+                }
+            }
+            full.previous_journal_sacks = [(0, 0); 3]; // Original full-report walk.
+            let t = us((k as i64 + 1) * 110_000);
+            fast.ack(origin + ack, reports, t);
+            full.ack(origin + ack, reports, t);
+            assert_eq!(fast.counters, full.counters);
+            assert_eq!(fast.bins, full.bins);
+            assert_eq!(fast.min_rtt_us, full.min_rtt_us);
+            assert_eq!(sample(&fast), sample(&full));
+            for a in (0..1790).step_by(11) {
+                assert_eq!(fast.has_receipt(origin + a, origin + a + 9),
+                           full.has_receipt(origin + a, origin + a + 9));
+            }
+        }
+    }
+
+    #[test]
+    fn journal_preserves_overlaps_when_the_record_deque_wraps() {
+        let origin = TcpSeqNumber(i32::MAX - 70);
+        let mut s = Sampler::default();
+        s.configure_journal(1 << 20);
+        s.records = VecDeque::with_capacity(16);
+        let mut observed_split = false;
+        let mut want = [false; 1020];
+        for k in 0..100 {
+            for n in 0..if k == 0 { 3 } else { 1 } {
+                let lo = if k == 0 { 10*n } else { 10*(k+2) };
+                s.sent(origin + lo, 10, us(2_000 * k as i64 + n as i64));
+            }
+            let ack = 10*k + 3;
+            let lo = 10*k + 15;
+            let hi = 10*k + 29;
+            want[..ack].fill(true);
+            want[lo..hi].fill(true);
+            s.ack(origin + ack, [Some(((origin + lo).0 as u32, (origin + hi).0 as u32)), None, None],
+                  us(2_000 * k as i64 + 1000));
+            assert_eq!(s.feedback().0, want.iter().filter(|&&b| b).count() as u64);
+            assert!(s.has_receipt(origin + lo, origin + hi));
+            assert!(!s.has_receipt(origin + lo, origin + hi + 1));
+            observed_split |= !s.records.as_slices().1.is_empty();
+        }
+        assert!(observed_split);
+        s.ack(origin + 1020, [None;3], us(201_000));
+        assert_eq!(s.feedback().0, 1020);
+        assert!(s.records.is_empty() && s.partial_receipts.is_empty());
+    }
+
+    // Hold a gap at the head while each ACK extends the same SACK block.
+    // An opt-in microbenchmark, not a timing assertion in the test suite.
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore]
+    fn journal_sack_delta_microbench() {
+        let start = TcpSeqNumber(1);
+        let n = 2048usize;
+        for cache in [false, true, true, false] {
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..16 {
+                let mut s = Sampler::default();
+                s.configure_journal(1 << 20);
+                for i in 0..n {
+                    s.sent(start + i * 100, 100, us(i as i64));
+                }
+                let clock = std::time::Instant::now();
+                for i in 2..=n {
+                    if !cache { s.previous_journal_sacks = [(0, 0); 3]; }
+                    s.ack(start, [Some(((start + 100).0 as u32, (start + i * 100).0 as u32)), None, None],
+                          us(100_000 + i as i64));
+                }
+                elapsed += clock.elapsed();
+                assert_eq!(s.feedback().0, ((n - 1) * 100) as u64);
+                std::hint::black_box(&s);
+            }
+            eprintln!("cache={cache}: {:.1} ns/ACK", elapsed.as_nanos() as f64 / (16 * (n - 1)) as f64);
+        }
     }
 
     #[test]
@@ -868,12 +1044,40 @@ mod tests {
         assert!(r[1][3] > r[1][2]);
     }
 
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore]
+    fn active_scoreboard_sack_delta_microbench() {
+        let start = TcpSeqNumber(10);
+        let n = 4096usize;
+        for walk_all_nonjournal in [true, false, false, true] {
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..12 {
+                let mut s = Sampler { walk_all_nonjournal, ..Sampler::default() };
+                for i in 0..n {
+                    s.sent(start + i * 100, 100, us(i as i64));
+                }
+                let clock = std::time::Instant::now();
+                for i in 2..=n {
+                    s.ack(start, [Some(((start + 100).0 as u32, (start + i * 100).0 as u32)), None, None],
+                          us(100_000 + i as i64));
+                }
+                elapsed += clock.elapsed();
+                assert_eq!(s.feedback().0, ((n - 1) * 100) as u64);
+                std::hint::black_box(&s);
+            }
+            eprintln!("full_scan={walk_all_nonjournal}: {:.1} ns/ACK", elapsed.as_nanos() as f64 / (12 * (n - 1)) as f64);
+        }
+    }
+
     #[test]
     fn scoreboard_totals_match_byte_oracle_with_duplicate_and_overlapping_reports() {
         let mut s = Sampler::default();
+        let mut full = Sampler { walk_all_nonjournal: true, ..Sampler::default() };
         let base = TcpSeqNumber(-31);
         for i in 0..8 {
             s.sent(base + i * 16, 16, us(i as i64));
+            full.sent(base + i * 16, 16, us(i as i64));
         }
         let mut oracle = [false; 128];
         let mut random = 17u32;
@@ -892,10 +1096,55 @@ mod tests {
                 }
             }
             oracle[..i].fill(true);
+            if i % 13 == 0 {
+                s.sent(base + i, 7, us((i + 1) as i64 * 100_000 - 100));
+                full.sent(base + i, 7, us((i + 1) as i64 * 100_000 - 100));
+            }
             s.ack(base + i, reports, us((i + 1) as i64 * 100_000));
+            full.ack(base + i, reports, us((i + 1) as i64 * 100_000));
             assert_eq!(s.delivered, oracle.iter().filter(|&&b| b).count() as u64);
+            assert_eq!(s.counters, full.counters);
+            assert_eq!(s.bins, full.bins);
+            assert_eq!(s.min_rtt_us, full.min_rtt_us);
+            let snap = |s: &Sampler| s.last.map(|r| (r.bps,r.prior,r.rtt_us,r.app_limited));
+            assert_eq!(snap(&s), snap(&full));
         }
         s.ack(base + 128, [None; 3], us(15_000_000));
         assert_eq!(s.delivered, 128);
+    }
+}
+#[cfg(all(test, feature = "std"))]
+mod journal_sliding_bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn sliding_journal_microbench() {
+        const IN_FLIGHT: usize = 8192;
+        const ACKS: usize = 24_000;
+        let start = TcpSeqNumber(i32::MAX - 2000);
+        let wire = |i| (start + i).0 as u32;
+        for _ in 0..3 {
+            let mut s = Sampler::default();
+            s.configure_journal(2 << 20);
+            for i in 0..IN_FLIGHT {
+                s.sent(start + 100 * i, 100, Instant::from_micros(i as i64 * 2));
+            }
+            let begin = std::time::Instant::now();
+            for i in 0..ACKS {
+                let ack = 100 * i + 25;
+                let a = (i + 12) * 100 - 5;
+                let b = (i + 14) * 100 + 10;
+                let t = Instant::from_micros(500_000 + 4 * i as i64);
+                s.ack(start + ack, [Some((wire(a), wire(b))), None, None], t);
+                s.sent(start + 100 * (IN_FLIGHT + i), 100, t);
+            }
+            let elapsed = begin.elapsed();
+            let final_offset = 100 * (ACKS + IN_FLIGHT);
+            s.ack(start + final_offset, [None; 3], Instant::from_micros(2_000_000));
+            assert_eq!(s.feedback().0, final_offset as u64);
+            assert_eq!(s.counters[6], 0);
+            eprintln!("{:.1} ns/ACK+send", elapsed.as_nanos() as f64 / ACKS as f64);
+        }
     }
 }
