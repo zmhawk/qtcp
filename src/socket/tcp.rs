@@ -3038,6 +3038,31 @@ impl<'a> Socket<'a> {
         self.set_lab_pacing(LabPacing::Fixed(target_bps));
     }
 
+    /// Enable automatic Brutal; rates are payload bits/s, not wire bits/s.
+    /// A prior is optional, and application code owns path identity and storage.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_brutal_auto(
+        &mut self, historical_bps: Option<u64>, fallback_bps: u64, ceiling_bps: u64, gain_tenths: u16
+    ) -> bool {
+        let floor = 1_000_000;
+        if self.state!=State::Closed || !(floor..=ceiling_bps).contains(&fallback_bps)
+            || !(5..=100).contains(&gain_tenths) || historical_bps==Some(0) {
+            return false;
+        }
+        let initial=historical_bps.map_or(fallback_bps, |x|x.saturating_mul(90)/100).clamp(floor,ceiling_bps);
+        self.set_lab_brutal(initial,gain_tenths);
+        self.lab_brutal.as_mut().unwrap().auto=Some(alloc::boxed::Box::new(lab_brutal_auto::AutoRate::new(
+            lab_brutal_auto::Config{initial,floor,ceiling:ceiling_bps}
+        )));
+        true
+    }
+
+    /// EMA, history-eligible measured peak, qualified seconds, rises and cuts.
+    #[cfg(feature = "alloc")]
+    pub fn lab_brutal_auto_stats(&self) -> Option<[u64;5]> {
+        self.lab_brutal.as_ref()?.auto.as_ref().map(|x|x.stats())
+    }
+
     /// Lab-only cap on paced IP data bytes, including TCP/IP headers and retransmissions.
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal_wire_cap(&mut self, bps: u64) {
@@ -4006,6 +4031,14 @@ impl<'a> Socket<'a> {
 
         #[cfg(feature = "alloc")]
         if self.state == State::Established && !sent_syn && !sent_fin {
+            let auto_ready = self.lab_brutal.as_ref().is_some_and(|b| b.auto.is_some()) && {
+                let flight=self.flight_size();
+                // A full sender buffer or a substantial outstanding batch
+                // still indicates demand even with no new unsent bytes.
+                (self.tx_queued()>flight || self.tx_queued()>=32*self.remote_mss || !self.can_send())
+                    && self.remote_win_len.saturating_sub(flight)>=2*self.remote_mss
+            };
+            let auto_rtt = if self.rtte.have_measurement {u64::from(self.rtte.srtt)*1000} else {0};
             if let (Some(obs), Some(ack)) = (self.lab_delivery.as_mut(), repr.ack_number) {
                 let reports = if self.remote_has_sack {
                     repr.sack_ranges
@@ -4015,6 +4048,9 @@ impl<'a> Socket<'a> {
                 let before = obs.feedback().0;
                 obs.ack(ack, reports, cx.now());
                 brutal_delivered = obs.feedback().0.saturating_sub(before);
+                if let Some(auto)=self.lab_brutal.as_mut().and_then(|b|b.auto.as_mut()) {
+                    auto.observe(cx.now(),brutal_delivered,obs.feedback().2,auto_rtt,auto_ready);
+                }
                 if let Some(b) = self.lab_bbr.as_mut() {
                     let (delivered, mut flight, sample) = obs.feedback();
                     if b.defer_loss_plateau {
@@ -5561,6 +5597,9 @@ mod lab_bbr;
 #[cfg(feature = "alloc")]
 #[path = "lab_brutal.rs"]
 mod lab_brutal;
+#[cfg(feature = "alloc")]
+#[path = "lab_brutal_auto.rs"]
+mod lab_brutal_auto;
 #[cfg(feature = "alloc")]
 #[path = "lab_delivery.rs"]
 mod lab_delivery;

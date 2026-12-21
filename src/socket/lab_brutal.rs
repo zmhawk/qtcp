@@ -344,6 +344,7 @@ pub(super) struct Brutal {
     ack_percent: u64,
     pub(super) head_copy: HeadCopy,
     pub(super) repair_copies: Option<Box<RepairCopies>>,
+    pub(super) auto: Option<Box<super::lab_brutal_auto::AutoRate>>,
 }
 
 impl Brutal {
@@ -358,6 +359,7 @@ impl Brutal {
             ack_percent: 100,
             head_copy: HeadCopy::default(),
             repair_copies: None,
+            auto: None,
         }
     }
 
@@ -384,8 +386,10 @@ impl Brutal {
         let mut copy = core::mem::take(&mut self.head_copy);
         copy.reset();
         let cap = self.wire_cap_bps;
+        let auto = self.auto.as_ref().map(|a|a.config);
         *self = Self::new(self.target_bps, self.gain_tenths);
         self.wire_cap_bps = cap;
+        self.auto = auto.map(|c|Box::new(super::lab_brutal_auto::AutoRate::new(c)));
         self.head_copy = copy;
         if every { self.enable_every_repair_copy(); }
     }
@@ -427,8 +431,12 @@ impl Brutal {
         };
     }
 
+    fn target(&self) -> u64 {
+        self.auto.as_ref().map_or(self.target_bps,|a|a.target)
+    }
+
     pub(super) fn rate(&self) -> u64 {
-        (u128::from(self.target_bps) * 100 / u128::from(self.ack_percent)).min(u128::from(u64::MAX))
+        (u128::from(self.target()) * 100 / u128::from(self.ack_percent)).min(u128::from(u64::MAX))
             as u64
     }
 
@@ -445,7 +453,7 @@ impl Brutal {
 
     pub(super) fn snapshot(&self) -> [u64; 4] {
         [
-            self.target_bps,
+            self.target(),
             self.rate(),
             self.ack_percent,
             self.last_loss_bytes,
