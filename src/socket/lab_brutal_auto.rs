@@ -104,7 +104,9 @@ impl AutoRate {
         let s = f.sample;
         if s.bps == 0 { return; }
         // Eligibility belongs to the delivery sample, not the queue when its ACK arrives.
-        let app_limited = s.app_limited;
+        // A deliberate drain is rate-limited by us, not a measurement of
+        // path capacity. Do not age the filter using our own reduced rate.
+        let app_limited = s.app_limited || matches!(self.phase, Phase::Drain | Phase::ProbeBw(1));
         let rtt = if s.rtt_us == 0 { f.transport_rtt_us } else { s.rtt_us };
         if rtt != 0 {
             self.min_rtt_us = if self.min_rtt_us == 0 { rtt } else { self.min_rtt_us.min(rtt) };
@@ -250,6 +252,22 @@ mod tests {
         a.observe(Instant::from_millis(610), feedback(12, 80_000_000, false, 0));
         assert_eq!(a.target, 60_000_000);
         assert_eq!(a.bw(), 80_000_000);
+    }
+
+    #[test]
+    fn draining_at_a_deliberate_low_rate_does_not_sink_the_exit_bdp() {
+        let mut a = auto();
+        a.observe(Instant::ZERO, feedback(0, 100_000_000, false, 4_000_000));
+        a.set_phase(Phase::Drain, Instant::ZERO, 1);
+        for i in 1..=16 {
+            a.observe(Instant::from_millis(i as i64 * 300),
+                feedback(i, 1_000_000, false, 4_000_000));
+        }
+        assert_eq!(a.phase, Phase::Drain);
+        assert_eq!(a.bw(), 100_000_000);
+        a.observe(Instant::from_millis(5100), feedback(17, 1_000_000, false, 2_000_000));
+        assert_eq!(a.phase, Phase::ProbeBw(2));
+        assert_eq!(a.target, 100_000_000);
     }
 
     #[test]

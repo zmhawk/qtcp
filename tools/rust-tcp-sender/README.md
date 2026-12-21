@@ -11,7 +11,7 @@ The source snapshot matches the last bound-submit experiment in the local
 separate. The independent `rust-tcp` repo retains the harnesses, patch
 history, performance traces and frozen Linux comparisons; this folder does
 not duplicate them. This is a test-only sender for isolated Linux fixtures,
-not a production proxy or a claim of kernel throughput parity.
+not a production application or a claim of kernel throughput parity.
 
 On Linux: `cargo build --locked --release --manifest-path tools/rust-tcp-sender/Cargo.toml`.
 For the existing Mac cross-build workflow, with the musl Rust target
@@ -19,7 +19,7 @@ installed, use `bash tools/rust-tcp-sender/build.sh /absolute/path/to/sender`.
 
 Integration verification: macOS library/test targets (736 passed), minimal
 no-std IPv4/TCP check, and Linux examples/test build plus 735 Linux library
-tests executed on Sandbox (Linux 7.3.10). The Linux sender builds against the
+tests executed in an isolated Linux 7.3.10 environment. The Linux sender builds against the
 local crate. Four isolated instrumented sender transfers (offloads on/off,
 zero loss and configured 2% random loss) each verified all 8,388,625 bytes.
 The data-integrity runs were not throughput remeasurements.

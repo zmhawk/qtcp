@@ -4311,6 +4311,8 @@ impl<'a> Socket<'a> {
 
         #[cfg(feature = "alloc")]
         let mut brutal_delivered = ack_len as u64;
+        #[cfg(feature = "alloc")]
+        let mut auto_feedback = None;
 
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
@@ -4341,14 +4343,13 @@ impl<'a> Socket<'a> {
                 let (before, prior_flight, _) = obs.feedback();
                 obs.ack(ack, reports, cx.now());
                 brutal_delivered = obs.feedback().0.saturating_sub(before);
-                if let Some(auto) = self.lab_brutal.as_mut().and_then(|b| b.auto.as_mut()) {
+                if self.lab_brutal.as_ref().is_some_and(|b| b.auto.is_some()) {
                     let (delivered, flight, sample) = obs.feedback();
                     if let Some(sample) = sample {
-                        let lost = self.lab_mature.as_ref().map_or(0, |m| m.declared_loss_bytes);
-                        auto.observe(cx.now(), lab_brutal_auto::Feedback {
-                            delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,
-                            lost,
-                        });
+                        let prior_flight = self.lab_mature.as_ref()
+                            .filter(|m| m.has_head(self.local_seq_no))
+                            .map_or(prior_flight, |m| m.pipe() as u64);
+                        auto_feedback = Some((delivered, sample, prior_flight, flight, auto_rtt));
                     }
                 }
                 if let Some(b) = self.lab_bbr.as_mut() {
@@ -4538,6 +4539,24 @@ impl<'a> Socket<'a> {
             }
             #[cfg(feature = "alloc")]
             if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_ref()) {
+                if let (Some(auto), Some((delivered, sample, prior_flight, sampled_flight, auto_rtt))) =
+                    (b.auto.as_mut(), auto_feedback)
+                {
+                    // The recovery journal now includes this ACK and excludes
+                    // declared losses. The sampler's unique-sent minus delivered
+                    // still includes holes awaiting repair, so it is only a fallback.
+                    let flight = if ack_number >= self.remote_last_seq {
+                        0
+                    } else if m.has_head(ack_number) {
+                        m.pipe() as u64
+                    } else {
+                        sampled_flight
+                    };
+                    auto.observe(cx.now(), lab_brutal_auto::Feedback {
+                        delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,
+                        lost: m.declared_loss_bytes,
+                    });
+                }
                 b.observe(cx.now(), brutal_delivered, m.declared_loss_bytes, self.remote_mss);
                 b.head_copy.on_cumulative_ack(ack_number, cx.now());
             }

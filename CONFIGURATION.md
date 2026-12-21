@@ -1,6 +1,6 @@
 # Rust TCP 库接入与配置
 
-这个仓库提供的是 **用户态 TCP 协议栈**，不是可直接部署的代理。应用提供收发 IP 包或以太网帧的设备，实现或选用 smoltcp 的 `phy::Device`，用 `Interface` 驱动 `SocketSet`。策略配在 **每个 `tcp::Socket`** 上，不作用于系统的 `std::net::TcpStream`，也不改 Linux 内核参数。
+这个仓库提供的是 **用户态 TCP 协议栈**，不是独立运行的应用程序。应用提供收发 IP 包或以太网帧的设备，实现或选用 smoltcp 的 `phy::Device`，用 `Interface` 驱动 `SocketSet`。策略配在 **每个 `tcp::Socket`** 上，不作用于系统的 `std::net::TcpStream`，也不改 Linux 内核参数。
 
 ## Linux 收包后端与乱序默认值
 
@@ -82,8 +82,8 @@ fn new_sender(online_repair: bool) -> Socket<'static> {
 
 调用 `new_sender(false)` 只启用 Brutal，`new_sender(true)` 同时启用在线副本策略。普通 TCP 对端无需修改。拿到 socket 后：
 
-1. 出站用 `socket.connect(iface.context(), remote, local_port)`；入站用 `socket.listen(local_port)`。示例中的策略应在调用这两者**之前**设置。代理下载场景要给**发送下载数据**的这一侧设置。
-2. 用 `sockets.add(socket)` 注册到应用的 `SocketSet`。在设备可读或定时器到期时调用 `iface.poll(now, &mut device, &mut sockets)`；用 `iface.poll_delay(now, &sockets)` 安排下次唤醒，别只在收到包时才驱动协议栈。
+1. 出站用 `socket.connect(iface.context(), remote, local_port)`；入站用 `socket.listen(local_port)`。示例中的策略应在调用这两者**之前**设置。单向传输只需在**发送数据**的一侧设置。
+2. 用 `sockets.add(socket)` 注册到应用的 `SocketSet`。在设备可读或定时器到期时调用 `iface.poll(now, &mut device, &mut sockets)`；用 `iface.poll_delay(now, &sockets)` 安排下次唤醒，别只在收到包时才驱动协议栈。 Linux 后端遇到本机发送背压会暂存未提交的包；当 `device.tx_pending()` 时，若 `tx_retry_delay()` 返回一段时间就在到期后继续 poll，否则等待 `tx_fd()` 的可写事件再继续。不能把非阻塞发送失败当成已发到公网。
    使用 BBR 且一次可能积压大量 ACK 时，不要给整个长批次沿用一个时间戳。用 `poll_maintenance(now)`、`poll_ingress_single(now, ...)` 和 `poll_egress(now, ...)` 分步驱动，及时刷新单调时钟，并限制单次处理的包数。
 3. 通过 socket 的 `send_slice` / `recv_slice` 收发应用数据，按返回的实际字节数推进缓冲区。设备、地址、路由和连接生命周期由应用管理。完整事件循环可参考 [smoltcp 客户端示例](examples/client.rs)。
 
@@ -130,7 +130,7 @@ assert!(socket.set_smart_brutal(SmartBrutalConfig {
 
 发包节拍、正常重传、丢包补偿和副本策略仍由 Brutal/TCP 负责。Brutal 设置的是 **payload 目标**，不是限速；线路发包会根据交付率做丢包补偿。接口 `lab_brutal_auto_stats()` 返回 `[交付率模型, 可保存的实收峰值, 有效带宽样本数, 目标上调次数, 目标下调次数]`。历史只存由连续有效交付轮次支持的实收，不存探速目标或补偿后的发速。
 
-第一版每条路径建议只运行一个自动探速的隧道连接；在其中复用短流。库不内置跨进程协调或历史写盘，生产应用必须管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md#智能-brutal-自动档)。
+第一版每条路径建议只运行一个自动探速的传输连接。库不内置跨进程协调或历史写盘，生产应用必须管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md#智能-brutal-自动档)。
 
 ### BBR 短流节奏对照（实验）
 
@@ -196,7 +196,7 @@ fn new_managed_desktop_receiver(tx_bytes: usize) -> Socket<'static> {
 3. **发送端应用结果：** 从已验证、绑定到当前连接的握手取出对端接收方向的版本。在本端握手字节已获累计 ACK、业务数据尚未排队时，调用 `socket.negotiate_irrevocable_sack(peer_version, seq_span_bytes)`。序列跨度不得小于发送缓冲区；例如 4 MiB 发送缓冲可配 16 MiB 跨度。
 4. **不支持就照常收发：** 没有字段、版本不匹配、对端不支持普通 SACK 或本地前置条件不满足，都不会启用提前回收。不要为了探测而向标准对端的业务流插入字节。启用后不在连接中途撤销；新连接重新协商。
 
-Brutal 和重传副本都不依赖这项扩展。它只减少发送端保留的数据，不扩大对端接收窗口，也不改变 TCP 有序交付。当前仓库没有通用隧道应用；集成方负责已有握手的字段编码、对端验证与调用时机。隔离测试工具中的专用标记只属于其旧测试协议。
+Brutal 和重传副本都不依赖这项扩展。它只减少发送端保留的数据，不扩大对端接收窗口，也不改变 TCP 有序交付。集成方负责已有握手的字段编码、对端验证与调用时机。隔离测试工具中的专用标记只属于其旧测试协议。
 
 ## 实验工具
 

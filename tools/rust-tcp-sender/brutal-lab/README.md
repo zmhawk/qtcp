@@ -1,6 +1,6 @@
 # TCP Brutal 实验摘要
 
-以下结果来自单 vCPU 的 Sandbox 隔离测试，不代表公网表现。高延迟实验采用 300 ms RTT、100 Mbps 瓶颈；正向独立随机丢包和突发丢包分别测试。
+以下结果来自单 vCPU 的 Linux 隔离测试，不代表公网表现。高延迟实验采用 300 ms RTT、100 Mbps 瓶颈；正向独立随机丢包和突发丢包分别测试。
 
 - **逐段补副本。** 与只保护较老队首缺口的实验版本相比，从第 2 次正常重传开始保护每个待重传段，在标称 10% 随机丢包下，把观察到的最长交付停顿从 542 ms 缩到 243 ms（5 份额外副本这一档）。突发丢包下仍出现超过 500 ms 的停顿。
 - **副本预算。** 标称 10% 正向丢包、每种模型 5 组配对，十万分之一的模型目标比百万分之一少用一份额外副本。在随机和突发两种模型中，中位实收吞吐分别是 82.2 对 80.2 Mbps、85.3 对 81.8 Mbps。概率目标基于独立丢包假设，不是实测保证。
@@ -137,7 +137,7 @@ sudo bash tools/rust-tcp-sender/brutal-lab/rx-offload-smoke.sh \
 不支持的记录，否则失败。看接收 JSON 的 `io.rx_gro_records`、
 `io.rx_gro_segments` 和 `io.rx_rejected`，不要只看套接字丢包计数。
 
-RN → Sandbox 公网复测：保持 TSO/GSO 和 TX 校验和卸载开启，未设置
+VPS 至 Linux 接收端公网复测：保持 TSO/GSO 和 TX 校验和卸载开启，未设置
 `SMOL_LAB_RX_AUX`。同一 RN 发送器和 100 Mbps Brutal 目标，两轮应用实收
 78.3 / 79.2 Mbps，约 98.7 / 96.9 MB分别逐字节验证通过。工具内部
 拆了 12,151 / 23,449 条 GRO 记录，两轮套接字丢弃与 `rx_rejected` 均为 0。
@@ -208,7 +208,7 @@ cargo test --release --lib journal_sack_delta_microbench -- --ignored --nocaptur
 已知内核允许至少 2 MiB 时，可以令
 `RX_SMOKE_EXPECT_PACKET_BYTES=2097152` 让 GRO 冒烟测试额外检查默认值。
 
-RN → Sandbox，Brutal 目标 300 Mbps、同一发送器、三档反向重复各两轮：
+VPS 至 Linux 接收端，Brutal 目标 300 Mbps、同一发送器、三档反向重复各两轮：
 208 KiB 队列丢 408 / 2,092 个记录，512 KiB 丢 122 / 675 个，2 MiB
 两轮归零。对应应用实收的两轮中位数约为 106 / 101 / 122 Mbps。
 GRO 记录拒收均为零。公网波动使 512 KiB 轮次的实收未必随队列丢弃减少而提高；
