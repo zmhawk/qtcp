@@ -95,3 +95,49 @@ fn controlled_handshake_enables_only_supported_direction_and_legacy_transfer_is_
         assert_eq!(sockets.get::<Socket>(tx).send_queue(), 0);
     }
 }
+
+#[test]
+fn private_syn_offer_enables_both_directions_and_legacy_falls_back_without_stream_bytes() {
+    let app = b"native application bytes";
+    for (client_enabled, server_enabled) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut dev, Instant::ZERO);
+        let ip = IpAddress::v4(127, 0, 0, 1);
+        iface.update_ip_addrs(|a| a.push(IpCidr::new(ip, 8)).unwrap());
+        let socket = |enabled: bool| {
+            let mut sock = socket();
+            assert!(sock.set_smart_brutal(smoltcp::socket::tcp::SmartBrutalConfig {
+                controlled_sack: enabled,
+                ..Default::default()
+            }));
+            sock
+        };
+        let mut client = socket(client_enabled);
+        client.connect(iface.context(), (ip, 9000), 49152).unwrap();
+        let mut server = socket(server_enabled);
+        server.listen(9000).unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let c = sockets.add(client);
+        let r = sockets.add(server);
+        for ms in 0..10 {
+            iface.poll(Instant::from_millis(ms), &mut dev, &mut sockets);
+        }
+        for h in [c, r] {
+            let s = sockets.get_mut::<Socket>(h);
+            assert_eq!(s.state(), State::Established);
+            assert_eq!(s.controlled_peer_sack_active(), client_enabled && server_enabled);
+            assert_eq!(s.recv_queue(), 0);
+            assert_eq!(s.send_room(), 4096);
+        }
+        assert!(sockets.get_mut::<Socket>(r).prime_brutal_path_history(50_000_000));
+        assert_eq!(sockets.get::<Socket>(r).lab_brutal_snap().unwrap()[0], 45_000_000);
+        assert_eq!(sockets.get_mut::<Socket>(r).send_slice(app).unwrap(), app.len());
+        assert!(!sockets.get_mut::<Socket>(r).prime_brutal_path_history(100_000_000));
+        for ms in 10..60 {
+            iface.poll(Instant::from_millis(ms), &mut dev, &mut sockets);
+        }
+        let mut out = [0; 64];
+        assert_eq!(sockets.get_mut::<Socket>(c).recv_slice(&mut out).unwrap(), app.len());
+        assert_eq!(&out[..app.len()], app);
+    }
+}

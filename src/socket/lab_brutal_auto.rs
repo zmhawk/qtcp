@@ -1,180 +1,270 @@
-//! A small rate selector; Brutal still owns pacing, loss compensation and recovery.
+//! Round-based automatic payload target for Brutal. The TCP socket continues
+//! to own flow control, pacing, loss detection and retransmission.
 use super::{Instant, lab_delivery::RateSample};
 
-const SECOND_US: i64 = 1_000_000;
+const BW_ROUNDS: usize = 10;
+const STARTUP_GAIN: u64 = 2885;
+const GAIN_UNIT: u64 = 1000;
+const CYCLE_GAIN: [u64; 8] = [1250, 750, 1000, 1000, 1000, 1000, 1000, 1000];
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Config {
     pub initial: u64,
     pub floor: u64,
-    pub ceiling: u64,
+    pub historical_bps: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Startup,
+    Drain,
+    ProbeBw(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Feedback {
+    pub delivered: u64,
+    pub sample: RateSample,
+    pub prior_flight: u64,
+    pub flight: u64,
+    pub transport_rtt_us: u64,
+    pub lost: u64,
 }
 
 #[derive(Debug)]
 pub(super) struct AutoRate {
     pub config: Config,
     pub target: u64,
-    start: Option<i64>,
-    bytes: u64,
-    valid: u64,
-    queued: u64,
-    severe: u64,
-    min_rtt: u64,
-    ema: u64,
-    high_epochs: u8,
-    clean_epochs: u8,
-    peak: u64,
+    phase: Phase,
+    phase_at: Option<Instant>,
+    phase_loss: u64,
+    next_round: Option<u64>,
+    round: usize,
+    recent: [u64; BW_ROUNDS],
+    min_rtt_us: u64,
+    startup_rate: u64,
+    plateau_rounds: u8,
+    round_peak: u64,
+    previous_peak: u64,
+    history_peak: u64,
+    remembered_peak: u64,
+    samples: u64,
     rises: u64,
     cuts: u64,
-    updates: u64,
 }
 
 impl AutoRate {
     pub fn new(config: Config) -> Self {
         Self {
-            config, target: config.initial, start: None, bytes: 0, valid: 0, queued: 0,
-            severe: 0, min_rtt: 0, ema: 0, high_epochs: 0, clean_epochs: 0,
-            peak: 0, rises: 0, cuts: 0, updates: 0,
+            config,
+            target: config.initial,
+            phase: Phase::Startup,
+            phase_at: None,
+            phase_loss: 0,
+            next_round: None,
+            round: 0,
+            recent: [0; BW_ROUNDS],
+            min_rtt_us: 0,
+            startup_rate: 0,
+            plateau_rounds: 0,
+            round_peak: 0,
+            previous_peak: 0,
+            history_peak: 0,
+            remembered_peak: config.historical_bps,
+            samples: 0,
+            rises: 0,
+            cuts: 0,
         }
     }
 
-    fn clear_epoch(&mut self, at: i64) {
-        self.start = Some(at);
-        self.bytes = 0;
-        self.valid = 0;
-        self.queued = 0;
-        self.severe = 0;
+    fn gain(&self) -> u64 {
+        match self.phase {
+            Phase::Startup => STARTUP_GAIN,
+            Phase::Drain => GAIN_UNIT * GAIN_UNIT / STARTUP_GAIN,
+            Phase::ProbeBw(index) => CYCLE_GAIN[index],
+        }
     }
 
-    pub fn observe(&mut self, now: Instant, bytes: u64, sample: Option<RateSample>, transport_rtt_us: u64, send_ready: bool) {
-        if bytes == 0 { return; }
-        let at = now.total_micros();
-        let start = *self.start.get_or_insert(at);
-        let dt = at.saturating_sub(start);
-        if !(0..=3*SECOND_US).contains(&dt) {
-            self.clear_epoch(at);
-            self.high_epochs = 0;
-            self.clean_epochs = 0;
-            self.ema = 0;
-            return;
+    fn set_phase(&mut self, phase: Phase, now: Instant, lost: u64) {
+        self.phase = phase;
+        self.phase_at = Some(now);
+        self.phase_loss = lost;
+    }
+
+    fn bw(&self) -> u64 {
+        self.recent.iter().copied().max().unwrap_or(0)
+    }
+
+    fn scaled(value: u64, multiplier: u64, divisor: u64) -> u64 {
+        (u128::from(value) * u128::from(multiplier) / u128::from(divisor))
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn observe(&mut self, now: Instant, f: Feedback) {
+        let s = f.sample;
+        if s.bps == 0 { return; }
+        // Eligibility belongs to the delivery sample, not the queue when its ACK arrives.
+        let app_limited = s.app_limited;
+        let rtt = if s.rtt_us == 0 { f.transport_rtt_us } else { s.rtt_us };
+        if rtt != 0 {
+            self.min_rtt_us = if self.min_rtt_us == 0 { rtt } else { self.min_rtt_us.min(rtt) };
         }
-        self.bytes = self.bytes.saturating_add(bytes);
-        // Loss/reordering may make the rate sampler discard an RTT from a
-        // repaired segment. Keep the unique-byte measurement and use TCP's
-        // already-validated smoothed RTT as a fallback congestion signal.
-        let rtt=sample.filter(|s| s.rtt_us>0).map_or(transport_rtt_us,|s|s.rtt_us);
-        if rtt > 0 {
-            self.min_rtt = if self.min_rtt == 0 {rtt} else {self.min_rtt.min(rtt)};
-            if send_ready && !sample.is_some_and(|s|s.app_limited) {
-                let margin = (self.min_rtt/20).max(5_000);
-                self.valid = self.valid.saturating_add(bytes);
-                if rtt > self.min_rtt.saturating_add(margin) {
-                    self.queued = self.queued.saturating_add(bytes);
-                }
-                if rtt > self.min_rtt.saturating_add(margin.saturating_mul(2)) {
-                    self.severe = self.severe.saturating_add(bytes);
+
+        if self.next_round.is_none_or(|end| s.prior >= end) {
+            self.next_round = Some(f.delivered);
+            if !app_limited {
+                // Close and age the previous qualified delivery round. Idle
+                // and app-limited ACKs do not retire the path's bandwidth.
+                if self.round_peak != 0 {
+                    self.history_peak = self.history_peak.max(self.round_peak.min(self.previous_peak));
+                    self.previous_peak = self.round_peak;
+                    if self.phase == Phase::Startup {
+                        let bw = self.bw();
+                        if self.startup_rate == 0 || u128::from(bw) * 4 >= u128::from(self.startup_rate) * 5 {
+                            self.startup_rate = bw;
+                            self.plateau_rounds = 0;
+                        } else {
+                            self.plateau_rounds += 1;
+                            if self.plateau_rounds == 3 {
+                                self.set_phase(Phase::Drain, now, f.lost);
+                            }
+                        }
+                    }
+                    self.round = (self.round + 1) % BW_ROUNDS;
+                    self.recent[self.round] = 0;
+                    self.round_peak = 0;
                 }
             }
         }
-        if dt < SECOND_US { return; }
-        // App/receive-window-limited intervals do not estimate path capacity.
-        if self.valid < self.bytes / 2 || self.valid < 16_000 {
-            self.clear_epoch(at);
-            self.high_epochs = 0;
-            self.clean_epochs = 0;
-            self.ema = 0;
-            return;
+
+        let before_bw = self.bw();
+        if !app_limited || (before_bw != 0 && s.bps >= before_bw) {
+            self.recent[self.round] = self.recent[self.round].max(s.bps);
+            self.remembered_peak = self.remembered_peak.max(s.bps);
+            if !app_limited { self.round_peak = self.round_peak.max(s.bps); }
+            self.samples += 1;
         }
-        let rate = self.bytes.saturating_mul(8_000_000) / dt as u64;
-        self.ema = if self.ema == 0 {rate} else {self.ema / 2 + rate / 2};
-        self.updates += 1;
-        let queues = self.queued >= self.valid - self.valid / 4;
-        let severe = self.severe >= self.valid - self.valid / 4;
-        let low_queue = self.queued <= self.valid / 4;
-        if queues && (severe || self.ema.saturating_mul(100) < self.target.saturating_mul(92)) {
-            self.clean_epochs = 0;
-            self.high_epochs = self.high_epochs.saturating_add(1);
-            if self.high_epochs >= 2 {
-                let before = self.target;
-                let measured = self.ema.saturating_mul(95) / 100;
-                self.target = (before.saturating_mul(75) / 100)
-                    .max(measured.min(before.saturating_mul(90)/100))
-                    .clamp(self.config.floor, self.config.ceiling);
-                self.cuts += u64::from(self.target < before);
-            }
-        } else {
-            self.high_epochs = 0;
-            if low_queue {
-                self.clean_epochs = self.clean_epochs.saturating_add(1);
-                // Persist only actual delivery, never the target or compensated wire rate.
-                if self.clean_epochs >= 2 {
-                    self.peak = self.peak.max(rate.min(self.ema).min(self.config.ceiling));
-                }
-                // Allow a bounded exploratory step if the prior target was
-                // substantially delivered. Confirm through subsequent ACKs.
-                if self.ema.max(rate).saturating_mul(100) >= self.target.saturating_mul(88) {
-                    let before = self.target;
-                    self.target = (before.saturating_mul(125)/100).min(self.config.ceiling);
-                    self.rises += u64::from(self.target > before);
-                }
-            } else {
-                self.clean_epochs = 0;
-            }
+        let bw = self.bw();
+        if bw == 0 || self.min_rtt_us == 0 { return; }
+
+        let bdp = Self::scaled(bw, self.min_rtt_us, 8_000_000);
+        let probe_rate = Self::scaled(bw, CYCLE_GAIN[0], GAIN_UNIT);
+        let use_remembered_peak = self.remembered_peak > probe_rate;
+        let elapsed = self.phase_at.map_or(0, |at| (now - at).total_micros());
+        let one_rtt = elapsed >= self.min_rtt_us;
+        if self.phase == Phase::Drain && f.flight <= bdp {
+            // Start the periodic cycle at cruise; do not immediately refill
+            // a queue just drained at the end of Startup.
+            self.set_phase(Phase::ProbeBw(2), now, f.lost);
+        } else if let Phase::ProbeBw(index) = self.phase {
+            let advance = match index {
+                // A probe at an older peak returns to the existing drain phase
+                // after one RTT even if the path cannot fill its probe flight.
+                0 => one_rtt && (use_remembered_peak || f.lost > self.phase_loss
+                    || f.prior_flight >= Self::scaled(bdp, CYCLE_GAIN[0], GAIN_UNIT)),
+                1 => one_rtt || f.flight <= bdp,
+                _ => one_rtt,
+            };
+            if advance { self.set_phase(Phase::ProbeBw((index + 1) % CYCLE_GAIN.len()), now, f.lost); }
         }
-        self.clear_epoch(at);
+
+        let rate = Self::scaled(bw, self.gain(), GAIN_UNIT);
+        let target = match self.phase {
+            Phase::Startup => rate.max(self.config.initial),
+            Phase::ProbeBw(0) => rate.max(self.remembered_peak),
+            _ => rate,
+        }.max(self.config.floor);
+        self.rises += u64::from(target > self.target);
+        self.cuts += u64::from(target < self.target);
+        self.target = target;
     }
 
     pub fn stats(&self) -> [u64; 5] {
-        [self.ema, self.peak, self.updates, self.rises, self.cuts]
+        [self.bw(), self.history_peak, self.samples, self.rises, self.cuts]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn auto() -> AutoRate {
-        AutoRate::new(Config{initial: 40_000_000, floor: 5_000_000, ceiling:120_000_000})
+        AutoRate::new(Config {initial:24_000_000, floor:1_000_000, historical_bps:0})
     }
-    fn step(auto: &mut AutoRate, ms: i64, bytes: u64, rtt: u64, ready: bool) {
-        auto.observe(Instant::from_millis(ms),bytes,Some(RateSample{
-            bps:1, prior:0,rtt_us:rtt,app_limited:!ready,
-        }),0,ready);
-    }
-    #[test]
-    fn verified_round_probes_and_only_measured_rate_enters_history() {
-        let mut a=auto();
-        for t in 0..=80 { step(&mut a,t*25,125_000,100_000,true); }
-        assert_eq!(a.target,50_000_000);
-        assert!(a.stats()[1]>=39_000_000 && a.stats()[1]<50_000_000);
-    }
-    #[test]
-    fn sparse_or_app_limited_delivery_does_not_change_rate() {
-        let mut a=auto();
-        for t in 0..=180 { step(&mut a,t*25,25_000,140_000,false); }
-        assert_eq!(a.target,40_000_000);
-        assert_eq!(a.stats(),[0;5]);
-    }
-    #[test]
-    fn valid_transport_rtt_can_back_up_missing_delivery_sample() {
-        let mut a=auto();
-        step(&mut a,0,1,100_000,false);
-        for t in 1..=85 {
-            a.observe(Instant::from_millis(t*25),40_000,None,140_000,true);
+    fn feedback(i: u64, bps: u64, app: bool, flight: u64) -> Feedback {
+        Feedback {
+            delivered: (i+1)*1000, prior_flight: flight, flight, transport_rtt_us:300_000,
+            sample:RateSample {bps, prior:i*1000, rtt_us:300_000, app_limited:app},
+            lost:0,
         }
-        assert!(a.target<40_000_000);
+    }
+    #[test]
+    fn startup_uses_delivery_model_and_exits_on_three_no_growth_rounds() {
+        let mut a=auto();
+        a.observe(Instant::from_millis(0),feedback(0,20_000_000,false,800_000));
+        assert_eq!(a.target,57_700_000);
+        a.observe(Instant::from_millis(300),feedback(1,30_000_000,false,1_500_000));
+        assert_eq!(a.target,86_550_000);
+        for i in 2..=5 { a.observe(Instant::from_millis((i*300) as i64),feedback(i,30_000_000,false,2_000_000)); }
+        assert_eq!(a.phase,Phase::Drain);
+        a.observe(Instant::from_millis(1550),feedback(6,30_000_000,false,1_000_000));
+        assert_eq!(a.phase,Phase::ProbeBw(2));
+        assert_eq!(a.target,30_000_000);
+    }
+    #[test]
+    fn insufficient_app_data_does_not_replace_bandwidth_or_end_startup() {
+        let mut a=auto();
+        for i in 0..20 { a.observe(Instant::from_millis((i*300) as i64),feedback(i,1_000_000,true,1000)); }
+        assert_eq!(a.target,24_000_000);
+        a.observe(Instant::from_millis(7000),feedback(20,20_000_000,false,800_000));
+        assert_eq!(a.target,57_700_000);
+        for i in 21..40 { a.observe(Instant::from_millis((i*300+1000) as i64),feedback(i,1_000_000,true,1000)); }
+        assert_eq!(a.phase,Phase::Startup);
+        assert_eq!(a.stats()[0],20_000_000);
+    }
+    #[test]
+    fn steady_probe_cycles_by_rtt_and_flight_without_a_gain_hurdle() {
+        let mut a=auto();
+        a.set_phase(Phase::ProbeBw(7),Instant::ZERO,0);
+        a.observe(Instant::from_millis(300),feedback(0,40_000_000,false,1_500_000));
+        assert_eq!(a.target,50_000_000);
+        let mut lost=feedback(1,40_000_000,false,1_000_000);
+        lost.lost=1;
+        a.observe(Instant::from_millis(600),lost);
+        assert_eq!(a.target,30_000_000);
+        a.observe(Instant::from_millis(610),feedback(2,40_000_000,false,1_000_000));
+        assert_eq!(a.target,40_000_000);
+    }
+    #[test]
+    fn an_aged_out_peak_still_guides_probing_but_not_cruise() {
+        let mut a = auto();
+        a.set_phase(Phase::ProbeBw(2), Instant::ZERO, 0);
+        a.observe(Instant::ZERO, feedback(0, 200_000_000, false, 0));
+        for i in 1..=10 {
+            a.observe(Instant::from_millis(i as i64), feedback(i, 80_000_000, false, 0));
+        }
+        assert_eq!(a.bw(), 80_000_000);
+        assert_eq!(a.target, 80_000_000);
+        a.set_phase(Phase::ProbeBw(7), Instant::from_millis(10), 0);
+        a.observe(Instant::from_millis(310), feedback(11, 80_000_000, false, 0));
+        assert_eq!(a.target, 200_000_000);
+        a.observe(Instant::from_millis(610), feedback(12, 80_000_000, false, 0));
+        assert_eq!(a.target, 60_000_000);
+        assert_eq!(a.bw(), 80_000_000);
     }
 
     #[test]
-    fn a_slow_epoch_does_not_cut_without_persistent_queue() {
+    fn persisted_peak_is_a_probe_hint_not_a_delivery_sample() {
+        let mut a = AutoRate::new(Config { historical_bps: 200_000_000, ..auto().config });
+        a.set_phase(Phase::ProbeBw(7), Instant::ZERO, 0);
+        a.observe(Instant::from_millis(300), feedback(0, 80_000_000, false, 0));
+        assert_eq!(a.target, 200_000_000);
+        assert_eq!(a.stats()[0..2], [80_000_000, 0]);
+    }
+
+    #[test]
+    fn automatic_target_is_not_clipped_to_an_extra_ceiling() {
         let mut a=auto();
-        step(&mut a,0,1,100_000,false);
-        for t in 1..=40 { step(&mut a,t*25,50_000,100_000,true); }
-        assert_eq!(a.target,40_000_000);
-        for t in 41..=80 { step(&mut a,t*25,50_000,130_000,true); }
-        assert_eq!(a.target,40_000_000);
-        for t in 81..=120 { step(&mut a,t*25,50_000,130_000,true); }
-        assert!(a.target<40_000_000);
-        assert_eq!(a.stats()[4],1);
+        a.observe(Instant::ZERO,feedback(0,100_000_000,false,800_000));
+        assert_eq!(a.target,288_500_000);
     }
 }

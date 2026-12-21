@@ -168,12 +168,10 @@ use the resulting samples only for same-fixture comparisons.
 
 ### Device profiles (isolated tests)
 
-With `LINK_MBIT=100 QUEUE_PACKETS=1800`, compare `linux-bbr`,
-`rust-brutal-profile-base` and `rust-brutal-profile-mobile` with the
-receiver's existing automatic buffer. The mobile arm adds a 50 Mbps cap
-(`MOBILE_CAP_MBPS`) on paced IP data bytes, inclusive of headers and
-retransmissions, not on application goodput. Standalone TCP control
-packets do not consume this budget. No receiver tuning is needed.
+With `LINK_MBIT=100 QUEUE_PACKETS=1800`, compare `linux-bbr` and
+`rust-brutal-profile-base` with the receiver's existing automatic buffer.
+Set the link rate in the isolated fixture; the sender uses a payload target,
+not an additional wire cap.
 
 Use `RX_SOCKET_MIB=8` for a socket-local controlled receiver buffer
 (Linux reports twice the request through `SO_RCVBUF`; this is not the
@@ -274,8 +272,7 @@ Run `sudo bash brutal-lab/pc-goodput-gate.sh SENDER OUTPUT_DIR` and then
 `python3 brutal-lab/pc-goodput-gate.py OUTPUT_DIR`. Use the 512-entry
 assembler build. The baseline uses the same send-span and RX-window budget
 and bounded fresh-clock polling as the treatments. The treatments separate
-incremental in-flight accounting (`cache`), an IP-wire cap (`cap`), both
-(`both`), iterating only unsacked RACK records with cached accounting
+incremental in-flight accounting (`cache`), iterating only unsacked RACK records with cached accounting
 (`indexed`), and changing only the pacing grid from 400 to 1,600 µs relative
 to `cache` (`paced`). `paced2500` tests the same clock at 2,500 µs.
 None changes the default sender profile.
@@ -347,7 +344,7 @@ RTO journal fallback or sharing the delivery journal invalidates the
 cache. No loss detector or pacing parameter changes in this comparison.
 
 For the post-delta tail comparison, use
-`ARMS='debt3200-bitmap-delta delta-cap100 delta-staged delta-wide24'`
+`ARMS='debt3200-bitmap-delta delta-staged delta-wide24'`
 and reverse the treatment order in `REVERSE_ARMS`. Use the same
 `--reference debt3200-bitmap-delta` when summarizing. These arms
 independently cap the IP-wire pacer at 100 Mbps, use the existing staged

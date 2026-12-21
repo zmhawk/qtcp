@@ -98,6 +98,14 @@ use core::num::{NonZeroU16, NonZeroUsize};
 ))]
 mod sys;
 
+#[doc(hidden)]
+#[cfg(any(feature = "phy-raw_socket", feature = "phy-linux-tcp"))]
+pub mod linux_rx_offload;
+#[cfg(all(feature = "phy-linux-tcp", target_os = "linux"))]
+mod linux_tcp_device;
+#[cfg(all(feature = "phy-linux-tcp", target_os = "linux"))]
+pub use linux_tcp_device::{LinuxTcpDevice, LinuxTcpPorts, LinuxTcpRxMode, LinuxTcpRxStats};
+
 mod fault_injector;
 #[cfg(feature = "alloc")]
 mod fuzz_injector;

@@ -349,6 +349,18 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    pub(super) fn provision_sparse_span(&mut self, span: usize) {
+        // Sparse blocks on the hosted path can produce a full packet and a
+        // short tail. Size the journal for the whole configured sequence
+        // span, not the old (much smaller) generic fallback ceiling.
+        let average = super::lab_sparse_tx::BLOCK_BYTES / 2;
+        self.lab_track_limit = Some(span.div_ceil(average).max(TRACKED));
+    }
+
+    pub(super) fn record_room(&self) -> usize {
+        self.lab_track_limit.unwrap_or(TRACKED).saturating_sub(self.tx.len())
+    }
+
     // Sender-only diagnostics; sampled by the lab, never by the transmit path.
     pub(super) fn head_snapshot(&self, ack: TcpSeqNumber, now: Instant) -> Option<[u64; 6]> {
         if !self.has_head(ack) {
@@ -466,7 +478,13 @@ impl Engine {
     }
 
     pub(super) fn preserve_rto(
-        &mut self, ack: TcpSeqNumber, high: TcpSeqNumber, win: usize, count_sweep_as_loss: bool, now: Instant,
+        &mut self,
+        ack: TcpSeqNumber,
+        high: TcpSeqNumber,
+        win: usize,
+        count_sweep_as_loss: bool,
+        now: Instant,
+        connection_rtt: Option<Duration>,
     ) -> bool {
         if !self.preserve_on_rto || !self.has_head(ack)
             || self.tx.front().is_none_or(|x| x.sacked || x.len() > win)
@@ -484,15 +502,20 @@ impl Engine {
         if self.rack_rto_age {
             // RFC 8985 §6.3: classify by age at the time of the RTO,
             // not by the time since the new head repair.
-            let min_rtt = self.min_rtt.unwrap_or(Duration::ZERO);
+            let min_rtt = self.min_rtt.or(connection_rtt).unwrap_or(Duration::ZERO);
             let reo = if self.rack_rto_zero_reo && !self.rto_reo_seen {
                 Duration::ZERO
             } else {
-                ((min_rtt / 4) * self.reo_gain.max(1)).min(self.srtt.unwrap_or(min_rtt))
+                ((min_rtt / 4) * self.reo_gain.max(1)).min(self.srtt.or(connection_rtt).unwrap_or(min_rtt))
             };
             self.rack_rto_reo[0] = reo.total_micros();
             self.rack_rto_reo[if reo == Duration::ZERO { 1 } else { 2 }] += 1;
-            let age = self.last_rack_rtt.map(|rtt| rtt + reo);
+            // A lost first data flight may leave RACK without a data sample
+            // even though the transport already measured the handshake RTT.
+            // Use that measurement only as an RTO age bound, not as evidence
+            // for ACK-driven loss marking; without either sample, repair only
+            // the oldest outstanding segment as before.
+            let age = self.last_rack_rtt.or(connection_rtt).map(|rtt| rtt + reo);
             self.rack_rto_counts[0] += 1;
             for (i, x) in self.tx.iter_mut().enumerate() {
                 if x.sacked { continue; }
@@ -579,7 +602,7 @@ impl Engine {
             return;
         }
         let is_new = lo == frontier;
-        if is_new && self.tx.len() < self.lab_track_limit.unwrap_or(TRACKED) {
+        if is_new && self.record_room() != 0 {
             self.first_send_unordered |= self.tx.back().is_some_and(|seg| seg.first_sent > now);
             if self.cache_pipe { self.pipe_bytes += hi - lo; }
             if let Some(index) = self.unsacked_index.as_mut() {
@@ -1631,6 +1654,25 @@ mod tests {
     }
 
     #[test]
+    fn hosted_sparse_span_tracks_beyond_legacy_limit_without_preallocating() {
+        let span = 24 * 1024 * 1024;
+        let mut e = Engine::default();
+        e.provision_sparse_span(span);
+        assert_eq!(e.tx.capacity(), 0);
+        let start = TcpSeqNumber(10);
+        // 12 MiB in 1200-byte segments exceeds the old journal limit.
+        let n = 12 * 1024 * 1024 / 1200;
+        assert!(n > TRACKED);
+        for i in 0..n {
+            let lo = start + i * 1200;
+            e.sent(lo, lo + 1200, lo, ms(i as i64), start);
+        }
+        assert!(e.has_head(start));
+        assert_eq!(e.counts[6], 0);
+        assert_eq!(e.tx.len(), n);
+    }
+
+    #[test]
     fn three_later_sacks_shorten_the_clock_only_without_recent_reordering() {
         let start = TcpSeqNumber(100);
         let end = start + 400;
@@ -1670,7 +1712,7 @@ mod tests {
         board.observe(ack, high, reports);
         e.acknowledge(ack, head, ms(100), &board, reports, 100);
         check(&e, 375); // 25 cumulatively acknowledged, 100 SACKed.
-        assert!(e.preserve_rto(ack, high, 500, false, ms(300)));
+        assert!(e.preserve_rto(ack, high, 500, false, ms(300), None));
         check(&e, 0);
         e.sent(ack, head + 100, high, ms(300), ack);
         check(&e, 75);
@@ -1810,9 +1852,9 @@ mod tests {
         let sack = [Some((200,400)), None, None];
         board.observe(start, high, sack);
         engine.acknowledge(start, start, ms(300), &board, sack, 100);
-        assert!(!engine.preserve_rto(start, high, 99, true, ms(400)));
-        assert!(!engine.preserve_rto(start, high + 100, 300, true, ms(400)));
-        assert!(engine.preserve_rto(start, high, 400, true, ms(400)));
+        assert!(!engine.preserve_rto(start, high, 99, true, ms(400), None));
+        assert!(!engine.preserve_rto(start, high + 100, 300, true, ms(400), None));
+        assert!(engine.preserve_rto(start, high, 400, true, ms(400), None));
         assert_eq!(engine.pipe(), 0);
         assert_eq!(engine.next_with_credit(start, 400, 100), Some((start, 100)));
         engine.sent(start, start + 100, high, ms(350), start);
@@ -1821,7 +1863,7 @@ mod tests {
         assert_eq!(engine.next_with_credit(start, 399, 100), None);
         // An apparently SACKed head is a reneging risk: use classic fallback.
         engine.tx.front_mut().unwrap().sacked = true;
-        assert!(!engine.preserve_rto(start, high, 400, true, ms(400)));
+        assert!(!engine.preserve_rto(start, high, 400, true, ms(400), None));
     }
     #[test]
     fn brutal_rto_keeps_sack_without_charging_unconfirmed_losses() {
@@ -1842,7 +1884,7 @@ mod tests {
         let prior = e.declared_loss_bytes;
         baseline.rto(start, high);
         assert!(baseline.head_snapshot(start, ms(400)).is_none());
-        assert!(e.preserve_rto(start, high, 300, false, ms(400)));
+        assert!(e.preserve_rto(start, high, 300, false, ms(400), None));
         assert!(e.head_snapshot(start, ms(400)).is_some());
         assert_eq!(e.declared_loss_bytes, prior);
         assert_eq!(e.next_with_credit(start, 300, 100), Some((start, 100)));
@@ -1865,7 +1907,7 @@ mod tests {
         e.acknowledge(start, start, ms(300), &board, reports, 100);
         e.mark(ms(390));
         assert!(e.tx[1].lost); // Another confirmed hole is queued, but must wait.
-        assert!(e.preserve_rto(start, high, 400, false, ms(400)));
+        assert!(e.preserve_rto(start, high, 400, false, ms(400), None));
         assert!(e.waiting_for_rto_head());
         assert_eq!(e.next_with_credit(start, 99, 1000), None);
         assert_eq!(e.next_with_credit(start, 400, 0), Some((start, 100)));
@@ -1874,7 +1916,7 @@ mod tests {
         e.acknowledge(start, start, ms(750), &board, reports, 100);
         assert!(e.waiting_for_rto_head());
         assert_eq!(e.next_with_credit(start, 400, 1000), None);
-        assert!(e.preserve_rto(start, high, 400, false, ms(400)));
+        assert!(e.preserve_rto(start, high, 400, false, ms(400), None));
         assert_eq!(e.next_with_credit(start, 400, 0), Some((start, 100)));
         e.sent(start, start + 100, high, ms(800), start);
         assert_eq!(e.rto_head_probes, 2);
@@ -1902,7 +1944,7 @@ mod tests {
         }
         e.tx[3].sacked = true;
         e.tx[4].lost = true;
-        assert!(e.preserve_rto(head, high, 600, false, ms(1000)));
+        assert!(e.preserve_rto(head, high, 600, false, ms(1000), None));
         assert!(!e.waiting_for_rto_head());
         assert_eq!(e.rack_rto_counts, [1, 1, 2]); // Cutoff 360 ms; 359 ms is too recent.
         assert_eq!(e.tx.iter().map(|x| x.lost).collect::<alloc::vec::Vec<_>>(),
@@ -2003,12 +2045,32 @@ mod tests {
                 e.acknowledge(head + 100, head, ms(400), &board, reports, 100);
             }
             let head = if late_delivery { head + 100 } else { head };
-            assert!(e.preserve_rto(head, high, 500, false, ms(1000)));
+            assert!(e.preserve_rto(head, high, 500, false, ms(1000), None));
             assert_eq!(e.rack_rto_reo[0], expected_reo);
             let marginal = e.tx.iter().find(|x| x.hi == high - 100).unwrap();
             assert_eq!(marginal.lost, expected_reo == 0); // 320 ms elapsed.
             assert!(!e.tx.back().unwrap().lost); // Only 290 ms elapsed.
         }
+    }
+
+    #[test]
+    fn rack_first_data_rto_uses_known_connection_rtt_until_data_is_sampled() {
+        let head = TcpSeqNumber(100);
+        let high = head + 400;
+        let mut e = Engine {
+            preserve_on_rto: true,
+            rack_rto_age: true,
+            ..Engine::default()
+        };
+        for (i, sent) in [0, 3, 8, 950].into_iter().enumerate() {
+            let lo = head + i * 100;
+            e.sent(lo, lo + 100, lo, ms(sent), head);
+        }
+        assert!(e.last_rack_rtt.is_none());
+        assert!(e.preserve_rto(head, high, 400, false, ms(1000), Some(Duration::from_millis(300))));
+        assert_eq!(e.rack_rto_counts, [1, 2, 1]);
+        assert!(e.tx[0].lost && e.tx[1].lost && e.tx[2].lost);
+        assert!(!e.tx[3].lost);
     }
 
     #[test]
@@ -2022,7 +2084,7 @@ mod tests {
         };
         e.sent(head, head + 100, head, ms(0), head);
         e.sent(head + 100, high, head + 100, ms(1), head);
-        assert!(e.preserve_rto(head, high, 200, false, ms(1000)));
+        assert!(e.preserve_rto(head, high, 200, false, ms(1000), None));
         assert_eq!(e.rack_rto_counts, [1, 0, 1]);
         assert!(!e.waiting_for_rto_head());
         e.acknowledge(head + 100, head, ms(1001), &LabSackBoard::default(), [None; 3], 100);
@@ -2049,7 +2111,7 @@ mod tests {
         board.observe(start, high, reports);
         e.acknowledge(start, start, ms(300), &board, reports, 100);
         let declared = e.declared_loss_bytes;
-        assert!(e.preserve_rto(start, high, 700, false, ms(400)));
+        assert!(e.preserve_rto(start, high, 700, false, ms(400), None));
         e.mark(ms(799)); // Polling before the device sends does not start the clock.
         assert_eq!(e.due(), None);
         e.sent(start, start + 100, high, ms(800), start);
@@ -2084,7 +2146,7 @@ mod tests {
         };
         e.sent(start, start + 100, start, ms(0), start);
         e.sent(start + 100, high, start + 100, ms(1), start);
-        assert!(e.preserve_rto(start, high, 200, false, ms(400)));
+        assert!(e.preserve_rto(start, high, 200, false, ms(400), None));
         e.sent(start, start + 100, high, ms(500), start);
         e.acknowledge(start + 100, start, ms(799), &LabSackBoard::default(), [None; 3], 100);
         assert!(!e.waiting_for_rto_head());

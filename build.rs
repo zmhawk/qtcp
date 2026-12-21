@@ -53,6 +53,12 @@ fn main() {
         );
     }
 
+    // Hosted TCP needs many discontiguous WAN ranges. Keep the upstream
+    // footprint for no_std. Explicit env or feature overrides still win.
+    if env::var_os("CARGO_FEATURE_STD").is_some() {
+        configs.get_mut("ASSEMBLER_MAX_SEGMENT_COUNT").unwrap().value = 512;
+    }
+
     for (var, value) in env::vars() {
         if let Some(name) = var.strip_prefix("SMOLTCP_") {
             let Some(cfg) = configs.get_mut(name) else {

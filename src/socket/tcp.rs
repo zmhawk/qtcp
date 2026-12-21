@@ -101,6 +101,116 @@ impl core::error::Error for RecvError {}
 /// A TCP socket ring buffer.
 pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
 
+/// qtcp Smart Brutal policy. Apply before connect or listen.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartBrutalConfig {
+    /// Previously verified payload bit/s on the same path and direction, if known.
+    pub historical_bps: Option<u64>,
+    pub fallback_bps: u64,
+    pub window_gain_tenths: u16,
+    pub phase_pacing: bool,
+    pub repair_copies: bool,
+    /// Offer irrevocable SACK on SYN; ordinary peers continue with standard SACK.
+    pub controlled_sack: bool,
+    /// Override the default logical span of 1.5× the socket's send buffer.
+    pub controlled_send_span: Option<usize>,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for SmartBrutalConfig {
+    fn default() -> Self {
+        Self {
+            historical_bps: None,
+            fallback_bps: 40_000_000,
+            window_gain_tenths: 20,
+            phase_pacing: true,
+            repair_copies: true,
+            controlled_sack: true,
+            controlled_send_span: None,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+const MAX_CONTROLLED_SEND_SPAN: usize = (i32::MAX as usize) / 2;
+#[cfg(feature = "alloc")]
+fn default_controlled_send_span(send_capacity: usize) -> usize {
+    send_capacity.saturating_add(send_capacity / 2).min(MAX_CONTROLLED_SEND_SPAN)
+}
+
+/// Per-connection payload capacities for hosted qtcp integrations.
+/// Embedded callers can continue passing their own storage to [Socket::new].
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostedBufferConfig {
+    rx_bytes: usize,
+    tx_bytes: usize,
+}
+
+#[cfg(feature = "std")]
+impl HostedBufferConfig {
+    pub const DEFAULT_RX_BYTES: usize = 64 * 1024 * 1024;
+    pub const DEFAULT_TX_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_CONTROLLED_SEND_SPAN: usize = MAX_CONTROLLED_SEND_SPAN;
+
+    /// Create an explicit asymmetric buffer configuration, in bytes.
+    pub fn new(rx_bytes: usize, tx_bytes: usize) -> Result<Self, HostedBufferError> {
+        // Keep spans within TCP window scaling and signed sequence comparisons.
+        const MAX_BYTES: usize = 1 << 30;
+        if !(1..=MAX_BYTES).contains(&rx_bytes)
+            || !(1..=Self::MAX_CONTROLLED_SEND_SPAN).contains(&tx_bytes)
+        {
+            return Err(HostedBufferError);
+        }
+        Ok(Self { rx_bytes, tx_bytes })
+    }
+
+    pub const fn rx_bytes(self) -> usize { self.rx_bytes }
+    pub const fn tx_bytes(self) -> usize { self.tx_bytes }
+
+    /// Logical send span for a peer that negotiates irrevocable SACK.
+    /// It is 24 MiB by default and does not allocate additional payload storage.
+    pub fn controlled_send_span(self) -> usize {
+        default_controlled_send_span(self.tx_bytes)
+    }
+}
+
+#[cfg(feature = "std")]
+impl Default for HostedBufferConfig {
+    fn default() -> Self {
+        Self { rx_bytes: Self::DEFAULT_RX_BYTES, tx_bytes: Self::DEFAULT_TX_BYTES }
+    }
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostedBufferError;
+
+#[cfg(feature = "std")]
+impl Display for HostedBufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("hosted TCP buffers must be nonzero; receive is limited to 1 GiB and send must be smaller")
+    }
+}
+
+#[cfg(feature = "std")]
+impl core::error::Error for HostedBufferError {}
+
+#[cfg(feature = "std")]
+impl Socket<'static> {
+    /// Allocate owned buffers using the hosted qtcp policy.
+    ///
+    /// Each socket owns its allocation. Callers with many connections can
+    /// choose smaller capacities or supply their own storage via [Socket::new].
+    pub fn new_hosted(config: HostedBufferConfig) -> Self {
+        Self::new(
+            SocketBuffer::new(alloc::vec![0; config.rx_bytes()]),
+            SocketBuffer::new(alloc::vec![0; config.tx_bytes()]),
+        )
+    }
+}
+
 /// The state of a TCP socket, according to [RFC 793].
 ///
 /// [RFC 793]: https://tools.ietf.org/html/rfc793
@@ -611,6 +721,11 @@ struct LabPacer {
     bypass_lab_gate: bool,
     lab_credit_train: bool,
     lab_debt_cap_us: u16,
+    // Optional small-flight pacing credit. Never changes BBR's rate estimate or window.
+    short_spacing_us: u32,
+    short_window_until: Option<Instant>,
+    short_wire_used: usize,
+    short_gap_cap_us: Option<u64>,
     // Scheduled send time, discarded phase time, discard count; microseconds.
     lab_clock_ledger: [u64; 3],
 }
@@ -694,6 +809,33 @@ impl LabPacer {
         (available.saturating_mul(bps.max(1)) / cost + 1).min(44) as usize
     }
 
+    #[cfg(feature = "alloc")]
+    fn allow_short_packet(
+        &mut self, now: Instant, srtt_ms: u32, bytes: usize, full_wire: usize,
+    ) {
+        self.short_gap_cap_us = None;
+        if self.short_spacing_us == 0 || srtt_ms < 60 || full_wire == 0 {
+            return;
+        }
+        let LabPacing::Fixed(rate) = self.mode else { return };
+        // Scale with actual packet size and keep even tiny sends at least 3ms apart
+        // when using bonus credit. Do not delay a packet that the base rate sends faster.
+        let gap = (u64::from(self.short_spacing_us) * bytes as u64)
+            .div_ceil(full_wire as u64).max(3000);
+        if (bytes as u64).saturating_mul(8_000_000).div_ceil(rate.max(1)) <= gap {
+            return;
+        }
+        if self.short_window_until.is_none_or(|until| now >= until) {
+            self.short_window_until = Some(now + Duration::from_millis(u64::from(srtt_ms)));
+            self.short_wire_used = 0;
+        }
+        let cost = bytes.max(256);
+        if self.short_wire_used.saturating_add(cost) <= 8usize.saturating_mul(full_wire) {
+            self.short_wire_used += cost;
+            self.short_gap_cap_us = Some(gap);
+        }
+    }
+
     fn sent(&mut self, now: Instant, bytes: usize, cwnd: usize, srtt_ms: u32, startup: bool) {
         // Use 10 ms until the first RTT observation, then a 1 ms model floor.
         let delay_us = match self.mode {
@@ -713,6 +855,7 @@ impl LabPacer {
                     .div_ceil((cwnd as u64).max(1).saturating_mul(5))
             }
         };
+        let delay_us = self.short_gap_cap_us.take().map_or(delay_us, |cap| delay_us.min(cap));
         let delay = delay_us.clamp(1, i64::MAX as u64) as i64;
         let now = now.total_micros();
         let prev = self.next.map(|deadline| deadline.total_micros());
@@ -898,6 +1041,10 @@ pub struct Socket<'a> {
     remote_win_scale: Option<u8>,
     /// Whether or not the remote supports selective ACK as described in RFC 2018.
     remote_has_sack: bool,
+    #[cfg(feature = "alloc")]
+    qtcp_sack_span: Option<usize>,
+    #[cfg(feature = "alloc")]
+    qtcp_sack_peer_offer: bool,
     /// The maximum number of data octets that the remote side may receive.
     remote_mss: usize,
     /// The timestamp of the last packet received.
@@ -1036,6 +1183,10 @@ impl<'a> Socket<'a> {
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
             remote_win_scale: None,
             remote_has_sack: false,
+            #[cfg(feature = "alloc")]
+            qtcp_sack_span: None,
+            #[cfg(feature = "alloc")]
+            qtcp_sack_peer_offer: false,
             remote_mss: DEFAULT_MSS,
             remote_last_ts: None,
             local_rx_last_ack: None,
@@ -1079,7 +1230,7 @@ impl<'a> Socket<'a> {
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
-            nagle: true,
+            nagle: false,
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
@@ -1322,7 +1473,8 @@ impl<'a> Socket<'a> {
 
     /// Enable or disable Nagle's Algorithm.
     ///
-    /// Also known as "tinygram prevention". By default, it is enabled.
+    /// Also known as "tinygram prevention". qtcp disables it by default to avoid
+    /// waiting for acknowledgments before sending short writes.
     /// Disabling it is equivalent to Linux's TCP_NODELAY flag.
     ///
     /// When enabled, Nagle's Algorithm prevents sending segments smaller than MSS if
@@ -1496,6 +1648,7 @@ impl<'a> Socket<'a> {
             phase_after_startup: self.lab_pacer.phase_after_startup,
             quantum_us: self.lab_pacer.quantum_us,
             lab_debt_cap_us: self.lab_pacer.lab_debt_cap_us,
+            short_spacing_us: self.lab_pacer.short_spacing_us,
             trace: self.lab_pacer.trace,
             ..LabPacer::default()
         };
@@ -1557,6 +1710,8 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
+        #[cfg(feature = "alloc")]
+        { self.qtcp_sack_peer_offer = false; }
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
@@ -1905,6 +2060,57 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Enable private SYN negotiation of irrevocable SACK for a controlled peer.
+    /// Standard peers and paths that remove the option keep ordinary TCP SACK.
+    /// Set before connect/listen; by default no experimental option is sent.
+    #[cfg(feature = "alloc")]
+    pub fn set_controlled_peer_sack(&mut self, span_limit: Option<usize>) -> bool {
+        if self.state != State::Closed || span_limit.is_some_and(|n|
+            n < self.send_capacity() || n > MAX_CONTROLLED_SEND_SPAN) {
+            return false;
+        }
+        self.qtcp_sack_span = span_limit;
+        true
+    }
+
+    /// Whether early SACK-based send-cache reclamation is active on this connection.
+    #[cfg(feature = "alloc")]
+    pub fn controlled_peer_sack_active(&self) -> bool {
+        self.lab_sparse_tx.as_ref().is_some_and(|queue| queue.enabled)
+    }
+
+    /// Bytes that can be enqueued without discarding any source data.
+    pub fn send_room(&self) -> usize {
+        if !self.may_send() { return 0; }
+        #[cfg(feature = "alloc")]
+        if let Some(q) = &self.lab_sparse_tx { return q.room(); }
+        self.tx_buffer.window()
+    }
+
+    #[cfg(feature = "alloc")]
+    fn activate_controlled_peer_sack(&mut self, cx: &Context, ip: &IpRepr) {
+        let Some(span) = self.qtcp_sack_span.filter(|_| self.qtcp_sack_peer_offer) else { return; };
+        if self.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), span) {
+            let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(ip.header_len() + TCP_HEADER_LEN))
+                .saturating_sub(if self.tsval_generator.is_some() { 12 } else { 0 });
+            if let Some(q) = self.lab_sparse_tx.as_mut() { q.set_block_size(mss); }
+            #[cfg(feature = "segmentation-offload")]
+            {
+                let caps = cx.segmentation_caps();
+                let capable = match ip {
+                    #[cfg(feature = "proto-ipv4")]
+                    IpRepr::Ipv4(_) => caps.tcpv4.is_some(),
+                    #[cfg(feature = "proto-ipv6")]
+                    IpRepr::Ipv6(_) => caps.tcpv6.is_some(),
+                };
+                if capable && self.set_lab_sparse_gso_train(true) {
+                    self.set_lab_pacing_quantum(1600);
+                    self.set_lab_pacing_debt_cap(3200);
+                }
+            }
+        }
+    }
+
     /// Offer irrevocable SACK for data this socket receives from a controlled peer.
     ///
     /// Put the returned version in the application's existing, connection-bound
@@ -1958,6 +2164,9 @@ impl<'a> Socket<'a> {
             || !self.lab_mature.as_ref().is_some_and(|m| m.preserve_on_rto && m.rack_rto_age)
         {
             return false;
+        }
+        if reclaim {
+            self.lab_mature.as_mut().unwrap().provision_sparse_span(span_limit);
         }
         let mut q = lab_sparse_tx::Queue::new(budget, span_limit);
         q.enabled = reclaim;
@@ -2387,6 +2596,7 @@ impl<'a> Socket<'a> {
         assert!(self.lab_brutal.is_some(), "enable Brutal first");
         let m = self.lab_mature.as_mut().unwrap();
         m.preserve_on_rto = true;
+        m.rack_rto_age = false; // An explicitly selected head-only experiment replaces age-based RTO.
         m.rto_head_only = true;
     }
 
@@ -2565,6 +2775,20 @@ impl<'a> Socket<'a> {
             && self.lab_pending_repair == 0
     }
 
+    // Once SACKed payload has been released, the retransmission journal
+    // cannot fall back to a contiguous go-back-N buffer. At a full journal,
+    // only hold *new* data; cumulative ACKs and repairs still run normally.
+    fn lab_sparse_new_segment_budget(&self) -> usize {
+        #[cfg(feature = "alloc")]
+        if self.state == State::Established
+            && self.lab_sparse_tx.as_ref().is_some_and(|q| q.enabled)
+            && let Some(m) = self.lab_mature.as_ref()
+        {
+            return m.record_room();
+        }
+        usize::MAX
+    }
+
     fn cwnd_remaining(&self) -> usize {
         if self.lab_waiting_rto_head() {
             return 0;
@@ -2629,6 +2853,7 @@ impl<'a> Socket<'a> {
             window_scale: None,
             max_seg_size: None,
             sack_permitted: false,
+            qtcp_irrevocable_sack: false,
             sack_ranges: [None, None, None],
             timestamp: None,
             payload: &[],
@@ -2883,6 +3108,16 @@ impl<'a> Socket<'a> {
             self.set_lab_pacing(LabPacing::Fixed(1));
         }
     }
+    /// Opt in to bounded short-flight pacing for a high-RTT BBR connection.
+    /// Configure after choosing BBR, before connect/listen. Zero disables it.
+    /// Does not change bandwidth estimates, retransmits or either flow-control window.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_short_spacing_ms(&mut self, spacing_ms: u16) {
+        assert!(self.state == State::Closed && self.lab_bbr.is_some());
+        assert!(spacing_ms == 0 || (5..=40).contains(&spacing_ms));
+        self.lab_pacer.short_spacing_us = u32::from(spacing_ms) * 1000;
+    }
+
     /// Opt into the experimental BBR candidate before connect or listen.
     /// Compared with the original BBRv1 model, give batched ACKs window
     /// headroom (not more pacing rate), defer loss-limited Startup exit at
@@ -3038,43 +3273,97 @@ impl<'a> Socket<'a> {
         self.set_lab_pacing(LabPacing::Fixed(target_bps));
     }
 
+    /// Apply the qtcp Smart Brutal profile without changing generic TCP defaults.
+    /// Returns false for invalid input or a socket that is no longer closed.
+    #[cfg(feature = "alloc")]
+    pub fn set_smart_brutal(&mut self, config: SmartBrutalConfig) -> bool {
+        let capacity = self.send_capacity();
+        let span = config.controlled_sack.then(|| {
+            config.controlled_send_span.unwrap_or_else(|| default_controlled_send_span(capacity))
+        });
+        if span.is_some_and(|n| n < capacity || n > MAX_CONTROLLED_SEND_SPAN)
+            || !self.set_lab_brutal_auto(config.historical_bps, config.fallback_bps, config.window_gain_tenths)
+        {
+            return false;
+        }
+
+        self.set_lab_rack_loss_options(true, false);
+        self.set_lab_brutal_rack_rto(false);
+        self.set_lab_pacing_clock(config.phase_pacing, false, false);
+        if config.repair_copies {
+            // Bootstrap the plan, then derive the number of extras from ACK/SACK
+            // feedback. The online budget already has a five-extra maximum.
+            assert!(self.set_lab_second_copy_target(100_000, 10, 8, None));
+            self.set_lab_every_repair_feedback();
+        }
+        assert!(self.set_controlled_peer_sack(span));
+        true
+    }
+
     /// Enable automatic Brutal; rates are payload bits/s, not wire bits/s.
     /// A prior is optional, and application code owns path identity and storage.
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal_auto(
-        &mut self, historical_bps: Option<u64>, fallback_bps: u64, ceiling_bps: u64, gain_tenths: u16
+        &mut self, historical_bps: Option<u64>, fallback_bps: u64, gain_tenths: u16
     ) -> bool {
         let floor = 1_000_000;
-        if self.state!=State::Closed || !(floor..=ceiling_bps).contains(&fallback_bps)
+        if self.state!=State::Closed || fallback_bps < floor
             || !(5..=100).contains(&gain_tenths) || historical_bps==Some(0) {
             return false;
         }
-        let initial=historical_bps.map_or(fallback_bps, |x|x.saturating_mul(90)/100).clamp(floor,ceiling_bps);
+        let initial=historical_bps.map_or(fallback_bps, |x| (u128::from(x) * 9 / 10) as u64).max(fallback_bps);
         self.set_lab_brutal(initial,gain_tenths);
         self.lab_brutal.as_mut().unwrap().auto=Some(alloc::boxed::Box::new(lab_brutal_auto::AutoRate::new(
-            lab_brutal_auto::Config{initial,floor,ceiling:ceiling_bps}
+            lab_brutal_auto::Config { initial, floor, historical_bps: historical_bps.unwrap_or(0) }
         )));
+        // Use the same bounded ACK/SACK bookkeeping in deployed Smart Brutal
+        // as in the WAN sender. No congestion thresholds or delivery rules change.
+        let mature = self.lab_mature.as_mut().expect("Brutal initializes mature recovery");
+        mature.unsacked_bits = Some(alloc::boxed::Box::default());
+        mature.sack_cursor = true;
+        mature.sack_history = Some(alloc::boxed::Box::default());
+        mature.cache_pipe = true;
+        mature.defer_ack_marks = true;
         true
     }
 
-    /// EMA, history-eligible measured peak, qualified seconds, rises and cuts.
+    /// Prime an established Smart Brutal connection with an independently
+    /// verified path history before any payload is queued. This lets listeners
+    /// use current history rather than a snapshot taken when they were opened.
+    #[cfg(feature = "alloc")]
+    pub fn prime_brutal_path_history(&mut self, verified_bps: u64) -> bool {
+        if self.state != State::Established || self.tx_queued() != 0 || self.flight_size() != 0
+            || verified_bps == 0 {
+            return false;
+        }
+        let Some(b) = self.lab_brutal.as_mut() else { return false; };
+        let Some(auto) = b.auto.as_mut() else { return false; };
+        // A warm prior only accelerates startup; it cannot ratchet the next
+        // cold connection down by repeatedly discounting its own history.
+        let start = ((u128::from(verified_bps) * 9 / 10) as u64)
+            .max(auto.config.initial);
+        if verified_bps <= auto.config.historical_bps { return false; }
+        **auto = lab_brutal_auto::AutoRate::new(lab_brutal_auto::Config {
+            initial: start, historical_bps: verified_bps, ..auto.config
+        });
+        self.lab_pacer.mode = LabPacing::Fixed(b.rate());
+        true
+    }
+
+    /// Whether Smart Brutal is using incremental WAN ACK/SACK bookkeeping.
+    #[cfg(feature = "alloc")]
+    pub fn lab_brutal_ack_fast_path(&self) -> bool {
+        self.lab_brutal.as_ref().is_some_and(|brutal| brutal.auto.is_some())
+            && self.lab_mature.as_ref().is_some_and(|m| {
+                m.unsacked_bits.is_some() && m.sack_cursor && m.sack_history.is_some()
+                    && m.cache_pipe && m.defer_ack_marks
+            })
+    }
+
+    /// Bandwidth estimate, history-eligible measured peak, valid samples, rises and cuts.
     #[cfg(feature = "alloc")]
     pub fn lab_brutal_auto_stats(&self) -> Option<[u64;5]> {
         self.lab_brutal.as_ref()?.auto.as_ref().map(|x|x.stats())
-    }
-
-    /// Lab-only cap on paced IP data bytes, including TCP/IP headers and retransmissions.
-    #[cfg(feature = "alloc")]
-    pub fn set_lab_brutal_wire_cap(&mut self, bps: u64) {
-        assert!(self.state == State::Closed && bps > 0);
-        let b = self.lab_brutal.as_mut().expect("enable Brutal first");
-        b.wire_cap_bps = Some(bps);
-        self.lab_pacer.mode = LabPacing::Fixed(b.cap_wire_rate(b.rate()));
-    }
-
-    #[cfg(feature = "alloc")]
-    pub fn lab_brutal_wire_cap(&self) -> Option<u64> {
-        self.lab_brutal.as_ref().and_then(|b| b.wire_cap_bps)
     }
 
     /// Experimental: enable a single budgeted extra copy of a head recovery segment.
@@ -3469,7 +3758,8 @@ impl<'a> Socket<'a> {
             return None;
         }
         let in_flight = self.flight_size();
-        let have_new = self.tx_queued() > in_flight && self.remote_win_len > in_flight;
+        let have_new = self.tx_queued() > in_flight && self.remote_win_len > in_flight
+            && self.lab_sparse_new_segment_budget() != 0;
         if !have_new && self.remote_win_len < in_flight {
             return None; // do not probe outside a shrunken receive window
         }
@@ -3873,6 +4163,9 @@ impl<'a> Socket<'a> {
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
+                #[cfg(feature = "alloc")]
+                { self.qtcp_sack_peer_offer = repr.qtcp_irrevocable_sack && repr.sack_permitted; }
+
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
@@ -3889,6 +4182,8 @@ impl<'a> Socket<'a> {
             // ACK packets in the SYN-RECEIVED state change it to ESTABLISHED.
             (State::SynReceived, TcpControl::None) => {
                 self.set_state(State::Established);
+                #[cfg(feature = "alloc")]
+                self.activate_controlled_peer_sack(cx, ip_repr);
             }
 
             // FIN packets in the SYN-RECEIVED state change it to CLOSE-WAIT.
@@ -3922,6 +4217,9 @@ impl<'a> Socket<'a> {
                 self.remote_last_seq = self.local_seq_no + 1;
                 self.remote_last_ack = Some(repr.seq_number);
                 self.remote_has_sack = repr.sack_permitted;
+                #[cfg(feature = "alloc")]
+                { self.qtcp_sack_peer_offer = repr.qtcp_irrevocable_sack && repr.sack_permitted; }
+
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
@@ -3934,6 +4232,8 @@ impl<'a> Socket<'a> {
 
                 if repr.ack_number.is_some() {
                     self.set_state(State::Established);
+                    #[cfg(feature = "alloc")]
+                    self.activate_controlled_peer_sack(cx, ip_repr);
                 } else {
                     self.set_state(State::SynReceived);
                 }
@@ -4031,13 +4331,6 @@ impl<'a> Socket<'a> {
 
         #[cfg(feature = "alloc")]
         if self.state == State::Established && !sent_syn && !sent_fin {
-            let auto_ready = self.lab_brutal.as_ref().is_some_and(|b| b.auto.is_some()) && {
-                let flight=self.flight_size();
-                // A full sender buffer or a substantial outstanding batch
-                // still indicates demand even with no new unsent bytes.
-                (self.tx_queued()>flight || self.tx_queued()>=32*self.remote_mss || !self.can_send())
-                    && self.remote_win_len.saturating_sub(flight)>=2*self.remote_mss
-            };
             let auto_rtt = if self.rtte.have_measurement {u64::from(self.rtte.srtt)*1000} else {0};
             if let (Some(obs), Some(ack)) = (self.lab_delivery.as_mut(), repr.ack_number) {
                 let reports = if self.remote_has_sack {
@@ -4045,11 +4338,18 @@ impl<'a> Socket<'a> {
                 } else {
                     [None; 3]
                 };
-                let before = obs.feedback().0;
+                let (before, prior_flight, _) = obs.feedback();
                 obs.ack(ack, reports, cx.now());
                 brutal_delivered = obs.feedback().0.saturating_sub(before);
-                if let Some(auto)=self.lab_brutal.as_mut().and_then(|b|b.auto.as_mut()) {
-                    auto.observe(cx.now(),brutal_delivered,obs.feedback().2,auto_rtt,auto_ready);
+                if let Some(auto) = self.lab_brutal.as_mut().and_then(|b| b.auto.as_mut()) {
+                    let (delivered, flight, sample) = obs.feedback();
+                    if let Some(sample) = sample {
+                        let lost = self.lab_mature.as_ref().map_or(0, |m| m.declared_loss_bytes);
+                        auto.observe(cx.now(), lab_brutal_auto::Feedback {
+                            delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,
+                            lost,
+                        });
+                    }
                 }
                 if let Some(b) = self.lab_bbr.as_mut() {
                     let (delivered, mut flight, sample) = obs.feedback();
@@ -4456,7 +4756,8 @@ impl<'a> Socket<'a> {
         };
 
         // compare max bytes allowed by cwnd with max bytes allowed by remote
-        let max_send = capped_send_seq.min(self.cwnd_remaining());
+        let max_send = capped_send_seq.min(self.cwnd_remaining())
+            .min(self.lab_sparse_new_segment_budget().saturating_mul(effective_mss));
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
@@ -4634,7 +4935,13 @@ impl<'a> Socket<'a> {
                 let preserve = (self.lab_bbr.is_some() || self.lab_brutal.is_some())
                     && self.lab_mature_head()
                     && self.lab_mature.as_mut().unwrap().preserve_rto(
-                        self.local_seq_no, self.remote_last_seq, self.remote_win_len, self.lab_bbr.is_some(), cx.now(),
+                        self.local_seq_no,
+                        self.remote_last_seq,
+                        self.remote_win_len,
+                        self.lab_bbr.is_some(),
+                        cx.now(),
+                        (self.rtte.have_measurement && self.rtte.srtt != 0)
+                            .then(|| Duration::from_millis(u64::from(self.rtte.srtt))),
                     );
                 #[cfg(not(feature = "alloc"))]
                 let preserve = false;
@@ -4879,6 +5186,7 @@ impl<'a> Socket<'a> {
             window_scale: None,
             max_seg_size: None,
             sack_permitted: false,
+            qtcp_irrevocable_sack: false,
             sack_ranges: [None, None, None],
             timestamp: TcpTimestampRepr::generate_reply_with_tsval(
                 self.tsval_generator,
@@ -4922,6 +5230,12 @@ impl<'a> Socket<'a> {
                 } else {
                     repr.sack_permitted = self.remote_has_sack;
                     repr.window_scale = self.remote_win_scale.map(|_| self.remote_win_shift);
+                }
+                #[cfg(feature = "alloc")]
+                {
+                    repr.qtcp_irrevocable_sack = self.qtcp_sack_span.is_some()
+                        && (self.state == State::SynSent || self.qtcp_sack_peer_offer)
+                        && repr.sack_permitted;
                 }
             }
 
@@ -4998,7 +5312,8 @@ impl<'a> Socket<'a> {
                         .tx_queued()
                         .saturating_sub(in_flight)
                         .min(self.remote_win_len.saturating_sub(in_flight))
-                        .min(effective_mss);
+                        .min(effective_mss)
+                        .min(self.lab_sparse_new_segment_budget().saturating_mul(effective_mss));
                     let (seq, offset, size, retransmitted) = if new_len > 0 {
                         (self.remote_last_seq, in_flight, new_len, false)
                     } else {
@@ -5119,7 +5434,12 @@ impl<'a> Socket<'a> {
                         // the remote got lost.
                         win_limit.min(device_limit)
                     } else {
+                        #[cfg(feature = "segmentation-offload")]
+                        let journal_mss = offload_mss;
+                        #[cfg(not(feature = "segmentation-offload"))]
+                        let journal_mss = effective_mss;
                         win_limit.min(device_limit).min(self.cwnd_remaining())
+                            .min(self.lab_sparse_new_segment_budget().saturating_mul(journal_mss))
                     };
 
                     let offset = self.flight_size();
@@ -5330,6 +5650,13 @@ impl<'a> Socket<'a> {
         {
             let wire_headers = repr.buffer_len() + ip_header_len - repr.payload.len();
             #[cfg(feature = "alloc")]
+            let short_flight = self.lab_pacer.short_spacing_us != 0
+                && self.state == State::Established
+                && matches!(repr.control, TcpControl::None | TcpControl::Psh)
+                && repr.seq_number == self.remote_last_seq
+                && repr.payload.len() <= wire_mss
+                && self.flight_size().saturating_add(self.lab_tx_unsent()) <= 8usize.saturating_mul(wire_mss);
+            #[cfg(feature = "alloc")]
             if let Some(b) = self.lab_bbr.as_mut() {
                 let restarting = matches!(repr.control, TcpControl::None | TcpControl::Psh)
                     && repr.seq_number == self.remote_last_seq
@@ -5350,6 +5677,10 @@ impl<'a> Socket<'a> {
                     rate
                 };
                 self.lab_pacer.mode = LabPacing::Fixed(wire_rate);
+                if short_flight && b.allows_short_pacing() {
+                    self.lab_pacer.allow_short_packet(cx.now(), self.rtte.srtt,
+                        wire_headers + repr.payload.len(), wire_headers + wire_mss);
+                }
             } else if let Some(b) = self.lab_brutal.as_mut() {
                 let lost = self.lab_mature.as_ref().map_or(0, |m| m.declared_loss_bytes);
                 b.observe(cx.now(), 0, lost, self.remote_mss);
@@ -5357,7 +5688,7 @@ impl<'a> Socket<'a> {
                 // using full-size data segments; tiny packets still pay their headers.
                 let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(wire_headers)).max(1) as u64;
                 let wire_rate = b.rate().saturating_mul(mss + wire_headers as u64).div_ceil(mss);
-                self.lab_pacer.mode = LabPacing::Fixed(b.cap_wire_rate(wire_rate));
+                self.lab_pacer.mode = LabPacing::Fixed(wire_rate);
             }
             #[cfg(feature = "alloc")]
             let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
@@ -6102,6 +6433,7 @@ mod test {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
+        qtcp_irrevocable_sack: false,
         sack_ranges: [None, None, None],
         timestamp: None,
         payload: &[],
@@ -6123,6 +6455,7 @@ mod test {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
+        qtcp_irrevocable_sack: false,
         sack_ranges: [None, None, None],
         timestamp: None,
         payload: &[],
@@ -8040,6 +8373,58 @@ mod test {
         assert_eq!(s.send_queue(), 0);
     }
 
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn sparse_journal_full_keeps_head_repair_and_resumes_after_ack() {
+        let mut s = socket_established();
+        let cap = s.send_capacity();
+        s.state = State::Closed;
+        s.set_lab_brutal(80_000_000, 15);
+        s.set_lab_brutal_rack_rto(false);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.set_lab_tlp(false);
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        s.remote_mss = 8;
+        s.set_nagle_enabled(false);
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+        assert!(s.lab_set_sparse_rack_record_budget(2));
+        for chunk in b"0123456789abcdefghijklmn".chunks(8) {
+            assert_eq!(s.send_slice(chunk).unwrap(), 8);
+        }
+
+        let base = LOCAL_SEQ + 1;
+        let expect_payload = |s: &mut TestSocket, at: i64, seq, payload: &[u8]| {
+            recv(s, Instant::from_millis(at), |r| {
+                let r = r.unwrap();
+                assert_eq!((r.seq_number, r.payload), (seq, payload));
+            });
+        };
+        expect_payload(&mut s, 0, base, b"01234567");
+        expect_payload(&mut s, 1, base + 8, b"89abcdef");
+        recv_nothing!(s, time 2);
+        assert_eq!(s.lab_sparse_new_segment_budget(), 0);
+
+        send!(s, time 10, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(base),
+            window_len: 256,
+            sack_ranges: [Some(((base + 8).0 as u32, (base + 16).0 as u32)), None, None],
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.lab_sparse_summary().unwrap().2, 8);
+        let repair_at = 10 + s.rtte.retransmission_timeout().total_millis() as i64;
+        expect_payload(&mut s, repair_at, base, b"01234567");
+        send!(s, time repair_at + 1, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(base + 16),
+            window_len: 256,
+            ..SEND_TEMPL
+        });
+        expect_payload(&mut s, repair_at + 2, base + 16, b"ghijklmn");
+        assert_eq!(s.lab_mature_counts()[6], 0);
+    }
+
     #[test]
     fn lab_owned_tx_keeps_bytes_until_ack_and_crosses_leases_without_corruption() {
         let mut s = socket_established();
@@ -8556,6 +8941,7 @@ mod test {
         // construct socket where remote MSS is less than local MSS
         let mut s = socket_established();
         s.set_tsval_generator(Some(|| 1));
+        s.set_nagle_enabled(true);
         s.remote_mss = EFFECTIVE_MSS;
 
         // Payload should contain 12 bytes less due to timestamp
@@ -8579,6 +8965,7 @@ mod test {
         // construct socket where remote MSS is more than local MSS
         let mut s = socket_established_with_buffer_sizes(EFFECTIVE_MSS, 64);
         s.set_tsval_generator(Some(|| 1));
+        s.set_nagle_enabled(true);
         s.remote_mss = 9999;
         s.remote_win_len = 9999;
 
@@ -8604,6 +8991,7 @@ mod test {
         // empty segments in a loop without ever making progress.
         let mut s = socket();
         s.set_tsval_generator(Some(|| 1));
+        s.set_nagle_enabled(true);
         s.local_seq_no = LOCAL_SEQ;
         s.socket
             .connect(&mut s.cx, REMOTE_END, LOCAL_END.port)
@@ -10259,6 +10647,49 @@ mod test {
         }));
     }
 
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_installs_qtcp_defaults_without_fixture_options() {
+        let mut s = Socket::new(SocketBuffer::new(vec![0; 4096]), SocketBuffer::new(vec![0; 4096]));
+        assert!(s.lab_brutal.is_none() && s.qtcp_sack_span.is_none());
+        assert!(!s.set_smart_brutal(SmartBrutalConfig {
+            controlled_send_span: Some(1024), ..SmartBrutalConfig::default()
+        }));
+        assert!(s.lab_brutal.is_none() && s.qtcp_sack_span.is_none());
+
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.listen(9000).unwrap(); // Policy survives the real socket initialization.
+        assert!(s.lab_brutal_ack_fast_path());
+        assert_eq!(s.lab_brutal_snap().unwrap()[0], 40_000_000);
+        assert_eq!(
+            s.lab_brutal.as_ref().unwrap().window(1000, Duration::from_millis(100)),
+            1_000_000 // 40 Mbps × 100 ms / 8 × 2
+        );
+        assert_eq!(s.qtcp_sack_span, Some(6144));
+        assert!(s.lab_pacer.phase);
+        assert_eq!(s.lab_second_copy_probability_inputs(), Some([100_000, 10]));
+        let m = s.lab_mature.as_ref().unwrap();
+        assert!(m.copy_loss_feedback.is_some());
+        assert!(m.rack_sack_threshold && !m.rack_retrans_evidence);
+        assert!(m.preserve_on_rto && m.rack_rto_age && !m.rack_rto_zero_reo);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_explicit_test_overrides_do_not_keep_old_defaults() {
+        let mut s = Socket::new(SocketBuffer::new(vec![0; 4096]), SocketBuffer::new(vec![0; 4096]));
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        assert!(s.set_smart_brutal(SmartBrutalConfig {
+            phase_pacing: false, repair_copies: false, controlled_sack: false,
+            fallback_bps: 35_000_000, ..SmartBrutalConfig::default()
+        }));
+        assert!(!s.lab_pacer.phase);
+        assert!(s.qtcp_sack_span.is_none());
+        assert!(s.lab_second_copy_probability_inputs().is_none());
+        assert!(s.lab_mature.as_ref().unwrap().copy_loss_feedback.is_none());
+        assert_eq!(s.lab_brutal_snap().unwrap()[0], 35_000_000);
+    }
+
     #[test]
     fn lab_tlp_uses_one_rtt_gated_tail_probe_and_preserves_rto_fallback() {
         for enabled in [false, true] {
@@ -11462,6 +11893,7 @@ mod test {
             ..socket_listen()
         };
         s.tx_buffer = SocketBuffer::new(vec![0; 2 * MAX_SEGMENTABLE_SIZE]);
+        s.set_nagle_enabled(true);
 
         send!(
             s,
@@ -13413,9 +13845,56 @@ mod test {
     // Tests for Nagle's Algorithm
     // =========================================================================================//
 
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn short_bbr_pacing_credit_is_bounded_by_rtt_and_wire_bytes() {
+        let mut p = LabPacer {
+            mode: LabPacing::Fixed(80_000),
+            short_spacing_us: 16_000,
+            ..LabPacer::default()
+        };
+        for i in 0..8 {
+            let now = Instant::from_millis(i * 16);
+            p.allow_short_packet(now, 280, 1400, 1400);
+            p.sent(now, 1400, 10 * 1360, 280, false);
+            assert_eq!(p.next, Some(now + Duration::from_millis(16)));
+        }
+        let now = Instant::from_millis(128);
+        p.allow_short_packet(now, 280, 1400, 1400);
+        p.sent(now, 1400, 10 * 1360, 280, false);
+        assert_eq!(p.next, Some(now + Duration::from_millis(140)));
+        p.allow_short_packet(Instant::from_millis(280), 280, 1400, 1400);
+        assert_eq!(p.short_gap_cap_us, Some(16_000));
+        p.allow_short_packet(Instant::from_millis(400), 50, 1400, 1400);
+        assert_eq!(p.short_gap_cap_us, None);
+    }
+
+    #[test]
+    fn test_nagle_disabled_by_default_flushes_short_tail_without_ack() {
+        let mut s = socket_established();
+        assert!(!s.nagle_enabled());
+        s.remote_mss = 6;
+        s.send_slice(b"abcdef0").unwrap();
+
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }), exact);
+        recv!(s, time 0, Ok(TcpRepr {
+            control: TcpControl::Psh,
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"0"[..],
+            ..RECV_TEMPL
+        }), exact);
+    }
+
     #[test]
     fn test_nagle() {
         let mut s = socket_established();
+        s.set_nagle_enabled(true);
         s.remote_mss = 6;
 
         s.send_slice(b"abcdef").unwrap();
@@ -13515,6 +13994,7 @@ mod test {
     #[test]
     fn test_final_packet_in_stream_doesnt_wait_for_nagle() {
         let mut s = socket_established();
+        s.set_nagle_enabled(true);
         s.remote_mss = 6;
         s.send_slice(b"abcdef0").unwrap();
         s.socket.close();

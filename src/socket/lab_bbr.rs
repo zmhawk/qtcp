@@ -92,6 +92,9 @@ impl Bbr {
     pub(super) fn window(&self, mss: usize) -> usize {
         if self.cwnd == 0 { 10 * mss } else { self.cwnd }
     }
+    pub(super) fn allows_short_pacing(&self) -> bool {
+        !self.recovery && matches!(self.mode, Mode::Startup | Mode::ProbeBw)
+    }
     pub(super) fn startup(&self) -> bool {
         self.mode == Mode::Startup
     }

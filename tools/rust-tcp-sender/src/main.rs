@@ -1,8 +1,8 @@
-mod brutal_history;
+use smoltcp::socket::brutal_history;
 use serde_json::{Value, json};
 mod batch;
 mod ring;
-mod rx_offload;
+use smoltcp::phy::linux_rx_offload as rx_offload;
 mod reuse;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, Medium, RawSocket};
@@ -473,11 +473,17 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     }
     let manual_brutal = std::env::var("SMOL_BRUTAL_MBPS").ok();
     let auto_brutal = manual_brutal.is_none() && std::env::var("SMOL_BRUTAL_AUTO").as_deref()==Ok("1");
+    let smart_defaults = tcp::SmartBrutalConfig::default();
+    let explicit_copy_plan = [
+        "SMOL_BRUTAL_SECOND_COPY_LOSS_PPM", "SMOL_BRUTAL_HEAD_COPY",
+        "SMOL_BRUTAL_STALLED_HEAD_COPY", "SMOL_BRUTAL_STAGED_HEAD_COPY_MS",
+    ].iter().any(|key| std::env::var_os(key).is_some());
     let mut brutal_history=None;
     let mut history_prior=None;
     if manual_brutal.is_some() || auto_brutal {
         assert!(!bbr && std::env::var_os("SMOL_PACING").is_none(), "Brutal owns the pacer");
-        let gain = std::env::var("SMOL_BRUTAL_GAIN").ok().map_or(15, |v| v.parse().expect("gain in tenths"));
+        let default_gain = if auto_brutal { smart_defaults.window_gain_tenths } else { 15 };
+        let gain = std::env::var("SMOL_BRUTAL_GAIN").ok().map_or(default_gain, |v| v.parse().expect("gain in tenths"));
         if let Some(value)=&manual_brutal {
             let mbps: u64 = value.parse().expect("SMOL_BRUTAL_MBPS expects integer Mbps");
             sock.set_lab_brutal(mbps.checked_mul(1_000_000).expect("Brutal rate overflow"), gain);
@@ -493,15 +499,25 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
                 history_prior=h.prior();
                 brutal_history=Some(h);
             }
-            let get_mbps=|name,default|std::env::var(name).ok()
-                .map_or(default,|v|v.parse::<u64>().expect("auto rate in integer Mbps"));
-            let fallback=get_mbps("SMOL_BRUTAL_AUTO_START_MBPS",40).checked_mul(1_000_000).unwrap();
-            let ceiling=get_mbps("SMOL_BRUTAL_AUTO_MAX_MBPS",200).checked_mul(1_000_000).unwrap();
-            assert!(sock.set_lab_brutal_auto(history_prior,fallback,ceiling,gain),"invalid auto rate range");
-        }
-        if let Ok(value) = std::env::var("SMOL_BRUTAL_WIRE_CAP_MBPS") {
-            let cap: u64 = value.parse().expect("wire cap expects integer Mbps");
-            sock.set_lab_brutal_wire_cap(cap.checked_mul(1_000_000).expect("wire cap overflow"));
+            let mut config = tcp::SmartBrutalConfig {
+                historical_bps: history_prior,
+                window_gain_tenths: gain,
+                ..smart_defaults
+            };
+            if let Ok(start) = std::env::var("SMOL_BRUTAL_AUTO_START_MBPS") {
+                config.fallback_bps = start.parse::<u64>().expect("cold-start rate in Mbps")
+                    .checked_mul(1_000_000).expect("cold-start rate overflow");
+            }
+            if explicit_copy_plan || std::env::var("SMOL_BRUTAL_REPAIR_COPIES").as_deref() == Ok("0") {
+                config.repair_copies = false;
+            }
+            // The legacy marker-based benchmark is still a separate test arm.
+            if std::env::var_os("SMOL_PC_ALLOW_IRREVOCABLE").is_some()
+                || std::env::var("SMOL_BRUTAL_CONTROLLED_SACK").as_deref() == Ok("0")
+            {
+                config.controlled_sack = false;
+            }
+            assert!(sock.set_smart_brutal(config), "invalid Smart Brutal configuration");
         }
         if std::env::var_os("SMOL_BRUTAL_RTO_HEAD_ONLY").is_some() {
             assert!(std::env::var_os("SMOL_BRUTAL_HEAD_COPY").is_none(), "use only one head policy per arm");
@@ -554,11 +570,16 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
             sock.set_lab_brutal_head_copy();
         }
     }
-    sock.set_lab_pacing_clock(
-        std::env::var("SMOL_PACE_PHASE").as_deref() == Ok("1"),
-        std::env::var("SMOL_PACE_TRACE").as_deref() == Ok("1"),
-        std::env::var("SMOL_PACE_AFTER_STARTUP").as_deref() == Ok("1"),
-    );
+    if !auto_brutal || ["SMOL_PACE_PHASE", "SMOL_PACE_TRACE", "SMOL_PACE_AFTER_STARTUP"]
+        .iter().any(|key| std::env::var_os(key).is_some())
+    {
+        sock.set_lab_pacing_clock(
+            std::env::var("SMOL_PACE_PHASE").ok()
+                .map_or(auto_brutal && smart_defaults.phase_pacing, |value| value == "1"),
+            std::env::var("SMOL_PACE_TRACE").as_deref() == Ok("1"),
+            std::env::var("SMOL_PACE_AFTER_STARTUP").as_deref() == Ok("1"),
+        );
+    }
     if let Ok(value) = std::env::var("SMOL_PACE_QUANTUM_US") {
         let micros = value.parse::<u16>().expect("SMOL_PACE_QUANTUM_US expects microseconds");
         assert!(micros <= 2500, "SMOL_PACE_QUANTUM_US must be <= 2500");
@@ -573,11 +594,15 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     );
     sock.set_lab_delivery_journal(std::env::var("SMOL_BBR_SACK_JOURNAL").as_deref() == Ok("1"));
     if std::env::var_os("SMOL_BBR_DEFER_LOSS_PLATEAU").is_some() { sock.set_lab_defer_loss_plateau(); }
-    sock.set_lab_rack_loss_options(
-        (bbr_next || std::env::var_os("SMOL_RACK_SACK_THRESHOLD").is_some())
-            && std::env::var("SMOL_RACK_KEEP_REO").as_deref() != Ok("1"),
-        std::env::var_os("SMOL_RACK_RETRANS_EVIDENCE").is_some(),
-    );
+    if !auto_brutal || ["SMOL_RACK_SACK_THRESHOLD", "SMOL_RACK_KEEP_REO", "SMOL_RACK_RETRANS_EVIDENCE"]
+        .iter().any(|key| std::env::var_os(key).is_some())
+    {
+        sock.set_lab_rack_loss_options(
+            (auto_brutal || bbr_next || std::env::var_os("SMOL_RACK_SACK_THRESHOLD").is_some())
+                && std::env::var("SMOL_RACK_KEEP_REO").as_deref() != Ok("1"),
+            std::env::var_os("SMOL_RACK_RETRANS_EVIDENCE").is_some(),
+        );
+    }
     match std::env::var("SMOL_BBR_RACK_ONLY_FAST_HEAD").as_deref() {
         Ok("1") => sock.set_lab_bbr_rack_only_fast_head(),
         Ok("after-startup") => sock.set_lab_bbr_fast_head_startup_only(),
@@ -843,7 +868,7 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     let mut ack_buf_len = std::mem::size_of_val(&ack_receive_bytes) as libc::socklen_t;
     assert_eq!(unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&mut ack_receive_bytes as *mut libc::c_int).cast(), &mut ack_buf_len) }, 0);
 
-    let mut summary = json!({"tag":tag,"tx_mib":tx_mib,"max_unsent":max_unsent,"owned_tx":owned_tx,"train_count":sockets.get::<Socket>(h).lab_delivery_train_count(),"engine":"smoltcp","copy_clock":sockets.get::<Socket>(h).lab_copy_clock_counts(),"copy_stall":sockets.get::<Socket>(h).lab_copy_stall_counts(),"head_copies":sockets.get::<Socket>(h).lab_brutal_head_copies(),"brutal_wire_cap_bps":sockets.get::<Socket>(h).lab_brutal_wire_cap(),"brutal":sockets.get::<Socket>(h).lab_brutal_snap(),"loss_options":sockets.get::<Socket>(h).lab_loss_options(),"rack_loss_options":sockets.get::<Socket>(h).lab_rack_loss_options(),"startup_deferrals":sockets.get::<Socket>(h).lab_startup_deferrals(),"head_rescues":sockets.get::<Socket>(h).lab_head_rescues(),"preserved_rtos":sockets.get::<Socket>(h).lab_preserved_rtos(),"rack_rto_reo":sockets.get::<Socket>(h).lab_rack_rto_reo(),"rack_rto":sockets.get::<Socket>(h).lab_rack_rto_counts(),"rto_head_escalations":sockets.get::<Socket>(h).lab_rto_head_escalations(),"rto_head_probes":sockets.get::<Socket>(h).lab_rto_head_probes(),"app_rate":app_rate,"accepted":accepted,"idle":idle,"trace":samples,"last":last,"ack_receive_bytes":ack_receive_bytes,"packet_socket_rx":pk[0],"packet_socket_drops":pk[1],"batch":dev.stats(),"pacing":sockets.get::<Socket>(h).lab_pacing_counts(),"delivery_fifo_active":sockets.get::<Socket>(h).lab_delivery_fifo_active(),"delivery_guard":sockets.get::<Socket>(h).lab_delivery_guard_snap(),"pace_late_hist":sockets.get::<Socket>(h).lab_pacing_lateness(),"timer_slack_ns":unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0u64, 0u64, 0u64, 0u64) },"tlp":sockets.get::<Socket>(h).lab_tlp_counts(),"mature":sockets.get::<Socket>(h).lab_mature_counts(), "rack":sockets.get::<Socket>(h).lab_rack_counts(), "board_changed":sockets.get::<Socket>(h).lab_board_changed(), "board_extra":sockets.get::<Socket>(h).lab_board_extra(), "recovery":sockets.get::<Socket>(h).lab_recovery_counts(),"sack_start":sockets.get::<Socket>(h).lab_sack_start_counts()});
+    let mut summary = json!({"tag":tag,"tx_mib":tx_mib,"max_unsent":max_unsent,"owned_tx":owned_tx,"train_count":sockets.get::<Socket>(h).lab_delivery_train_count(),"engine":"smoltcp","copy_clock":sockets.get::<Socket>(h).lab_copy_clock_counts(),"copy_stall":sockets.get::<Socket>(h).lab_copy_stall_counts(),"head_copies":sockets.get::<Socket>(h).lab_brutal_head_copies(),"brutal":sockets.get::<Socket>(h).lab_brutal_snap(),"loss_options":sockets.get::<Socket>(h).lab_loss_options(),"rack_loss_options":sockets.get::<Socket>(h).lab_rack_loss_options(),"startup_deferrals":sockets.get::<Socket>(h).lab_startup_deferrals(),"head_rescues":sockets.get::<Socket>(h).lab_head_rescues(),"preserved_rtos":sockets.get::<Socket>(h).lab_preserved_rtos(),"rack_rto_reo":sockets.get::<Socket>(h).lab_rack_rto_reo(),"rack_rto":sockets.get::<Socket>(h).lab_rack_rto_counts(),"rto_head_escalations":sockets.get::<Socket>(h).lab_rto_head_escalations(),"rto_head_probes":sockets.get::<Socket>(h).lab_rto_head_probes(),"app_rate":app_rate,"accepted":accepted,"idle":idle,"trace":samples,"last":last,"ack_receive_bytes":ack_receive_bytes,"packet_socket_rx":pk[0],"packet_socket_drops":pk[1],"batch":dev.stats(),"pacing":sockets.get::<Socket>(h).lab_pacing_counts(),"delivery_fifo_active":sockets.get::<Socket>(h).lab_delivery_fifo_active(),"delivery_guard":sockets.get::<Socket>(h).lab_delivery_guard_snap(),"pace_late_hist":sockets.get::<Socket>(h).lab_pacing_lateness(),"timer_slack_ns":unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0u64, 0u64, 0u64, 0u64) },"tlp":sockets.get::<Socket>(h).lab_tlp_counts(),"mature":sockets.get::<Socket>(h).lab_mature_counts(), "rack":sockets.get::<Socket>(h).lab_rack_counts(), "board_changed":sockets.get::<Socket>(h).lab_board_changed(), "board_extra":sockets.get::<Socket>(h).lab_board_extra(), "recovery":sockets.get::<Socket>(h).lab_recovery_counts(),"sack_start":sockets.get::<Socket>(h).lab_sack_start_counts()});
     summary["assembler_max_segment_count"] = json!(smoltcp::config::ASSEMBLER_MAX_SEGMENT_COUNT);
     summary["bbr_profile"] = json!(sockets.get::<Socket>(h).lab_bbr_profile().map(|p| format!("{p:?}")));
     summary["ack_retimes"] = json!(sockets.get::<Socket>(h).lab_bbr_ack_retimes());

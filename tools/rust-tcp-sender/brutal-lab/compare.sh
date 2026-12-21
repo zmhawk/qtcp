@@ -255,7 +255,7 @@ EOF
                 SMOL_RING=1 SMOL_PACE_PHASE=1 SMOL_PACE_QUANTUM_US=400 \
                 timeout 18 "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
             ;;
-          rust-brutal|rust-brutal-rack|rust-brutal-rack-copy|rust-brutal-rack-preserve|rust-brutal-rack-head|rust-brutal-rack-bounded|rust-brutal-rack-rto-age|rust-brutal-rack-rto-age-copy|rust-brutal-rack-rto-age-zero-reo|rust-brutal-rack-rto-age-zero-reo-stall-copy|rust-brutal-rack-rto-age-zero-reo-stall-copy-first-send|rust-brutal-profile-base|rust-brutal-profile-mobile|rust-brutal-profile-pc-4|rust-brutal-profile-pc-8|rust-brutal-profile-pc-16|rust-brutal-sparse-control|rust-brutal-sparse-enabled|rust-brutal-sparse-stock|rust-brutal-sparse-retain|rust-brutal-sparse-pipe-cache)
+          rust-brutal|rust-brutal-rack|rust-brutal-rack-copy|rust-brutal-rack-preserve|rust-brutal-rack-head|rust-brutal-rack-bounded|rust-brutal-rack-rto-age|rust-brutal-rack-rto-age-copy|rust-brutal-rack-rto-age-zero-reo|rust-brutal-rack-rto-age-zero-reo-stall-copy|rust-brutal-rack-rto-age-zero-reo-stall-copy-first-send|rust-brutal-profile-base|rust-brutal-profile-pc-4|rust-brutal-profile-pc-8|rust-brutal-profile-pc-16|rust-brutal-sparse-control|rust-brutal-sparse-enabled|rust-brutal-sparse-stock|rust-brutal-sparse-retain|rust-brutal-sparse-pipe-cache)
             extra=()
             if [[ "$mode" == rust-brutal-rack* ]]; then
                 extra=(SMOL_RACK_SACK_THRESHOLD=1)
@@ -271,7 +271,6 @@ EOF
             if [[ "$mode" == rust-brutal-profile-* ]]; then
                 extra+=(SMOL_RACK_SACK_THRESHOLD=1 SMOL_BRUTAL_RACK_RTO=1 SMOL_BRUTAL_RACK_RTO_ZERO_REO=1)
                 case "$mode" in
-                  rust-brutal-profile-mobile) extra+=(SMOL_BRUTAL_WIRE_CAP_MBPS="${MOBILE_CAP_MBPS:-50}");;
                   rust-brutal-profile-pc-4) extra+=(SMOL_LAB_TX_MIB=4);;
                   rust-brutal-profile-pc-8) extra+=(SMOL_LAB_TX_MIB=8);;
                   rust-brutal-profile-pc-16) extra+=(SMOL_LAB_TX_MIB=16);;

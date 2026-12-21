@@ -338,7 +338,6 @@ impl RepairCopies {
 pub(super) struct Brutal {
     target_bps: u64,
     gain_tenths: u16,
-    pub(super) wire_cap_bps: Option<u64>,
     bins: [Bin; SLOTS],
     last_loss_bytes: u64,
     ack_percent: u64,
@@ -353,7 +352,6 @@ impl Brutal {
         Self {
             target_bps,
             gain_tenths,
-            wire_cap_bps: None,
             bins: [Bin::default(); SLOTS],
             last_loss_bytes: 0,
             ack_percent: 100,
@@ -385,10 +383,8 @@ impl Brutal {
         let every = self.repair_copies.is_some();
         let mut copy = core::mem::take(&mut self.head_copy);
         copy.reset();
-        let cap = self.wire_cap_bps;
         let auto = self.auto.as_ref().map(|a|a.config);
         *self = Self::new(self.target_bps, self.gain_tenths);
-        self.wire_cap_bps = cap;
         self.auto = auto.map(|c|Box::new(super::lab_brutal_auto::AutoRate::new(c)));
         self.head_copy = copy;
         if every { self.enable_every_repair_copy(); }
@@ -438,10 +434,6 @@ impl Brutal {
     pub(super) fn rate(&self) -> u64 {
         (u128::from(self.target()) * 100 / u128::from(self.ack_percent)).min(u128::from(u64::MAX))
             as u64
-    }
-
-    pub(super) fn cap_wire_rate(&self, proposed_bps: u64) -> u64 {
-        self.wire_cap_bps.map_or(proposed_bps, |cap| proposed_bps.min(cap))
     }
 
     pub(super) fn window(&self, mss: usize, srtt: Duration) -> usize {
@@ -723,19 +715,6 @@ mod tests {
         assert_eq!(cc.rate(), 100_000_000);
         cc.reset();
         assert_eq!(cc.snapshot(), [100_000_000, 100_000_000, 100, 0]);
-    }
-
-    #[test]
-    fn optional_wire_cap_survives_reset_and_clamps_compensated_rate() {
-        let mut cc = Brutal::new(100_000_000, 15);
-        assert_eq!(cc.cap_wire_rate(104_000_000), 104_000_000);
-        cc.wire_cap_bps = Some(50_000_000);
-        cc.observe(Instant::from_millis(1), 75_000, 75_000, 1000);
-        assert_eq!(cc.rate(), 125_000_000);
-        assert_eq!(cc.cap_wire_rate(129_000_000), 50_000_000);
-        assert_eq!(cc.cap_wire_rate(45_000_000), 45_000_000);
-        cc.reset();
-        assert_eq!(cc.cap_wire_rate(104_000_000), 50_000_000);
     }
 
     #[test]

@@ -8,17 +8,16 @@
 | --- | --- | --- |
 | `SMOL_BRUTAL_MBPS` | 未设置，Brutal 关闭 | 正整数 Mbps，设定单连接的 TCP 有效载荷目标。不是实收保证，也不是总发包上限。 |
 | `SMOL_BRUTAL_GAIN` | `15`（1.5×） | 拥塞窗口倍率，以十分之一为单位，范围 `5–100`（0.5×–10×）。只影响在途窗口，不会把发送速率乘上该倍率。 |
-| `SMOL_BRUTAL_WIRE_CAP_MBPS` | 未设置，无额外上限 | 正整数 Mbps，限制被节拍器调度的 IP 数据包速率：计入 TCP/IP 头、新数据、正常重传和副本，不含以太网开销。 |
 | `SMOL_BBR_V1=1` | 关闭 | 启用实验 BBRv1，用于对照。 |
 | `SMOL_PACING` | 未设置 | 独立节拍实验：`model` 或正整数 Mbps。 |
 
-Brutal、BBRv1 和独立 pacing 三选一；实验发送端同时开启会拒绝运行。三者都不启用时，发送端使用 CUBIC。Brutal 不自动探测链路容量；丢包补偿最多把节拍目标提高到有效载荷目标的 1.25 倍，仍受总速率上限和对端接收窗口约束。
+Brutal、BBRv1 和独立 pacing 三选一；实验发送端同时开启会拒绝运行。三者都不启用时，发送端使用 CUBIC。Brutal 不自动探测链路容量；丢包补偿最多把节拍目标提高到有效载荷目标的 1.25 倍，仍尊重对端接收窗口。
 
 仅启用 Brutal 的示例（在已搭好的隔离拓扑里运行）：
 
 ```sh
-SMOL_BRUTAL_MBPS=100 SMOL_BRUTAL_GAIN=15 SMOL_BRUTAL_WIRE_CAP_MBPS=100 \
-  ./smoltcp-cost eth0 02:00:00:00:00:01 brutal-cap100 0
+SMOL_BRUTAL_MBPS=100 SMOL_BRUTAL_GAIN=15 \
+  ./smoltcp-cost eth0 02:00:00:00:00:01 brutal-target100 0
 ```
 
 最后一个位置参数是应用层供数速率，`0` 表示应用层不限速；服务器地址和端口由实验发送端写死，不能用这条命令直接测速任意服务器。
@@ -106,9 +105,10 @@ sudo env TEST_LOSS=10 SEEDS=9271 SECOND_COPY_LIFETIME_MS=280 \
 ## 智能 Brutal 自动档
 
 - `SMOL_BRUTAL_AUTO=1` 显式选自动档。若同时有 `SMOL_BRUTAL_MBPS`，固定速率优先，不加载或改写历史。
-- `SMOL_BRUTAL_AUTO_START_MBPS`、`SMOL_BRUTAL_AUTO_MAX_MBPS` 默认 40、200，分别为无历史起点与自动有效载荷目标上限。已有的 `SMOL_BRUTAL_WIRE_CAP_MBPS` 仍单独生效。
+- `SMOL_BRUTAL_AUTO_START_MBPS` 是无历史时的起点（库默认 40），不是限速。
+- 自动档跟真实转发器共用库配置。仅做对照时，可用 `SMOL_BRUTAL_REPAIR_COPIES=0`、`SMOL_BRUTAL_CONTROLLED_SACK=0` 或 `SMOL_PACE_PHASE=0` 单项关闭。旧明文能力标记只在显式旧实验中使用。
 - 如需跨连接记忆，同时设置 `SMOL_BRUTAL_HISTORY_DIR`（应用私有目录）与 `SMOL_BRUTAL_PATH`（明确绑定出站路径、目标及方向的名称，只用字母数字和 `._-`，首字符必须是字母或数字）。都不填也可自动调速，只是不继承历史。
 - `SMOL_BRUTAL_TZ_OFFSET_MIN` 默认 480。以本地每 4 小时为一档、保留最近 7 天，不足三条取较低记录，较多记录取 P80。同一连接周期性用经过确认的实收高位更新同一条记录。
-- 同一目录和路径标识只允许一个自动探速进程；发现占用会明确退出，而不是再开一个各自估计整条线路的连接。不同路径标识不会自动识别共享瓶颈。此工具是测试收发器，不是通用代理进程。
+- 同一路径标识允许多个连接共享估计；读写历史时短暂加锁，不把多个连接的发送预算视为一个总预算。不同路径标识不会自动识别共享瓶颈。此工具是测试收发器，不是通用代理进程。
 
 环境变量只由 Linux 测试工具读取；正式应用接入请看[库 API](../../CONFIGURATION.md#智能-brutal自动档显式启用)。

@@ -2,6 +2,48 @@
 
 这个仓库提供的是 **用户态 TCP 协议栈**，不是可直接部署的代理。应用提供收发 IP 包或以太网帧的设备，实现或选用 smoltcp 的 `phy::Device`，用 `Interface` 驱动 `SocketSet`。策略配在 **每个 `tcp::Socket`** 上，不作用于系统的 `std::net::TcpStream`，也不改 Linux 内核参数。
 
+## Linux 收包后端与乱序默认值
+
+Linux 应用启用 Cargo 的 `phy-linux-tcp`（默认 Cargo 功能已包含），使用
+`phy::LinuxTcpDevice::<1400>::new(interface, local_ip, peer_ip, ports)`。这里的
+`1400` 是示例 IP MTU，`ports` 使用 `LinuxTcpPorts` 限定对端端口和本地端口。
+后端自动读取 Linux 网卡给出的 Virtio 元数据、拆分 GRO 记录，并补全明确标记
+为 partial 的校验和，不需要关闭网卡卸载。默认模式在元数据不可用时明确报错；
+只有调用方显式选择 `LinuxTcpRxMode::LegacyIpv4` 才禁用这项能力。接收侧计数
+通过 `rx_stats()` 获取，接收事件循环可等待 `rx_fd()`。
+
+该后端仅用于 Linux 上受控 IPv4 TCP 两端和无 VLAN 标签的 Ethernet 接口，
+需要 `CAP_NET_RAW`。它不接管路由、防火墙或系统 TCP 的 RST。应用若提供
+自定义 `Device`，需要自行交给协议栈正常的数据报；不会自动适配网卡元数据。
+
+启用 `std` 的实际构建，TCP 乱序重组默认容纳 **512 段**，不依赖下游的
+构建脚本或环境变量；`no_std` 默认仍为 4，保留嵌入式内存预算。显式
+`assembler-max-segment-count-*` 功能和 `SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT`
+仍可覆盖默认值（环境变量优先）。这里的分段容量与接收窗口字节数是两回事。
+
+### 受控对端上的确认协商、分段批发和带宽历史
+
+调用 `Socket::set_controlled_peer_sack(Some(span_bytes))` 后再建立 TCP 连接，
+受控双方才交换私有的 SYN 能力标记；不改变应用字节流。对端不支持、标记
+缺失或版本不匹配时保留普通 SACK。库默认不为任意普通 TCP 对端开启这个私有协商。
+可用 `controlled_peer_sack_active()` 查询，`send_room()` 查看可安全入队的
+实际空间，`send_slice()` 可用于大小块发送。仅在部署双方受控且协议兼容时开启。
+
+协商成功后，发送端按配置的发送序号跨度自动配置重传记录容量，无需额外参数。
+短段过多耗尽记录时，仅暂停发送新数据；正常重传和确认仍会继续，累计 ACK
+释放记录后恢复发送，不会丢弃恢复记录或重新读取已释放的载荷。
+
+Linux TCP 后端默认支持把成组的 TCP 数据段一次交给 `sendmmsg`：库内完成软件
+分段和 TCP 校验，仍使用原来的 IPv4 路由与防火墙。它不是测试中的原生 GSO/TSO。
+受控协商成立且设备支持批发时才启用小块批发路径；`tx_stats()` 可查实际组数、
+发送调用与丢弃，不能仅凭设备能力标记宣称发送已经合批。
+
+`socket::brutal_history::History` 提供按路径和四小时时段的记忆。调用方为
+每条路径提供明确的标签和私有状态目录，只记录 `lab_brutal_auto_stats()[1]`
+给出的实测交付峰值，不把配置目标或重传算成带宽。监听器可在新 TCP 连接
+建立后、尚未入队应用数据时调用 `prime_brutal_path_history`；较低的历史
+不拖慢当前冷启动值。历史不足时直接用正常 Smart Brutal。
+
 ## 1. 添加依赖
 
 把此 fork 的检出目录加入应用的 `Cargo.toml`，路径按项目布局调整：
@@ -15,6 +57,8 @@ smoltcp = { path = "../smoltcp", default-features = false, features = ["std", "m
 
 ## 2. 创建 socket 并配置策略
 
+qtcp 默认关闭 Nagle，未收到前一段的 ACK 时也允许发送短段，避免交互流量、TLS 握手尾段等平白多等一个 RTT。希望减少小包数量的应用可以显式调用 `socket.set_nagle_enabled(true)`。这个默认值不改变延迟 ACK、重传和拥塞控制。
+
 应用自行选择配置来源（例如自己的 TOML 或命令行），把值传给下列 API。**库不读取测试工具的 `SMOL_*` 运行时环境变量。** 以下示例启用 Brutal，并可选择开启在线重传副本：
 
 ```rust
@@ -26,7 +70,6 @@ fn new_sender(online_repair: bool) -> Socket<'static> {
     let mut socket = Socket::new(rx, tx);
 
     socket.set_lab_brutal(100_000_000, 15); // 目标 100 Mbps；窗口倍率 1.5×
-    socket.set_lab_brutal_wire_cap(100_000_000); // 可选：总发包预算 100 Mbps
 
     if online_repair {
         // 固定估计占位 0 ppm，模型目标 10 ppm，间隔 40 ms，有效期 280 ms。
@@ -49,28 +92,49 @@ fn new_sender(online_repair: bool) -> Socket<'static> {
 | API | 配置含义 |
 | --- | --- |
 | `set_lab_brutal(target_bps, gain_tenths)` | 有效载荷目标，单位 bit/s，必须大于 0；窗口倍率以十分之一为单位，`5–100` 对应 0.5×–10×。不保证实收速率。 |
-| `set_lab_brutal_wire_cap(bps)` | 可选；启用 Brutal 后设置。限制被节拍器调度的 IP 数据包速率，计入 TCP/IP 头、新数据、正常重传和副本；不含以太网开销。 |
 | `set_lab_bbr(true)` | 实验 BBRv1，对照用。与 Brutal、独立 pacing 三选一，不要叠用。 |
 | `set_lab_second_copy_target(loss_ppm, target_ppm, spacing_ms, lifetime_ms)` | 先启用 Brutal，再配置副本预算。固定估计范围 0–100000 ppm，目标 1–1000000 ppm，间隔 1–100 ms；`None` 表示自动计算有效期。返回 `false` 表示预算参数未被接受。应用读入外部配置时，应先验证范围，因为部分非法值会触发断言。 |
 | `set_lab_every_repair_copy()` | 配好预算后调用，使用固定丢包估计。可先用 `set_lab_second_copy_cap(1..=5)` 限制额外份数。 |
 | `set_lab_every_repair_feedback()` | 配好预算后调用，代替上一项。在线模式用 ACK/SACK 和常规重传记录估计原包丢失，固定丢包参数填 0；若显式配置有效期，必须严格大于间隔的 5 倍。在线模式至多 5 份额外副本。 |
 
-### 智能 Brutal（自动档，显式启用）
+### Hosted TCP 收发缓冲区
+
+运行在普通操作系统上的 qtcp 集成应调用 `Socket::new_hosted(HostedBufferConfig::default())`，
+由库统一提供每连接 **接收 64 MiB、发送 16 MiB** 的默认值，不按客户端或服务端区分。
+接收缓存用于保留乱序数据，由库按 TCP 窗口缩放规则通告给对端；它不是网卡队列。
+有内存预算或链路需求时，使用 `HostedBufferConfig::new(rx_bytes, tx_bytes)?` 分别覆盖。
+不可撤销 SACK 的默认逻辑发送跨度为 24 MiB，不是额外分配 24 MiB 载荷内存。
+嵌入式调用方仍通过 `Socket::new(rx, tx)` 自带存储，库不会替它分配缓冲。
+
+### 智能 Brutal（qtcp 转发器默认档）
+
+实际 qtcp 转发器默认选择 Smart Brutal，BBRv1 只用于基准，BBR Next 只用于实验。协议库的 `Socket::new` 本身不替应用选择拥塞控制；集成转发器应显式应用自己的默认档。
 
 指定目标时继续调用 `set_lab_brutal(target_bps, gain_tenths)`。**只有应用选了 Brutal 但未指定目标**，才调用以下自动档；不要把所有没配置速率的 TCP 连接默认切到 Brutal。
 
 ```rust
-// 在 connect/listen 前。单位为 payload bit/s；此例为无历史时从 40 起步、
-// 自动目标最多 150 Mbps。最后一项 15 表示原来的 1.5× 窗口倍率。
-assert!(socket.set_lab_brutal_auto(history_bps, 40_000_000, 150_000_000, 15));
-// 可选：若有独立的线路总发包预算，仍可另设 set_lab_brutal_wire_cap。
+use smoltcp::socket::tcp::SmartBrutalConfig;
+
+// 在 connect/listen 前。默认冷启动 40 Mbps，拥塞窗口倍率 2.0×。
+assert!(socket.set_smart_brutal(SmartBrutalConfig {
+    historical_bps: history_bps,
+    ..Default::default()
+}));
 ```
 
-`history_bps: Option<u64>` 来自应用对**同出站路径、同目标、同传输方向、同时段**的历史记录。无可信记录传 `None`；不要把不同接口、家庭网络/移动网络或不同代理路径混起来。当前以历史实收的 90% 起步；按秒汇总去重的 ACK/SACK 实收量，以新旧各约一半更新 EMA。低排队且实收能支撑时，允许有界上探；连续两个合格观测周期排队偏高且实收偏低（或排队持续严重）才退档。空闲、应用供数不足和接收窗口受限不是降速证据。
+该档统一开启相位 pacing、RACK 丢包恢复和按发送时间筛选超时重传、二次及之后按反馈发副本（8 ms 间隔、最多 5 份额外副本、10 ppm 整组失败目标），以及不可撤销 SACK 私有握手。普通对端仍用标准 SACK。默认逻辑发送跨度是发送缓存的 1.5 倍。对照实验可显式覆盖配置；通用 TCP 和固定 Brutal 的默认行为不变。
 
-发包节拍、正常重传顺序、丢包补偿和副本策略沿用固定 Brutal。配置的上下限是 **payload 目标**，不是总占用带宽；硬性的 IP 发包预算应使用 `set_lab_brutal_wire_cap`。接口 `lab_brutal_auto_stats()` 返回 `[平滑实收, 可保存的实收峰值, 有效更新次数, 上探次数, 降档次数]`。只存经过确认的实收峰值，不存估算目标或补偿后的发速。没有排队信号的硬丢弃限速不保证能识别，应保留配置上限。
+`history_bps: Option<u64>` 来自应用对**同出站路径、同目标、同传输方向、同时段**的历史记录。无可信记录传 `None`；不要把不同接口或路径混用。有历史时，仍以历史实收的 90% 起步。 建连后仍保留已确认的历史和本连接测到的高点，不随近期交付窗口滚出。巡航和排队阶段继续用近期交付率；若历史高点高于常规上探目标，上探阶段会尝试历史高点，一个最小 RTT 后进入排空队列阶段，不把上探目标当成已交付带宽。没有有效的网络交付样本前，使用配置的起点，不拿握手小包或应用空闲估带宽。
+
+自动档按 ACK/SACK 的有效交付样本估带宽，保留最近 10 个有效交付轮次的峰值。冷启动用约 2.89 倍的估计交付率作为目标；连续 3 个有效轮次没有至少 25% 的带宽增长，先降速排空队列，再进入 1.25、0.75、1.0 倍的周期探速。阶段按实测 RTT 和在途数据推进，不按固定秒数逐档验收。
+
+发包节拍、正常重传、丢包补偿和副本策略仍由 Brutal/TCP 负责。Brutal 设置的是 **payload 目标**，不是限速；线路发包会根据交付率做丢包补偿。接口 `lab_brutal_auto_stats()` 返回 `[交付率模型, 可保存的实收峰值, 有效带宽样本数, 目标上调次数, 目标下调次数]`。历史只存由连续有效交付轮次支持的实收，不存探速目标或补偿后的发速。
 
 第一版每条路径建议只运行一个自动探速的隧道连接；在其中复用短流。库不内置跨进程协调或历史写盘，生产应用必须管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md#智能-brutal-自动档)。
+
+### BBR 短流节奏对照（实验）
+
+对照时可在选择 BBR 后、建连前使用 `set_lab_bbr_short_spacing_ms(ms)`。0 关闭，5–40 ms 可配；只有高 RTT 下的小队列、非恢复阶段的正常单段才有额外额度，每个平滑 RTT 最多约 8 段额度，不扩大拥塞窗口或接收窗口。它不是 Smart Brutal 的默认路径。异步或非阻塞的转发器还应在确认应用暂时没有数据时调用 `lab_delivery_workload(false)`，避免把应用空闲错误地解释成带宽不足；窗口受限或正在丢包恢复时，库会自行排除。
 
 ### 自研 BBR Next（实验档）
 

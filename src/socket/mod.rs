@@ -14,6 +14,8 @@ size for a buffer, allocate it, and let the networking stack use it.
 use crate::iface::Context;
 use crate::time::Instant;
 
+#[cfg(all(feature = "std", feature = "socket-tcp"))]
+pub mod brutal_history;
 #[cfg(feature = "socket-dhcpv4")]
 pub mod dhcpv4;
 #[cfg(feature = "socket-dns")]

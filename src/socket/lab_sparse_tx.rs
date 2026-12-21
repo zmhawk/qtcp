@@ -18,6 +18,7 @@ pub(super) struct Queue {
     blocks: BTreeMap<u64, Box<[u8]>>,
     release_cursors: Box<[ReleaseCursor; LAB_SACK_RANGE_CAPACITY]>,
     budget: usize,
+    block_size: usize,
     span_limit: usize,
     pub(super) enabled: bool,
     base: u64,
@@ -30,7 +31,7 @@ pub(super) struct Queue {
 
 impl Queue {
     pub(super) fn new(budget: usize, span_limit: usize) -> Self {
-        Self { blocks: BTreeMap::new(), release_cursors: Box::new(Default::default()), budget, span_limit, enabled: false, base: 0,
+        Self { blocks: BTreeMap::new(), release_cursors: Box::new(Default::default()), budget, block_size: BLOCK_BYTES, span_limit, enabled: false, base: 0,
             end: 0, freed_end: 0, resident: 0, peak: 0, early: 0 }
     }
 
@@ -55,9 +56,16 @@ impl Queue {
         self.freed_end > self.base
     }
 
+    pub(super) fn set_block_size(&mut self, segment_bytes: usize) {
+        debug_assert_eq!(self.end, 0);
+        if segment_bytes != 0 {
+            self.block_size = segment_bytes;
+        }
+    }
+
     pub(super) fn append(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.room());
-        for chunk in data[..n].chunks(BLOCK_BYTES) {
+        for chunk in data[..n].chunks(self.block_size) {
             self.blocks.insert(self.end, chunk.into());
             self.end += chunk.len() as u64;
         }

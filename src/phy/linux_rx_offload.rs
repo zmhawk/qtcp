@@ -226,6 +226,7 @@ mod tests {
         (meta, frame, header)
     }
 
+    #[cfg(all(feature = "proto-ipv4", feature = "proto-ipv6", feature = "socket-tcp"))]
     #[test]
     fn reconstructs_ipv4_and_ipv6_and_checksums() {
         for v6 in [false, true] {
@@ -244,10 +245,10 @@ mod tests {
                 assert_eq!(out[tcp.start + 13], [0x90, 0x10, 0x19][i]);
                 let (src, dst) = if v6 {
                     (
-                        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from_octets(
+                        crate::wire::IpAddress::Ipv6(crate::wire::Ipv6Address::from_octets(
                             out[22..38].try_into().unwrap(),
                         )),
-                        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from_octets(
+                        crate::wire::IpAddress::Ipv6(crate::wire::Ipv6Address::from_octets(
                             out[38..54].try_into().unwrap(),
                         )),
                     )
@@ -255,17 +256,19 @@ mod tests {
                     assert_eq!(finalize(words(&out[14..34])), 0);
                     assert_eq!(be16(&out, 18), 59 + i as u16);
                     (
-                        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_octets(
+                        crate::wire::IpAddress::Ipv4(crate::wire::Ipv4Address::from_octets(
                             out[26..30].try_into().unwrap(),
                         )),
-                        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_octets(
+                        crate::wire::IpAddress::Ipv4(crate::wire::Ipv4Address::from_octets(
                             out[30..34].try_into().unwrap(),
                         )),
                     )
                 };
-                assert!(smoltcp::wire::TcpPacket::new_checked(&out[tcp.start..end])
-                    .unwrap()
-                    .verify_checksum(&src, &dst));
+                assert!(
+                    crate::wire::TcpPacket::new_checked(&out[tcp.start..end])
+                        .unwrap()
+                        .verify_checksum(&src, &dst)
+                );
                 recovered.extend_from_slice(&out[header..end]);
             }
             assert_eq!(split.next(&frame, &mut out), None);

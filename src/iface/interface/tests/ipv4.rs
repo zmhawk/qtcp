@@ -978,6 +978,7 @@ fn test_raw_socket_no_reply_tcp(#[case] medium: Medium) {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
+        qtcp_irrevocable_sack: false,
         sack_ranges: [None, None, None],
         timestamp: None,
         payload: &PAYLOAD,
