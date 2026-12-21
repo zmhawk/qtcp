@@ -764,17 +764,28 @@ impl LabOwnedTx {
     }
 }
 
+#[cfg(feature = "alloc")]
+#[path = "lab_sparse_tx.rs"]
+mod lab_sparse_tx;
+
 macro_rules! lab_tx_payload {
     ($s:ident, $offset:expr, $len:expr) => {{
         #[cfg(feature = "alloc")]
         {
-            if let Some(owned) = &$s.lab_owned_tx { owned.bytes($offset, $len) }
+            if let Some(sparse) = &$s.lab_sparse_tx { sparse.bytes($offset, $len) }
+            else if let Some(owned) = &$s.lab_owned_tx { owned.bytes($offset, $len) }
             else { $s.tx_buffer.get_allocated($offset, $len) }
         }
         #[cfg(not(feature = "alloc"))]
         { $s.tx_buffer.get_allocated($offset, $len) }
     }};
 }
+
+/// Version of the receive-side irrevocable SACK commitment for controlled peer handshakes.
+///
+/// This is application handshake metadata, not a TCP option. Absence or an
+/// unknown version never changes standard TCP SACK semantics.
+pub const IRREVOCABLE_SACK_V1: u8 = 1;
 
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
 /// Note that, for listening sockets, there is no "backlog"; to be able to simultaneously
@@ -791,6 +802,8 @@ pub struct Socket<'a> {
     tx_buffer: SocketBuffer<'a>,
     #[cfg(feature = "alloc")]
     lab_owned_tx: Option<LabOwnedTx>,
+    #[cfg(feature = "alloc")]
+    lab_sparse_tx: Option<lab_sparse_tx::Queue>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -934,6 +947,8 @@ impl<'a> Socket<'a> {
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
+            #[cfg(feature = "alloc")]
+            lab_sparse_tx: None,
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
@@ -1332,6 +1347,10 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         #[cfg(feature = "alloc")]
         if let Some(q) = self.lab_owned_tx.as_mut() { *q = LabOwnedTx::default(); }
+        #[cfg(feature = "alloc")]
+        if let Some(q) = self.lab_sparse_tx.take() {
+            self.tx_buffer = SocketBuffer::new(alloc::vec![0; q.capacity()]);
+        }
         self.rx_buffer.clear();
         self.rx_fin_received = false;
         self.lab_recovery_end = None;
@@ -1707,6 +1726,12 @@ impl<'a> Socket<'a> {
         }
     }
 
+    fn tx_queued(&self) -> usize {
+        #[cfg(feature = "alloc")]
+        if let Some(q) = &self.lab_sparse_tx { return q.len(); }
+        self.tx_buffer.len()
+    }
+
     /// Check whether the transmit half of the full-duplex connection is open
     /// (see [may_send](#method.may_send)), and the transmit buffer is not full.
     #[inline]
@@ -1715,6 +1740,8 @@ impl<'a> Socket<'a> {
             return false;
         }
 
+        #[cfg(feature = "alloc")]
+        if let Some(q) = &self.lab_sparse_tx { return q.room() != 0; }
         !self.tx_buffer.is_full()
     }
 
@@ -1727,6 +1754,8 @@ impl<'a> Socket<'a> {
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn send_capacity(&self) -> usize {
+        #[cfg(feature = "alloc")]
+        if let Some(q) = &self.lab_sparse_tx { return q.capacity(); }
         self.tx_buffer.capacity()
     }
 
@@ -1743,36 +1772,87 @@ impl<'a> Socket<'a> {
         if !self.may_send() {
             return Err(SendError::InvalidState);
         }
-
-        let old_length = self.tx_buffer.len();
+        let old_length = self.tx_queued();
         let (size, result) = f(&mut self.tx_buffer);
         if size > 0 {
-            // The connection might have been idle for a long time, and so remote_last_ts
-            // would be far in the past. Unless we clear it here, we'll abort the connection
-            // down over in dispatch() by erroneously detecting it as timed out.
-            if old_length == 0 {
-                self.remote_last_ts = None
-            }
-
-            // if remote win is zero and we go from having no data to some data pending to
-            // send, start the zero window probe timer.
-            if self.remote_win_len == 0 && self.timer.is_idle() {
-                let delay = self.rtte.retransmission_timeout();
-                tcp_trace!("starting zero-window-probe timer for t+{}", delay);
-
-                // We don't have access to the current time here, so use Instant::ZERO instead.
-                // this will cause the first ZWP to be sent immediately, but that's okay.
-                self.timer.set_for_zero_window_probe(Instant::ZERO, delay);
-            }
-
-            #[cfg(any(test, feature = "verbose"))]
-            tcp_trace!(
-                "tx buffer: enqueueing {} octets (now {})",
-                size,
-                old_length + size
-            );
+            Self::on_enqueued(old_length, self.remote_win_len, &self.rtte, &mut self.remote_last_ts, &mut self.timer);
         }
         Ok(result)
+    }
+
+    fn on_enqueued(old_length: usize, win: usize, rtte: &RttEstimator, last_ts: &mut Option<Instant>, timer: &mut Timer) {
+        // New data after idle should not inherit an expired connection timestamp.
+        if old_length == 0 { *last_ts = None; }
+        if win == 0 && timer.is_idle() {
+            // We lack the dispatch clock here; let the first probe run promptly.
+            timer.set_for_zero_window_probe(Instant::ZERO, rtte.retransmission_timeout());
+        }
+    }
+
+    /// Lab entry point: call only after an explicitly configured controlled
+    /// peer promised never to discard SACKed bytes before cumulative ACK.
+    /// Offer irrevocable SACK for data this socket receives from a controlled peer.
+    ///
+    /// Put the returned version in the application's existing, connection-bound
+    /// handshake. The library does not emit a TCP option or any stream bytes.
+    /// The receive buffer retains SACKed bytes until they can be delivered in
+    /// order, or until the connection ends. Do not advertise this on behalf of
+    /// an independent TCP receiver.
+    pub fn irrevocable_sack_receive_version(&self) -> Option<u8> {
+        (self.state == State::Established && self.remote_has_sack)
+            .then_some(IRREVOCABLE_SACK_V1)
+    }
+
+    /// Enable early transmit buffer reclamation after the controlled peer
+    /// explicitly offered this commitment for data it receives on this connection.
+    ///
+    /// Use only a verified offer for this socket and direction. An absent or
+    /// unknown offer does not enable it. Call after TCP setup and once any
+    /// outbound handshake bytes have been cumulatively acknowledged, before
+    /// queuing bulk data. Requires Brutal and RACK RTO configured before connect
+    /// or listen. The span limit is in bytes and must not be below the transmit
+    /// buffer capacity. Returns whether reclamation is active; once enabled,
+    /// a later invocation does not revoke it. A new connection negotiates anew.
+    #[cfg(feature = "alloc")]
+    pub fn negotiate_irrevocable_sack(
+        &mut self,
+        verified_peer_version: Option<u8>,
+        span_limit: usize,
+    ) -> bool {
+        if self.state != State::Established {
+            return false;
+        }
+        if let Some(queue) = &self.lab_sparse_tx {
+            return queue.enabled;
+        }
+        if verified_peer_version != Some(IRREVOCABLE_SACK_V1) {
+            return false;
+        }
+        self.lab_confirm_irrevocable_sack(self.tx_buffer.capacity(), span_limit)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_confirm_irrevocable_sack(&mut self, budget: usize, span_limit: usize) -> bool {
+        if self.state != State::Established || !self.remote_has_sack
+            || !self.lab_board_enabled || self.lab_brutal.is_none()
+            || self.tx_queued() != 0
+            || self.lab_owned_tx.is_some() || self.lab_sparse_tx.is_some()
+            || budget == 0 || budget != self.tx_buffer.capacity()
+            || span_limit < budget || span_limit > (i32::MAX as usize) / 2
+            || !self.lab_mature.as_ref().is_some_and(|m| m.preserve_on_rto && m.rack_rto_age)
+        {
+            return false;
+        }
+        let mut q = lab_sparse_tx::Queue::new(budget, span_limit);
+        q.enabled = true;
+        self.tx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
+        self.lab_sparse_tx = Some(q);
+        true
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_sparse_summary(&self) -> Option<(bool, usize, usize)> {
+        self.lab_sparse_tx.as_ref().map(|q| (q.enabled, q.peak, q.early))
     }
 
     /// Call `f` with the largest contiguous slice of octets in the transmit buffer,
@@ -1785,7 +1865,7 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
         #[cfg(feature = "alloc")]
-        if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
+        if self.lab_owned_tx.is_some() || self.lab_sparse_tx.is_some() { return Err(SendError::InvalidState); }
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
@@ -1798,6 +1878,16 @@ impl<'a> Socket<'a> {
     pub fn send_slice(&mut self, data: &[u8]) -> Result<usize, SendError> {
         #[cfg(feature = "alloc")]
         if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
+        #[cfg(feature = "alloc")]
+        if self.lab_sparse_tx.is_some() {
+            if !self.may_send() { return Err(SendError::InvalidState); }
+            let old_length = self.tx_queued();
+            let n = self.lab_sparse_tx.as_mut().unwrap().append(data);
+            if n != 0 {
+                Self::on_enqueued(old_length, self.remote_win_len, &self.rtte, &mut self.remote_last_ts, &mut self.timer);
+            }
+            return Ok(n);
+        }
         self.send_impl(|tx_buffer| {
             let size = tx_buffer.enqueue_slice(data);
             (size, size)
@@ -1806,7 +1896,7 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn lab_enable_owned_tx(&mut self) -> bool {
-        if !self.tx_buffer.is_empty() { return false; }
+        if self.tx_queued() != 0 || self.lab_sparse_tx.is_some() { return false; }
         self.lab_owned_tx = Some(LabOwnedTx::default());
         true
     }
@@ -1918,7 +2008,7 @@ impl<'a> Socket<'a> {
     ///
     /// Note that the Berkeley sockets interface does not have an equivalent of this API.
     pub fn send_queue(&self) -> usize {
-        self.tx_buffer.len()
+        self.tx_queued()
     }
 
     /// Number of octets transmitted but not yet ACKed.
@@ -2169,13 +2259,13 @@ impl<'a> Socket<'a> {
 
     /// Bytes queued by the application but not yet emitted by TCP.
     pub fn lab_tx_unsent(&self) -> usize {
-        self.tx_buffer.len().saturating_sub(self.flight_size())
+        self.tx_queued().saturating_sub(self.flight_size())
     }
 
     /// Benchmark-only wait classification. Credits are measured after the current service pass.
     pub fn lab_tx_gate(&self, now: Instant) -> ([usize; 4], usize) {
         let flight = self.flight_size();
-        let unsent = self.tx_buffer.len().saturating_sub(flight);
+        let unsent = self.tx_queued().saturating_sub(flight);
         let cwnd = self.cwnd_remaining();
         let rwnd = self.remote_win_len.saturating_sub(flight);
         let paced = self.lab_pace_data_deadline().is_some_and(|x| x > now);
@@ -2191,7 +2281,7 @@ impl<'a> Socket<'a> {
 
     // Control-only timers (SYN, FIN-only, zero-window probe) are not paced.
     fn lab_pace_data_deadline(&self) -> Option<Instant> {
-        if !self.tx_buffer.is_empty()
+        if self.tx_queued() != 0
             && matches!(
                 self.state,
                 State::Established
@@ -2215,7 +2305,7 @@ impl<'a> Socket<'a> {
         matches!(
             self.state,
             State::FinWait1 | State::Closing | State::LastAck
-        ) && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len()
+        ) && self.remote_last_seq == self.local_seq_no + self.tx_queued()
             && !self.pending_fast_retransmit
             && self.lab_pending_repair == 0
     }
@@ -2554,7 +2644,7 @@ impl<'a> Socket<'a> {
         let window = self.lab_recovery_window()?;
         // Fill the same sequence range within the peer's existing window. Do not
         // reserve extra traffic if the model has no space for another in-flight copy.
-        if len > self.remote_win_len || len > self.tx_buffer.len()
+        if len > self.remote_win_len || len > self.tx_queued()
             || len > window.saturating_sub(recovery.pipe()) || !recovery.in_recovery()
         {
             return None;
@@ -2621,7 +2711,7 @@ impl<'a> Socket<'a> {
         let flight = self.flight_size();
         let rwnd = flight >= self.remote_win_len;
         let cwnd = self.cwnd_remaining() == 0;
-        let empty = self.tx_buffer.len() <= flight;
+        let empty = self.tx_queued() <= flight;
         let reliable = !self.pending_fast_retransmit
             && self.lab_pending_repair == 0
             && self.lab_recovery_end.is_none()
@@ -2734,7 +2824,7 @@ impl<'a> Socket<'a> {
             return None;
         }
         let in_flight = self.flight_size();
-        let have_new = self.tx_buffer.len() > in_flight && self.remote_win_len > in_flight;
+        let have_new = self.tx_queued() > in_flight && self.remote_win_len > in_flight;
         if !have_new && self.remote_win_len < in_flight {
             return None; // do not probe outside a shrunken receive window
         }
@@ -2759,7 +2849,7 @@ impl<'a> Socket<'a> {
             && self.remote_has_sack
             && self.state == State::Established
             && self.remote_win_len > 0
-            && !self.tx_buffer.is_empty()
+            && self.tx_queued() != 0
             && !self.pending_fast_retransmit
             && self.lab_pending_repair == 0
             && matches!(self.timer, Timer::Retransmit { .. })
@@ -2888,7 +2978,7 @@ impl<'a> Socket<'a> {
             }
             // Every acknowledgement must be for transmitted but unacknowledged data.
             (_, _, Some(ack_number)) => {
-                let unacknowledged = self.tx_buffer.len() + control_len;
+                let unacknowledged = self.tx_queued() + control_len;
 
                 // Acceptable ACK range (both inclusive)
                 let mut ack_min = self.local_seq_no;
@@ -3068,7 +3158,7 @@ impl<'a> Socket<'a> {
 
                 // We could've sent data before the FIN, so only remove FIN from the sequence
                 // space if all of that data is acknowledged.
-                if sent_fin && self.tx_buffer.len() + 1 == ack_len {
+                if sent_fin && self.tx_queued() + 1 == ack_len {
                     ack_len -= 1;
                     tcp_trace!("received ACK of FIN");
                     ack_of_fin = true;
@@ -3334,12 +3424,16 @@ impl<'a> Socket<'a> {
         }
         if ack_len > 0 {
             // Dequeue acknowledged octets.
-            debug_assert!(self.tx_buffer.len() >= ack_len);
+            debug_assert!(self.tx_queued() >= ack_len);
             tcp_trace!(
                 "tx buffer: dequeueing {} octets (now {})",
                 ack_len,
-                self.tx_buffer.len() - ack_len
+                self.tx_queued() - ack_len
             );
+            #[cfg(feature = "alloc")]
+            if let Some(q) = self.lab_sparse_tx.as_mut() { q.release(ack_len); }
+            else { self.tx_buffer.dequeue_allocated(ack_len); }
+            #[cfg(not(feature = "alloc"))]
             self.tx_buffer.dequeue_allocated(ack_len);
             #[cfg(feature = "alloc")]
             if let Some(q) = self.lab_owned_tx.as_mut() { q.release(ack_len); }
@@ -3451,6 +3545,13 @@ impl<'a> Socket<'a> {
                         self.lab_delivery.as_deref().filter(|obs| obs.shares_receipts()),
                     );
                 }
+                #[cfg(feature = "alloc")]
+                if let Some(q) = self.lab_sparse_tx.as_mut()
+                    && q.selective_release(&self.lab_board)
+                {
+                    #[cfg(feature = "async")]
+                    self.tx_waker.wake();
+                }
                 if self.lab_rack_enabled {
                     self.lab_rack.ack(
                         cx.now(),
@@ -3538,7 +3639,7 @@ impl<'a> Socket<'a> {
 
         // start/stop the Zero Window Probe timer.
         if self.remote_win_len == 0
-            && !self.tx_buffer.is_empty()
+            && self.tx_queued() != 0
             && (self.timer.is_idle() || ack_len > 0)
             // In-flight data is handled by the retransmission timer.
             && self.flight_size() == 0
@@ -3650,11 +3751,11 @@ impl<'a> Socket<'a> {
         if self.lab_pending_repair > 0
             && self.state == State::Established
             && self.remote_win_len > 0
-            && !self.tx_buffer.is_empty()
+            && self.tx_queued() != 0
         {
             return true;
         }
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        if self.pending_fast_retransmit && self.tx_queued() != 0 {
             return true;
         }
 
@@ -3685,7 +3786,7 @@ impl<'a> Socket<'a> {
 
         // max sequence number we can send.
         let max_send_seq =
-            self.local_seq_no + core::cmp::min(self.remote_win_len, self.tx_buffer.len());
+            self.local_seq_no + core::cmp::min(self.remote_win_len, self.tx_queued());
 
         // Max amount of octets we can send.
         let capped_send_seq = if max_send_seq >= self.remote_last_seq {
@@ -3723,7 +3824,7 @@ impl<'a> Socket<'a> {
         // 1. We have unsent data that fits in the remote window.
         // 2. We have no unsent data.
         // This condition matches only if #2, because #1 is already covered by can_data and we're ORing them.
-        let can_fin = want_fin && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len();
+        let can_fin = want_fin && self.remote_last_seq == self.local_seq_no + self.tx_queued();
 
         can_send || can_fin
     }
@@ -3871,7 +3972,16 @@ impl<'a> Socket<'a> {
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
-                if !preserve { self.remote_last_seq = self.local_seq_no; }
+                if !preserve {
+                    #[cfg(feature = "alloc")]
+                    if self.lab_sparse_tx.as_ref().is_some_and(|q| q.has_freed_holes()) {
+                        // Losing the recovery journal must not turn retained SACKed
+                        // holes into bogus bytes or silently skip unacknowledged data.
+                        self.abort();
+                        return Ok(());
+                    }
+                    self.remote_last_seq = self.local_seq_no;
+                }
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -3903,7 +4013,7 @@ impl<'a> Socket<'a> {
                 }
             }
 
-            if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
+            if self.remote_win_len == 0 && self.tx_queued() != 0 {
                 // Start a zero-window probe timer, it will fire in the future and always send something
                 // so there is no infinite polling concern.
                 let delay = self.rtte.retransmission_timeout();
@@ -4126,7 +4236,7 @@ impl<'a> Socket<'a> {
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
                 let offset = if self.pending_fast_retransmit {
-                    let size = effective_mss.min(self.tx_buffer.len());
+                    let size = effective_mss.min(self.tx_queued());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = lab_tx_payload!(self, 0, size);
 
@@ -4141,7 +4251,7 @@ impl<'a> Socket<'a> {
                     let size = len
                         .min(effective_mss)
                         .min(self.remote_win_len)
-                        .min(self.tx_buffer.len());
+                        .min(self.tx_queued());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = lab_tx_payload!(self, 0, size);
                     sent_lab_rack = !repr.payload.is_empty();
@@ -4153,8 +4263,7 @@ impl<'a> Socket<'a> {
                 } else if tlp_due {
                     let in_flight = self.flight_size();
                     let new_len = self
-                        .tx_buffer
-                        .len()
+                        .tx_queued()
                         .saturating_sub(in_flight)
                         .min(self.remote_win_len.saturating_sub(in_flight))
                         .min(effective_mss);
@@ -4188,7 +4297,7 @@ impl<'a> Socket<'a> {
                         .lab_pending_repair
                         .min(effective_mss)
                         .min(self.remote_win_len)
-                        .min(self.tx_buffer.len());
+                        .min(self.tx_queued());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = lab_tx_payload!(self, 0, size);
                     sent_lab_repair = !repr.payload.is_empty();
@@ -4287,7 +4396,7 @@ impl<'a> Socket<'a> {
 
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
                 // flags, depending on whether the transmit half of the connection is open.
-                if offset + repr.payload.len() == self.tx_buffer.len() {
+                if offset + repr.payload.len() == self.tx_queued() {
                     match self.state {
                         State::FinWait1 | State::LastAck | State::Closing => {
                             repr.control = TcpControl::Fin
@@ -6964,6 +7073,28 @@ mod test {
     }
 
     #[cfg(feature = "alloc")]
+    #[test]
+    fn sparse_receipts_are_per_connection_and_need_explicit_negotiation() {
+        let mut s = socket();
+        let cap = s.send_capacity();
+        s.set_lab_brutal(80_000_000, 15);
+        s.set_lab_brutal_rack_rto(true);
+        assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2)); // before handshake
+        s.state = State::Established;
+        assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2)); // no peer SACK
+        s.remote_has_sack = true;
+        assert!(s.lab_sparse_summary().is_none()); // ordinary SACK alone is insufficient
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2));
+        assert_eq!(s.lab_sparse_summary(), Some((true, 0, 0)));
+        assert_eq!(s.send_slice(b"payload").unwrap(), 7);
+        assert_eq!(s.send_queue(), 7);
+        assert_eq!(lab_tx_payload!(s, 0, 7), b"payload");
+        s.reset();
+        assert!(s.lab_sparse_summary().is_none());
+        assert_eq!(s.send_capacity(), cap);
+        assert_eq!(s.send_queue(), 0);
+    }
+
     #[test]
     fn lab_owned_tx_keeps_bytes_until_ack_and_crosses_leases_without_corruption() {
         let mut s = socket_established();
