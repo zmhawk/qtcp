@@ -570,8 +570,18 @@ pub enum CongestionControl {
     Cubic,
 }
 
-/// A Transmission Control Protocol socket.
-///
+/// The model used by the experimental BBR sender.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LabBbrProfile {
+    #[default]
+    V1,
+    Next,
+}
+
+/// Version that an application may negotiate for the Next profile.
+/// This is not a TCP option or the irrevocable-SACK capability.
+pub const LAB_BBR_NEXT_V1: u8 = 1;
+
 /// Experimental sender pacing. Disabled by default.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum LabPacing {
@@ -587,6 +597,10 @@ pub enum LabPacing {
 struct LabPacer {
     mode: LabPacing,
     next: Option<Instant>,
+    #[cfg(feature = "alloc")]
+    ack_retime_basis: Option<(u64, u64)>, // last outbound MSS and header bytes
+    #[cfg(feature = "alloc")]
+    ack_retimes: [u64; 2], // updates, saved scheduled microseconds
     packets: u64,
     wire_bytes: u64,
     phase: bool,
@@ -602,6 +616,31 @@ struct LabPacer {
 }
 
 impl LabPacer {
+    #[cfg(feature = "alloc")]
+    fn accelerate_on_ack(&mut self, now: Instant, model_bps: u64, srtt_ms: u32) {
+        let (LabPacing::Fixed(old_wire), Some((mss, headers))) =
+            (self.mode, self.ack_retime_basis) else { return };
+        let Some(next) = self.next else { return };
+        let at = now.total_micros();
+        let remaining = next.total_micros().saturating_sub(at).max(0) as u64;
+        // The fix is a rescue for a stale long wait, not a new per-ACK
+        // pacing strategy. Normal slots and overdue slots stay untouched.
+        if remaining <= (u64::from(srtt_ms) * 1_000).max(250_000) { return; }
+        let new_wire = Self::bbr_wire_rate(model_bps, mss, headers);
+        if new_wire <= old_wire || old_wire == 0 { return; }
+        let revised = (u128::from(remaining) * u128::from(old_wire))
+            .div_ceil(u128::from(new_wire)) as i64;
+        self.next = Some(Instant::from_micros(at.saturating_add(revised)));
+        self.ack_retimes[0] += 1;
+        self.ack_retimes[1] = self.ack_retimes[1].saturating_add(remaining - revised as u64);
+        self.mode = LabPacing::Fixed(new_wire);
+    }
+
+    #[cfg(feature = "alloc")]
+    fn bbr_wire_rate(payload_bps: u64, mss: u64, headers: u64) -> u64 {
+        payload_bps.saturating_mul(mss.saturating_add(headers)).div_ceil(mss)
+    }
+
     fn quantum(&self, startup: bool) -> i64 {
         if startup { 0 } else { i64::from(self.quantum_us) }
     }
@@ -888,6 +927,16 @@ pub struct Socket<'a> {
     lab_bbr: Option<lab_bbr::Bbr>,
     #[cfg(feature = "alloc")]
     lab_brutal: Option<alloc::boxed::Box<lab_brutal::Brutal>>,
+    #[cfg(feature = "alloc")]
+    lab_bbr_copies: Option<alloc::boxed::Box<lab_brutal::RepairCopies>>,
+    #[cfg(feature = "alloc")]
+    lab_bbr_spare_copies: bool,
+    #[cfg(feature = "alloc")]
+    lab_bbr_head_credit: bool,
+    #[cfg(feature = "alloc")]
+    lab_bbr_head_credit_after: Option<Instant>,
+    #[cfg(feature = "alloc")]
+    lab_bbr_head_credit_sends: u64,
     lab_pacer: LabPacer,
     lab_sack_starts: u64,
     lab_window_update_evidence: u64,
@@ -1007,6 +1056,16 @@ impl<'a> Socket<'a> {
             lab_bbr: None,
             #[cfg(feature = "alloc")]
             lab_brutal: None,
+            #[cfg(feature = "alloc")]
+            lab_bbr_copies: None,
+            #[cfg(feature = "alloc")]
+            lab_bbr_spare_copies: false,
+            #[cfg(feature = "alloc")]
+            lab_bbr_head_credit: false,
+            #[cfg(feature = "alloc")]
+            lab_bbr_head_credit_after: None,
+            #[cfg(feature = "alloc")]
+            lab_bbr_head_credit_sends: 0,
             lab_pacer: LabPacer::default(),
             lab_sack_starts: 0,
             lab_window_update_evidence: 0,
@@ -1369,6 +1428,13 @@ impl<'a> Socket<'a> {
         if let Some(q) = self.lab_sparse_tx.take() {
             self.tx_buffer = SocketBuffer::new(alloc::vec![0; q.capacity()]);
         }
+        #[cfg(feature = "alloc")]
+        if let Some(q) = self.lab_bbr_copies.as_mut() { q.reset(); }
+        #[cfg(feature = "alloc")]
+        {
+            self.lab_bbr_head_credit_after = None;
+            self.lab_bbr_head_credit_sends = 0;
+        }
         self.rx_buffer.clear();
         self.rx_fin_received = false;
         self.lab_recovery_end = None;
@@ -1385,6 +1451,7 @@ impl<'a> Socket<'a> {
                 (m.preserve_on_rto, m.head_rescue, m.rto_head_only, m.rto_head_bounded);
             let (rack_sack_threshold, rack_retrans_evidence) = (m.rack_sack_threshold, m.rack_retrans_evidence);
             let (rack_rto_age, rack_rto_zero_reo) = (m.rack_rto_age, m.rack_rto_zero_reo);
+            let fast_head = m.fast_head;
             let cache_pipe = m.cache_pipe;
             let indexed_rack = m.unsacked_index.is_some();
             let bitmap_rack = m.unsacked_bits.is_some();
@@ -1409,6 +1476,7 @@ impl<'a> Socket<'a> {
             m.head_rescue = head_rescue;
             m.rack_sack_threshold = rack_sack_threshold;
             m.rack_retrans_evidence = rack_retrans_evidence;
+            m.fast_head = fast_head;
         }
         self.lab_tlp = LabTlp {
             enabled: self.lab_tlp.enabled,
@@ -1444,10 +1512,19 @@ impl<'a> Socket<'a> {
             let (ack_aggregation, conserve_recovery_window) =
                 (b.ack_aggregation, b.conserve_recovery_window);
             let defer_loss_plateau = b.defer_loss_plateau;
+            let startup_deferral_budget = b.startup_deferral_budget;
+            let startup_delivery_watermark = b.startup_delivery_watermark;
+            let bounded_probe_up = b.bounded_probe_up;
             let lab_bdp_floor_us = b.lab_bdp_floor_us;
+            let (profile, ack_retime) = (b.profile, b.ack_retime);
             *b = lab_bbr::Bbr::default();
+            b.profile = profile;
+            b.ack_retime = ack_retime;
             b.lab_bdp_floor_us = lab_bdp_floor_us;
             b.defer_loss_plateau = defer_loss_plateau;
+            b.startup_deferral_budget = startup_deferral_budget;
+            b.startup_delivery_watermark = startup_delivery_watermark;
+            b.bounded_probe_up = bounded_probe_up;
             b.ack_aggregation = ack_aggregation;
             b.conserve_recovery_window = conserve_recovery_window;
             b.startup_window_gain = startup_window_gain;
@@ -1865,7 +1942,7 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     pub fn lab_confirm_irrevocable_sack(&mut self, budget: usize, span_limit: usize, reclaim: bool) -> bool {
         if self.state != State::Established || !self.remote_has_sack
-            || !self.lab_board_enabled || self.lab_brutal.is_none()
+            || !self.lab_board_enabled || (self.lab_brutal.is_none() && self.lab_bbr.is_none())
             || self.tx_queued() != 0
             || self.lab_owned_tx.is_some() || self.lab_sparse_tx.is_some()
             || budget == 0 || budget != self.tx_buffer.capacity()
@@ -2196,6 +2273,24 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// With a live BBR recovery journal, leave fast loss detection to RACK.
+    /// TLP, RTO and the legacy fallback for an unavailable journal are unchanged.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_rack_only_fast_head(&mut self) {
+        if self.lab_bbr.is_some() && let Some(m) = self.lab_mature.as_mut() {
+            m.fast_head = lab_mature::FastHead::Never;
+        }
+    }
+
+    /// Experiment: permit the legacy fast-head shortcut during BBR Startup
+    /// only; later, let the live recovery journal apply its RACK timer.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_fast_head_startup_only(&mut self) {
+        if self.lab_bbr.is_some() && let Some(m) = self.lab_mature.as_mut() {
+            m.fast_head = lab_mature::FastHead::StartupOnly;
+        }
+    }
+
     #[cfg(feature = "alloc")]
     pub fn lab_rack_loss_options(&self) -> [bool; 3] {
         let [threshold, evidence] = self.lab_mature.as_ref().map_or([false; 2], |m| [m.rack_sack_threshold, m.rack_retrans_evidence]);
@@ -2205,6 +2300,34 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     pub fn set_lab_defer_loss_plateau(&mut self) {
         if let Some(b) = self.lab_bbr.as_mut() { b.defer_loss_plateau = true; }
+    }
+
+    /// Experiment: reset the Startup plateau only on unique delivery
+    /// sustained over at least one RTT, instead of resetting on a max sample.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_startup_delivery_watermark(&mut self, enabled: bool) {
+        assert_eq!(self.state, State::Closed);
+        self.lab_bbr.as_mut().expect("enable BBR first").startup_delivery_watermark = enabled;
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_bbr_startup_delivery_bps(&self) -> Option<u64> {
+        self.lab_bbr.as_ref()?.startup_delivery_interval_bps()
+    }
+
+    /// Optional whole-Startup recovery deferral budget. None preserves the
+    /// original budget of two per bandwidth plateau, Some(0) disables rechecks.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_startup_deferral_budget(&mut self, rounds: Option<u64>) {
+        assert_eq!(self.state, State::Closed);
+        self.lab_bbr.as_mut().expect("enable BBR first").startup_deferral_budget = rounds;
+    }
+
+    /// Full-bandwidth watermark, flat rounds, deferrals since growth,
+    /// total deferrals, and current recovery RTT (microseconds; 0 if absent).
+    #[cfg(feature = "alloc")]
+    pub fn lab_bbr_startup_snapshot(&self) -> Option<[u64; 5]> {
+        self.lab_bbr.as_ref().map(|b| b.startup_snapshot())
     }
 
     #[cfg(feature = "alloc")]
@@ -2268,7 +2391,7 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal_rack_rto(&mut self, zero_reo: bool) {
-        assert!(self.lab_brutal.is_some(), "enable Brutal first");
+        assert!(self.lab_brutal.is_some() || self.lab_bbr.is_some());
         let m = self.lab_mature.as_mut().unwrap();
         m.preserve_on_rto = true;
         m.rack_rto_age = true;
@@ -2712,6 +2835,10 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn set_lab_bbr(&mut self, enabled: bool) {
+        self.lab_bbr_copies = None;
+        self.lab_bbr_spare_copies = false;
+        self.lab_bbr_head_credit = false;
+        self.lab_bbr_head_credit_after = None;
         self.lab_bbr = enabled.then(lab_bbr::Bbr::default);
         if enabled {
             self.lab_brutal = None;
@@ -2720,11 +2847,151 @@ impl<'a> Socket<'a> {
             self.set_lab_pacing(LabPacing::Fixed(1));
         }
     }
+    /// Opt into the experimental BBR candidate before connect or listen.
+    /// Compared with the original BBRv1 model, give batched ACKs window
+    /// headroom (not more pacing rate), defer loss-limited Startup exit at
+    /// most twice when there is little queueing, and bound ProbeBW's up phase.
+    /// Irrevocable SACK and repair copies remain independent opt-ins.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_next(&mut self) {
+        assert_eq!(self.state, State::Closed);
+        self.set_lab_bbr(true);
+        self.lab_enable_bbr_next_policy();
+    }
+
+    #[cfg(feature = "alloc")]
+    fn lab_enable_bbr_next_policy(&mut self) {
+        self.set_lab_mature(true);
+        self.set_lab_board(true);
+        self.set_lab_tlp(true);
+        self.set_lab_rack_loss_options(true, false);
+        self.set_lab_brutal_rack_rto(false);
+        self.lab_bbr.as_mut().unwrap().enable_next_policy();
+    }
+
+    /// Promote a BBRv1 socket after a verified receiver offer on this
+    /// connection, only before sending any data in this direction.
+    /// Configure BBRv1 before connect/listen. An absent, unknown or late
+    /// offer leaves the selected profile unchanged. Does not enable any
+    /// separate receiver commitment, or add TCP options or stream bytes.
+    /// If the application has already sent its own negotiation payload on
+    /// this connection, keep V1 here or use pre-connect selection on a new flow.
+    #[cfg(feature = "alloc")]
+    pub fn negotiate_lab_bbr_next(&mut self, verified_peer_version: Option<u8>) -> Option<LabBbrProfile> {
+        let current = self.lab_bbr_profile()?;
+        if current == LabBbrProfile::V1
+            && verified_peer_version == Some(LAB_BBR_NEXT_V1)
+            && self.state == State::Established
+            && matches!(self.lab_pacer.mode, LabPacing::Fixed(_))
+            && self.lab_pacer.packets == 0
+            && self.tx_queued() == 0
+            && self.local_seq_no == self.remote_last_seq
+            && self.lab_sparse_tx.is_none()
+            && self.lab_bbr_copies.is_none()
+        {
+            self.lab_enable_bbr_next_policy();
+            Some(LabBbrProfile::Next)
+        } else {
+            Some(current)
+        }
+    }
+
+    /// Select a BBR profile before connect/listen using a verified result
+    /// from the application's capability negotiation. Unknown or absent
+    /// offers select the unchanged local BBRv1 model.
+    ///
+    /// A sender-only congestion controller needs no TCP peer negotiation on
+    /// its own. This policy is for applications that want a compatible
+    /// fallback before enabling a suite of coordinated extensions. The
+    /// library does not send negotiation bytes or negotiate SACK here.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_negotiated(&mut self, verified_peer_version: Option<u8>) -> LabBbrProfile {
+        assert_eq!(self.state, State::Closed);
+        if verified_peer_version == Some(LAB_BBR_NEXT_V1) {
+            self.set_lab_bbr_next();
+            LabBbrProfile::Next
+        } else {
+            self.set_lab_bbr(true);
+            LabBbrProfile::V1
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_bbr_profile(&self) -> Option<LabBbrProfile> {
+        self.lab_bbr.as_ref().map(|b| b.profile)
+    }
+
+    /// Disable ACK retiming for an A/B run (Next only).
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_ack_retime(&mut self, enabled: bool) {
+        if let Some(b) = self.lab_bbr.as_mut().filter(|b| b.profile == LabBbrProfile::Next) {
+            b.ack_retime = enabled;
+        }
+    }
+
+    /// ACK rate accelerations and total pacing wait removed, in µs.
+    #[cfg(feature = "alloc")]
+    pub fn lab_bbr_ack_retimes(&self) -> [u64; 2] {
+        self.lab_pacer.ack_retimes
+    }
+
+    /// Optional feedback-based repair copies with either BBR profile.
+    /// All copies use the BBR pacer and its model-window budget. Does not
+    /// enable Brutal or change the ordinary retransmission order.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_repair_feedback(&mut self, target_ppm: u32, spacing_ms: u64, lifetime_ms: u64) {
+        assert!(self.state == State::Closed && self.lab_bbr.is_some() && self.lab_board_enabled);
+        assert!((1..=1_000_000).contains(&target_ppm) && (1..=100).contains(&spacing_ms));
+        assert!(lifetime_ms > spacing_ms * 5 && lifetime_ms <= 700);
+        let mut q = lab_brutal::RepairCopies::new(0, Duration::from_millis(spacing_ms),
+            Duration::from_millis(lifetime_ms));
+        q.feedback_target = Some(target_ppm);
+        self.lab_bbr_copies = Some(alloc::boxed::Box::new(q));
+        self.lab_mature.as_mut().unwrap().copy_loss_feedback = Some(alloc::boxed::Box::default());
+    }
+
+    /// Experimental BBR copy admission: reserve model-window credit for
+    /// normal data and recovery, and bound the outstanding duplicate load.
+    /// Does not affect normal retransmissions or pacing configuration.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_copy_spare_only(&mut self, enabled: bool) {
+        assert!(self.state == State::Closed && self.lab_bbr_copies.is_some());
+        self.lab_bbr_spare_copies = enabled;
+    }
+
+    #[cfg(feature = "alloc")]
+    fn lab_bbr_spare_copy_credit(window: usize, mss: usize, flight: usize, copies: usize) -> usize {
+        let reserve = (window / 8).max(mss.saturating_mul(4));
+        let cap = (window / 16).max(mss);
+        window.saturating_sub(flight)
+            .saturating_sub(copies)
+            .saturating_sub(reserve)
+            .min(cap.saturating_sub(copies))
+    }
+
+    /// Lab-only: allow a known lost SND.UNA to temporarily exceed BBR's
+    /// ordinary model window by at most one MSS, once per measured RTT.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_bbr_head_credit(&mut self) {
+        assert_eq!(self.state, State::Closed);
+        assert!(self.lab_bbr.is_some());
+        self.lab_bbr_head_credit = true;
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_bbr_head_credit_sends(&self) -> u64 {
+        self.lab_bbr_head_credit_sends
+    }
+
     /// Enable experimental per-connection Brutal. Configure before connect/listen.
     /// The target is TCP payload bits/s before loss compensation.
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal(&mut self, target_bps: u64, gain_tenths: u16) {
         assert_eq!(self.state, State::Closed);
+        self.lab_bbr_copies = None;
+        self.lab_bbr_spare_copies = false;
+        self.lab_bbr_head_credit = false;
+        self.lab_bbr_head_credit_after = None;
         self.lab_brutal = Some(alloc::boxed::Box::new(lab_brutal::Brutal::new(target_bps, gain_tenths)));
         self.lab_bbr = None;
         self.set_lab_delivery(true);
@@ -2837,13 +3104,13 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn lab_feedback_copy_budgets(&self) -> Option<[u64; 8]> {
-        let q = self.lab_brutal.as_ref()?.repair_copies.as_ref()?;
+        let q = self.lab_bbr_copies.as_ref().or_else(|| self.lab_brutal.as_ref()?.repair_copies.as_ref())?;
         q.feedback_target.map(|_| q.feedback_budgets)
     }
 
     #[cfg(feature = "alloc")]
     pub fn lab_every_repair_copy_stats(&self) -> Option<[u64; 7]> {
-        Some(self.lab_brutal.as_ref()?.repair_copies.as_ref()?.stats)
+        Some(self.lab_bbr_copies.as_ref().or_else(|| self.lab_brutal.as_ref()?.repair_copies.as_ref())?.stats)
     }
 
     #[cfg(feature = "alloc")]
@@ -2883,6 +3150,7 @@ impl<'a> Socket<'a> {
     /// Extra packets and their IP-layer wire bytes (included in the common pacer totals).
     #[cfg(feature = "alloc")]
     pub fn lab_brutal_head_copies(&self) -> [u64; 2] {
+        if let Some(q) = &self.lab_bbr_copies { return [q.stats[4], q.stats[5]]; }
         self.lab_brutal.as_ref().map_or([0; 2], |b| {
             if let Some(q) = &b.repair_copies { [q.stats[4],q.stats[5]] }
             else { b.head_copy.counts() }
@@ -2895,7 +3163,7 @@ impl<'a> Socket<'a> {
             self.lab_waiting_rto_head() || self.lab_pacer.mode == LabPacing::Disabled {
             return None;
         }
-        let q = self.lab_brutal.as_ref()?.repair_copies.as_ref()?;
+        let q = self.lab_bbr_copies.as_ref().or_else(|| self.lab_brutal.as_ref()?.repair_copies.as_ref())?;
         let m = self.lab_mature.as_ref()?;
         let t = *q.pending.front()?;
         if t.expires <= now || t.seq < self.local_seq_no ||
@@ -2904,8 +3172,14 @@ impl<'a> Socket<'a> {
             return None;
         }
         let offset = t.seq - self.local_seq_no;
-        let credit = self.lab_recovery_window()?.saturating_sub(m.pipe())
-            .saturating_sub(q.outstanding(now));
+        let raw_window = self.lab_bbr.as_ref().map(|b| b.window(self.remote_mss));
+        let window = raw_window.or_else(|| self.lab_recovery_window())?;
+        let copies = q.outstanding(now);
+        let credit = if raw_window.is_some() && self.lab_bbr_spare_copies {
+            Self::lab_bbr_spare_copy_credit(window, self.remote_mss, m.pipe(), copies)
+        } else {
+            window.saturating_sub(m.pipe()).saturating_sub(copies)
+        };
         if t.len > max_len || t.len > credit ||
             offset + t.len > self.remote_win_len.min(self.tx_queued()) ||
             lab_tx_payload!(self, offset, t.len).len() != t.len {
@@ -2952,7 +3226,7 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     fn lab_recovery_window(&self) -> Option<usize> {
         if let Some(b) = self.lab_bbr.as_ref() {
-            Some(b.window(self.remote_mss))
+            Some(b.window(self.remote_mss).saturating_sub(self.lab_bbr_copies.as_ref().map_or(0, |q| q.outstanding(Instant::ZERO))))
         } else {
             self.lab_brutal.as_ref().map(|b| {
                 b.window(self.remote_mss, Duration::from_millis(self.rtte.srtt as u64))
@@ -3026,7 +3300,8 @@ impl<'a> Socket<'a> {
     fn lab_model_mature_fast_head(&mut self) -> bool {
         #[cfg(feature = "alloc")]
         if (self.lab_bbr.is_some() || self.lab_brutal.is_some()) && self.lab_mature_head() {
-            if self.lab_mature.as_mut().unwrap().force_head() {
+            let m = self.lab_mature.as_mut().unwrap();
+            if m.fast_head.allows(self.lab_bbr.as_ref().is_some_and(|b| b.startup())) && m.force_head() {
                 self.lab_sack_starts += 1;
             }
             return true;
@@ -3042,22 +3317,47 @@ impl<'a> Socket<'a> {
         false
     }
 
-    fn lab_mature_poll(&self) -> PollAt {
+    #[cfg(feature = "alloc")]
+    fn lab_head_credit_pick(
+        m: &lab_mature::Engine, ack: TcpSeqNumber, rwnd: usize, window: usize,
+        mss: usize, now: Instant, after: Option<Instant>,
+    ) -> Option<(TcpSeqNumber, usize)> {
+        if after.is_some_and(|deadline| now < deadline) {
+            return None;
+        }
+        let credit = window.saturating_add(mss).saturating_sub(m.pipe()).min(mss);
+        m.lost_head_with_credit(ack, rwnd, credit)
+    }
+
+    fn lab_mature_poll(&self, _now: Instant) -> PollAt {
         #[cfg(feature = "alloc")]
         if self.lab_mature_head() {
             let m = self.lab_mature.as_ref().unwrap();
             let next = if !m.in_recovery() || !m.has_loss() {
                 None
             } else if let Some(window) = self.lab_recovery_window() {
-                m.next_with_credit(self.local_seq_no, self.remote_win_len,
-                    window.saturating_sub(m.pipe()))
+                m.next_with_credit(self.local_seq_no, self.remote_win_len, window.saturating_sub(m.pipe()))
+                    .or_else(|| {
+                        if !self.lab_bbr_head_credit || self.lab_bbr.is_none() { return None; }
+                        Self::lab_head_credit_pick(m, self.local_seq_no, self.remote_win_len, window,
+                            self.remote_mss, _now, self.lab_bbr_head_credit_after)
+                    })
             } else {
                 m.next(self.local_seq_no, self.remote_win_len)
             };
             if m.waiting_to_enter() || next.is_some() {
                 return PollAt::Now;
             }
-            return m.due().map_or(PollAt::Ingress, PollAt::Time);
+            let due = m.due();
+            if self.lab_bbr_head_credit && m.in_recovery()
+                && let (Some(after), Some(window)) = (self.lab_bbr_head_credit_after, self.lab_recovery_window())
+                && after > _now
+                && Self::lab_head_credit_pick(m, self.local_seq_no, self.remote_win_len, window,
+                    self.remote_mss, after, None).is_some()
+            {
+                return PollAt::Time(due.map_or(after, |at| at.min(after)));
+            }
+            return due.map_or(PollAt::Ingress, PollAt::Time);
         }
         PollAt::Ingress
     }
@@ -3700,6 +4000,9 @@ impl<'a> Socket<'a> {
                         self.remote_mss,
                         self.rtte.srtt,
                     );
+                    if b.ack_retime && delivered > before {
+                        self.lab_pacer.accelerate_on_ack(cx.now(), b.rate(self.remote_mss, self.rtte.srtt), self.rtte.srtt);
+                    }
                     if b.snap(self.remote_mss, self.rtte.srtt)[0] == 3 {
                         obs.probe_limited();
                     }
@@ -4331,6 +4634,8 @@ impl<'a> Socket<'a> {
         let model_window = (!pace_hold && self.lab_mature_head())
             .then(|| self.lab_recovery_window()).flatten();
         #[cfg(feature = "alloc")]
+        let mut borrowed_head = false;
+        #[cfg(feature = "alloc")]
         let multi = if !pace_hold && self.lab_mature_head() {
             let m = self.lab_mature.as_mut().unwrap();
             if m.due().is_some_and(|due| due <= cx.now()) {
@@ -4363,7 +4668,15 @@ impl<'a> Socket<'a> {
                     self.local_seq_no,
                     self.remote_win_len,
                     window.saturating_sub(m.pipe()),
-                )
+                ).or_else(|| {
+                    if !self.lab_bbr_head_credit { return None; }
+                    let current = self.lab_bbr.as_ref()?.window(self.remote_mss)
+                        .saturating_sub(self.lab_bbr_copies.as_ref().map_or(0, |q| q.outstanding(cx.now())));
+                    let repair = Self::lab_head_credit_pick(m, self.local_seq_no, self.remote_win_len,
+                        window.min(current), self.remote_mss, cx.now(), self.lab_bbr_head_credit_after)?;
+                    borrowed_head = true;
+                    Some(repair)
+                })
             } else {
                 m.next(self.local_seq_no, self.remote_win_len)
             }
@@ -4392,7 +4705,7 @@ impl<'a> Socket<'a> {
             && rack_repair.is_none()
             && self.lab_tlp_deadline().is_some_and(|at| at <= cx.now());
         #[cfg(feature = "alloc")]
-        if let (Some(q), Some(m)) = (self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut()),
+        if let (Some(q), Some(m)) = (self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut())),
                                      self.lab_mature.as_ref()) {
             let ack = self.local_seq_no;
             q.prune(cx.now(), |t| t.seq >= ack && m.next_exact_retransmit_number(t.seq, t.len).is_some());
@@ -4566,7 +4879,7 @@ impl<'a> Socket<'a> {
                     if len > effective_mss {
                         #[cfg(feature = "alloc")]
                         {
-                            let q = self.lab_brutal.as_mut().unwrap().repair_copies.as_mut().unwrap();
+                            let q = self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut())).unwrap();
                             q.prune(cx.now(), |t| t.len <= effective_mss);
                         }
                         return Ok(());
@@ -4789,10 +5102,17 @@ impl<'a> Socket<'a> {
         }
         emit(cx, packet_meta, (ip_repr, repr))?;
         #[cfg(feature = "alloc")]
+        if borrowed_head && repr.seq_number == self.local_seq_no && !repr.payload.is_empty()
+            && multi.is_some() && !self.pending_fast_retransmit
+        {
+            self.lab_bbr_head_credit_after = Some(cx.now() + Duration::from_millis(self.rtte.srtt.max(1) as u64));
+            self.lab_bbr_head_credit_sends += 1;
+        }
+        #[cfg(feature = "alloc")]
         if repair_copy.is_some() {
             let bytes = ip_header_len + repr.buffer_len();
             self.lab_pacer.sent(cx.now(), bytes, 0, self.rtte.srtt, false);
-            self.lab_brutal.as_mut().unwrap().repair_copies.as_mut().unwrap().sent(
+            self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut())).unwrap().sent(
                 repr.payload.len(), bytes, cx.now(), Duration::from_millis(self.rtte.srtt.max(1) as u64),
             );
             return Ok(());
@@ -4864,7 +5184,7 @@ impl<'a> Socket<'a> {
                 for (i, part) in repr.payload.chunks(wire_mss).enumerate() {
                     let lo = repr.seq_number + i * wire_mss;
                     let frontier = self.remote_last_seq + i * wire_mss;
-                    let q = self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut());
+                    let q = self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut()));
                     let prior = if q.is_some() && lo < frontier {
                         m.next_exact_retransmit_number(lo, part.len())
                     } else { None };
@@ -4897,7 +5217,10 @@ impl<'a> Socket<'a> {
                 let wire_rate = if b.rate_is_payload {
                     let headers = wire_headers;
                     let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(headers)).max(1) as u64;
-                    rate.saturating_mul(mss.saturating_add(headers as u64)).div_ceil(mss)
+                    if b.ack_retime {
+                        self.lab_pacer.ack_retime_basis = Some((mss, headers as u64));
+                    }
+                    LabPacer::bbr_wire_rate(rate, mss, headers as u64)
                 } else {
                     rate
                 };
@@ -5121,7 +5444,7 @@ impl<'a> Socket<'a> {
                 timeout_poll_at,
                 delayed_ack_poll_at,
                 rack_poll_at,
-                gated(self.lab_mature_poll()),
+                gated(self.lab_mature_poll(cx.now())),
                 #[cfg(feature = "alloc")]
                 gated(self.lab_brutal_head_copy(cx.now()).map_or(PollAt::Ingress, |(_, at)| PollAt::Time(at))),
                 #[cfg(feature = "alloc")]
@@ -7422,6 +7745,138 @@ mod test {
         q.release(2);
         assert!(q.bytes(0, 1).is_empty());
         assert!(q.ranges.is_empty());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_rack_only_consumes_early_head_hint_without_forcing_loss() {
+        for enabled in [false, true] {
+            let mut s = socket();
+            s.set_lab_bbr_next();
+            if enabled { s.set_lab_bbr_rack_only_fast_head(); }
+            s.reset();
+            s.state = State::Established;
+            s.remote_has_sack = true;
+            s.remote_win_len = 64;
+            let seq = s.local_seq_no;
+            let m = s.lab_mature.as_mut().unwrap();
+            assert_eq!(m.fast_head.allows(true), !enabled);
+            m.sent(seq, seq + 10, seq, Instant::ZERO, seq);
+            assert!(s.lab_model_mature_fast_head()); // no legacy timer fallback
+            assert_eq!(s.lab_mature.as_ref().unwrap().has_loss(), !enabled);
+            assert_eq!(s.lab_sack_start_counts()[0], u64::from(!enabled));
+            s.remote_has_sack = false;
+            assert!(!s.lab_model_mature_fast_head()); // journal cannot own this flow
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_startup_only_fast_head_survives_reset_and_allows_only_startup() {
+        let mut s = socket();
+        s.set_lab_bbr_next();
+        s.set_lab_bbr_fast_head_startup_only();
+        s.reset();
+        let policy = s.lab_mature.as_ref().unwrap().fast_head;
+        assert!(policy.allows(true));
+        assert!(!policy.allows(false));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_ack_acceleration_reprices_remaining_wait_without_credit() {
+        let mut p = LabPacer {
+            mode: LabPacing::Fixed(10_000),
+            next: Some(Instant::from_millis(2000)),
+            ack_retime_basis: Some((1400, 40)),
+            ..LabPacer::default()
+        };
+        let now = Instant::from_millis(300);
+        p.accelerate_on_ack(now, 200_000, 300);
+        let at = p.next.unwrap();
+        assert_eq!(at, Instant::from_micros(382639));
+        assert_eq!((p.packets, p.wire_bytes), (0, 0));
+        p.accelerate_on_ack(now, 200_000, 300);
+        p.accelerate_on_ack(now, 100_000, 300);
+        assert_eq!(p.next, Some(at));
+        let late = Instant::from_millis(500);
+        p.accelerate_on_ack(late, 300_000, 300);
+        assert_eq!(p.next, Some(at));
+        assert_eq!(p.ack_retimes[0], 1);
+        p.next = Some(Instant::from_millis(790)); // 290 ms < one RTT
+        p.accelerate_on_ack(late, 300_000, 300);
+        assert_eq!(p.next, Some(Instant::from_millis(790)));
+        assert_eq!(p.ack_retimes[0], 1);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_negotiated_profile_falls_back_to_v1_and_reset_keeps_policy() {
+        for (offer, expected) in [
+            (None, LabBbrProfile::V1),
+            (Some(99), LabBbrProfile::V1),
+            (Some(LAB_BBR_NEXT_V1), LabBbrProfile::Next),
+        ] {
+            let mut s = socket();
+            assert_eq!(s.set_lab_bbr_negotiated(offer), expected);
+            s.reset();
+            assert_eq!(s.lab_bbr_profile(), Some(expected));
+            assert_eq!(s.lab_bbr.as_ref().unwrap().ack_retime, expected == LabBbrProfile::Next);
+            assert!(s.lab_sparse_summary().is_none());
+            s.set_lab_bbr_ack_retime(true);
+            assert_eq!(s.lab_bbr.as_ref().unwrap().ack_retime, expected == LabBbrProfile::Next);
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_head_credit_waits_for_cooldown_and_bounds_window_overrun() {
+        let seq = TcpSeqNumber(100);
+        let mut e = lab_mature::Engine::default();
+        let at = Instant::from_millis(0);
+        e.sent(seq, seq + 100, seq, at, seq);
+        e.sent(seq + 100, seq + 200, seq + 100, at, seq);
+        e.enter_model_window(seq + 200);
+        assert!(e.force_head());
+        let pick = Socket::lab_head_credit_pick;
+        let deadline = Instant::from_millis(300);
+        assert_eq!(pick(&e, seq, 200, 100, 100, at, Some(deadline)), None);
+        assert_eq!(pick(&e, seq, 200, 99, 100, deadline, Some(deadline)), None);
+        assert_eq!(pick(&e, seq, 200, 100, 100, deadline, Some(deadline)), Some((seq, 100)));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_spare_copy_credit_reserves_window_and_bounds_duplicate_flight() {
+        let credit = Socket::lab_bbr_spare_copy_credit;
+        assert_eq!(credit(64_000, 1_000, 40_000, 0), 4_000);
+        assert_eq!(credit(64_000, 1_000, 52_000, 3_000), 1_000);
+        assert_eq!(credit(64_000, 1_000, 55_100, 0), 900);
+        assert_eq!(credit(64_000, 1_000, 40_000, 4_000), 0);
+        assert_eq!(credit(4_000, 1_000, 0, 0), 0);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_next_profile_is_opt_in_and_survives_reset_without_default_copies() {
+        let mut s = socket();
+        s.set_lab_bbr(true);
+        assert!(!s.lab_bbr.as_ref().unwrap().bounded_probe_up);
+        s.set_lab_bbr_next();
+        s.reset();
+        let b = s.lab_bbr.as_ref().unwrap();
+        assert!(b.bounded_probe_up && b.ack_aggregation && b.defer_loss_plateau);
+        assert!(s.lab_board_enabled && s.lab_tlp.enabled);
+        assert!(s.lab_mature.as_ref().unwrap().rack_rto_age);
+        assert!(s.lab_brutal_snap().is_none());
+        assert!(s.lab_feedback_copy_budgets().is_none());
+        assert!(s.lab_sparse_summary().is_none());
+        s.set_lab_bbr_repair_feedback(10, 40, 280);
+        s.reset();
+        assert_eq!(s.lab_feedback_copy_budgets(), Some([0; 8]));
+        s.set_lab_bbr(true);
+        assert!(!s.lab_bbr.as_ref().unwrap().bounded_probe_up);
+        assert!(s.lab_feedback_copy_budgets().is_none());
     }
 
     #[cfg(feature = "alloc")]

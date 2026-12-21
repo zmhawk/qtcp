@@ -263,9 +263,15 @@ pub(super) struct RepairCopies {
 }
 
 impl RepairCopies {
-    fn new(extras: u8, spacing: Duration, lifetime: Duration) -> Self {
+    pub(super) fn new(extras: u8, spacing: Duration, lifetime: Duration) -> Self {
         Self { extras, spacing, lifetime, feedback_target: None, feedback_budgets: [0;8], pending: VecDeque::new(),
             flight: VecDeque::new(), flight_bytes: 0, stats: [0; 7] }
+    }
+
+    pub(super) fn reset(&mut self) {
+        let feedback = self.feedback_target;
+        *self = Self::new(self.extras, self.spacing, self.lifetime);
+        self.feedback_target = feedback;
     }
 
     pub(super) fn arm(&mut self, seq: TcpSeqNumber, len: usize, ack: TcpSeqNumber,

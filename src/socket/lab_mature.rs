@@ -258,6 +258,24 @@ impl SackHistory {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FastHead {
+    #[default]
+    Always,
+    StartupOnly,
+    Never,
+}
+
+impl FastHead {
+    pub(super) fn allows(self, startup: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::StartupOnly => startup,
+            Self::Never => false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Engine {
     tx: VecDeque<Segment>,
@@ -304,6 +322,7 @@ pub(super) struct Engine {
     pub(super) rto_head_probes: u64,
     pub(super) head_rescue: bool,
     pub(super) rack_sack_threshold: bool,
+    pub(super) fast_head: FastHead,
     pub(super) rack_retrans_evidence: bool,
     pub(super) rwnd_stall: bool,
     pub(super) head_rescues: u64,
@@ -1037,6 +1056,16 @@ impl Engine {
         });
         self.counts[0] += 1;
     }
+    /// The exception is strictly for the already-declared lost SND.UNA.
+    pub(super) fn lost_head_with_credit(
+        &self, ack: TcpSeqNumber, win: usize, credit: usize,
+    ) -> Option<(TcpSeqNumber, usize)> {
+        self.episode.as_ref()?;
+        self.tx.front().filter(|x| {
+            x.lo == ack && x.lost && !x.sacked && x.len() <= win && x.len() <= credit
+        }).map(|x| (x.lo, x.len()))
+    }
+
     pub(super) fn next(&self, ack: TcpSeqNumber, win: usize) -> Option<(TcpSeqNumber, usize)> {
         self.next_with_credit(ack, win, self.budget()?)
     }
@@ -1067,6 +1096,20 @@ mod tests {
         Instant::from_millis(n)
     }
 
+
+    #[test]
+    fn lost_head_exception_respects_the_remaining_window_and_never_sends_new_data() {
+        let seq = TcpSeqNumber(100);
+        let mut e = Engine::default();
+        e.sent(seq, seq + 100, seq, ms(0), seq);
+        e.enter_model_window(seq + 100);
+        assert_eq!(e.lost_head_with_credit(seq, 100, 100), None);
+        assert!(e.force_head());
+        assert_eq!(e.lost_head_with_credit(seq, 99, 100), None);
+        assert_eq!(e.lost_head_with_credit(seq, 100, 99), None);
+        assert_eq!(e.lost_head_with_credit(seq + 1, 100, 100), None);
+        assert_eq!(e.lost_head_with_credit(seq, 100, 100), Some((seq, 100)));
+    }
 
     #[test]
     fn copy_feedback_counts_each_uncopied_attempt_once_and_ages_out() {
@@ -1470,6 +1513,30 @@ mod tests {
             let board = LabSackBoard::default();
             e.acknowledge(start + 100, start, ms(now), &board, [None; 3], 100);
             assert_eq!(e.latest.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn plausible_sack_of_later_repair_can_make_an_older_repair_due_again() {
+        let head = TcpSeqNumber(100);
+        let high = head + 200;
+        for (enabled, at, expected) in [(false, 230, false), (true, 229, false), (true, 230, true)] {
+            let mut e = Engine {
+                rack_retrans_evidence: enabled,
+                min_rtt: Some(Duration::from_millis(100)),
+                srtt: Some(Duration::from_millis(100)),
+                ..Engine::default()
+            };
+            e.sent(head, head + 100, head, ms(1), head);
+            e.sent(head + 100, high, head + 100, ms(2), head);
+            e.sent(head, head + 100, high, ms(100), head);
+            e.sent(head + 100, high, high, ms(130), head);
+            let sack = [Some((200, 300)), None, None];
+            let mut board = LabSackBoard::default();
+            board.observe(head, high, sack);
+            e.acknowledge(head, head, ms(at), &board, sack, 100);
+            assert!(e.tx[1].sacked);
+            assert_eq!(e.tx[0].lost, expected);
         }
     }
 
