@@ -12,7 +12,7 @@ use super::tuning::Tuning;
 use std::{
     collections::BTreeMap,
     io::{self, Read},
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     pin::Pin,
     sync::{
@@ -402,8 +402,8 @@ impl Drop for QStream {
 pub fn start(
     dial: bool,
     interface: &str,
-    local: Ipv4Addr,
-    peer: Option<Ipv4Addr>,
+    local: IpAddr,
+    peer: Option<IpAddr>,
     port: u16,
     limit: usize,
     tuning: Tuning,
@@ -412,7 +412,7 @@ pub fn start(
     Box<dyn std::error::Error + Send + Sync>,
 > {
     if Some(local) == peer || (dial && peer.is_none()) || port == 0 || (FIRST..=LAST).contains(&port) {
-        return Err("use distinct peer IPv4 addresses and qtcp port outside 24000–24999".into());
+        return Err("use distinct peer IP addresses and qtcp port outside 24000–24999".into());
     }
     let ports = if dial {
         LinuxTcpPorts::Dial {
@@ -425,8 +425,8 @@ pub fn start(
     };
     tuning.validate()?;
     let mut dev = match peer {
-        Some(peer) => LinuxTcpDevice::<MTU>::new(interface, local, peer, ports)?,
-        None => LinuxTcpDevice::<MTU>::listen(interface, local, port)?,
+        Some(peer) => LinuxTcpDevice::<MTU>::new_ip(interface, local, peer, ports)?,
+        None => LinuxTcpDevice::<MTU>::listen_ip(interface, local, port)?,
     };
     // Explicit lab-only link selection. Default stays on IP-routed TX.
     if std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1") {
@@ -474,10 +474,19 @@ pub fn start(
     let mut config = Config::new(HardwareAddress::Ip);
     config.random_seed = u64::from_ne_bytes(seed);
     let mut iface = Interface::new(config, &mut dev, qtcp_now());
-    iface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(local), 32)).unwrap());
-    // Medium::Ip uses the Linux raw socket for actual destination routing.
-    // The default route just permits all remote addresses in smoltcp.
-    iface.routes_mut().add_default_ipv4_route(peer.unwrap_or(local))?;
+    if local.is_unspecified() {
+        // The device independently filters destinations against OS-owned
+        // addresses. The stack uses the packet's concrete destination as
+        // the accepted socket's local endpoint, not the wildcard address.
+        iface.set_any_ip(true);
+    } else {
+        iface.update_ip_addrs(|a| a.push(IpCidr::new(local.into(), if local.is_ipv4() { 32 } else { 128 })).unwrap());
+    }
+    // The kernel performs actual routed transmission.
+    match peer.unwrap_or(local) {
+        IpAddr::V4(ip) => { iface.routes_mut().add_default_ipv4_route(if ip.is_unspecified() { Ipv4Addr::LOCALHOST } else { ip })?; }
+        IpAddr::V6(ip) => { iface.routes_mut().add_default_ipv6_route(if ip.is_unspecified() { Ipv6Addr::LOCALHOST } else { ip })?; }
+    }
     if !iface.brutal_path_persistence_active() {
         eprintln!("qtcp bandwidth history storage unavailable; keeping in-memory history");
     }
@@ -533,7 +542,7 @@ fn qtcp_now() -> Instant { Instant::from(std::time::Instant::now()) }
 struct Reactor {
     dial: bool,
     tuning: Tuning,
-    peer: Option<Ipv4Addr>,
+    peer: Option<IpAddr>,
     port: u16,
     limit: usize,
     shared: Arc<Mutex<Shared>>,
@@ -609,7 +618,7 @@ impl Reactor {
                             continue;
                         };
                         let mut s = tuning.socket();
-                        match s.connect(self.iface.context(), (self.peer.expect("dial peer validated"), self.port), port) {
+                        match s.connect(self.iface.context(), (IpAddress::from(self.peer.expect("dial peer validated")), self.port), port) {
                             Ok(()) => {
                                 let handle = sockets.add(s);
                                 active.insert(handle, Record::default());
@@ -700,7 +709,7 @@ impl Reactor {
             if native_gso_stats && stat_at.elapsed().as_secs() >= 1 {
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|
-                    self.peer.and_then(|peer| self.iface.brutal_path_bandwidth(addr.address(), IpAddress::Ipv4(peer))));
+                    self.peer.and_then(|peer| self.iface.brutal_path_bandwidth(addr.address(), IpAddress::from(peer))));
                 let rx_queue = self.dev.packet_rx_queue_stats();
                 eprintln!("TX-STATS sndbuf={:?} tx={:?} rx={:?} rx_queue={:?} history_bps={:?}",
                     self.dev.tx_socket_buffer_bytes(), tx, self.dev.rx_stats(), rx_queue, history);

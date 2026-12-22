@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -21,8 +21,8 @@ pub struct Settings {
     pub protocol: Protocol,
     pub mode: Mode,
     pub interface: String,
-    pub local_ip: Ipv4Addr,
-    pub peer_ip: Option<Ipv4Addr>,
+    pub local_ip: IpAddr,
+    pub peer_ip: Option<IpAddr>,
     pub wire_port: u16,
     pub listen: Option<SocketAddr>,
     pub target: Option<SocketAddr>,
@@ -45,10 +45,10 @@ struct FileConfig {
     protocol: Protocol,
     #[serde(skip)]
     mode: Mode,
-    peer: Option<Ipv4Addr>,
+    peer: Option<IpAddr>,
     port: u16,
     interface: Option<String>,
-    local_ip: Option<Ipv4Addr>,
+    local_ip: Option<IpAddr>,
     #[serde(skip)]
     services: BTreeMap<String, Service>,
     #[serde(skip)]
@@ -167,15 +167,19 @@ impl TlsSpec {
 
 /// Use the OS's actual route lookup; overrides are useful for multihomed hosts.
 /// No route, address, or interface is changed.
-fn route(peer: Option<Ipv4Addr>, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
+fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
+    if peer.is_none() && local.is_none_or(|ip| ip.is_unspecified()) {
+        return Ok((interface.unwrap_or("").to_owned(), local.unwrap_or(Ipv4Addr::UNSPECIFIED.into())));
+    }
     if let (Some(device), Some(source)) = (interface, local) {
         return Ok((device.to_owned(), source));
     }
     // A listener without a peer uses the default outbound interface. This
     // is a local route-table query, not a packet sent to the query address.
-    let query = peer.unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
+    let family_v6 = peer.or(local).is_some_and(|p| p.is_ipv6());
+    let query = peer.unwrap_or(if family_v6 { "2606:4700:4700::1111".parse().unwrap() } else { Ipv4Addr::new(1, 1, 1, 1).into() });
     let mut command = Command::new("ip");
-    command.args(["-4", "route", "get", &query.to_string()]);
+    command.args([if family_v6 { "-6" } else { "-4" }, "route", "get", &query.to_string()]);
     if let Some(source) = local { command.args(["from", &source.to_string()]); }
     if let Some(device) = interface { command.args(["oif", device]); }
     // Linux route policy may distinguish TCP and UDP.
@@ -185,22 +189,22 @@ fn route(peer: Option<Ipv4Addr>, interface: Option<&str>, local: Option<Ipv4Addr
         return parse_route(&String::from_utf8(output.stdout)?, interface, local);
     }
     if peer.is_some() {
-        return Err(format!("IPv4 route to {query}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+        return Err(format!("IP route to {query}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
     }
     // An isolated or directly connected listener may have no default route.
     // In that case a unique matching non-loopback IPv4 address is sufficient.
-    let result = Command::new("ip").args(["-o", "-4", "addr", "show", "scope", "global"]).output()?;
-    if !result.status.success() { return Err("cannot enumerate local IPv4 addresses".into()); }
+    let result = Command::new("ip").args(["-o", if family_v6 { "-6" } else { "-4" }, "addr", "show", "scope", "global"]).output()?;
+    if !result.status.success() { return Err("cannot enumerate local IP addresses".into()); }
     unique_local_address(&String::from_utf8(result.stdout)?, interface, local)
 }
 
-fn unique_local_address(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
+fn unique_local_address(out: &str, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
     let mut candidates = Vec::new();
     for line in out.lines() {
         let words: Vec<_> = line.split_whitespace().collect();
-        if words.len() < 4 || words[2] != "inet" { continue; }
+        if words.len() < 4 || !matches!(words[2], "inet" | "inet6") { continue; }
         let name = words[1].split('@').next().unwrap_or(words[1]);
-        let Some(ip) = words[3].split('/').next().and_then(|s| s.parse::<Ipv4Addr>().ok()) else { continue; };
+        let Some(ip) = words[3].split('/').next().and_then(|s| s.parse::<IpAddr>().ok()) else { continue; };
         if interface.is_some_and(|dev| dev != name) || local.is_some_and(|src| src != ip) { continue; }
         candidates.push((name.to_owned(), ip));
     }
@@ -209,7 +213,7 @@ fn unique_local_address(out: &str, interface: Option<&str>, local: Option<Ipv4Ad
         _ => Err("ambiguous listener interface/source; set interface and local_ip".into()),
     }
 }
-fn parse_route(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
+fn parse_route(out: &str, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
     let words: Vec<_> = out.split_whitespace().collect();
     let field = |name| words.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1]);
     let device = match interface.or_else(|| field("dev")) {
@@ -218,7 +222,7 @@ fn parse_route(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> R
     };
     let source = match local {
         Some(source) => source,
-        None => field("src").ok_or("route lookup did not return a source IPv4 address")?.parse()?,
+        None => field("src").ok_or("route lookup did not return a source IP address")?.parse()?,
     };
     Ok((device, source))
 }
@@ -255,7 +259,10 @@ impl FileConfig {
             return Err("port must be nonzero and outside the qtcp local source-port pool".into());
         }
         if self.max_connections == 0 { return Err("max_connections must be positive".into()); }
-        if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IPv4)".into()); }
+        if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IP)".into()); }
+        if self.peer.is_some_and(|peer| peer.is_unspecified() || self.local_ip.is_some_and(|local| local.is_ipv4() != peer.is_ipv4() || local.is_unspecified())) {
+            return Err("peer and local_ip must have the same IP family and use concrete addresses".into());
+        }
         if self.services.is_empty() && self.forwards.is_empty() {
             return Err("define at least one [services.NAME] or [forwards.NAME]".into());
         }
@@ -389,7 +396,7 @@ impl Settings {
         }
         for (index, (name, a)) in groups.iter().enumerate() {
             for (other, b) in &groups[..index] {
-                if a.mode == b.mode && a.local_ip == b.local_ip && a.interface == b.interface
+                if a.mode == b.mode && a.local_ip.is_ipv4() == b.local_ip.is_ipv4() && (a.local_ip == b.local_ip || a.local_ip.is_unspecified() || b.local_ip.is_unspecified()) && (a.interface == b.interface || a.interface.is_empty() || b.interface.is_empty())
                     && a.wire_port == b.wire_port && (a.mode == Mode::Accept || a.peer_ip == b.peer_ip) {
                     return Err(format!("{name} conflicts with {other}; combine their named services in one peer configuration").into());
                 }
@@ -404,7 +411,7 @@ impl Settings {
         let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, requires_mtls)?;
         let client_permissions = config.clients.map(|clients| ClientPermissions::load(base, clients)).transpose()?;
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
-        if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
+        if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IP addresses".into()); }
         let tuning = config.tuning.unwrap_or_default().resolve(defaults)?;
         let resolve = |path: &str, spec: Option<TuningSpec>| -> Result<Tuning, Error> {
             if config.mode == Mode::Accept && spec.is_some() {
@@ -768,6 +775,7 @@ dynamic=true
     fn route_lookup_parses_gateway_and_direct_route() {
         assert_eq!(parse_route("192.0.2.1 via 192.0.2.254 dev eth0 src 192.0.2.2 uid 0\n cache", None, None).unwrap(), ("eth0".into(), "192.0.2.2".parse().unwrap()));
         assert_eq!(parse_route("192.0.2.1 from 192.0.2.2 dev eth0 uid 0", None, Some("192.0.2.2".parse().unwrap())).unwrap().0, "eth0");
+        assert_eq!(parse_route("2001:db8::2 via fe80::1 dev eth0 src 2001:db8::1", None, None).unwrap(), ("eth0".into(), "2001:db8::1".parse().unwrap()));
     }
 
     #[test]
@@ -775,6 +783,8 @@ dynamic=true
         let server = endpoint("[listen]\nprotocol='tcp'\nport=41000\n[services.web]\ntarget='127.0.0.1:80'", "listen");
         assert!(server.validate().is_ok());
         assert!(server.peer.is_none());
+        assert_eq!(route(None, None, None).unwrap(), (String::new(), "0.0.0.0".parse().unwrap()));
+        assert_eq!(route(None, None, Some("::".parse().unwrap())).unwrap(), (String::new(), "::".parse().unwrap()));
         let client = endpoint("[peers.main]\nprotocol='tcp'\nport=41000\n[forwards.web]\npeer='main'\nservice='web'\nlisten='127.0.0.1:80'", "peers.main");
         assert!(client.validate().is_err());
         let one = "2: veth0@if3 inet 192.0.2.1/30 scope global veth0";

@@ -58,7 +58,7 @@ defmt = ["dep:defmt", "heapless/defmt"]
 "medium-ieee802154" = ["socket", "proto-sixlowpan"]
 
 "phy-raw_socket" = ["std", "libc"]
-"phy-linux-tcp" = ["std", "libc", "medium-ip", "proto-ipv4", "segmentation-offload"]
+"phy-linux-tcp" = ["std", "libc", "medium-ip", "proto-ipv4", "proto-ipv6", "segmentation-offload"]
 "phy-tuntap_interface" = ["std", "libc"]
 
 "proto-ipv4" = []

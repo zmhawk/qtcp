@@ -1,11 +1,11 @@
 #![allow(unsafe_code)]
 
-//! Linux IPv4 TCP device scoped to an explicit local address and port set.
+//! Linux IPv4/IPv6 TCP device scoped to local addresses and a port set.
 use super::linux_rx_offload::{RECORD_LEN, Split, VNET_LEN, Virtio};
 #[cfg(feature = "segmentation-offload")]
 use crate::phy::PacketMeta;
 #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp"))]
-use crate::{phy::Checksum, wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket}};
+use crate::{phy::Checksum, wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket}};
 
 use crate::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use crate::time::Instant;
@@ -13,7 +13,7 @@ use crate::time::Instant;
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Which ports are accepted from the configured peer or listener.
@@ -289,7 +289,7 @@ impl LinuxTcpTx {
                 unsafe { libc::sendmsg(fd, &msg, 0) }
             } else if let Some(destination) = &destination {
                 unsafe { libc::sendto(fd, bytes.as_ptr().cast(), bytes.len(), 0,
-                    (destination as *const libc::sockaddr_in).cast(), core::mem::size_of_val(destination) as _) }
+                    destination.ptr(), destination.len()) }
             } else { unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) } };
             if n == bytes.len() as isize {
                 self.stats.accepted_segments += 1;
@@ -347,7 +347,7 @@ impl LinuxTcpTx {
                 let mut iov: [libc::iovec; TX_BATCH] = unsafe { core::mem::zeroed() };
                 let mut msgs: [libc::mmsghdr; TX_BATCH] = unsafe { core::mem::zeroed() };
                 let mut controls = [TxtimeControl([0;32]); TX_BATCH];
-                let mut destinations = [core::mem::MaybeUninit::<libc::sockaddr_in>::uninit(); TX_BATCH];
+                let mut destinations = [core::mem::MaybeUninit::<RawAddress>::uninit(); TX_BATCH];
                 for (i, (bytes, due)) in self.pending.iter().take(count).enumerate() {
                     iov[i] = libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
                     msgs[i].msg_hdr.msg_iov = &mut iov[i];
@@ -355,7 +355,7 @@ impl LinuxTcpTx {
                     if self.unconnected {
                         // Any malformed deferred packet is subsequently
                         // classified by try_send_one on individual failure.
-                        let dest = destinations[i].write(packet_destination(bytes).unwrap_or_else(|| addr(Ipv4Addr::UNSPECIFIED)));
+                        let dest = destinations[i].write(packet_destination(bytes).unwrap_or_else(|| addr(IpAddr::V4(Ipv4Addr::UNSPECIFIED))));
                         attach_destination(&mut msgs[i].msg_hdr, dest);
                     }
                     if let Some(due) = due {
@@ -396,9 +396,10 @@ impl LinuxTcpTx {
         let mut work = std::mem::take(&mut self.work);
         let frame = &mut work[..len + 14];
         // Shared splitter is Ethernet-shaped; these bytes never leave userspace.
-        frame[12..14].copy_from_slice(&[8, 0]);
+        let v6 = frame[14] >> 4 == 6;
+        frame[12..14].copy_from_slice(if v6 { &[0x86, 0xdd] } else { &[8, 0] });
         let mut vnet = [0; VNET_LEN];
-        vnet[1] = 1; // TCPv4
+        vnet[1] = if v6 { 4 } else { 1 }; // TCPv6 or TCPv4
         vnet[4..6].copy_from_slice(&mss.to_ne_bytes());
         let Some(mut split) = Split::new(Virtio::parse(&vnet).unwrap(), frame, mtu + 14) else {
             self.stats.invalid_trains += 1;
@@ -417,7 +418,7 @@ impl LinuxTcpTx {
         // A kernel-timed schedule requires per-segment deadlines, and pending
         // raw packets may not be overtaken by a newly submitted aggregate.
         if schedule.is_none() && self.pending.is_empty() {
-            if let Some(native) = self.native_gso.as_ref() {
+            if let Some(native) = self.native_gso.as_ref().filter(|_| !v6) {
                 match native.send(frame, mss) {
                     Ok(count) => {
                         self.stats.native_gso_trains += 1;
@@ -504,27 +505,48 @@ impl LinuxTcpTx {
     }
 }
 
-fn addr(ip: Ipv4Addr) -> libc::sockaddr_in {
-    libc::sockaddr_in {
-        sin_family: libc::AF_INET as _,
-        sin_port: 0,
-        sin_addr: libc::in_addr {
-            s_addr: u32::from_ne_bytes(ip.octets()),
-        },
-        sin_zero: [0; 8],
+#[derive(Clone, Copy)]
+enum RawAddress {
+    V4(libc::sockaddr_in),
+    V6(libc::sockaddr_in6),
+}
+impl RawAddress {
+    fn ptr(&self) -> *const libc::sockaddr {
+        match self {
+            Self::V4(a) => (a as *const libc::sockaddr_in).cast(),
+            Self::V6(a) => (a as *const libc::sockaddr_in6).cast(),
+        }
+    }
+    fn len(&self) -> libc::socklen_t {
+        match self {
+            Self::V4(a) => core::mem::size_of_val(a) as _,
+            Self::V6(a) => core::mem::size_of_val(a) as _,
+        }
     }
 }
-
-// The packet is already serialized by the stack. Only the unconnected
-// listener path needs a sendto destination; connected clients keep send().
-fn packet_destination(bytes: &[u8]) -> Option<libc::sockaddr_in> {
-    if bytes.len() < 20 || bytes[0] >> 4 != 4 { return None; }
-    Some(addr(Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19])))
+fn addr(ip: IpAddr) -> RawAddress {
+    match ip {
+        IpAddr::V4(ip) => RawAddress::V4(libc::sockaddr_in {
+            sin_family: libc::AF_INET as _, sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(ip.octets()) },
+            sin_zero: [0; 8],
+        }),
+        IpAddr::V6(ip) => RawAddress::V6(libc::sockaddr_in6 {
+            sin6_family: libc::AF_INET6 as _, sin6_port: 0, sin6_flowinfo: 0,
+            sin6_addr: libc::in6_addr { s6_addr: ip.octets() }, sin6_scope_id: 0,
+        }),
+    }
 }
-
-fn attach_destination(msg: &mut libc::msghdr, destination: &libc::sockaddr_in) {
-    msg.msg_name = (destination as *const libc::sockaddr_in).cast_mut().cast();
-    msg.msg_namelen = core::mem::size_of_val(destination) as _;
+fn packet_destination(bytes: &[u8]) -> Option<RawAddress> {
+    match bytes.first()? >> 4 {
+        4 => Some(addr(Ipv4Addr::from(<[u8; 4]>::try_from(bytes.get(16..20)?).ok()?).into())),
+        6 => Some(addr(Ipv6Addr::from(<[u8; 16]>::try_from(bytes.get(24..40)?).ok()?).into())),
+        _ => None,
+    }
+}
+fn attach_destination(msg: &mut libc::msghdr, destination: &RawAddress) {
+    msg.msg_name = destination.ptr().cast_mut().cast();
+    msg.msg_namelen = destination.len();
 }
 
 // Nonblocking batched ingress. Each slot can hold a full GRO record;
@@ -589,8 +611,54 @@ impl RxBatch {
     }
 }
 
-/// An IPv4 TCP device scoped to an interface, local address and port policy.
-/// A listener can accept any peer; TX uses the OS IPv4 route. The caller must isolate the
+// The wildcard backend never accepts a transit packet merely because its
+// TCP destination port matches. Only addresses assigned to this host qualify.
+fn local_ip_addresses(interface: &str, family: IpAddr) -> io::Result<Vec<IpAddr>> {
+    let mut head = core::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 { return Err(io::Error::last_os_error()); }
+    let mut out: Vec<IpAddr> = Vec::new();
+    let mut it = head;
+    while !it.is_null() {
+        let entry = unsafe { &*it };
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes();
+        if (interface.is_empty() || name == interface.as_bytes()) && !entry.ifa_addr.is_null() {
+            let af = unsafe { (*entry.ifa_addr).sa_family } as i32;
+            if family.is_ipv4() && af == libc::AF_INET {
+                let a = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
+                out.push(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into());
+            } else if family.is_ipv6() && af == libc::AF_INET6 {
+                let a = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in6>() };
+                let ip = Ipv6Addr::from(a.sin6_addr.s6_addr);
+                // Link-local IPv6 transmission would need an explicit scope ID.
+                if !ip.is_unicast_link_local() { out.push(ip.into()); }
+            }
+        }
+        it = entry.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(head); }
+    out.retain(|a| !a.is_unspecified() && !a.is_multicast());
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+fn packet_tuple(b: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
+    match b.first()? >> 4 {
+        4 if b.len() >= 40 && b[9] == 6 && u16::from_be_bytes([b[6], b[7]]) & 0x3fff == 0 => {
+            let i = (b[0] as usize & 15) * 4;
+            if i < 20 || b.len() < i + 20 { return None; }
+            Some((Ipv4Addr::from(<[u8;4]>::try_from(&b[12..16]).ok()?).into(),
+                  Ipv4Addr::from(<[u8;4]>::try_from(&b[16..20]).ok()?).into(), i))
+        }
+        6 if b.len() >= 60 && b[6] == 6 =>
+            Some((Ipv6Addr::from(<[u8;16]>::try_from(&b[8..24]).ok()?).into(),
+                  Ipv6Addr::from(<[u8;16]>::try_from(&b[24..40]).ok()?).into(), 40)),
+        _ => None,
+    }
+}
+
+/// An IPv4/IPv6 TCP device scoped to local addresses and a port policy.
+/// A listener can accept any peer; TX uses the OS IP route. The caller must isolate the
 /// selected tuple from host TCP; this device does not change firewall rules.
 pub struct LinuxTcpDevice<const MTU: usize> {
     fd: OwnedFd,
@@ -604,9 +672,12 @@ pub struct LinuxTcpDevice<const MTU: usize> {
     rx_coalesced: u64,
     rx_rejected: u64,
     rx_queue_stats: LinuxPacketRxQueueStats,
-    local: Ipv4Addr,
-    peer: Option<Ipv4Addr>,
+    local: IpAddr,
+    peer: Option<IpAddr>,
     ports: LinuxTcpPorts,
+    interface: String,
+    local_addresses: Vec<IpAddr>,
+    addresses_checked: std::time::Instant,
     #[cfg(feature = "socket-tcp")]
     history_key: String,
 }
@@ -629,32 +700,42 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         ports: LinuxTcpPorts,
         mode: LinuxTcpRxMode,
     ) -> io::Result<Self> {
-        Self::open(interface, local, Some(peer), ports, mode)
+        Self::open(interface, local.into(), Some(peer.into()), ports, mode)
     }
 
     /// Open a dedicated local TCP listener for arbitrary IPv4 peers. The
     /// user-space TCP stack demultiplexes connections by their full tuple;
     /// each outgoing packet is routed to its own IPv4 destination.
     pub fn listen(interface: &str, local: Ipv4Addr, local_port: u16) -> io::Result<Self> {
-        Self::open(interface, local, None, LinuxTcpPorts::Accept { local_port }, LinuxTcpRxMode::OffloadAware)
+        Self::listen_ip(interface, local.into(), local_port)
     }
 
-    fn open(interface: &str, local: Ipv4Addr, peer: Option<Ipv4Addr>, ports: LinuxTcpPorts,
+    /// Open a routed IPv4 or IPv6 TCP device. A wildcard local address is
+    /// valid only for a listener and tracks addresses assigned to the host.
+    pub fn new_ip(interface: &str, local: IpAddr, peer: IpAddr, ports: LinuxTcpPorts) -> io::Result<Self> {
+        Self::open(interface, local, Some(peer), ports, LinuxTcpRxMode::OffloadAware)
+    }
+    pub fn listen_ip(interface: &str, local: IpAddr, local_port: u16) -> io::Result<Self> {
+        Self::open(interface, local, None, LinuxTcpPorts::Accept { local_port }, LinuxTcpRxMode::OffloadAware)
+    }
+    fn open(interface: &str, local: IpAddr, peer: Option<IpAddr>, ports: LinuxTcpPorts,
         mode: LinuxTcpRxMode) -> io::Result<Self> {
         let (_, wire_port, local_first, local_last) = ports.fields();
-        if !(68..=u16::MAX as usize).contains(&MTU)
+        if !(if local.is_ipv6() { 1280 } else { 68 }..=u16::MAX as usize).contains(&MTU)
+            || peer.is_some_and(|p| p.is_ipv4() != local.is_ipv4() || local.is_unspecified())
+            || (local.is_ipv6() && matches!(mode, LinuxTcpRxMode::LegacyIpv4))
             || wire_port == 0
             || local_first == 0
             || local_first > local_last
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid IPv4 MTU or TCP ports",
+                "invalid IP address family, MTU, or TCP ports",
             ));
         }
         let fd = unsafe {
             libc::socket(
-                libc::AF_INET,
+                if local.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET },
                 libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                 libc::IPPROTO_TCP,
             )
@@ -667,8 +748,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         let ret = unsafe {
             libc::setsockopt(
                 fd.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_HDRINCL,
+                if local.is_ipv6() { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP },
+                if local.is_ipv6() { libc::IPV6_HDRINCL } else { libc::IP_HDRINCL },
                 (&on as *const libc::c_int).cast(),
                 std::mem::size_of_val(&on) as _,
             )
@@ -699,8 +780,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         let ret = unsafe {
             libc::bind(
                 fd.as_raw_fd(),
-                (&local_addr as *const libc::sockaddr_in).cast(),
-                std::mem::size_of_val(&local_addr) as _,
+                local_addr.ptr(),
+                local_addr.len(),
             )
         };
         if ret < 0 {
@@ -711,8 +792,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             let ret = unsafe {
                 libc::connect(
                     fd.as_raw_fd(),
-                    (&peer_addr as *const libc::sockaddr_in).cast(),
-                    std::mem::size_of_val(&peer_addr) as _,
+                    peer_addr.ptr(),
+                    peer_addr.len(),
                 )
             };
             if ret < 0 { return Err(io::Error::last_os_error()); }
@@ -720,7 +801,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         // An unconnected raw IPv4 socket otherwise receives copies of
         // unrelated local TCP. This fd is TX-only for the offload-aware
         // listener; AF_PACKET performs the scoped receive filtering.
-        if peer.is_none() && matches!(mode, LinuxTcpRxMode::OffloadAware) {
+        if matches!(mode, LinuxTcpRxMode::OffloadAware) {
             let mut drop_all = libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 0 };
             let filter = libc::sock_fprog { len: 1, filter: &mut drop_all };
             if unsafe { libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER,
@@ -757,12 +838,15 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             local,
             peer,
             ports,
+            interface: interface.to_owned(),
+            local_addresses: if local.is_unspecified() { local_ip_addresses(interface, local)? } else { vec![local] },
+            addresses_checked: std::time::Instant::now(),
             #[cfg(feature = "socket-tcp")]
             history_key: Self::history_key(interface, local, peer),
         })
     }
     #[cfg(feature = "socket-tcp")]
-    fn history_key(interface: &str, local: Ipv4Addr, peer: Option<Ipv4Addr>) -> String {
+    fn history_key(interface: &str, local: IpAddr, peer: Option<IpAddr>) -> String {
         use std::fmt::Write;
         let mut name = String::new();
         for b in interface.as_bytes() { let _ = write!(&mut name, "{b:02x}"); }
@@ -773,7 +857,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
                 .map(|s| s.trim().replace(':',""))
                 .filter(|s| s.len()==12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         } else { None };
-        let suffix = peer.map(|p| p.to_string()).unwrap_or_default();
+        let suffix = peer.map(crate::socket::brutal_history::ip_key).unwrap_or_default();
+        let local = crate::socket::brutal_history::ip_key(local);
         format!("l{name}-{}-{local}-{suffix}",mac.as_deref().unwrap_or("nomac"))
     }
 
@@ -785,6 +870,9 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     pub fn enable_native_link_gso_auto(&mut self, interface: &str) -> io::Result<()> {
         let peer = self.peer.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
             "native link GSO requires one explicitly configured peer; wildcard listener uses the routed backend"))?;
+        let (IpAddr::V4(local), IpAddr::V4(peer)) = (self.local, peer) else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "native link GSO is IPv4-only; routed IPv6 batching remains available"));
+        };
         let mut route_mtu = 0i32;
         let mut size = core::mem::size_of_val(&route_mtu) as libc::socklen_t;
         if unsafe { libc::getsockopt(self.fd.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU,
@@ -795,7 +883,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "route MTU below qtcp device MTU"));
         }
         let (source, next_hop) = super::linux_link_route::resolve(
-            self.fd.as_raw_fd(), interface, self.local, peer)?;
+            self.fd.as_raw_fd(), interface, local, peer)?;
         self.enable_native_link_gso(interface, source, next_hop)
     }
 
@@ -807,7 +895,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     pub fn enable_native_link_gso(
         &mut self, interface: &str, source: [u8;6], next_hop: [u8;6],
     ) -> io::Result<()> {
-        if self.peer.is_none() {
+        if self.peer.is_none() || self.local.is_ipv6() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "native link GSO requires one explicitly configured peer"));
         }
         if source == [0;6] || next_hop == [0;6] || source[0] & 1 != 0 || next_hop[0] & 1 != 0 {
@@ -917,12 +1005,13 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
 
     fn packet_rx(
         name: &str,
-        local: Ipv4Addr,
-        peer: Option<Ipv4Addr>,
+        local: IpAddr,
+        peer: Option<IpAddr>,
         ports: LinuxTcpPorts,
     ) -> io::Result<OwnedFd> {
         let (dial, wire_port, local_first, local_last) = ports.fields();
-        let eth_ip = (libc::ETH_P_IP as u16).to_be();
+        let ethertype = if local.is_ipv6() { libc::ETH_P_IPV6 } else { libc::ETH_P_IP } as u16;
+        let eth_ip = ethertype.to_be();
         // Receive only; the normal route and firewall remain on the IPv4 TX socket.
         let fd = unsafe {
             libc::socket(
@@ -937,8 +1026,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let raw = fd.as_raw_fd();
         let ifname = std::ffi::CString::new(name)?;
-        let ifindex = unsafe { libc::if_nametoindex(ifname.as_ptr()) };
-        if ifindex == 0 {
+        let ifindex = if name.is_empty() { 0 } else { unsafe { libc::if_nametoindex(ifname.as_ptr()) } };
+        if ifindex == 0 && !name.is_empty() {
             return Err(io::Error::last_os_error());
         }
         let set = |level, opt, value: i32| {
@@ -975,40 +1064,48 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         }
         // This filter sees Ethernet bytes before Linux prepends the virtio metadata.
         // Filter the two configured IPs and the exact direction/port in the kernel.
+        // Build checks with a common reject target. For wildcard local
+        // address the exact destination is checked against getifaddrs below.
         let emit = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-        let mut filter = [
-            emit(0x28, 0, 0, 12),
-            emit(0x15, 0, 12, 0x0800),
-            emit(0x30, 0, 0, 23),
-            emit(0x15, 0, 10, 6),
-            emit(0x20, 0, 0, 26),
-            if let Some(peer) = peer { emit(0x15, 0, 8, u32::from(peer)) }
-            else { emit(0x05, 0, 0, 0) },
-            emit(0x20, 0, 0, 30),
-            emit(0x15, 0, 6, u32::from(local)),
-            emit(0xb1, 0, 0, 14),
-            emit(0x48, 0, 0, if dial { 14 } else { 16 }),
-            emit(0x15, 0, 3, u32::from(wire_port)),
-            emit(0x48, 0, 0, if dial { 16 } else { 14 }),
-            if dial {
-                emit(0x35, 0, 1, u32::from(local_first))
-            } else {
-                emit(0x05, 0, 0, 2)
-            },
-            if dial {
-                emit(0x25, 0, 1, u32::from(local_last))
-            } else {
-                emit(0x06, 0, 0, 0)
-            },
-            emit(0x06, 0, 0, 0),
-            emit(0x06, 0, 0, u32::MAX),
-        ];
-        // All rejects go to the same zero-return instruction (index 14).
-        // After the source-port check the accept side skips dial's range check.
-        if dial {
-            filter[13].jt = 0;
-            filter[13].jf = 1;
+        let mut filter = Vec::new();
+        let mut rejects = Vec::new();
+        let mut check = |load, offset, value| {
+            filter.push(emit(load, 0, 0, offset));
+            rejects.push(filter.len());
+            filter.push(emit(0x15, 0, 0, value)); // reject on mismatch
+        };
+        check(0x28, 12, u32::from(ethertype));
+        check(0x30, if local.is_ipv6() { 20 } else { 23 }, 6);
+        for (value, offset) in [(peer, if local.is_ipv6() { 22 } else { 26 }),
+                               (Some(local), if local.is_ipv6() { 38 } else { 30 })] {
+            match value.filter(|ip| !ip.is_unspecified()) {
+                Some(IpAddr::V4(ip)) => check(0x20, offset, u32::from(ip)),
+                Some(IpAddr::V6(ip)) => {
+                    for (i, part) in ip.octets().chunks_exact(4).enumerate() {
+                        check(0x20, offset + (i as u32) * 4, u32::from_be_bytes(part.try_into().unwrap()));
+                    }
+                }
+                None => {}
+            }
         }
+        if local.is_ipv4() { filter.push(emit(0xb1, 0, 0, 14)); }
+        let (load, tcp) = if local.is_ipv6() { (0x28, 54) } else { (0x48, 14) };
+        filter.push(emit(load, 0, 0, tcp + if dial { 0 } else { 2 }));
+        rejects.push(filter.len());
+        filter.push(emit(0x15, 0, 0, u32::from(wire_port)));
+        let mut high = None;
+        if dial {
+            filter.push(emit(load, 0, 0, tcp + 2));
+            rejects.push(filter.len());
+            filter.push(emit(0x35, 0, 0, u32::from(local_first)));
+            high = Some(filter.len());
+            filter.push(emit(0x25, 0, 0, u32::from(local_last)));
+        }
+        filter.push(emit(0x06, 0, 0, u32::MAX));
+        let reject = filter.len();
+        filter.push(emit(0x06, 0, 0, 0));
+        for index in rejects { filter[index].jf = (reject - index - 1) as u8; }
+        if let Some(index) = high { filter[index].jt = (reject - index - 1) as u8; }
         let fprog = libc::sock_fprog {
             len: filter.len() as _,
             filter: filter.as_mut_ptr(),
@@ -1047,36 +1144,24 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         Ok(fd)
     }
 
-    fn accepts(local: Ipv4Addr, peer: Option<Ipv4Addr>, ports: LinuxTcpPorts, b: &[u8]) -> bool {
-        if b.len() < 40
-            || b[0] >> 4 != 4
-            || b[9] != 6
-            || peer.is_some_and(|peer| b[12..16] != peer.octets())
-            || b[16..20] != local.octets()
-        {
-            return false;
-        }
-        if peer.is_none() {
-            let source = Ipv4Addr::new(b[12], b[13], b[14], b[15]);
-            if source.is_unspecified() || source.is_broadcast() || source.is_multicast() || source == local {
-                return false;
-            }
-        }
-        let i = (b[0] as usize & 15) * 4;
-        if i < 20 || b.len() < i + 20 {
+    fn accepts(local: IpAddr, peer: Option<IpAddr>, ports: LinuxTcpPorts, b: &[u8]) -> bool {
+        let Some((source, destination, i)) = packet_tuple(b) else { return false; };
+        if source.is_ipv4() != local.is_ipv4()
+            || (!local.is_unspecified() && destination != local)
+            || peer.is_some_and(|peer| source != peer)
+            || source.is_unspecified() || source.is_multicast()
+            || source == destination || source == IpAddr::V4(Ipv4Addr::BROADCAST) {
             return false;
         }
         let src = u16::from_be_bytes([b[i], b[i + 1]]);
         let dst = u16::from_be_bytes([b[i + 2], b[i + 3]]);
         match ports {
-            LinuxTcpPorts::Dial {
-                peer_port,
-                local_first,
-                local_last,
-            } => src == peer_port && (local_first..=local_last).contains(&dst),
+            LinuxTcpPorts::Dial { peer_port, local_first, local_last } =>
+                src == peer_port && (local_first..=local_last).contains(&dst),
             LinuxTcpPorts::Accept { local_port } => dst == local_port,
         }
     }
+
 }
 #[doc(hidden)]
 pub struct Inbound<'a>(&'a [u8], bool);
@@ -1130,7 +1215,17 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
         let result = f(&mut bytes[..len]);
         #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp"))]
         if self.tx.stats.software_batching {
-            if let Ok(ip) = Ipv4Packet::new_checked(&bytes[..len]) {
+            if bytes[0] >> 4 == 6 {
+                if let Ok(ip) = Ipv6Packet::new_checked(&bytes[..len]) {
+                    if ip.next_header() == IpProtocol::Tcp {
+                        let end = 40 + ip.payload_len() as usize;
+                        let (src, dst) = (IpAddress::Ipv6(ip.src_addr()), IpAddress::Ipv6(ip.dst_addr()));
+                        if let Ok(mut tcp) = TcpPacket::new_checked(&mut bytes[40..end]) {
+                            tcp.fill_checksum(&src, &dst);
+                        }
+                    }
+                }
+            } else if let Ok(ip) = Ipv4Packet::new_checked(&bytes[..len]) {
                 if ip.next_header() == IpProtocol::Tcp {
                     let header = ip.header_len() as usize;
                     let end = ip.total_len() as usize;
@@ -1162,6 +1257,12 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
     fn receive_coalesced(&mut self, _: Instant, mut accept: impl FnMut(&[u8], usize) -> bool)
         -> Option<(Inbound<'_>, Outbound<'_, MTU>)>
     {
+        if self.local.is_unspecified() && self.addresses_checked.elapsed().as_secs() >= 1 {
+            self.addresses_checked = std::time::Instant::now();
+            if let Ok(addresses) = local_ip_addresses(&self.interface, self.local) {
+                self.local_addresses = addresses;
+            }
+        }
         // RX must remain live while TX is backpressured, notably for SACKs
         // and cumulative ACKs that release the sender's window.
         if let Some((split, offset, len)) = self.rx_gro_cursor.as_mut() {
@@ -1188,7 +1289,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
             let (start, n) = self.rx_batch.advance(fd)?;
             let record = &mut self.rx_batch.records[start..start + n];
             if self.rx.is_none() {
-                if Self::accepts(self.local, self.peer, self.ports, record) {
+                if Self::accepts(self.local, self.peer, self.ports, record) && (!self.local.is_unspecified() || packet_tuple(record).is_some_and(|(_,dst,_)| self.local_addresses.contains(&dst))) {
                     break (start, n, false);
                 }
                 continue;
@@ -1197,7 +1298,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                 continue;
             };
             let l3 = VNET_LEN + 14;
-            if n < l3 || !Self::accepts(self.local, self.peer, self.ports, &record[l3..]) {
+            if n < l3 || !Self::accepts(self.local, self.peer, self.ports, &record[l3..]) || (self.local.is_unspecified() && !packet_tuple(&record[l3..]).is_some_and(|(_,dst,_)| self.local_addresses.contains(&dst))) {
                 continue;
             }
             let frame = &mut record[VNET_LEN..];
@@ -1250,12 +1351,12 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
     }
     #[cfg(feature = "socket-tcp")]
     fn brutal_history_path(&self) -> Option<(crate::wire::IpAddress, crate::wire::IpAddress, String)> {
-        self.peer.map(|peer| (crate::wire::IpAddress::Ipv4(self.local), crate::wire::IpAddress::Ipv4(peer),
+        self.peer.map(|peer| (self.local.into(), peer.into(),
               self.history_key.clone()))
     }
     #[cfg(feature = "socket-tcp")]
-    fn brutal_history_namespace(&self) -> Option<(crate::wire::Ipv4Address, String)> {
-        self.peer.is_none().then(|| (self.local, self.history_key.clone()))
+    fn brutal_history_namespace(&self) -> Option<(crate::wire::IpAddress, String)> {
+        self.peer.is_none().then(|| (self.local.into(), self.history_key.clone()))
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
@@ -1264,8 +1365,8 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
         #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp"))]
         if self.tx.stats.software_batching {
             let native = self.tx.native_gso.is_some();
-            c.segmentation.tcpv4 = core::num::NonZeroUsize::new(
-                if native { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
+            let size = core::num::NonZeroUsize::new(if native { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
+            if self.local.is_ipv6() { c.segmentation.tcpv6 = size; } else { c.segmentation.tcpv4 = size; }
             c.segmentation.sparse_train_bytes = core::num::NonZeroUsize::new(
                 if native { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
             c.segmentation.kernel_txtime = self.tx.kernel_txtime_offset.is_some();
@@ -1294,24 +1395,43 @@ mod tx_tests {
         packet[12..16].copy_from_slice(&first.octets());
         packet[16..20].copy_from_slice(&local.octets());
         packet[22..24].copy_from_slice(&41000u16.to_be_bytes());
-        assert!(LinuxTcpDevice::<1400>::accepts(local, None, ports, &packet));
-        assert!(LinuxTcpDevice::<1400>::accepts(local, Some(first), ports, &packet));
+        assert!(LinuxTcpDevice::<1400>::accepts(local.into(), None, ports, &packet));
+        assert!(LinuxTcpDevice::<1400>::accepts(local.into(), Some(first.into()), ports, &packet));
         packet[12..16].copy_from_slice(&second.octets());
-        assert!(LinuxTcpDevice::<1400>::accepts(local, None, ports, &packet));
-        assert!(!LinuxTcpDevice::<1400>::accepts(local, Some(first), ports, &packet));
+        assert!(LinuxTcpDevice::<1400>::accepts(local.into(), None, ports, &packet));
+        assert!(!LinuxTcpDevice::<1400>::accepts(local.into(), Some(first.into()), ports, &packet));
         packet[12..16].fill(0);
-        assert!(!LinuxTcpDevice::<1400>::accepts(local, None, ports, &packet));
+        assert!(!LinuxTcpDevice::<1400>::accepts(local.into(), None, ports, &packet));
         packet[12..16].copy_from_slice(&second.octets());
         packet[22..24].copy_from_slice(&41001u16.to_be_bytes());
-        assert!(!LinuxTcpDevice::<1400>::accepts(local, None, ports, &packet));
+        assert!(!LinuxTcpDevice::<1400>::accepts(local.into(), None, ports, &packet));
         // Transmission is routed to the emitted destination, not the last
         // received peer or a globally configured address.
         packet[16..20].copy_from_slice(&first.octets());
         let a = packet_destination(&packet).unwrap();
         packet[16..20].copy_from_slice(&second.octets());
         let b = packet_destination(&packet).unwrap();
-        assert_eq!(a.sin_addr.s_addr.to_ne_bytes(), first.octets());
-        assert_eq!(b.sin_addr.s_addr.to_ne_bytes(), second.octets());
+        assert!(matches!(a, RawAddress::V4(v) if v.sin_addr.s_addr.to_ne_bytes() == first.octets()));
+        assert!(matches!(b, RawAddress::V4(v) if v.sin_addr.s_addr.to_ne_bytes() == second.octets()));
+    }
+
+    #[test]
+    fn ipv6_listener_checks_family_addresses_and_ports() {
+        let local: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let peer: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let ports = LinuxTcpPorts::Accept { local_port: 41000 };
+        let mut packet = [0u8;60];
+        packet[0] = 0x60;
+        packet[6] = 6;
+        packet[8..24].copy_from_slice(&peer.octets());
+        packet[24..40].copy_from_slice(&local.octets());
+        packet[42..44].copy_from_slice(&41000u16.to_be_bytes());
+        assert!(LinuxTcpDevice::<1400>::accepts(local.into(), Some(peer.into()), ports, &packet));
+        assert!(LinuxTcpDevice::<1400>::accepts(Ipv6Addr::UNSPECIFIED.into(), None, ports, &packet));
+        assert!(!LinuxTcpDevice::<1400>::accepts(Ipv4Addr::UNSPECIFIED.into(), None, ports, &packet));
+        assert!(matches!(packet_destination(&packet).unwrap(), RawAddress::V6(v) if v.sin6_addr.s6_addr == local.octets()));
+        packet[42..44].copy_from_slice(&41001u16.to_be_bytes());
+        assert!(!LinuxTcpDevice::<1400>::accepts(local.into(), None, ports, &packet));
     }
 
     #[test]
@@ -1380,7 +1500,8 @@ mod tx_tests {
             rx_gro_cursor: None, rx_segment: vec![0; 1514],
             rx_gro: 0, rx_segments: 0, rx_coalesced: 0, rx_rejected: 0,
             rx_queue_stats: LinuxPacketRxQueueStats::default(),
-            local, peer: Some(peer), ports: LinuxTcpPorts::Accept { local_port: 443 },
+            local: local.into(), peer: Some(peer.into()), ports: LinuxTcpPorts::Accept { local_port: 443 },
+            interface: String::new(), local_addresses: vec![local.into()], addresses_checked: std::time::Instant::now(),
             history_key: String::from("test"),
         };
         dev.tx.defer(b"pending", None);

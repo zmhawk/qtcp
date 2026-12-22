@@ -14,8 +14,8 @@ Linux 接收路径默认使用非阻塞 `recvmmsg` 批量获取报文，不等�
 只有调用方显式选择 `LinuxTcpRxMode::LegacyIpv4` 才禁用这项能力。接收侧计数
 通过 `rx_stats()` 获取，接收事件循环可等待 `rx_fd()`；若使用单包轮询，应先通过 `rx_buffered()` 判断是否仍有已读入用户态的记录，再决定是否休眠。
 
-该后端仅用于 Linux 上受控 IPv4 TCP 两端和无 VLAN 标签的 Ethernet 接口，
-需要 `CAP_NET_RAW`。它不接管路由、防火墙或系统 TCP 的 RST。 AF_PACKET 接收队列默认申请 32 MiB（Linux 通常将记账值加倍）；具备 CAP_NET_ADMIN 时，如普通套接字受系统上限裁剪，会自动尝试仅此套接字的 RCVBUFFORCE，不修改全系统参数。可通过 `packet_rx_queue_stats()` 查看实际队列容量及累计接收丢包。应用若提供
+该后端用于 Linux 上受控 IPv4/IPv6 TCP 两端和无 VLAN 标签的 Ethernet 接口，IPv6 使用普通无扩展头的 TCP 数据报。
+需要 `CAP_NET_RAW`。双栈应用可使用 `LinuxTcpDevice::new_ip` 与 `listen_ip`；后者使用 `0.0.0.0` 或 `::` 时只接收本机拥有的地址，定期刷新地址列表。应用驱动 Interface 时需启用 AnyIP，并隔离对应地址族的系统 TCP。它不接管路由、防火墙或系统 TCP 的 RST。 AF_PACKET 接收队列默认申请 32 MiB（Linux 通常将记账值加倍）；具备 CAP_NET_ADMIN 时，如普通套接字受系统上限裁剪，会自动尝试仅此套接字的 RCVBUFFORCE，不修改全系统参数。可通过 `packet_rx_queue_stats()` 查看实际队列容量及累计接收丢包。应用若提供
 自定义 `Device`，需要自行交给协议栈正常的数据报；不会自动适配网卡元数据。
 
 专用 Ethernet 链路可显式调用 `LinuxTcpDevice::enable_native_link_gso_auto(interface)` 开启原生 IPv4 TCP GSO：库通过内核 rtnetlink 查询实际有向 IPv4 路由，检查路径 MTU、出站接口并从邻居表读取下一跳 MAC，无需人工配置地址。解析失败或不适用时保留普通路由发送。已有手工地址接口 `enable_native_link_gso` 仍可供明确控制的设备使用。此模式将最多 65535 字节的 IP 聚合交给内核分段。提交失败时仍走原有路由分段发送，统计原生提交、回退、反压和 errno。该接口必须与接收设备一致；调用方负责正确的源 MAC、下一跳、MTU 和链路策略。**它不是普通 IPv4 OUTPUT 路径，不默认启用，也不适用于需要 IP OUTPUT 防火墙、NAT 或策略路由处理的发送链路。** 不改变宿主机 qdisc、路由或网卡卸载配置。
@@ -38,7 +38,7 @@ Linux 接收路径默认使用非阻塞 `recvmmsg` 批量获取报文，不等�
 短段过多耗尽记录时，仅暂停发送新数据；正常重传和确认仍会继续，累计 ACK
 释放记录后恢复发送，不会丢弃恢复记录或重新读取已释放的载荷。
 
-Linux TCP 后端默认支持把成组的 TCP 数据段交给 `sendmmsg`：库内按 pacing 的实际时间预算软件分段和计算 TCP 校验和，每个报文分别引用包头与原始载荷，不必再次复制载荷；只有暂未提交的后缀需要保存并批量重试。软件聚合可覆盖最大 IPv4 数据报长度，每次系统调用处理有限批次，不代表强制的发送速率或批次。仍使用原来的 IPv4 路由与防火墙，不是原生 GSO/TSO。
+Linux TCP 后端默认支持把成组的 TCP 数据段交给 `sendmmsg`：库内按 pacing 的实际时间预算软件分段和计算 TCP 校验和，每个报文分别引用包头与原始载荷，不必再次复制载荷；只有暂未提交的后缀需要保存并批量重试。软件聚合可覆盖 65535 字节 IP 报文长度，每次系统调用处理有限批次，不代表强制的发送速率或批次。仍使用普通 IP 路由与防火墙，不是原生 GSO/TSO。
 受控协商成立且设备支持批发时才启用小块批发路径；`tx_stats()` 可查实际组数、
 发送调用、批量重试与丢弃，不能仅凭设备能力标记宣称发送已经合批。发送套接字默认申请 4 MiB 缓冲（Linux 记账容量通常为 8 MiB）；具备 CAP_NET_ADMIN 且普通申请被系统上限裁剪时，自动尝试仅此套接字的 SNDBUFFORCE。权限不足则保留系统许可容量，不修改全局 sysctl；`tx_socket_buffer_bytes()` 可查看实际记账容量。
 

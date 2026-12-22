@@ -341,7 +341,7 @@ mod linux {
         )?;
         eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, services={}, forwards={}",
             config.protocol, config.mode, config.local_ip,
-            config.peer_ip.map(|peer| peer.to_string()).unwrap_or_else(|| "any IPv4".into()), config.wire_port,
+            config.peer_ip.map(|peer| peer.to_string()).unwrap_or_else(|| "any IP in listener family".into()), config.wire_port,
             config.interface, config.tls.enabled(), config.services.len(), config.forwards.len());
         if is_dial {
             let slots = Arc::new(Semaphore::new(config.max_connections));

@@ -3,20 +3,52 @@
 use super::{config::{Mode, Settings}, qtcp_stream};
 use std::{
     io, process::Command,
+    net::IpAddr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::{linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixListener}},
 };
 
 pub struct Firewall {
     rule: Vec<String>,
+    program: &'static str,
     _lock: UnixListener,
+    _port: Option<OwnedFd>,
 }
-fn command(action: &str, rule: &[String]) -> io::Result<()> {
-    let mut cmd = Command::new("iptables");
+fn command(program: &str, action: &str, rule: &[String]) -> io::Result<()> {
+    let mut cmd = Command::new(program);
     cmd.args(["-w", action, "INPUT"]);
     if action == "-I" { cmd.arg("1"); }
     let output = cmd.args(rule).output()?;
     if output.status.success() { Ok(()) }
     else { Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned())) }
+}
+// Reserve the real port for the lifetime of the raw listener. Binding
+// without listen prevents another kernel TCP service or overlapping wildcard
+// qtcp instance from claiming the same address/port. IPv6 is v6-only.
+fn reserve(ip: IpAddr, port: u16) -> io::Result<OwnedFd> {
+    let family = if ip.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let result = match ip {
+        IpAddr::V4(ip) => {
+            let addr = libc::sockaddr_in { sin_family: libc::AF_INET as _, sin_port: port.to_be(),
+                sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(ip.octets()) }, sin_zero: [0;8] };
+            unsafe { libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), core::mem::size_of_val(&addr) as _) }
+        }
+        IpAddr::V6(ip) => {
+            let one = 1i32;
+            if unsafe { libc::setsockopt(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY,
+                (&one as *const i32).cast(), core::mem::size_of_val(&one) as _) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let addr = libc::sockaddr_in6 { sin6_family: libc::AF_INET6 as _, sin6_port: port.to_be(),
+                sin6_flowinfo: 0, sin6_addr: libc::in6_addr { s6_addr: ip.octets() }, sin6_scope_id: 0 };
+            unsafe { libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_in6).cast(), core::mem::size_of_val(&addr) as _) }
+        }
+    };
+    if result != 0 { return Err(io::Error::last_os_error()); }
+    Ok(fd)
 }
 impl Firewall {
     pub fn install(config: &Settings) -> io::Result<Option<Self>> {
@@ -32,18 +64,25 @@ impl Firewall {
         let lock = UnixListener::bind_addr(&SocketAddr::from_abstract_name(lock_name.as_bytes())?)
             .map_err(|e| io::Error::other(format!("qtcp tuple is already in use or cannot be reserved: {e}")))?;
         // Never suppress a regular TCP listener occupying the accept port.
-        if config.mode == Mode::Accept {
-            let check = std::net::TcpListener::bind((config.local_ip, config.wire_port))
-                .map_err(|e| io::Error::other(format!("qtcp wire port is not free: {e}")))?;
-            drop(check);
+        let port = if config.mode == Mode::Accept {
+            Some(reserve(config.local_ip, config.wire_port)
+                .map_err(|e| io::Error::other(format!("qtcp wire port is not free: {e}")))?)
+        } else { None };
+        let program = if config.local_ip.is_ipv6() { "ip6tables" } else { "iptables" };
+        let prefix = if config.local_ip.is_ipv6() { 128 } else { 32 };
+        let mut rule = vec![];
+        if !config.interface.is_empty() {
+            rule.extend(["-i".into(), config.interface.clone()]);
         }
-        let mut rule = vec![
-            "-i".into(), config.interface.clone(),
-            "-d".into(), format!("{}/32", config.local_ip),
-            "-p".into(), "tcp".into(),
-        ];
+        if config.local_ip.is_unspecified() {
+            // Do not suppress forwarded, non-local TCP packets.
+            rule.extend(["-m".into(), "addrtype".into(), "--dst-type".into(), "LOCAL".into()]);
+        } else {
+            rule.extend(["-d".into(), format!("{}/{prefix}", config.local_ip)]);
+        }
+        rule.extend(["-p".into(), "tcp".into()]);
         if let Some(peer) = config.peer_ip {
-            rule.extend(["-s".into(), format!("{peer}/32")]);
+            rule.extend(["-s".into(), format!("{peer}/{prefix}")]);
         }
         if config.mode == Mode::Dial {
             rule.extend(["--sport".into(), config.wire_port.to_string(),
@@ -53,14 +92,14 @@ impl Firewall {
         }
         rule.extend(["-m".into(), "comment".into(), "--comment".into(),
             format!("qtcp-tunnel-{}", std::process::id()), "-j".into(), "DROP".into()]);
-        command("-I", &rule).map_err(|e| io::Error::other(format!(
+        command(program, "-I", &rule).map_err(|e| io::Error::other(format!(
             "install scoped qtcp INPUT rule (requires iptables/CAP_NET_ADMIN; alternatively manage_firewall=false): {e}")))?;
-        Ok(Some(Self { rule, _lock: lock }))
+        Ok(Some(Self { rule, program, _lock: lock, _port: port }))
     }
 }
 impl Drop for Firewall {
     fn drop(&mut self) {
-        if let Err(e) = command("-D", &self.rule) {
+        if let Err(e) = command(self.program, "-D", &self.rule) {
             eprintln!("could not clean up scoped qtcp INPUT rule: {e}");
         }
     }

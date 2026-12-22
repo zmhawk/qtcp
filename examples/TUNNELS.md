@@ -37,7 +37,7 @@ sudo ./qtcp_tunnel -c client.toml
 
 这些表彼此独立，不把 services、forwards 或 clients 嵌套在 listen / peers 内。连接的 `protocol` 和 `port` 必填，主动连接还需 `peer`。不需要 mode 或 reverse 方向开关。两端网络端口必须一致。
 
-本机 IP 和网卡默认由系统路由识别；多网卡环境可显式设置 `interface` 和 `local_ip`。服务端默认接受不同 IPv4 来源，可选填 `listen.peer` 限定固定来源。客户端 IP 改变后，重新连接仍使用同一证书身份。程序需要 Linux、iproute2、iptables、CAP_NET_RAW 与 CAP_NET_ADMIN（通常 sudo）；自动管理仅匹配本端 qtcp 流的内核 TCP 隔离规则，不修改全局防火墙策略、路由、qdisc 或 sysctl。正常退出清理自身规则。若强制 SIGKILL，可按 `qtcp-tunnel-<pid>` 注释清理遗留规则。
+主动连接的本机 IP 和网卡默认由系统路由识别；多网卡环境可显式设置 `interface` 和 `local_ip`。监听端省略 `local_ip` 时默认监听 `0.0.0.0`（所有本机 IPv4），设为 `::` 则监听所有本机 IPv6，可指定实际地址或网卡收窄范围；通配监听自动更新本机地址，不要求地址变化后重启。IPv4 和 IPv6 可分别启动监听端点，主动端可配置多个不同地址族的 peers。可选填 `listen.peer` 限定固定来源。客户端 IP 改变后，重新连接仍使用同一证书身份。程序需要 Linux、iproute2、iptables/ip6tables、CAP_NET_RAW 与 CAP_NET_ADMIN（通常 sudo）；自动管理仅匹配本端 qtcp 流的内核 TCP 隔离规则，不修改全局防火墙策略、路由、qdisc 或 sysctl。正常退出清理自身规则。若强制 SIGKILL，可按 `qtcp-tunnel-<pid>` 注释清理遗留规则。
 
 ## 正向映射
 
@@ -157,10 +157,10 @@ listen = "127.0.0.1:1080"
 | 字段 | 含义 |
 | --- | --- |
 | endpoint `protocol` / `port` | 必填，隧道协议及 qtcp 网络端口 |
-| peer `peer` | 必填，对端 IPv4 地址 |
-| listen `peer` | 可选，限定来访来源 IPv4 |
+| peer `peer` | 必填，对端 IPv4 或 IPv6 地址 |
+| listen `peer` | 可选，限定来访来源 IP |
 | endpoint `max_connections` | 底层 qtcp 连接数，默认 8，不是 H2 CONNECT 流数 |
-| endpoint `interface` / `local_ip` | 多网卡场景可覆盖自动路由识别 |
+| endpoint `interface` / `local_ip` | 主动端按路由识别；监听端默认全本机 IPv4，可指定 `::` 为全部本机 IPv6 |
 | endpoint `manage_firewall` | 默认 true；false 表示自行隔离系统 TCP |
 | `services.NAME.target` | 发布本机固定后端 |
 | `services.NAME.peers` | 显式发布到指定主动连接远端；缺省不主动发布 |
@@ -177,7 +177,7 @@ listen = "127.0.0.1:1080"
 旧的显式命令继续支持，用于已有自动化或隔离测试，旧命令模式不自动管理防火墙，调用方继续负责内核 TCP 的隔离：
 
 ```text
-qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback-app:port [TLS_ARGS]
+qtcp_tunnel tcp|h2 dial|accept interface local-ip peer-ip qtcp-port loopback-app:port [TLS_ARGS]
 ```
 
 [独立网络命名空间实验步骤](TUNNELS-LAB.md)、模拟丢包、限速、延迟等只属于实验拓扑，不是实际部署的前置步骤。可在实验命名空间里以 TOML 启动，自动隔离该命名空间中的内核 TCP。旧命令仅适用于不使用客户端证书认证的隔离实验；mTLS 必须用 TOML 命名授权。旧命令的 `QTCP_BRUTAL_BPS` 环境变量仍支持；TOML 在 `[defaults]`、`[listen.tuning]`、`[peers.NAME.tuning]` 或主动端业务调优表中设置 `rate_mbps`。
@@ -198,7 +198,7 @@ qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback
 
 ### Experimental Linux kernel pacing
 
-专用测试 Ethernet 链路可通过 `QTCP_NATIVE_LINK_GSO=1` 显式选择原生 GSO；库自动根据内核路由及邻居表识别源 MAC 和下一跳，不需手填，各种不适用路径或发送失败会回退原路由发送。它走 AF_PACKET 链路层发送而不是普通 IPv4 OUTPUT，必须确认链路和安全策略允许，不适合直接替换一般公网路由模式。默认仍是正常 IPv4 路由。设置 `QTCP_TX_STATS=1` 可以只读查看发送缓冲容量、批次、重试和丢弃等设备统计，不改变发送策略。Pacing 的 `idle_by_gate` 按进入空闲时的原因累计未使用微秒：发送队列空、两个窗口同时耗尽、拥塞窗口、接收窗口、重传记录空间不足、其他；其中 `rto_idle_us` 单独统计进入等待 RTO 队首确认时开始的空闲时间，属于上述空闲时间的子集；`rx_queue` 报告 Linux AF_PACKET 实际接收缓存及累积内核丢弃计数（不等同于 TCP 接收窗口）。诊断不改变发送预算。原有 `QTCP_NATIVE_LINK_GSO_NEXT_HOP=<下一跳MAC>` 仅用于明确指定专用链路。
+专用测试 Ethernet 链路可通过 `QTCP_NATIVE_LINK_GSO=1` 显式选择原生 GSO；库自动根据内核路由及邻居表识别源 MAC 和下一跳，不需手填，各种不适用路径或发送失败会回退原路由发送。它走 AF_PACKET 链路层发送而不是普通 IPv4 OUTPUT，必须确认链路和安全策略允许，不适合直接替换一般公网路由模式。默认仍是正常 IP 路由；IPv6 使用软件分段批量发送，原生链路 GSO 实验仅支持 IPv4。设置 `QTCP_TX_STATS=1` 可以只读查看发送缓冲容量、批次、重试和丢弃等设备统计，不改变发送策略。Pacing 的 `idle_by_gate` 按进入空闲时的原因累计未使用微秒：发送队列空、两个窗口同时耗尽、拥塞窗口、接收窗口、重传记录空间不足、其他；其中 `rto_idle_us` 单独统计进入等待 RTO 队首确认时开始的空闲时间，属于上述空闲时间的子集；`rx_queue` 报告 Linux AF_PACKET 实际接收缓存及累积内核丢弃计数（不等同于 TCP 接收窗口）。诊断不改变发送预算。原有 `QTCP_NATIVE_LINK_GSO_NEXT_HOP=<下一跳MAC>` 仅用于明确指定专用链路。
 
 `QTCP_KERNEL_TXTIME=1` opts the tunnel example into `SO_TXTIME` on Linux.
 The example verifies a root `fq` qdisc on the configured interface using

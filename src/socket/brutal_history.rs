@@ -61,9 +61,22 @@ fn bucket(at: i64, offset: i64) -> i64 {
         .rem_euclid(SLOTS)
 }
 
+pub(crate) fn ip_key(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("v6{:032x}", u128::from(ip)),
+    }
+}
+fn parse_ip_key(s: &str) -> Option<std::net::IpAddr> {
+    if let Some(hex) = s.strip_prefix("v6") {
+        if hex.len() != 32 { return None; }
+        return Some(std::net::Ipv6Addr::from(u128::from_str_radix(hex, 16).ok()?).into());
+    }
+    s.parse::<std::net::Ipv4Addr>().ok().map(Into::into)
+}
 fn path_key(key: &str) -> bool {
     !key.is_empty()
-        && key.len() <= 80
+        && key.len() <= 160
         && key.as_bytes()[0].is_ascii_alphanumeric()
         && key
             .bytes()
@@ -395,8 +408,8 @@ impl PersistentPeaks {
 pub(crate) struct PersistentMultiPeaks {
     dir: PathBuf,
     prefix: String,
-    peaks: std::collections::BTreeMap<std::net::Ipv4Addr, [u64; PEAK_SLOTS]>,
-    sender: Option<std::sync::mpsc::Sender<(std::net::Ipv4Addr, usize, u64)>>,
+    peaks: std::collections::BTreeMap<std::net::IpAddr, [u64; PEAK_SLOTS]>,
+    sender: Option<std::sync::mpsc::Sender<(std::net::IpAddr, usize, u64)>>,
     thread: Option<std::thread::JoinHandle<()>>,
     healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -419,7 +432,7 @@ impl PersistentMultiPeaks {
                     let name = entry.file_name();
                     let Some(peer) = name.to_str().and_then(|n| n.strip_prefix(prefix))
                         .and_then(|n| n.strip_suffix(".peaks"))
-                        .and_then(|n| n.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
+                        .and_then(parse_ip_key) else { continue; };
                     // A corrupt unrelated or peer-specific file cannot
                     // erase a different peer's history.
                     if let Ok(rates) = read_peaks(&entry.path()) {
@@ -436,18 +449,18 @@ impl PersistentMultiPeaks {
         })
     }
 
-    pub(crate) fn peaks(&self) -> &std::collections::BTreeMap<std::net::Ipv4Addr, [u64; PEAK_SLOTS]> {
+    pub(crate) fn peaks(&self) -> &std::collections::BTreeMap<std::net::IpAddr, [u64; PEAK_SLOTS]> {
         &self.peaks
     }
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Relaxed) }
 
-    pub(crate) fn record(&mut self, peer: std::net::Ipv4Addr, slot: usize, bps: u64) {
+    pub(crate) fn record(&mut self, peer: std::net::IpAddr, slot: usize, bps: u64) {
         if bps <= self.peaks.get(&peer).map_or(0, |r| r[slot]) { return; }
         if self.sender.is_none() {
-            let (sender, receiver) = std::sync::mpsc::channel::<(std::net::Ipv4Addr, usize, u64)>();
+            let (sender, receiver) = std::sync::mpsc::channel::<(std::net::IpAddr, usize, u64)>();
             let (dir, prefix, healthy) = (self.dir.clone(), self.prefix.clone(), self.healthy.clone());
             let thread = std::thread::Builder::new().name("qtcp-listener-history".into()).spawn(move || {
-                let mut pending = std::collections::BTreeMap::<std::net::Ipv4Addr, [u64; PEAK_SLOTS]>::new();
+                let mut pending = std::collections::BTreeMap::<std::net::IpAddr, [u64; PEAK_SLOTS]>::new();
                 loop {
                     let disconnected = match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
                         Ok((peer, slot, rate)) => {
@@ -463,7 +476,7 @@ impl PersistentMultiPeaks {
                         p[slot] = p[slot].max(rate);
                     }
                     if !pending.is_empty() {
-                        pending.retain(|peer, rates| write_peaks(&dir, &format!("{prefix}{peer}"), rates).is_err());
+                        pending.retain(|peer, rates| write_peaks(&dir, &format!("{prefix}{}", ip_key(*peer)), rates).is_err());
                         healthy.store(pending.is_empty(), Ordering::Relaxed);
                     }
                     if disconnected { break; }
@@ -518,8 +531,8 @@ mod tests {
     #[test]
     fn listener_history_restores_existing_paths_and_keeps_peers_separate() -> io::Result<()> {
         let dir = Directory::unique()?;
-        let a: std::net::Ipv4Addr = "192.0.2.1".parse().unwrap();
-        let b: std::net::Ipv4Addr = "192.0.2.2".parse().unwrap();
+        let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let b: std::net::IpAddr = "192.0.2.2".parse().unwrap();
         write_peaks(&dir.0, "interface-192.0.2.1", &[250,0,0,0,0,0])?;
         write_peaks(&dir.0, "other-192.0.2.2", &[999,0,0,0,0,0])?;
         {
@@ -533,6 +546,23 @@ mod tests {
         let listener = PersistentMultiPeaks::open(dir.0.clone(), "interface-")?;
         assert_eq!(listener.peaks()[&a], [250,350,0,0,0,0]);
         assert_eq!(listener.peaks()[&b], [100,0,0,0,0,0]);
+        Ok(())
+    }
+
+    #[cfg(feature = "proto-ipv4")]
+    #[test]
+    fn ipv6_peer_history_survives_restart_and_keeps_addresses_distinct() -> io::Result<()> {
+        let dir = Directory::unique()?;
+        let a = "2001:db8::1".parse().unwrap();
+        let b = "2001:db8::2".parse().unwrap();
+        {
+            let mut listener = PersistentMultiPeaks::open(dir.0.clone(), "ipv6-")?;
+            listener.record(a, 0, 300);
+            listener.record(b, 0, 600);
+        }
+        let listener = PersistentMultiPeaks::open(dir.0.clone(), "ipv6-")?;
+        assert_eq!(listener.peaks()[&a][0], 300);
+        assert_eq!(listener.peaks()[&b][0], 600);
         Ok(())
     }
 

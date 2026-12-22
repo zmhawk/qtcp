@@ -179,7 +179,7 @@ pub struct InterfaceInner {
     #[cfg(all(feature = "std", feature = "socket-tcp"))]
     brutal_path_persistence: Option<(IpAddress, IpAddress, crate::socket::brutal_history::PersistentPeaks)>,
     #[cfg(all(feature = "std", feature = "socket-tcp", feature = "proto-ipv4"))]
-    brutal_multi_persistence: Option<(crate::wire::Ipv4Address, crate::socket::brutal_history::PersistentMultiPeaks)>,
+    brutal_multi_persistence: Option<(IpAddress, crate::socket::brutal_history::PersistentMultiPeaks)>,
     #[cfg(feature = "multicast")]
     multicast: multicast::State,
 }
@@ -311,7 +311,14 @@ impl Interface {
             #[cfg(all(feature = "std", feature = "proto-ipv4"))]
             if let Some((local, store)) = &brutal_multi_persistence {
                 for (&remote, &peaks) in store.peaks() {
-                    history.insert((IpAddress::Ipv4(*local), IpAddress::Ipv4(remote)), peaks);
+                    let remote = match remote {
+                        std::net::IpAddr::V4(a) => IpAddress::Ipv4(a),
+                        #[cfg(feature = "proto-ipv6")]
+                        std::net::IpAddr::V6(a) => IpAddress::Ipv6(a),
+                        #[cfg(not(feature = "proto-ipv6"))]
+                        std::net::IpAddr::V6(_) => continue,
+                    };
+                    history.insert((*local, remote), peaks);
                 }
             }
             history
@@ -986,7 +993,13 @@ impl InterfaceInner {
 
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
     pub(crate) fn brutal_path_starting_bandwidth(&self, local: IpAddress, remote: IpAddress) -> Option<u64> {
-        let peaks = self.brutal_path_history.get(&(local, remote))?;
+        let peaks = self.brutal_path_history.get(&(local, remote)).or_else(|| {
+            #[cfg(all(feature = "std", feature = "proto-ipv4"))]
+            if let Some((src, _)) = &self.brutal_multi_persistence {
+                if src.is_unspecified() { return self.brutal_path_history.get(&(*src, remote)); }
+            }
+            None
+        })?;
         let slot = peaks[Self::brutal_path_slot()];
         if slot != 0 { Some(slot) } else { peaks.iter().copied().max().filter(|&v| v != 0) }
     }
@@ -1006,11 +1019,11 @@ impl InterfaceInner {
             }
             #[cfg(all(feature = "std", feature = "proto-ipv4"))]
             if let Some((src, store)) = self.brutal_multi_persistence.as_mut() {
-                if IpAddress::Ipv4(*src) == local {
-                    match remote {
-                        IpAddress::Ipv4(peer) => store.record(peer, slot, bps),
-                        #[cfg(feature = "proto-ipv6")]
-                        IpAddress::Ipv6(_) => {}
+                if *src == local || src.is_unspecified() {
+                    store.record(remote.into(), slot, bps);
+                    if src.is_unspecified() {
+                        let entry = self.brutal_path_history.entry((*src, remote)).or_default();
+                        entry[slot] = entry[slot].max(bps);
                     }
                 }
             }
@@ -1633,11 +1646,16 @@ impl InterfaceInner {
             // We don't support IPv6 fragmentation yet.
             #[cfg(feature = "proto-ipv6")]
             IpRepr::Ipv6(_) => {
-                // Check if we need to fragment it.
-                if total_ip_len > self.caps.ip_mtu() {
+                // An offload aggregate is segmented by the device, not
+                // fragmented by IPv6. Preserve the same TX metadata as IPv4.
+                let should_fragment = total_ip_len > self.caps.ip_mtu();
+                #[cfg(feature = "segmentation-offload")]
+                let should_fragment = should_fragment && meta.segmentation_offload_size.is_none();
+                if should_fragment {
                     net_debug!("IPv6 fragmentation support is unimplemented. Dropping.");
                     Ok(())
                 } else {
+                    tx_token.set_meta(meta);
                     tx_token.consume(total_len, |mut tx_buffer| {
                         #[cfg(feature = "medium-ethernet")]
                         if matches!(self.caps.medium, Medium::Ethernet) {
