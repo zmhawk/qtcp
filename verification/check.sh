@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Verify the exact source also compiled into qtcp; never a parallel model.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+VERUS=${VERUS:-verus}
+release=0.2026.12.20.7c69201
+version=$("$VERUS" --version)
+grep -Fq "Version: $release" <<<"$version" || {
+  printf 'Expected pinned Verus %s, got:\n%s\n' "$release" "$version" >&2
+  exit 1
+}
+"$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/segment_geometry.rs

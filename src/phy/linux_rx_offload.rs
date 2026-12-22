@@ -1,4 +1,7 @@
 //! Normalize Linux AF_PACKET virtio RX records before passing them to smoltcp.
+#[path = "../verified/segment_geometry.rs"]
+mod segment_geometry;
+
 pub const VNET_LEN: usize = 10;
 pub const RECORD_LEN: usize = VNET_LEN + 14 + 40 + u16::MAX as usize;
 
@@ -175,30 +178,29 @@ impl Split {
     }
 
     pub fn segment_count(&self) -> usize {
-        (self.tcp.end - self.tcp.header).div_ceil(self.mss)
+        segment_geometry::segment_count(self.tcp.end - self.tcp.header, self.mss)
     }
 
     /// Prepare just the segment header and borrow its payload range from the
     /// aggregate. TCP/IP header lengths are multiples of four, so one's
     /// complement sums of the header and payload can be combined directly.
     pub fn next_parts(&mut self, src: &[u8], out: &mut [u8]) -> Option<(usize, core::ops::Range<usize>)> {
+        self.next_parts_inner(src, out, false)
+    }
+
+    #[inline]
+    fn next_parts_inner(&mut self, src: &[u8], out: &mut [u8], copy_payload: bool) -> Option<(usize, core::ops::Range<usize>)> {
         let t = self.tcp;
-        let pos = t.header + self.offset;
-        if pos >= t.end || out.len() < t.header {
-            return None;
-        }
-        let n = self.mss.min(t.end - pos);
-        let end = t.header + n;
-        out[..t.header].copy_from_slice(&src[..t.header]);
+        let (pos, stop, end, next_offset) = segment_geometry::next_segment(
+            t.header, t.end, self.offset, self.mss, src.len(), out.len(), copy_payload,
+        )?;
+        segment_geometry::copy_range(src, out, 0, t.header, 0);
         let seq = u32::from_be_bytes(src[t.start + 4..t.start + 8].try_into().unwrap());
         out[t.start + 4..t.start + 8]
-            .copy_from_slice(&seq.wrapping_add(self.offset as u32).to_be_bytes());
-        if self.offset != 0 {
-            out[t.start + 13] &= !0x80; // CWR applies to the first segment.
-        }
-        if pos + n != t.end {
-            out[t.start + 13] &= !0x09; // FIN and PSH apply to the last segment.
-        }
+            .copy_from_slice(&segment_geometry::segment_sequence(seq, self.offset as u32).to_be_bytes());
+        out[t.start + 13] = segment_geometry::segment_flags(
+            out[t.start + 13], self.offset == 0, stop == t.end,
+        );
         if t.v6 {
             put16(out, 18, (end - 54) as u16);
         } else {
@@ -214,16 +216,16 @@ impl Split {
         let addresses = if t.v6 { &out[22..54] } else { &out[26..34] };
         let pseudo = words(addresses) + 6 + (end - t.start) as u32;
         put16(out, t.start + 16, 0);
-        let tcp_check = finalize(pseudo + words(&out[t.start..t.header]) + words(&src[pos..pos+n]));
+        let tcp_check = finalize(pseudo + words(&out[t.start..t.header]) + words(&src[pos..stop]));
         put16(out, t.start + 16, tcp_check);
-        self.offset += n;
-        Some((t.header, pos..pos+n))
+        self.offset = next_offset;
+        Some((t.header, pos..stop))
     }
 
     pub fn next(&mut self, src: &[u8], out: &mut [u8]) -> Option<usize> {
-        let (header, payload) = self.next_parts(src, out)?;
+        let (header, payload) = self.next_parts_inner(src, out, true)?;
         let end = header + payload.len();
-        out[header..end].copy_from_slice(&src[payload]);
+        segment_geometry::copy_range(src, out, payload.start, payload.end, header);
         Some(end)
     }
 
@@ -271,6 +273,24 @@ mod tests {
                 assert_eq!(be16(&expected, tcp.start + 16), old);
             }
             assert!(contiguous.next(&frame, &mut out).is_none());
+        }
+    }
+
+    #[test]
+    fn short_buffers_reject_without_advancing_the_real_split_cursor() {
+        for v6 in [false, true] {
+            let (meta, frame, header) = record(v6);
+            let mut split = Split::new(Virtio::parse(&meta).unwrap(), &frame, 1500).unwrap();
+            let mut out = [0u8; 1500];
+            assert!(split.next(&frame[..frame.len() - 1], &mut out).is_none());
+            assert_eq!(split.offset, 0);
+            assert!(split.next(&frame, &mut out[..header + 7]).is_none());
+            assert_eq!(split.offset, 0);
+            assert!(split.next_parts(&frame, &mut out[..header - 1]).is_none());
+            assert_eq!(split.offset, 0);
+            assert_eq!(split.next(&frame, &mut out), Some(header + 8));
+            assert_eq!(&out[header..header + 8], &frame[header..header + 8]);
+            assert_eq!(split.offset, 8);
         }
     }
 

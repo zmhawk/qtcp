@@ -1,0 +1,35 @@
+name: Verus
+
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'verification/**'
+      - '.github/workflows/verus.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'verification/**'
+      - '.github/workflows/verus.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          archive="$RUNNER_TEMP/verus.zip"
+          curl --fail --location --retry 3 --output "$archive" \
+            'https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip'
+          echo "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365  $archive" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          echo "VERUS=$RUNNER_TEMP/verus-x86-linux/verus" >> "$GITHUB_ENV"
+      - name: Verify production source
+        run: ./verification/check.sh
