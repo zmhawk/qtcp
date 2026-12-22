@@ -20,6 +20,9 @@ mod qtcp_stream;
 #[path = "tunnel/permissions.rs"]
 mod permissions;
 #[cfg(target_os = "linux")]
+#[path = "tunnel/reverse.rs"]
+mod reverse;
+#[cfg(target_os = "linux")]
 #[path = "tunnel/services.rs"]
 mod services;
 #[cfg(target_os = "linux")]
@@ -39,14 +42,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { linux::run()
 mod linux {
     use super::{
         config::{Mode, Protocol, Settings},
-        firewall::Firewall, http2, permissions::{self, ClientPermissions}, qtcp_stream::{self, Dialer, QStream},
+        firewall::Firewall, http2, reverse::Broker, permissions::{self, ClientPermissions}, qtcp_stream::{self, Dialer, QStream},
         services::{self, Egress, Routing}, socks5::{self, SocksAuth}, tls_config::TlsConfig, tuning::Tuning,
     };
-    use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+    use std::{collections::BTreeMap, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
     use tokio::{
-        io::{AsyncRead, AsyncWrite},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::Semaphore,
+        sync::{Mutex, Semaphore, oneshot},
         time::timeout,
         signal::unix::{signal, SignalKind},
     };
@@ -54,6 +57,9 @@ mod linux {
 
     type Error = Box<dyn std::error::Error + Send + Sync>;
     const SETUP: Duration = Duration::from_secs(10);
+    fn heartbeat_secs(tuning: Tuning) -> u64 {
+        if tuning.timeout_secs == 0 { 15 } else { (tuning.timeout_secs / 2).clamp(1, 15) }
+    }
 
     fn verify_alpn(protocol: Protocol, alpn: Option<&[u8]>) -> Result<(), Error> {
         if protocol == Protocol::H2 && alpn != Some(b"h2".as_slice()) {
@@ -70,6 +76,41 @@ mod linux {
         Ok(())
     }
 
+    struct H2Session {
+        dialer: Dialer,
+        tls: TlsConfig,
+        tuning: Tuning,
+        client: Mutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
+    }
+    impl H2Session {
+        async fn open(&self, destination: Option<&http::uri::Authority>, name: Option<&str>, reverse: bool)
+            -> Result<(h2::client::ResponseFuture, h2::SendStream<bytes::Bytes>), Error> {
+            // Serialize the cold handshake only, not data transfer. All
+            // callers subsequently get independent CONNECT streams.
+            let mut cached = self.client.lock().await;
+            if let Some(client) = cached.as_ref() {
+                if let Ok(Ok(mut ready)) = timeout(SETUP, client.clone().ready()).await {
+                    return http2::open_request(&mut ready, destination, name, reverse);
+                }
+                *cached = None;
+            }
+            let upstream = timeout(SETUP, self.dialer.connect(self.tuning)).await??;
+            let heartbeat = Duration::from_secs(heartbeat_secs(self.tuning));
+            let client = match self.tls.clone() {
+                TlsConfig::Plain => http2::session(upstream, self.tuning.h2_window(), heartbeat).await?,
+                TlsConfig::Dial(config, server_name) => {
+                    let tls = timeout(SETUP, TlsConnector::from(config).connect(server_name, upstream)).await??;
+                    verify_alpn(Protocol::H2, tls.get_ref().1.alpn_protocol())?;
+                    http2::session(tls, self.tuning.h2_window(), heartbeat).await?
+                }
+                _ => return Err("wrong TLS role".into()),
+            };
+            *cached = Some(client.clone());
+            let mut ready = timeout(SETUP, client.ready()).await??;
+            http2::open_request(&mut ready, destination, name, reverse)
+        }
+    }
+
     async fn dial(
         mut local: TcpStream,
         dialer: Dialer,
@@ -79,6 +120,7 @@ mod linux {
         auth: Option<&SocksAuth>,
         service_name: Option<&str>,
         tuning: Tuning,
+        h2: Option<Arc<H2Session>>,
     ) -> Result<(), Error> {
         let destination = if dynamic {
             Some(timeout(SETUP, socks5::destination(&mut local, auth)).await??)
@@ -100,16 +142,9 @@ mod linux {
         }
         let mut socks_connected = false;
         let result: Result<(), Error> = async {
-            let upstream = timeout(SETUP, dialer.connect(tuning)).await??;
-            match config {
-                TlsConfig::Plain => http2::dial(&mut local, upstream, destination.as_ref(), service_name, &mut socks_connected, tuning.h2_window()).await,
-                TlsConfig::Dial(config, name) => {
-                    let tls = timeout(SETUP, TlsConnector::from(config).connect(name, upstream)).await??;
-                    verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
-                    http2::dial(&mut local, tls, destination.as_ref(), service_name, &mut socks_connected, tuning.h2_window()).await
-                }
-                _ => Err("wrong TLS role".into()),
-            }
+            let h2 = h2.ok_or("H2 session not configured")?;
+            let (reply, send) = h2.open(destination.as_ref(), service_name, false).await?;
+            http2::forward(&mut local, reply, send, dynamic, &mut socks_connected).await
         }.await;
         if result.is_err() && dynamic && !socks_connected {
             let _ = socks5::reply(&mut local, 1).await;
@@ -117,15 +152,77 @@ mod linux {
         result
     }
 
-    async fn tcp_target(wire: &mut (impl AsyncRead + Unpin), routing: &Routing) -> Result<SocketAddr, Error> {
-        let name = if routing.is_named() {
-            Some(timeout(SETUP, services::read_name(wire)).await??)
-        } else { None };
+    async fn tcp_route(wire: &mut (impl AsyncRead + Unpin), routing: &Routing) -> Result<Egress, Error> {
+        let (name, reverse) = if routing.is_named() {
+            let (name, reverse) = timeout(SETUP, services::read_route(wire)).await??;
+            (Some(name), reverse)
+        } else { (None, false) };
         match routing.select(name.as_deref()) {
-            Some(Egress::Fixed(target)) => Ok(target),
+            Some(route @ Egress::Fixed(_)) if !reverse => Ok(route),
+            Some(route @ Egress::Reverse(_)) if reverse => Ok(route),
             _ if routing.is_forbidden(name.as_deref()) =>
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "TCP service forbidden for authenticated client").into()),
-            _ => Err(io::Error::new(io::ErrorKind::NotFound, "unknown TCP service").into()),
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, "unknown TCP service or direction").into()),
+        }
+    }
+
+    async fn reverse_accept(mut wire: impl AsyncRead + AsyncWrite + Unpin, broker: Arc<Broker>) -> Result<(), Error> {
+        let mut registration = broker.register();
+        let mut unexpected = [0; 1];
+        let assignment = tokio::select! {
+            registered = &mut registration => registered?,
+            // EOF, reset or unsolicited bytes cancel this unused offer.
+            _ = wire.read(&mut unexpected) => return Ok(()),
+        };
+        let activated: Result<(), Error> = async {
+            timeout(SETUP, wire.write_all(&[1])).await??;
+            if timeout(SETUP, wire.read_u8()).await?? != 2 { return Err("reverse backend not ready".into()); }
+            Ok(())
+        }.await;
+        if let Err(error) = activated { assignment.retry(); return Err(error); }
+        relay_tcp(assignment.commit()?, wire).await
+    }
+
+    async fn reverse_dial(name: &str, target: SocketAddr, dialer: Dialer, tls: TlsConfig,
+        tuning: Tuning, session: Option<Arc<H2Session>>, activated: oneshot::Sender<()>) -> Result<(), Error> {
+        if let Some(session) = session {
+            let (reply, send) = session.open(None, Some(name), true).await?;
+            return http2::reverse(target, reply, send, activated).await;
+        }
+        let wire = timeout(SETUP, dialer.connect(tuning)).await??;
+        wire.keep_alive(heartbeat_secs(tuning))?;
+        let TlsConfig::Dial(config, server_name) = tls else { return Err("reverse TCP requires mTLS".into()); };
+        let mut wire = timeout(SETUP, TlsConnector::from(config).connect(server_name, wire)).await??;
+        timeout(SETUP, services::write_reverse(&mut wire, name)).await??;
+        if wire.read_u8().await? != 1 { return Err("invalid reverse activation".into()); }
+        let _ = activated.send(());
+        let local = timeout(SETUP, TcpStream::connect(target)).await??;
+        local.set_nodelay(true)?;
+        timeout(SETUP, wire.write_all(&[2])).await??;
+        relay_tcp(local, wire).await
+    }
+
+    async fn maintain_reverse(name: String, target: SocketAddr, dialer: Dialer, tls: TlsConfig,
+        tuning: Tuning, session: Option<Arc<H2Session>>, slots: Arc<Semaphore>) -> Result<(), Error> {
+        loop {
+            let permit = if session.is_none() { Some(slots.clone().acquire_owned().await?) } else { None };
+            let (activated, wait) = oneshot::channel();
+            let (name, dialer, tls, session) = (name.clone(), dialer.clone(), tls.clone(), session.clone());
+            let mut task = tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = reverse_dial(&name, target, dialer, tls, tuning, session, activated).await {
+                    eprintln!("reverse service [{name}]: {e}");
+                }
+            });
+            tokio::select! {
+                result = wait => {
+                    if result.is_ok() { continue; }
+                    let _ = task.await;
+                }
+                _ = &mut task => {}
+            }
+            // Offline or unauthorized peer: reconnect without busy-looping.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -143,7 +240,7 @@ mod linux {
         if protocol == Protocol::Tcp {
             return match config {
                 TlsConfig::Plain => {
-                    let target = tcp_target(&mut io, &routing).await?;
+                    let Egress::Fixed(target) = tcp_route(&mut io, &routing).await? else { return Err("reverse TCP requires mTLS".into()); };
                     let local = timeout(SETUP, TcpStream::connect(target)).await??;
                     local.set_nodelay(true)?;
                     Ok(qtcp_stream::relay_plain_tcp(local, io).await?)
@@ -151,7 +248,14 @@ mod linux {
                 TlsConfig::Accept(config) => {
                     let mut tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                     let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
-                    let target = tcp_target(&mut tls, &routing).await?;
+                    let target = match tcp_route(&mut tls, &routing).await? {
+                        Egress::Fixed(target) => target,
+                        Egress::Reverse(broker) => {
+                            tls.get_ref().0.keep_alive(heartbeat_secs(group_tuning))?;
+                            return reverse_accept(tls, broker).await;
+                        }
+                        Egress::Dynamic => return Err("not a fixed TCP service".into()),
+                    };
                     let local = timeout(SETUP, TcpStream::connect(target)).await??;
                     local.set_nodelay(true)?;
                     relay_tcp(local, tls).await
@@ -160,12 +264,12 @@ mod linux {
             };
         }
         match config {
-            TlsConfig::Plain => http2::accept(io, routing, group_tuning.h2_window()).await,
+            TlsConfig::Plain => http2::accept(io, routing, group_tuning.h2_window(), Duration::from_secs(heartbeat_secs(group_tuning))).await,
             TlsConfig::Accept(config) => {
                 let tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                 verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
                 let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
-                http2::accept(tls, routing, group_tuning.h2_window()).await
+                http2::accept(tls, routing, group_tuning.h2_window(), Duration::from_secs(heartbeat_secs(group_tuning))).await
             }
             _ => Err("wrong TLS role".into()),
         }
@@ -181,23 +285,25 @@ mod linux {
         protocol: Protocol,
         slots: Arc<Semaphore>,
         tuning: Tuning,
+        h2: Option<Arc<H2Session>>,
     ) -> Result<(), Error> {
         let name = name.map(Arc::new);
         loop {
             // Idle named ports must not consume any of the shared connection
             // budget. Accept a local application first, then acquire capacity.
             let (io, _) = listener.accept().await?;
-            let permit = slots.clone().acquire_owned().await?;
+            let permit = if h2.is_none() { Some(slots.clone().acquire_owned().await?) } else { None };
             let tls = tls.clone();
             let dialer = dialer.clone();
             let auth = auth.clone();
             let name = name.clone();
+            let h2 = h2.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let result = async {
                     io.set_nodelay(true)?;
                     dial(io, dialer, tls, protocol, dynamic, auth.as_ref(),
-                        name.as_deref().map(String::as_str), tuning).await
+                        name.as_deref().map(String::as_str), tuning, h2).await
                 }.await;
                 if let Err(e) = result {
                     eprintln!("qtcp tunnel connection [{}]: {e}", name.as_deref().map_or("default", String::as_str));
@@ -210,15 +316,24 @@ mod linux {
         // Bind every local port first: partial startup cannot leave a
         // firewall rule or device behind if a second mapping fails.
         let mut listeners = Vec::new();
+        let mut reverse_listeners = BTreeMap::new();
         if config.mode == Mode::Dial {
             if config.services.is_empty() {
                 let addr = config.listen.ok_or("missing local listener")?;
                 listeners.push((None, TcpListener::bind(addr).await?, config.dynamic, config.socks_auth.clone(), config.tuning));
             } else {
                 for (name, service) in &config.services {
+                    if service.reverse { continue; }
                     let addr = service.listen.ok_or("missing named listener")?;
                     listeners.push((Some(name.clone()), TcpListener::bind(addr).await?,
                         service.dynamic, service.socks5.clone(), config.service_tuning[name]));
+                }
+            }
+        }
+        if config.mode == Mode::Accept {
+            for (name, service) in &config.services {
+                if service.reverse {
+                    reverse_listeners.insert(name.clone(), TcpListener::bind(service.listen.ok_or("missing reverse listener")?).await?);
                 }
             }
         }
@@ -235,26 +350,65 @@ mod linux {
         if is_dial {
             let slots = Arc::new(Semaphore::new(config.max_connections));
             let mut tasks = tokio::task::JoinSet::new();
+            // Identical effective profiles share a single H2 transport, even
+            // across distinct named services and forward/reverse directions.
+            let mut sessions: Vec<(Tuning, Arc<H2Session>)> = Vec::new();
+            let mut get_session = |tuning| {
+                if config.protocol != Protocol::H2 { return None; }
+                if let Some((_, session)) = sessions.iter().find(|(p, _)| *p == tuning) {
+                    return Some(session.clone());
+                }
+                let session = Arc::new(H2Session { dialer: dialer.clone(), tls: config.tls.clone(),
+                    tuning, client: Mutex::new(None) });
+                sessions.push((tuning, session.clone()));
+                Some(session)
+            };
             for (name, listener, dynamic, auth, tuning) in listeners {
                 eprintln!("service [{group}/{}] listening on {}", name.as_deref().unwrap_or("default"), listener.local_addr()?);
                 tasks.spawn(listen_service(listener, name, dynamic, auth, dialer.clone(),
-                    config.tls.clone(), config.protocol, slots.clone(), tuning));
+                    config.tls.clone(), config.protocol, slots.clone(), tuning, get_session(tuning)));
+            }
+            for (name, service) in &config.services {
+                if !service.reverse { continue; }
+                let target = service.target.ok_or("missing reverse target")?;
+                let tuning = config.service_tuning[name];
+                let session = get_session(tuning);
+                for _ in 0..service.reverse_pool.unwrap_or(1) {
+                    tasks.spawn(maintain_reverse(name.clone(), target, dialer.clone(), config.tls.clone(),
+                        tuning, session.clone(), slots.clone()));
+                }
             }
             if let Some(result) = tasks.join_next().await { result??; }
             Err("qtcp local listener stopped".into())
         } else {
+            let mut reverse_tasks = tokio::task::JoinSet::new();
             let routing = if config.services.is_empty() {
                 Routing::Single(config.target.map_or(Egress::Dynamic, Egress::Fixed))
             } else {
                 let routes = config.services.iter().map(|(name, service)| {
-                    let route = service.target.map_or(Egress::Dynamic, Egress::Fixed);
+                    let route = if let Some(listener) = reverse_listeners.remove(name) {
+                        let broker = Arc::new(Broker::default());
+                        eprintln!("reverse service [{group}/{name}] listening on {}", listener.local_addr().expect("bound listener"));
+                        reverse_tasks.spawn(broker.clone().listen(listener));
+                        Egress::Reverse(broker)
+                    } else { service.target.map_or(Egress::Dynamic, Egress::Fixed) };
                     eprintln!("service [{group}/{name}]: {route:?}");
                     (name.clone(), route)
                 }).collect();
                 Routing::Named(Arc::new(routes))
             };
             let group_tuning = config.tuning;
-            while let Some(io) = inbound.recv().await {
+            loop {
+                let io = tokio::select! {
+                    result = reverse_tasks.join_next(), if !reverse_tasks.is_empty() => {
+                        if let Some(result) = result { result??; }
+                        return Err("reverse listener stopped".into());
+                    }
+                    inbound = inbound.recv() => match inbound {
+                        Some(io) => io,
+                        None => return Err("qtcp listener stopped".into()),
+                    },
+                };
                 let tls = config.tls.clone();
                 let protocol = config.protocol;
                 let routing = routing.clone();
@@ -265,7 +419,6 @@ mod linux {
                     }
                 });
             }
-            Err("qtcp listener stopped".into())
         }
     }
 

@@ -12,7 +12,10 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[serde(deny_unknown_fields)]
 pub struct ClientSpec {
     pub cert: PathBuf,
+    #[serde(default)]
     pub services: BTreeSet<String>,
+    #[serde(default)]
+    pub reverse_services: BTreeSet<String>,
 }
 
 struct Client {
@@ -31,7 +34,7 @@ impl ClientPermissions {
             let path = path.to_str().ok_or("client certificate path is not UTF-8")?;
             let cert = tls_config::certs(path).map_err(|e| format!("clients.{name}.cert: {e}"))?;
             let leaf = cert[0].as_ref().to_vec();
-            if clients.insert(leaf, Client { name: name.clone(), services: Arc::new(spec.services) }).is_some() {
+            if clients.insert(leaf, Client { name: name.clone(), services: Arc::new(spec.services.into_iter().chain(spec.reverse_services).collect()) }).is_some() {
                 return Err(format!("clients.{name}: duplicate leaf certificate; assign it to only one identity").into());
             }
         }

@@ -89,7 +89,7 @@ dynamic = true
 listen = "127.0.0.1:1080"
 ```
 
-`proxy` 的客户端在标准 SOCKS5 请求中指定域名、IPv4 或 IPv6 和端口；程序将其作为 HTTP/2 CONNECT authority 发送，服务端解析和连接目的地址。只有远端确认成功后才返回 SOCKS5 成功；连接失败则返回错误，支持两个方向的半关闭。此模式仍使用 qtcp，而非操作系统 TCP，作为两端间的传输层。支持 TCP CONNECT，不支持 SOCKS5 UDP ASSOCIATE 或 BIND。每条本地 TCP 连接仍独立使用 qtcp，不会让不同服务在同一条字节流中互相阻塞。
+`proxy` 的客户端在标准 SOCKS5 请求中指定域名、IPv4 或 IPv6 和端口；程序将其作为 HTTP/2 CONNECT authority 发送，服务端解析和连接目的地址。只有远端确认成功后才返回 SOCKS5 成功；连接失败则返回错误，支持两个方向的半关闭。此模式仍使用 qtcp，而非操作系统 TCP，作为两端间的传输层。支持 TCP CONNECT，不支持 SOCKS5 UDP ASSOCIATE 或 BIND。H2 的每条本地 TCP 连接使用独立 CONNECT 流，但相同调优配置的流共享长连接。
 
 如果有任意出站服务，整个 H2 入口必须使用双向 TLS 1.3，请使用专用客户端 CA，只签发给受信客户端。SOCKS5 示例仅监听回环；需要局域网入口时，显式修改对应服务的 `listen`，并配置 `[services.NAME.socks5]` 用户名、密码。SOCKS5 本地认证不加密局域网流量；两端间数据由 TLS 加密认证。不得把证书私钥、认证密码提交仓库；本地含密码的 TOML 配置建议设置为仅所有者可读取（0600）。
 
@@ -140,6 +140,42 @@ services = ["web"]
 启用 `clients` 后，未列出的证书（即使同 CA 签发）也会被拒绝；只有列出的服务名被授权。H2 对越权服务返回 403，TCP 关闭连接，均不会连接后端。空服务列表不授予任何权限；显式空的 `[clients]` 表拒绝所有客户端。完全省略 `clients` 则保持此前的 CA 认证行为（适用于管理独立专用 CA 的部署）。任意目标服务具有访问服务端网络的能力，仅应授权给可信客户端。
 
 
+## H2 多路复用
+
+客户端首次访问时建立 qtcp + TLS + H2 会话，之后重复使用。每条业务 TCP 连接使用独立的 HTTP/2 CONNECT stream，因此不必重复进行 TCP/TLS 握手。同一连接组中有效调优配置完全相同的服务共享一个会话；不同配置建立独立会话。H2 会话中的所有流共享底层发送预算和拥塞控制，丢包也可能造成共享 TCP 字节流的队首阻塞。TCP 模式仍为每条业务连接独立建连。
+
+会话在空闲时发送 H2 PING，断开后下一次 CONNECT 自动重建；正在中断的业务流不会被透明重放。 `max_connections` 约束的是 qtcp 连接数，而不是 H2 并发 CONNECT 流数。
+
+## 双向映射（反向内网穿透）
+
+同一入口可以同时定义正向和反向服务。反向连接始终由客户端主动发起，适用于客户端在 NAT 后、服务端无法向客户端发起 TCP 连接的情形。
+
+服务端：
+
+```toml
+[services.home_ssh]
+reverse = true
+listen = "127.0.0.1:10022"
+
+[clients.workstation]
+cert = "workstation.pem"
+services = ["web"]              # 客户端可访问的服务端服务
+reverse_services = ["home_ssh"] # 客户端可以注册到服务端监听端口的反向服务
+```
+
+客户端：
+
+```toml
+[services.home_ssh]
+reverse = true
+target = "127.0.0.1:22"
+# reverse_pool = 1
+```
+
+反向映射必须双向 TLS。客户端的固定 `target` 决定授权服务端访问的本地服务；服务端的固定 `listen` 决定发布地址。服务端的 `reverse_services` 列表仅授权相应客户端注册发布端口，防止其他客户端冒名占用；它不是服务端访问客户端任意目标的权限。正向访问使用独立的 `services` 列表，两个列表都默认空。服务端业务监听地址默认由配置明确指定；监听公网地址会公开该服务的本地端口，需要后端自身访问控制。一个反向服务名可允许多个客户端注册，服务端将新业务连接交给一个可用的、已授权的注册者。若希望访问某一台确定的客户端，应给它独立服务名。
+
+TCP 反向映射维持待用 qtcp/TLS 连接，服务端接受业务连接后取用其中一条，客户端连接本地后端并自动补充下一条待用连接。H2 则在已有会话上维持待用 CONNECT 流，新的业务流无需底层重新握手。 `reverse_pool` 可按需增加待用数量；TCP 待用连接计入入口的 `max_connections`，H2 待用流不额外占用 qtcp 连接。无客户端在线时，服务端本地连接最多等待现有的 10 秒建连超时。反向服务经过固定目标映射，不接受远端任意指定客户端内网地址。
+
 ## 调优参数继承
 
 以下是发起端的多连接组示例。库默认值 → 全局 `[defaults]` → 连接组 `[connections.NAME.tuning]` → 发起端服务 `[connections.NAME.services.NAME.tuning]`，后一级只覆盖明确填写的字段。单连接组配置使用 `[tuning]` 和 `[services.NAME.tuning]`。接收端仅配置全局与入口级调优，不能配置服务级调优，因为它在 TCP 握手前尚不知道请求的服务。两端调优独立，各自发送方向由自己的速率配置控制。
@@ -187,7 +223,7 @@ send_mib = 16
 | `nagle` | false，小包默认不等待 |
 | `timeout_secs` | 60，TCP 超时，0 关闭超时 |
 
-副本目标采用独立丢包近似；当上限不足以满足目标时优先遵守配置的副本上限，不保证达到该概率。所有设置均应用于正式 qtcp socket，不是测试脚本参数。客户端每次本地业务连接均在 TCP 建连前应用其服务的最终配置。若不提供任何调优字段，完整使用默认档。历史带宽仍由库自动维护。原顶层 `rate_mbps` 保留兼容，与同组 `tuning.rate_mbps` 不能同时填写。
+副本目标采用独立丢包近似；当上限不足以满足目标时优先遵守配置的副本上限，不保证达到该概率。所有设置均应用于正式 qtcp socket，不是测试脚本参数。客户端 TCP 模式为每条业务连接应用最终配置；H2 模式只在新建底层会话时应用该配置。相同配置的服务共享会话速率，不是每个流一份速率。若不提供任何调优字段，完整使用默认档。历史带宽仍由库自动维护。速率统一写在调优表中。
 
 ## 配置参考
 
@@ -200,8 +236,9 @@ send_mib = 16
 | `services.NAME.listen` | dial 每个服务本地 TCP 监听地址 |
 | `services.NAME.target` | 固定 accept 后端地址，任意目标模式不填 |
 | `services.NAME.dynamic` | false，true 为 H2 CONNECT 任意目标 |
-| `rate_mbps` | 不填使用 Smart Brutal；填写即为单连接固定 IP 层总发包预算，包括重传及副本 |
-| `max_connections` | 8，可根据内存及并发需要修改 |
+| `max_connections` | 8，底层 qtcp 连接数；H2 中不等于业务流数 |
+| `services.NAME.reverse` | false，true 表示反向映射：accept 监听、dial 连接本地目标 |
+| `services.NAME.reverse_pool` | 1，dial 端每个反向服务的待用连接（TCP）或待用流（H2）数量 |
 | `interface` / `local_ip` | 可选，多网卡环境覆盖系统路由自动识别 |
 | `manage_firewall` | true；false 表示调用方已自行隔离所选 TCP 流，程序不修改防火墙 |
 | `[services.NAME.socks5]` | 可选本地认证，仅 H2 任意目标 dial 支持 |
@@ -223,7 +260,7 @@ send_mib = 16
 qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback-app:port [TLS_ARGS]
 ```
 
-[独立网络命名空间实验步骤](TUNNELS-LAB.md)、模拟丢包、限速、延迟等只属于实验拓扑，不是实际部署的前置步骤。可在实验命名空间里以 TOML 启动，自动隔离该命名空间中的内核 TCP。旧命令的 `QTCP_BRUTAL_BPS` 环境变量仍支持；TOML 使用 `rate_mbps`。
+[独立网络命名空间实验步骤](TUNNELS-LAB.md)、模拟丢包、限速、延迟等只属于实验拓扑，不是实际部署的前置步骤。可在实验命名空间里以 TOML 启动，自动隔离该命名空间中的内核 TCP。旧命令的 `QTCP_BRUTAL_BPS` 环境变量仍支持；TOML 使用 `[tuning]` 中的 `rate_mbps`。
 
 两种模式共用 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。历史带宽由库自动共享和持久化，H2 默认接收窗口跟随实际配置的 TCP 接收缓存（默认 256 MiB），也可显式覆盖。H2 本地编码队列 4 MiB、DATA 帧最大 64 KiB、读取批量 256 KiB。Tokio 适配层直接使用库的 `send_slices()`、`unsent_bytes()`、`receive_window_update_due()`，设备线程在应用等待时使用 `Interface::poll_cooperative()`。明文 TCP 直接将 qtcp 接收缓存写入应用 TCP socket，保留背压和半关闭语义。核心库不依赖 TLS、SOCKS5 或 H2。
 
@@ -235,6 +272,7 @@ qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback
 - `tunnel/qtcp_stream.rs`：统一的 qtcp 异步数据面。
 - `tunnel/tls_config.rs`：TLS 1.3 配置。
 - `tunnel/services.rs`：命名映射和服务名选择协议。
+- `tunnel/reverse.rs`：反向注册与本地业务连接分配。
 - `tunnel/permissions.rs`：客户端叶证书身份与服务授权。
 - `tunnel/http2.rs`、`tunnel/socks5.rs`：CONNECT、流量控制和本地请求适配。
 

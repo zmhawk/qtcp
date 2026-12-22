@@ -6,12 +6,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use http::HeaderValue;
 
 pub const HEADER: &str = "qtcp-service";
+pub const DIRECTION_HEADER: &str = "qtcp-direction";
+const REVERSE_MAGIC: &[u8; 5] = b"QTCR1";
 const MAGIC: &[u8; 5] = b"QTCS1";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Egress {
     Fixed(SocketAddr),
     Dynamic,
+    Reverse(Arc<super::reverse::Broker>),
 }
 
 #[derive(Clone)]
@@ -23,9 +26,9 @@ pub enum Routing {
 impl Routing {
     pub fn select(&self, name: Option<&str>) -> Option<Egress> {
         match (self, name) {
-            (Self::Single(route), None) => Some(*route),
-            (Self::Named(routes), Some(name)) => routes.get(name).copied(),
-            (Self::Restricted(routes, allowed), Some(name)) if allowed.contains(name) => routes.get(name).copied(),
+            (Self::Single(route), None) => Some(route.clone()),
+            (Self::Named(routes), Some(name)) => routes.get(name).cloned(),
+            (Self::Restricted(routes, allowed), Some(name)) if allowed.contains(name) => routes.get(name).cloned(),
             _ => None,
         }
     }
@@ -55,24 +58,30 @@ pub fn validate_name(name: &str) -> io::Result<()> {
 }
 
 pub async fn write_name(wire: &mut (impl AsyncWrite + Unpin), name: &str) -> io::Result<()> {
+    write_route(wire, name, false).await
+}
+pub async fn write_reverse(wire: &mut (impl AsyncWrite + Unpin), name: &str) -> io::Result<()> {
+    write_route(wire, name, true).await
+}
+async fn write_route(wire: &mut (impl AsyncWrite + Unpin), name: &str, reverse: bool) -> io::Result<()> {
     validate_name(name)?;
     let mut header = Vec::with_capacity(MAGIC.len() + 2 + name.len());
-    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(if reverse { REVERSE_MAGIC } else { MAGIC });
     header.extend_from_slice(&(name.len() as u16).to_be_bytes());
     header.extend_from_slice(name.as_bytes());
     wire.write_all(&header).await
 }
 
-pub async fn read_name(wire: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
+pub async fn read_route(wire: &mut (impl AsyncRead + Unpin)) -> io::Result<(String, bool)> {
     let mut magic = [0; 5];
     wire.read_exact(&mut magic).await?;
-    if &magic != MAGIC { return Err(io::Error::new(io::ErrorKind::InvalidData, "missing named qtcp TCP preface")); }
+    if &magic != MAGIC && &magic != REVERSE_MAGIC { return Err(io::Error::new(io::ErrorKind::InvalidData, "missing named qtcp TCP preface")); }
     let len = wire.read_u16().await? as usize;
     let mut bytes = vec![0; len];
     wire.read_exact(&mut bytes).await?;
     let name = String::from_utf8(bytes).map_err(io::Error::other)?;
     validate_name(&name)?;
-    Ok(name)
+    Ok((name, &magic == REVERSE_MAGIC))
 }
 
 #[cfg(test)]
@@ -83,7 +92,7 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(128);
         write_name(&mut writer, "文件服务").await.unwrap();
         writer.write_all(b"payload").await.unwrap();
-        assert_eq!(read_name(&mut reader).await.unwrap(), "文件服务");
+        assert_eq!(read_route(&mut reader).await.unwrap(), ("文件服务".into(), false));
         let mut payload = [0; 7];
         reader.read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"payload");
@@ -92,7 +101,7 @@ mod tests {
     #[test]
     fn names_have_no_implicit_fallback() {
         let fixed = Egress::Fixed("127.0.0.1:80".parse().unwrap());
-        let routes = Routing::Named(Arc::new(BTreeMap::from([("web".into(), fixed)])));
+        let routes = Routing::Named(Arc::new(BTreeMap::from([("web".into(), fixed.clone())])));
         assert!(routes.select(Some("web")).is_some());
         assert!(routes.select(Some("unknown")).is_none());
         assert!(routes.select(None).is_none());

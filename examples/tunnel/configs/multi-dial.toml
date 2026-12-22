@@ -29,7 +29,6 @@ protocol = "h2"                 # tcp 或 h2；与对应接收端一致
 mode = "dial"                   # dial 发起端；也可配置 accept 组
 peer = "192.0.2.1"              # 第一个服务端 IPv4
 # port = 41000                  # qtcp 入口端口，两端一致
-# rate_mbps = 250               # 单连接固定总发包预算（Mbps）；省略 = Smart Brutal
 # max_connections = 8           # 该端点所有服务共享的并发连接数
 # interface = "eth0"            # 默认自动识别
 # local_ip = "192.0.2.2"        # 默认自动识别
@@ -65,7 +64,6 @@ protocol = "tcp"
 mode = "dial"
 peer = "198.51.100.1"
 # port = 41000
-# rate_mbps = 100
 # max_connections = 8
 
 # 不同端点可使用同一服务名；本地监听端口必须不同。

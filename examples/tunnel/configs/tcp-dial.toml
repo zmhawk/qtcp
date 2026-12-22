@@ -13,9 +13,6 @@ peer = "192.0.2.1"
 # qtcp 专用网络端口，两端一致。默认 41000。
 # port = 41000
 
-# 单连接固定发包预算，单位 Mbps（十进制 bit/s）；包含 TCP/IP 头、重传和副本。
-# 省略则使用 Smart Brutal 自动探速及历史带宽记忆。
-# rate_mbps = 250
 
 # 最大同时连接数，默认 8；按并发需求和内存调整。
 # max_connections = 8
@@ -28,7 +25,6 @@ peer = "192.0.2.1"
 # manage_firewall = true
 
 # 调优覆盖（省略则继承 [defaults]，否则使用 qtcp 默认值）。
-# rate_mbps 与上方旧版 rate_mbps 二选一。
 # [tuning]
 # rate_mbps = "auto"           # 固定时填数字（Mbps，IP 层总发包目标）
 # cold_start_mbps = 40         # 冷启动速率，不是上限
@@ -68,3 +64,10 @@ listen = "127.0.0.1:10022"
 # rate_mbps = "auto"
 # receive_mib = 16
 # send_mib = 16
+
+# 反向服务：主动注册同名服务，服务端访问客户端的固定本地后端。
+# 要求双向 TLS；reverse_pool 是预建待用连接或 H2 流数量。
+# [services.home_ssh]
+# reverse = true
+# target = "127.0.0.1:22"
+# reverse_pool = 1

@@ -105,6 +105,16 @@ pub struct QStream {
     shutdown: bool,
 }
 impl QStream {
+    pub fn keep_alive(&self, seconds: u64) -> io::Result<()> {
+        let mut shared = self.lock_shared()?;
+        if !shared.active.contains_key(&self.handle) { return Err(reset()); }
+        shared.sockets.get_mut::<Socket>(self.handle)
+            .set_keep_alive(Some(smoltcp::time::Duration::from_secs(seconds)));
+        drop(shared);
+        self.notify.wake();
+        Ok(())
+    }
+
     fn lock_shared(&self) -> io::Result<MutexGuard<'_, Shared>> {
         // A busy device pass should release the lock promptly for a reader or
         // producer; the producer may otherwise starve despite having data.
