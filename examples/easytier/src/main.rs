@@ -23,6 +23,9 @@ mod config;
 #[path = "../../tunnel/firewall.rs"]
 mod firewall;
 #[cfg(target_os = "linux")]
+#[path = "../../tunnel/network_namespace.rs"]
+mod network_namespace;
+#[cfg(target_os = "linux")]
 #[path = "../../tunnel/http2.rs"]
 mod http2;
 #[cfg(target_os = "linux")]

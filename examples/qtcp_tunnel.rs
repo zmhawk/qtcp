@@ -17,6 +17,9 @@ mod config;
 #[path = "tunnel/firewall.rs"]
 mod firewall;
 #[cfg(target_os = "linux")]
+#[path = "tunnel/network_namespace.rs"]
+mod network_namespace;
+#[cfg(target_os = "linux")]
 #[path = "tunnel/http2.rs"]
 mod http2;
 #[cfg(target_os = "linux")]
@@ -48,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { linux::run()
 mod linux {
     use super::{
         config::{Mode, Protocol, Settings},
-        firewall::Firewall, http2, reverse::Broker, permissions::{self, ClientPermissions}, qtcp_stream::{self, Dialer, QStream},
+        http2, reverse::Broker, permissions::{self, ClientPermissions}, qtcp_stream::{self, Dialer, QStream},
         services::{self, Egress, NamedRoutes, Routing}, socks5::{self, SocksAuth}, tls_config::TlsConfig, tuning::Tuning,
     };
     use std::{collections::BTreeMap, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -359,21 +362,14 @@ mod linux {
                 reverse_listeners.insert(name.clone(), TcpListener::bind(forward.listen).await?);
             }
         }
-        let _firewall = Firewall::install(&config)?;
         let is_dial = config.mode == Mode::Dial;
         let accept_slots=config.dual_stack.then(||Arc::new(Semaphore::new(config.max_connections)));
         let local_ips=config.local_ips().collect::<Vec<_>>();
-        let (dialer, mut inbound) = qtcp_stream::start_with_shared_listener_limit(
-            is_dial, &config.interface, config.local_ip, config.peer_ip,
-            config.wire_port, config.max_connections, config.tuning,
-            matches!(&config.tls,TlsConfig::Accept(_)), config.send_cache.clone(),accept_slots.clone(),
+        let (_transport, dialer, mut inbound) = qtcp_stream::start_config(
+            &config, local_ips[0], accept_slots.clone(),
         )?;
         let mut second_listener=if let Some(&ip)=local_ips.get(1) {
-            Some(qtcp_stream::start_with_shared_listener_limit(
-                false,&config.interface,ip,None,config.wire_port,
-                config.max_connections,config.tuning,matches!(&config.tls,TlsConfig::Accept(_)),
-                config.send_cache.clone(),accept_slots,
-            )?)
+            Some(qtcp_stream::start_config(&config, ip, accept_slots)?)
         } else {None};
         eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, services={}, forwards={}",
             config.protocol, config.mode, if config.dual_stack {"0.0.0.0 + ::".to_string()}else{config.local_ip.to_string()},
@@ -445,7 +441,7 @@ mod linux {
                         None => return Err("qtcp listener stopped".into()),
                     },
                     second = async {
-                        if let Some((_,incoming))=&mut second_listener { incoming.recv().await }
+                        if let Some((_,_,incoming))=&mut second_listener { incoming.recv().await }
                         else { std::future::pending::<Option<QStream>>().await }
                     } => match second {
                         Some(io)=>io,

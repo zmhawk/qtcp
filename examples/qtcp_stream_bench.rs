@@ -12,6 +12,8 @@ static ALLOCATOR:tikv_jemallocator::Jemalloc=tikv_jemallocator::Jemalloc;
 #[cfg(target_os="linux")]
 #[path="tunnel/firewall.rs"] mod firewall;
 #[cfg(target_os="linux")]
+#[path="tunnel/network_namespace.rs"] mod network_namespace;
+#[cfg(target_os="linux")]
 #[path="tunnel/http2.rs"] mod http2;
 #[cfg(target_os="linux")]
 #[path="tunnel/qtcp_stream.rs"] mod qtcp_stream;
@@ -164,8 +166,7 @@ async fn main()->Result<(),Error>{
     }
     println!("QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}",config.tuning.buffers.tx_bytes(),config.tuning.buffers.rx_bytes());
     let blob=if dial{None}else{Some(fs::read(&args[2])?)};
-    let _firewall=firewall::Firewall::install(&config)?;
-    let (dialer,mut inbound)=qtcp_stream::start_with_storage(dial,&config.interface,config.local_ip,config.peer_ip,config.wire_port,1,config.tuning,matches!(&config.tls,TlsConfig::Accept(_)),config.send_cache.clone())?;
+    let (_transport,dialer,mut inbound)=qtcp_stream::start_config(&config,config.local_ip,None)?;
     if dial {
         let (size,timing)=if timed {
             let (warm,measure)=args[3].split_once(',').ok_or("duration requires warmup,measure seconds")?;
