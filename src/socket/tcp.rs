@@ -6674,6 +6674,9 @@ fn lab_rack_ignores_ambiguous_samples_until_the_old_flight_drains() {
     assert!(rack.tx.is_empty());
 }
 
+#[path = "../verified/sack_board.rs"]
+mod verified_sack_board;
+
 const LAB_SACK_RANGE_CAPACITY: usize = 32;
 
 // Bounded SACK scoreboard. Endpoints are offsets from the last cumulative ACK.
@@ -6698,17 +6701,9 @@ impl LabSackBoard {
             }
             if ack > prev {
                 let n = (ack - prev) as u32;
-                let mut j = 0;
-                for i in 0..self.len {
-                    let (a, b) = self.spans[i];
-                    // If the cumulative frontier is inside a previously reported
-                    // block, do not assume it is still buffered (possible reneging).
-                    if a > n {
-                        self.spans[j] = (a - n, b - n);
-                        j += 1;
-                    }
-                }
-                self.len = j;
+                // A partially cumulatively acknowledged block is conservatively
+                // discarded: standard SACK can renege.
+                self.len = verified_sack_board::rebase(&mut self.spans, self.len, n);
             }
         }
         self.ack = Some(ack);
@@ -6723,24 +6718,8 @@ impl LabSackBoard {
         }
     }
 
-    fn insert(&mut self, mut left: u32, mut right: u32) {
-        let i = self.spans[..self.len].partition_point(|&(_, end)| end < left);
-        let mut j = i;
-        while j < self.len && self.spans[j].0 <= right {
-            left = left.min(self.spans[j].0);
-            right = right.max(self.spans[j].1);
-            j += 1;
-        }
-        if j == i && self.len == self.spans.len() {
-            if i == self.len {
-                return;
-            }
-            // Prefer retaining the ranges closest to the head of the flight.
-            self.len -= 1;
-        }
-        self.spans.copy_within(j..self.len, i + 1);
-        self.len = self.len + 1 + i - j;
-        self.spans[i] = (left, right);
+    fn insert(&mut self, left: u32, right: u32) {
+        self.len = verified_sack_board::insert(&mut self.spans, self.len, left, right);
     }
 
     fn oldest_hole(&self, ack: TcpSeqNumber, end: TcpSeqNumber, mss: usize) -> usize {

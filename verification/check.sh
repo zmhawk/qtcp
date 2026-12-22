@@ -15,3 +15,4 @@ grep -Fq "Version: $release" <<<"$version" || {
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/rack_bitmap.rs
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/repair_budget.rs
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/pacing.rs
+"$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/sack_board.rs
