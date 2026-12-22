@@ -176,6 +176,16 @@ pub(crate) mod segmentation_offload {
         (iface, SocketSet::new(vec![]), device)
     }
 
+    pub fn setup_timed_segmenting<'a>(
+        medium: Medium,
+    ) -> (Interface, SocketSet<'a>, SegmentationOffloadTestingDevice) {
+        let mut device = SegmentationOffloadTestingDevice::new(TestingDevice::new(medium));
+        device.segmentation.kernel_txtime = true;
+        device.segmentation.native_gso_txtime = true;
+        let iface = setup_with_device(medium, &mut device);
+        (iface, SocketSet::new(vec![]), device)
+    }
+
     /// A segmentation offload testing device.
     #[derive(Debug)]
     pub struct SegmentationOffloadTestingDevice {
@@ -194,6 +204,7 @@ pub(crate) mod segmentation_offload {
                 },
                 segmentation: SegmentationCapabilities {
                     kernel_txtime: false,
+                    native_gso_txtime: false,
                     sparse_train_bytes: None,
                     tcpv4: Some(MAX_SEGMENTABLE_SIZE.try_into().unwrap()),
                     tcpv6: Some(MAX_SEGMENTABLE_SIZE.try_into().unwrap()),
