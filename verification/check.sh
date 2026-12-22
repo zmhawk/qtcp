@@ -11,3 +11,4 @@ grep -Fq "Version: $release" <<<"$version" || {
 }
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/segment_geometry.rs
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/tcp_sequence.rs
+"$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/sparse_ranges.rs

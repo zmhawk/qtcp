@@ -2,6 +2,9 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard};
 
+#[path = "../verified/sparse_ranges.rs"]
+mod sparse_ranges;
+
 pub(super) const BLOCK_BYTES: usize = 1400;
 #[cfg(feature = "segmentation-offload")]
 pub(super) const TRAIN_BYTES: usize = 8 * BLOCK_BYTES;
@@ -205,8 +208,7 @@ impl Queue {
                 else { ((self.base - start) as usize / size).min(run.slots.len()) };
             let first = run.first_live;
             for i in first..count {
-                if let Some(block) = run.slots[i].take() {
-                    run.live -= 1;
+                if let Some(block) = sparse_ranges::take_slot(&mut run.slots[i], &mut run.live) {
                     Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
                 }
             }
@@ -232,7 +234,8 @@ impl Queue {
             if lo >= hi { continue; }
             let next = if cursor.start == lo {
                 if hi <= cursor.end { continue; }
-                cursor.resume_at
+                // A stale cursor must never widen the confirmed interval.
+                cursor.resume_at.max(lo)
             } else { lo };
             let mut resume_at = hi;
             // Include a run containing the left edge, but never free a
@@ -244,12 +247,14 @@ impl Queue {
             while let Some(start) = key {
                 if start >= hi { break; }
                 let run = self.runs.get_mut(&start).unwrap();
-                let first = ((next.saturating_sub(start)) as usize).div_ceil(size).max(run.first_live);
-                let count = if hi >= run.end { run.slots.len() }
-                    else { ((hi-start) as usize / size).min(run.slots.len()) };
+                let run_len = (run.end - start) as usize;
+                let lo = next.saturating_sub(start).min(run_len as u64) as usize;
+                let hi_relative = (hi - start).min(run_len as u64) as usize;
+                let (first, count) = sparse_ranges::whole_blocks(
+                    run_len, run.slots.len(), size, lo, hi_relative, run.first_live,
+                );
                 for i in first..count {
-                    if let Some(block) = run.slots[i].take() {
-                        run.live -= 1;
+                    if let Some(block) = sparse_ranges::take_slot(&mut run.slots[i], &mut run.live) {
                         self.freed_end = self.freed_end.max(start + (i * size + block.len()) as u64);
                         Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
                     }
