@@ -13,9 +13,38 @@ struct ReleaseCursor {
     resume_at: u64,
 }
 
+/// One application enqueue is a run of independently reclaimable MSS
+/// allocations. A single tree entry indexes the run; block offsets are
+/// arithmetic, so bulk writes and cumulative ACKs avoid one tree operation
+/// per wire packet. The final block may be short.
+#[derive(Debug)]
+struct Run {
+    end: u64,
+    slots: Vec<Option<Box<[u8]>>>,
+    first_live: usize,
+    live: usize,
+}
+
+impl Run {
+    fn new(end: u64, slots: Vec<Option<Box<[u8]>>>) -> Self {
+        let live = slots.len();
+        Self { end, slots, first_live: 0, live }
+    }
+
+    fn advance(&mut self) {
+        while self.first_live < self.slots.len() && self.slots[self.first_live].is_none() {
+            self.first_live += 1;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Queue {
-    blocks: BTreeMap<u64, Box<[u8]>>,
+    runs: BTreeMap<u64, Run>,
+    // Reuse at most one actual application write's worth of freed MSS blocks.
+    // These bytes count against the physical allocation budget while cached.
+    recycled: Vec<Box<[u8]>>,
+    recycle_budget: usize,
     release_cursors: Box<[ReleaseCursor; LAB_SACK_RANGE_CAPACITY]>,
     budget: usize,
     block_size: usize,
@@ -31,7 +60,7 @@ pub(super) struct Queue {
 
 impl Queue {
     pub(super) fn new(budget: usize, span_limit: usize) -> Self {
-        Self { blocks: BTreeMap::new(), release_cursors: Box::new(Default::default()), budget, block_size: BLOCK_BYTES, span_limit, enabled: false, base: 0,
+        Self { runs: BTreeMap::new(), recycled: Vec::new(), recycle_budget: 0, release_cursors: Box::new(Default::default()), budget, block_size: BLOCK_BYTES, span_limit, enabled: false, base: 0,
             end: 0, freed_end: 0, resident: 0, peak: 0, early: 0 }
     }
 
@@ -63,13 +92,58 @@ impl Queue {
         }
     }
 
+    fn trim_recycled(&mut self, reserve: usize) {
+        let allowed = self.recycle_budget.min(self.budget.saturating_sub(self.resident).saturating_sub(reserve));
+        self.recycled.truncate(allowed / self.block_size);
+    }
+
+    fn set_recycle_budget(&mut self, accepted: usize) {
+        if accepted != 0 {
+            self.recycle_budget = accepted.min(self.budget);
+            self.trim_recycled(0);
+        }
+    }
+
+    fn copy_block(&mut self, bytes: &[u8]) -> Box<[u8]> {
+        if bytes.len() == self.block_size
+            && let Some(mut block) = self.recycled.pop()
+        {
+            block.copy_from_slice(bytes);
+            return block;
+        }
+        self.trim_recycled(bytes.len());
+        bytes.into()
+    }
+
+    fn reclaim(
+        resident: &mut usize, recycled: &mut Vec<Box<[u8]>>,
+        recycle_budget: usize, block_size: usize, block: Box<[u8]>,
+    ) {
+        *resident -= block.len();
+        if block.len() == block_size
+            && recycled.len() < recycle_budget / block_size
+            && *resident != 0
+        {
+            recycled.push(block);
+        }
+        if *resident == 0 {
+            recycled.clear();
+        }
+    }
+
     pub(super) fn append(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.room());
+        self.set_recycle_budget(n);
+        let start = self.end;
+        let mut slots = Vec::with_capacity(n.div_ceil(self.block_size));
         for chunk in data[..n].chunks(self.block_size) {
-            self.blocks.insert(self.end, chunk.into());
+            slots.push(Some(self.copy_block(chunk)));
             self.end += chunk.len() as u64;
+            self.resident += chunk.len();
         }
-        self.resident += n;
+        if !slots.is_empty() {
+            self.runs.insert(start, Run::new(self.end, slots));
+        }
         self.peak = self.peak.max(self.resident);
         n
     }
@@ -82,13 +156,16 @@ impl Queue {
         let mut current = it.next().unwrap_or(&[]);
         let mut remaining = self.room();
         let mut written = 0;
+        let start = self.end;
+        let mut slots = Vec::new();
         while remaining != 0 && !current.is_empty() {
             let limit = self.block_size.min(remaining);
             let block: Box<[u8]> = if current.len() >= limit {
                 let (head, rest) = current.split_at(limit);
                 current = rest;
-                head.into()
+                self.copy_block(head)
             } else {
+                self.trim_recycled(limit);
                 let mut block = Vec::with_capacity(limit);
                 while block.len() < limit {
                     if current.is_empty() {
@@ -102,13 +179,17 @@ impl Queue {
                 block.into_boxed_slice()
             };
             let n = block.len();
-            self.blocks.insert(self.end, block);
+            slots.push(Some(block));
             self.end += n as u64;
             written += n;
+            self.resident += n;
             remaining -= n;
             if current.is_empty() { current = it.next().unwrap_or(&[]); }
         }
-        self.resident += written;
+        if !slots.is_empty() {
+            self.runs.insert(start, Run::new(self.end, slots));
+        }
+        self.set_recycle_budget(written);
         self.peak = self.peak.max(self.resident);
         written
     }
@@ -116,49 +197,78 @@ impl Queue {
     pub(super) fn release(&mut self, n: usize) {
         self.base += n as u64;
         debug_assert!(self.base <= self.end);
-        while self.blocks.first_key_value().is_some_and(|(&start, b)| start + b.len() as u64 <= self.base) {
-            self.resident -= self.blocks.pop_first().unwrap().1.len();
+        let size = self.block_size;
+        while let Some((&start, _)) = self.runs.first_key_value() {
+            if start >= self.base { break; }
+            let run = self.runs.get_mut(&start).unwrap();
+            let count = if self.base >= run.end { run.slots.len() }
+                else { ((self.base - start) as usize / size).min(run.slots.len()) };
+            let first = run.first_live;
+            for i in first..count {
+                if let Some(block) = run.slots[i].take() {
+                    run.live -= 1;
+                    Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
+                }
+            }
+            run.first_live = run.first_live.max(count);
+            run.advance();
+            if run.live == 0 {
+                self.runs.remove(&start);
+            } else {
+                break;
+            }
         }
+        debug_assert!(self.resident + self.recycled.len() * size <= self.budget);
     }
 
     pub(super) fn selective_release(&mut self, board: &LabSackBoard) -> bool {
-        if !self.enabled || board.len == 0 {
-            return false;
-        }
+        if !self.enabled || board.len == 0 { return false; }
         let before = self.resident;
-        // The scoreboard validated ranges against the sent frontier.
-        // Visit only allocations inside those ranges, not the entire queue.
-        for (cursor, &(lo, hi)) in self.release_cursors.iter_mut().zip(&board.spans[..board.len]) {
+        let size = self.block_size;
+        for (index, &(lo, hi)) in board.spans[..board.len].iter().enumerate() {
+            let cursor = self.release_cursors[index];
             let lo = self.base + u64::from(lo);
             let hi = (self.base + u64::from(hi)).min(self.end);
-            if lo >= hi {
-                continue;
-            }
-            // The absolute offsets do not change when the cumulative ACK advances.
-            // Appends never populate an earlier offset, and removed blocks cannot
-            // return. An identical span has nothing new to reclaim. A right-growing
-            // span only needs to revisit its former partial tail and the extension.
-            let mut next = lo;
-            if cursor.start == lo {
-                if hi <= cursor.end {
-                    continue;
-                }
-                next = cursor.resume_at;
-            }
+            if lo >= hi { continue; }
+            let next = if cursor.start == lo {
+                if hi <= cursor.end { continue; }
+                cursor.resume_at
+            } else { lo };
             let mut resume_at = hi;
-            while let Some((&start, data)) = self.blocks.range(next..hi).next() {
-                let end = start + data.len() as u64;
-                if end > hi {
-                    resume_at = start;
-                    break;
+            // Include a run containing the left edge, but never free a
+            // partially covered MSS allocation. Iterate subsequent runs
+            // once rather than doing a tree search for every MSS.
+            let mut key = self.runs.range(..=next).next_back()
+                .filter(|(_, r)| r.end > next).map(|(&k, _)| k)
+                .or_else(|| self.runs.range(next..hi).next().map(|(&k, _)| k));
+            while let Some(start) = key {
+                if start >= hi { break; }
+                let run = self.runs.get_mut(&start).unwrap();
+                let first = ((next.saturating_sub(start)) as usize).div_ceil(size).max(run.first_live);
+                let count = if hi >= run.end { run.slots.len() }
+                    else { ((hi-start) as usize / size).min(run.slots.len()) };
+                for i in first..count {
+                    if let Some(block) = run.slots[i].take() {
+                        run.live -= 1;
+                        self.freed_end = self.freed_end.max(start + (i * size + block.len()) as u64);
+                        Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
+                    }
                 }
-                self.resident -= self.blocks.remove(&start).unwrap().len();
-                self.freed_end = self.freed_end.max(end);
-                next = end;
+                if count >= first && count < run.slots.len()
+                    && start + ((count * size) as u64) < hi && run.slots[count].is_some()
+                {
+                    resume_at = start + ((count * size) as u64);
+                }
+                run.advance();
+                let end = run.end;
+                if run.live == 0 { self.runs.remove(&start); }
+                if end >= hi { break; }
+                key = self.runs.range(end..hi).next().map(|(&k, _)| k);
             }
-            *cursor = ReleaseCursor { start: lo, end: hi, resume_at };
+            self.release_cursors[index] = ReleaseCursor { start: lo, end: hi, resume_at };
         }
         self.early += before - self.resident;
+        debug_assert!(self.resident + self.recycled.len() * size <= self.budget);
         before != self.resident
     }
 
@@ -171,45 +281,69 @@ impl Queue {
         let limit = limit.min(out.len()) / mss * mss;
         if limit < 2 * mss { return 0; }
         let pos = self.base + offset as u64;
-        let Some((&start, first)) = self.blocks.range(..=pos).next_back() else { return 0; };
-        let offset = (pos - start) as usize;
-        let Some(bytes) = first.get(offset..) else { return 0; };
-        let n = (bytes.len().min(limit) / mss) * mss;
-        if n == 0 { return 0; }
-        // Don't gather a lone segment with a short remainder before the next
-        // allocation or an actual hole: ordinary dispatch already borrows it.
-        let end = pos + bytes.len() as u64;
-        if n == mss && (n < bytes.len() || !self.blocks.get(&end).is_some_and(|b| b.len() >= mss)) {
-            return 0;
+        let Some((&start, _)) = self.runs.range(..=pos).next_back() else { return 0; };
+        let size = self.block_size;
+        let mut used = 0;
+        let mut expected = pos;
+        'runs: for (&key, run) in self.runs.range(start..) {
+            if expected < key || expected >= run.end { break; }
+            let rel = (expected - key) as usize;
+            let first = rel / size;
+            for (i, slot) in run.slots.iter().enumerate().skip(first) {
+                let Some(block) = slot.as_ref() else { break 'runs; };
+                let begin = if i == first { rel % size } else { 0 };
+                let Some(bytes) = block.get(begin..) else { break 'runs; };
+                let n = bytes.len().min(limit - used) / mss * mss;
+                if n == 0 { break 'runs; }
+                out[used..used+n].copy_from_slice(&bytes[..n]);
+                used += n;
+                expected += n as u64;
+                if used == limit || n < bytes.len() { break 'runs; }
+            }
         }
-        out[..n].copy_from_slice(&bytes[..n]);
-        let mut used = n;
-        if n < bytes.len() { return used; }
-        for (&start, block) in self.blocks.range(end..) {
-            if start != pos + used as u64 || used == limit { break; }
-            let count = (block.len().min(limit - used) / mss) * mss;
-            out[used..used + count].copy_from_slice(&block[..count]);
-            used += count;
-            if count < block.len() { break; }
-        }
-        used
+        if used >= 2*mss { used } else { 0 }
     }
 
     pub(super) fn bytes(&self, offset: usize, limit: usize) -> &[u8] {
         let pos = self.base + offset as u64;
-        let Some((&start, bytes)) = self.blocks.range(..=pos).next_back() else {
-            return &[];
-        };
-        let lo = (pos - start) as usize;
+        let Some((&start, run)) = self.runs.range(..=pos).next_back() else { return &[]; };
+        if pos >= run.end { return &[]; }
+        let rel = (pos-start) as usize;
+        let Some(bytes) = run.slots.get(rel / self.block_size).and_then(Option::as_ref)
+            else { return &[]; };
+        let lo = rel % self.block_size;
         if lo >= bytes.len() { return &[]; }
         &bytes[lo..bytes.len().min(lo.saturating_add(limit))]
     }
+
+    #[cfg(test)]
+    fn blocks(&self) -> impl Iterator<Item = (u64, &Box<[u8]>)> + '_ {
+        self.runs.iter().flat_map(move |(&start, run)| run.slots.iter().enumerate().filter_map(move |(i, b)|
+            b.as_ref().map(|b| (start + (i * self.block_size) as u64, b))))
+    }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::TcpSeqNumber;
+
+    #[test]
+    fn recycled_mss_storage_is_reused_without_exceeding_budget() {
+        let mut q = Queue::new(12, 32);
+        q.set_block_size(4);
+        assert_eq!(q.append(b"abcdefghijkl"), 12);
+        let addr = q.bytes(0, 4).as_ptr();
+        q.release(4);
+        assert_eq!(q.recycled.len(), 1);
+        assert_eq!(q.append(b"mnop"), 4);
+        assert_eq!(q.bytes(8, 4).as_ptr(), addr);
+        assert_eq!(q.bytes(8, 4), b"mnop");
+        q.release(12);
+        assert!(q.recycled.is_empty());
+        assert_eq!(q.room(), 12);
+    }
 
     #[test]
     fn vectored_append_packs_slice_edges_and_respects_existing_budget() {
@@ -252,6 +386,57 @@ mod tests {
     }
 
     #[test]
+    fn runs_match_flat_payload_map_under_mixed_acks_and_enqueues() {
+        let mut q = Queue::new(16_384, 32_768);
+        q.set_block_size(127);
+        q.enabled = true;
+        let mut reference = BTreeMap::<u64, Vec<u8>>::new();
+        let mut board = LabSackBoard::default();
+        let mut seed = 91u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for step in 0..1000 {
+            let n = random() % 8192 + 1;
+            let data: Vec<u8> = (0..n).map(|i| (i as u32 ^ step) as u8).collect();
+            let start = q.end;
+            let accepted = if step % 2 == 0 { q.append(&data) } else {
+                q.append_slices(data.chunks(53))
+            };
+            let mut pos = start;
+            for chunk in data[..accepted].chunks(127) {
+                reference.insert(pos, chunk.to_vec());
+                pos += chunk.len() as u64;
+            }
+            let ack = random() % (q.len() + 1);
+            q.release(ack);
+            reference.retain(|start, bytes| *start + bytes.len() as u64 > q.base);
+            if q.len() != 0 {
+                let lo = random() % q.len();
+                let hi = lo + random() % (q.len() - lo) + 1;
+                board.len = 1;
+                board.spans[0] = (lo as u32, hi as u32);
+                q.selective_release(&board);
+                reference.retain(|start, bytes| !(
+                    q.base + lo as u64 <= *start && *start + bytes.len() as u64 <= q.base + hi as u64));
+            }
+            assert!(q.blocks().map(|(start, b)| (start, b.as_ref()))
+                .eq(reference.iter().map(|(start, b)| (*start, b.as_slice()))), "step {step}");
+            assert_eq!(q.resident, reference.values().map(Vec::len).sum::<usize>());
+            assert!(q.resident + q.recycled.len() * q.block_size <= q.budget);
+            for _ in 0..4 {
+                if q.len() == 0 { break; }
+                let offset = random() % q.len();
+                let pos = q.base + offset as u64;
+                let expected = reference.range(..=pos).next_back()
+                    .and_then(|(start, b)| b.get((pos-start) as usize..)).unwrap_or(&[]);
+                assert_eq!(q.bytes(offset, 999), expected);
+            }
+        }
+    }
+
+    #[test]
     fn reclaim_cursor_matches_full_scan_across_shifting_and_growing_spans() {
         let mut q = Queue::new(100_000, 100_000);
         let mut expected = BTreeMap::new();
@@ -291,7 +476,7 @@ mod tests {
             }));
             q.enabled = true;
             q.selective_release(&board);
-            assert!(q.blocks.iter().map(|(start, b)| (*start, b.len()))
+            assert!(q.blocks().map(|(start, b)| (start, b.len()))
                 .eq(expected.iter().map(|(start, len)| (*start, *len))));
             assert_eq!(q.resident, expected.values().sum());
         }

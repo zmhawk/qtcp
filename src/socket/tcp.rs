@@ -447,6 +447,8 @@ struct LabTlp {
     enabled: bool,
     anchor: Option<Instant>,
     tail: Option<(TcpSeqNumber, TcpSeqNumber)>,
+    #[cfg(feature = "alloc")]
+    fin_probe_at: Option<Instant>,
     sacked_end: Option<TcpSeqNumber>,
     recovery_end: Option<TcpSeqNumber>,
     probe: Option<(TcpSeqNumber, TcpSeqNumber, bool)>,
@@ -3992,6 +3994,24 @@ impl<'a> Socket<'a> {
         None
     }
 
+    /// A FIN that is the sole outstanding sequence number should not wait
+    /// for a payload RTO that has backed off repeatedly on a lossy path.
+    /// Send one additional control-only probe per ordinary FIN transmission;
+    /// the original retransmit timer remains armed and takes precedence.
+    fn lab_fin_probe_deadline(&self) -> Option<Instant> {
+        #[cfg(feature = "alloc")]
+        if self.lab_tlp.enabled && self.lab_brutal.is_some()
+            && self.controlled_peer_sack_active()
+            && matches!(self.state, State::FinWait1 | State::Closing | State::LastAck)
+            && self.tx_queued() == 0
+            && self.flight_size() == 1
+            && self.remote_win_len != 0
+        {
+            return self.lab_tlp.fin_probe_at;
+        }
+        None
+    }
+
     fn lab_tlp_deadline(&self) -> Option<Instant> {
         if let Some((_, _, at)) = self.lab_recovery_tail_probe() {
             return Some(at);
@@ -5500,7 +5520,10 @@ impl<'a> Socket<'a> {
             .filter(|t| t.due <= cx.now()).map(|t| (t.seq, t.len));
         #[cfg(not(feature = "alloc"))]
         let repair_copy: Option<(TcpSeqNumber, usize)> = None;
-        let data_ready = multi.is_some()
+        let fin_probe = self.lab_fin_probe_deadline().is_some_and(|at| at <= cx.now())
+            && !self.timer.should_retransmit(cx.now());
+        let data_ready = fin_probe
+            || multi.is_some()
             || head_copy.is_some()
             || repair_copy.is_some()
             || rack_repair.is_some()
@@ -5612,6 +5635,11 @@ impl<'a> Socket<'a> {
                         && (self.state == State::SynSent || self.qtcp_sack_peer_offer)
                         && repr.sack_permitted;
                 }
+            }
+
+            State::FinWait1 | State::Closing | State::LastAck if fin_probe => {
+                repr.control = TcpControl::Fin;
+                repr.seq_number = self.local_seq_no;
             }
 
             // An ACK/window update remains eligible while queued payload is paced.
@@ -6212,6 +6240,20 @@ impl<'a> Socket<'a> {
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
         self.pending_fast_retransmit = false;
 
+        #[cfg(feature = "alloc")]
+        if repr.control == TcpControl::Fin {
+            if fin_probe {
+                self.lab_tlp.fin_probe_at = None;
+                // Karn: a later ACK cannot identify which FIN arrived.
+                self.rtte.on_retransmit();
+            } else if self.lab_tlp.enabled && self.lab_brutal.is_some()
+                && self.controlled_peer_sack_active() && self.rtte.have_measurement
+            {
+                self.lab_tlp.fin_probe_at = Some(cx.now() +
+                    Duration::from_millis(u64::from(self.rtte.srtt).max(1) * 2));
+            }
+        }
+
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
         self.timer.rewind_keep_alive(cx.now(), self.keep_alive);
@@ -6362,6 +6404,7 @@ impl<'a> Socket<'a> {
                 timeout_poll_at,
                 delayed_ack_poll_at,
                 rack_poll_at,
+                self.lab_fin_probe_deadline().map_or(PollAt::Ingress, PollAt::Time),
                 gated(self.lab_mature_poll(cx.now())),
                 #[cfg(feature = "alloc")]
                 gated(self.lab_brutal_head_copy(cx.now()).map_or(PollAt::Ingress, |(_, at)| PollAt::Time(at))),
@@ -11316,6 +11359,38 @@ mod test {
         }).unwrap();
         assert_eq!(gap.ack_number, Some(repr.seq_number + 2000));
         assert!(gap.sack_ranges[0].is_some());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn controlled_fin_probe_does_not_wait_for_payload_rto_backoff() {
+        let mut s = socket_established_with_buffer_sizes(4096, 4096);
+        s.state = State::Closed;
+        assert!(s.set_fixed_brutal(500_000_000, SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+        s.rtte.sample(300);
+        s.rtte.rto = 60_000; // prior ambiguous payload recoveries backed off the RTO
+        s.close();
+        let fin = |packet: Result<TcpRepr<'_>, ()>| {
+            let p = packet.unwrap();
+            assert_eq!(p.control, TcpControl::Fin);
+            assert_eq!(p.seq_number, LOCAL_SEQ + 1);
+            assert!(p.payload.is_empty());
+        };
+        recv(&mut s, Instant::from_millis(1), fin);
+        assert_eq!(s.timer.poll_at(), PollAt::Time(Instant::from_millis(60_001)));
+        assert_eq!(s.lab_fin_probe_deadline(), Some(Instant::from_millis(601)));
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Time(Instant::from_millis(601)));
+        recv_nothing!(s, time 600);
+        recv(&mut s, Instant::from_millis(601), fin);
+        assert_eq!(s.lab_fin_probe_deadline(), None);
+        assert_eq!(s.timer.poll_at(), PollAt::Time(Instant::from_millis(60_001)));
+        recv_nothing!(s, time 602);
+        // If the additional probe also disappears, the original normal FIN
+        // retransmit still fires without any modification to its deadline.
+        recv(&mut s, Instant::from_millis(60_001), fin);
     }
 
     #[cfg(feature = "alloc")]
