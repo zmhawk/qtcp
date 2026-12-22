@@ -5,6 +5,9 @@ use alloc::{boxed::Box, collections::{BTreeSet, VecDeque}, vec::Vec};
 #[path = "../verified/rack_bitmap.rs"]
 mod rack_bitmap;
 
+#[path = "../verified/rack_timing.rs"]
+mod rack_timing;
+
 #[path = "../verified/sack_delta.rs"]
 mod sack_delta;
 
@@ -263,9 +266,9 @@ pub(super) struct Engine {
     pub(super) copy_loss_feedback: Option<Box<CopyLossFeedback>>,
     pub(super) lab_track_limit: Option<usize>,
     latest: Option<(Instant, TcpSeqNumber, Duration)>,
-    // Device time normally advances monotonically. If a caller steps it
-    // backwards, the sequence-ordered journal can no longer bound the scan.
-    first_send_unordered: bool,
+    // Pruning requires ordered first sends and sent >= first_sent for all
+    // records. Either kind of clock rollback disables pruning for this journal.
+    scan_time_invalid: bool,
     min_rtt: Option<Duration>,
     srtt: Option<Duration>,
     last_rack_rtt: Option<Duration>,
@@ -594,7 +597,7 @@ impl Engine {
         self.rto_first_repair = None;
         self.repair_floor = 0;
         self.tx.clear();
-        self.first_send_unordered = false;
+        self.scan_time_invalid = false;
         if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
         if let Some(bits) = self.unsacked_bits.as_mut() { bits.clear(); }
         if let Some(history) = self.sack_history.as_mut() { history.ack = None; }
@@ -627,7 +630,8 @@ impl Engine {
         }
         let is_new = lo == frontier;
         if is_new && self.record_room() != 0 {
-            self.first_send_unordered |= self.tx.back().is_some_and(|seg| seg.first_sent > now);
+            self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
+                self.tx.back().map(|seg| seg.first_sent.total_micros()), now.total_micros());
             if self.cache_pipe { self.pipe_bytes += hi - lo; }
             if let Some(index) = self.unsacked_index.as_mut() {
                 index.ordinals.insert(index.front + self.tx.len() as u64);
@@ -681,6 +685,8 @@ impl Engine {
                 feedback.add(now, sample);
             }
             if self.cache_pipe && tx.lost { self.pipe_bytes += hi - lo; }
+            self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
+                Some(tx.first_sent.total_micros()), now.total_micros());
             tx.sent = now;
             tx.retries = tx.retries.saturating_add(1);
             tx.lost = false;
@@ -790,10 +796,11 @@ impl Engine {
             }
             // Never mistake a quick ACK of the older copy for evidence
             // about when a retransmission sent later left the network.
-            let plausible_repair_ack = retrans_evidence
-                && min_rtt.is_some_and(|min| now - x.sent >= min);
-            if (x.retries == 0 || plausible_repair_ack)
-                && best.is_none_or(|(time, end)| x.sent > time || (x.sent == time && x.hi > end))
+            if now >= x.sent
+                && (x.retries == 0 || (retrans_evidence
+                    && min_rtt.is_some_and(|min| rack_timing::elapsed(now.total_micros(), x.sent.total_micros())
+                        .is_some_and(|sample| sample >= min.total_micros()))))
+                && best.is_none_or(|(time, end)| rack_timing::newer(x.sent.total_micros(), time.total_micros(), x.hi > end))
             {
                 best = Some((x.sent, x.hi));
             }
@@ -927,13 +934,16 @@ impl Engine {
         self.rto_reo_fack = fack;
         self.rto_reo_seen = reordered;
         if let Some((sent, end)) = best {
-            let rtt = now - sent;
-            if rtt > Duration::ZERO {
+            if let Some(sample) = rack_timing::elapsed(now.total_micros(), sent.total_micros())
+                && sample > 0
+            {
+                let rtt = Duration::from_micros(sample);
                 self.min_rtt = Some(self.min_rtt.map_or(rtt, |v| v.min(rtt)));
-                self.srtt = Some(self.srtt.map_or(rtt, |v| (v * 7 + rtt) / 8));
+                self.srtt = Some(self.srtt.map_or(rtt, |v|
+                    Duration::from_micros(rack_timing::smooth_rtt(v.total_micros(), sample))));
                 if self
                     .latest
-                    .is_none_or(|(t, n, _)| sent > t || (sent == t && end > n))
+                    .is_none_or(|(t, n, _)| rack_timing::newer(sent.total_micros(), t.total_micros(), end > n))
                 {
                     self.latest = Some((sent, end, rtt));
                     self.last_rack_rtt = Some(rtt);
@@ -951,7 +961,7 @@ impl Engine {
             {
                 self.ack_mark_counts[0] += 1;
                 let first = *self.pending_ack_mark.get_or_insert(now);
-                if now >= first + Duration::from_micros(250) {
+                if rack_timing::elapsed(now.total_micros(), first.total_micros()).is_some_and(|t| t >= 250) {
                     self.mark(now);
                 }
             } else {
@@ -1022,9 +1032,8 @@ impl Engine {
                         time,
                         end,
                         rtt,
-                        ((min / 4) * self.reo_gain.max(1))
-                            .min(srtt)
-                            .max(Duration::from_millis(1)),
+                        Duration::from_micros(rack_timing::reorder_window(
+                            min.total_micros(), srtt.total_micros(), self.reo_gain)),
                     )
                 });
         if self.head_rescue && self.rwnd_stall && self.episode.as_ref().is_some_and(|ep| !ep.prr) {
@@ -1052,7 +1061,7 @@ impl Engine {
         }
         let head = self.tx.front().map(|x| x.lo);
         let len = self.tx.len();
-        let scan_end = if self.unsacked_bits.is_some() && !self.first_send_unordered
+        let scan_end = if self.unsacked_bits.is_some() && !self.scan_time_invalid
             && self.preserved_rtos == 0
         {
             // A segment first sent strictly after the latest delivered send
@@ -1061,22 +1070,24 @@ impl Engine {
             // A preserved RTO can mark other segments by separate criteria;
             // keep scanning the whole journal on that path.
             evidence.map_or(len, |(latest, _, _, _)| {
-                self.tx.partition_point(|seg| seg.first_sent <= latest).max(1).min(len)
+                let (a,b)=self.tx.as_slices();
+                rack_timing::frontier_split(a.len(),b.len(),
+                    |i| a[i].first_sent <= latest, |i| b[i].first_sent <= latest)
             })
         } else { len };
         let mut earliest = usize::MAX;
         let mut mark_one = |i: usize, x: &mut Segment, later_sacked: usize| {
             if let Some((sent, end, rtt, reo)) = evidence {
-                let reo = if self.rack_sack_threshold && self.reo_gain <= 1 && later_sacked >= 3 {
-                    Duration::ZERO
-                } else {
-                    reo
-                };
+                let reo = rack_timing::effective_reo(self.rack_sack_threshold,
+                    self.reo_gain, later_sacked, reo.total_micros());
                 // A newly delivered later transmission can also prove loss of
                 // a retransmission, regardless of its previous retry count.
-                if !x.lost && (sent > x.sent || (sent == x.sent && end > x.hi)) {
-                    let at = x.sent + rtt + reo;
-                    if now >= at {
+                if let Some((deadline, due)) = rack_timing::loss_timing(x.lost,
+                    sent.total_micros(), x.sent.total_micros(), end > x.hi,
+                    rtt.total_micros(), reo, now.total_micros())
+                {
+                    let at = Instant::from_micros(deadline);
+                    if due {
                         if self.cache_pipe { self.pipe_bytes -= x.len(); }
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, x, 1); }
                         x.lost = true;
@@ -1501,6 +1512,53 @@ mod tests {
         }
         indexed.rto(high, high);
         assert!(indexed.unsacked_index.as_ref().unwrap().ordinals.is_empty());
+    }
+
+    #[test]
+    fn rack_ack_before_send_timestamp_is_not_rtt_evidence() {
+        let start=TcpSeqNumber(100);
+        let high=start+200;
+        let mut engine=Engine::default();
+        let mut board=LabSackBoard::default();
+        engine.sent(start,start+100,start,ms(100),start);
+        engine.sent(start+100,high,start+100,ms(200),start);
+        let report=[Some((200,300)),None,None];
+        board.observe(start,high,report);
+        // The packet really was received, but the clock moved backwards.
+        // Do not turn the absolute timestamp difference into a positive RTT.
+        engine.acknowledge(start,start,ms(150),&board,report,100);
+        assert!(engine.tx[1].sacked);
+        assert_eq!(engine.min_rtt,None);
+        assert_eq!(engine.latest,None);
+        engine.mark(ms(500));
+        assert!(!engine.tx[0].lost);
+    }
+
+    #[test]
+    fn rack_clock_rollback_on_retransmission_does_not_hide_record() {
+        let start = TcpSeqNumber(100);
+        let high = start + 300;
+        let mut full = Engine::default();
+        let mut bitmap = Engine { unsacked_bits: Some(Box::default()), ..Engine::default() };
+        let mut board = LabSackBoard::default();
+        let report = [Some((200,300)),None,None];
+        board.observe(start,high,report);
+        for engine in [&mut full,&mut bitmap] {
+            for (i,t) in [100,200,300].into_iter().enumerate() {
+                let lo=start+i*100;
+                engine.sent(lo,lo+100,lo,ms(t),start);
+            }
+            // The device timestamp can step backwards between calls. The
+            // journal's latest transmission timestamp is then earlier than
+            // its first-send timestamp, even though first sends are ordered.
+            engine.sent(start+200,high,high,ms(50),start);
+            engine.acknowledge(start,start,ms(500),&board,report,100);
+            engine.mark(ms(600));
+        }
+        assert!(full.tx[2].lost);
+        assert_eq!(bitmap.tx[2].lost,full.tx[2].lost,"bitmap pruned a retransmitted record after clock rollback");
+        assert_eq!(bitmap.due(),full.due());
+        assert_eq!(bitmap.declared_loss_bytes,full.declared_loss_bytes);
     }
 
     #[test]
