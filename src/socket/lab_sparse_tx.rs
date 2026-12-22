@@ -8,6 +8,9 @@ mod sparse_ranges;
 #[path = "../verified/sparse_memory.rs"]
 mod sparse_memory;
 
+#[path = "../verified/sparse_layout.rs"]
+mod sparse_layout;
+
 pub(super) const BLOCK_BYTES: usize = 1400;
 #[cfg(feature = "segmentation-offload")]
 pub(super) const TRAIN_BYTES: usize = 8 * BLOCK_BYTES;
@@ -127,8 +130,8 @@ impl Queue {
         let start = self.end;
         let mut slots = Vec::with_capacity(n.div_ceil(self.block_size));
         for chunk in data[..n].chunks(self.block_size) {
-            slots.push(Some(self.copy_block(chunk)));
-            self.end += chunk.len() as u64;
+            let block = self.copy_block(chunk);
+            sparse_layout::append_slot(&mut slots, &mut self.end, start, self.block_size, block);
         }
         if !slots.is_empty() {
             self.runs.insert(start, Run::new(self.end, slots));
@@ -170,8 +173,7 @@ impl Queue {
                 block
             };
             let n = block.len();
-            slots.push(Some(block));
-            self.end += n as u64;
+            sparse_layout::append_slot(&mut slots, &mut self.end, start, self.block_size, block);
             written += n;
             remaining -= n;
             if current.is_empty() { current = it.next().unwrap_or(&[]); }
@@ -262,42 +264,29 @@ impl Queue {
     #[cfg(feature = "segmentation-offload")]
     pub(super) fn copy_train(&self, offset: usize, limit: usize, mss: usize, out: &mut [u8]) -> usize {
         if mss == 0 { return 0; }
-        let limit = limit.min(out.len()) / mss * mss;
-        if limit < 2 * mss { return 0; }
-        let pos = self.base + offset as u64;
+        let limit = sparse_layout::whole_segments(limit.min(out.len()), mss);
+        if mss > limit / 2 { return 0; }
+        let Some(pos) = sparse_layout::position(self.base, self.end, offset) else { return 0; };
         let Some((&start, _)) = self.runs.range(..=pos).next_back() else { return 0; };
         let size = self.block_size;
         let mut used = 0;
         let mut expected = pos;
-        'runs: for (&key, run) in self.runs.range(start..) {
-            if expected < key || expected >= run.end { break; }
-            let rel = (expected - key) as usize;
-            let first = rel / size;
-            for (i, slot) in run.slots.iter().enumerate().skip(first) {
-                let Some(block) = slot.as_ref() else { break 'runs; };
-                let begin = if i == first { rel % size } else { 0 };
-                let Some(bytes) = block.get(begin..) else { break 'runs; };
-                let n = bytes.len().min(limit - used) / mss * mss;
-                if n == 0 { break 'runs; }
-                out[used..used+n].copy_from_slice(&bytes[..n]);
-                used += n;
-                expected += n as u64;
-                if used == limit || n < bytes.len() { break 'runs; }
-            }
+        for (&key, run) in self.runs.range(start..) {
+            let Some((first, lo)) = sparse_layout::locate(key, run.end, expected, size) else { break; };
+            let before = used;
+            used = sparse_layout::copy_run(&run.slots, (run.end - key) as usize,
+                size, first, lo, out, used, limit, mss);
+            expected += (used - before) as u64;
+            if used == limit || expected != run.end { break; }
         }
-        if used >= 2*mss { used } else { 0 }
+        if mss <= used / 2 { used } else { 0 }
     }
 
     pub(super) fn bytes(&self, offset: usize, limit: usize) -> &[u8] {
-        let pos = self.base + offset as u64;
+        let Some(pos) = sparse_layout::position(self.base, self.end, offset) else { return &[]; };
         let Some((&start, run)) = self.runs.range(..=pos).next_back() else { return &[]; };
-        if pos >= run.end { return &[]; }
-        let rel = (pos-start) as usize;
-        let Some(bytes) = run.slots.get(rel / self.block_size).and_then(Option::as_ref)
-            else { return &[]; };
-        let lo = rel % self.block_size;
-        if lo >= bytes.len() { return &[]; }
-        &bytes[lo..bytes.len().min(lo.saturating_add(limit))]
+        let Some((i, lo)) = sparse_layout::locate(start, run.end, pos, self.block_size) else { return &[]; };
+        sparse_layout::slot_bytes(&run.slots, i, lo, limit)
     }
 
     #[cfg(test)]
@@ -370,6 +359,40 @@ mod tests {
     }
 
     #[test]
+    fn invalid_logical_offset_cannot_wrap_into_a_live_run() {
+        let mut q = Queue::new(32,64);
+        q.set_block_size(4);
+        q.append(b"abcdefgh");
+        q.release(1);
+        // The previous unchecked addition wrapped this to absolute zero,
+        // a still-live allocation containing a cumulatively ACKed byte.
+        assert_eq!(q.bytes(usize::MAX,4),b"");
+        q.release(3);
+        q.append(b"ijklmnop");
+        assert_eq!(q.bytes(usize::MAX,4),b"");
+        assert_eq!(q.bytes(q.len(),4),b"");
+        assert_eq!(q.bytes(0,4),b"efgh");
+        // The final representable absolute coordinate is a valid exclusive
+        // end, not a reason for an out-of-range lookup to overflow.
+        let mut edge=Queue::new(16,16);
+        edge.set_block_size(4);
+        edge.base=u64::MAX-8;
+        edge.end=edge.base;
+        assert_eq!(edge.append(b"abcdefgh"),8);
+        assert_eq!(edge.end,u64::MAX);
+        assert_eq!(edge.bytes(7,usize::MAX),b"h");
+        assert_eq!(edge.bytes(9,4),b"");
+        #[cfg(feature = "segmentation-offload")]
+        {
+            let mut out=[0;8];
+            assert_eq!(q.copy_train(usize::MAX,8,4,&mut out),0);
+            assert_eq!(q.copy_train(0,8,usize::MAX,&mut out),0);
+            assert_eq!(edge.copy_train(0,8,4,&mut out),8);
+            assert_eq!(&out,b"abcdefgh");
+        }
+    }
+
+    #[test]
     fn sparse_runs_and_cursors_match_independent_multi_range_lifetimes() {
         for seed in 1..=48u64 {
             let mut state=seed;
@@ -423,7 +446,17 @@ mod tests {
                     .eq(reference.iter().map(|(a,b)|(*a,b.as_slice()))),"seed {seed} step {step}");
                 assert_eq!(q.resident,reference.values().map(Vec::len).sum());
                 assert!(q.resident+q.recycled.len()*size<=q.budget);
-                for run in q.runs.values() {
+                let mut previous_end = 0;
+                for (&start, run) in &q.runs {
+                    assert!(previous_end <= start && start < run.end && run.end <= q.end);
+                    previous_end = run.end;
+                    let run_len = (run.end - start) as usize;
+                    assert_eq!(run.slots.len(), run_len.div_ceil(size));
+                    for (i, slot) in run.slots.iter().enumerate() {
+                        if let Some(block) = slot {
+                            assert_eq!(block.len(), size.min(run_len - i*size));
+                        }
+                    }
                     assert_eq!(run.live,run.slots.iter().filter(|s|s.is_some()).count());
                     assert_eq!(run.first_live,run.slots.iter().position(Option::is_some).unwrap_or(run.slots.len()));
                     assert!(run.live>0);
@@ -435,6 +468,32 @@ mod tests {
                     let pos=q.base+offset as u64;
                     let expected=reference.range(..=pos).next_back().and_then(|(a,b)|b.get((pos-a)as usize..)).unwrap_or(&[]);
                     assert_eq!(q.bytes(offset,usize::MAX),expected);
+                    let limit=draw()%(size*3+1);
+                    assert_eq!(q.bytes(offset,limit),&expected[..limit.min(expected.len())]);
+                    #[cfg(feature = "segmentation-offload")]
+                    {
+                        let mss=1+draw()%(size+1);
+                        let limit=draw()%(size*12+1);
+                        let mut out=vec![0x7f;size*8];
+                        let mut wanted=out.clone();
+                        let cap=limit.min(out.len())/mss*mss;
+                        let mut used=0;
+                        if cap/mss>=2 {
+                            while used<cap {
+                                let next=pos+used as u64;
+                                let bytes=reference.range(..=next).next_back()
+                                    .and_then(|(a,b)|b.get((next-a)as usize..)).unwrap_or(&[]);
+                                let n=bytes.len().min(cap-used)/mss*mss;
+                                if n==0 {break;}
+                                wanted[used..used+n].copy_from_slice(&bytes[..n]);
+                                used+=n;
+                                if n<bytes.len(){break;}
+                            }
+                        }
+                        let count=if used/mss>=2 {used}else{0};
+                        assert_eq!(q.copy_train(offset,limit,mss,&mut out),count,"seed {seed}, step {step}");
+                        assert_eq!(out,wanted,"seed {seed}, step {step}");
+                    }
                 }
             }
             q.release(q.len());
