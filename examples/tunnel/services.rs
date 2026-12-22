@@ -1,7 +1,7 @@
 //! Named mappings share one transport listener and path state. Names are
 //! selectors, not credentials. H2 uses a request header; named TCP uses a
 //! short opening preface, never inserted into legacy single-target streams.
-use std::{collections::BTreeMap, io, net::SocketAddr, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, io, net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use http::HeaderValue;
 
@@ -18,17 +18,31 @@ pub enum Egress {
 pub enum Routing {
     Single(Egress),
     Named(Arc<BTreeMap<String, Egress>>),
+    Restricted(Arc<BTreeMap<String, Egress>>, Arc<BTreeSet<String>>),
 }
 impl Routing {
     pub fn select(&self, name: Option<&str>) -> Option<Egress> {
         match (self, name) {
             (Self::Single(route), None) => Some(*route),
             (Self::Named(routes), Some(name)) => routes.get(name).copied(),
+            (Self::Restricted(routes, allowed), Some(name)) if allowed.contains(name) => routes.get(name).copied(),
             _ => None,
         }
     }
 
-    pub fn is_named(&self) -> bool { matches!(self, Self::Named(_)) }
+    pub fn is_named(&self) -> bool { !matches!(self, Self::Single(_)) }
+
+    pub fn restrict(self, allowed: Arc<BTreeSet<String>>) -> io::Result<Self> {
+        match self {
+            Self::Named(routes) => Ok(Self::Restricted(routes, allowed)),
+            _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, "client permissions require named routes")),
+        }
+    }
+
+    pub fn is_forbidden(&self, name: Option<&str>) -> bool {
+        matches!((self, name), (Self::Restricted(routes, allowed), Some(name))
+            if routes.contains_key(name) && !allowed.contains(name))
+    }
 }
 
 pub fn validate_name(name: &str) -> io::Result<()> {

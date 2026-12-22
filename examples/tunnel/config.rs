@@ -1,5 +1,5 @@
 //! Configuration belongs to the example, not the TCP protocol core.
-use super::{services, socks5::SocksAuth, tls_config::TlsConfig};
+use super::{permissions::{ClientPermissions, ClientSpec}, services, socks5::SocksAuth, tls_config::TlsConfig};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -31,6 +31,7 @@ pub struct Settings {
     pub socks_auth: Option<SocksAuth>,
     pub services: BTreeMap<String, Service>,
     pub tls: TlsConfig,
+    pub client_permissions: Option<ClientPermissions>,
     pub manage_firewall: bool,
     pub max_connections: usize,
     pub fixed_bps: Option<u64>,
@@ -54,6 +55,7 @@ struct FileConfig {
     #[serde(default)]
     services: BTreeMap<String, Service>,
     tls: Option<TlsSpec>,
+    clients: Option<BTreeMap<String, ClientSpec>>,
     #[serde(default = "yes")]
     manage_firewall: bool,
     #[serde(default = "default_connections")]
@@ -98,11 +100,11 @@ fn certificate_path(base: &Path, value: Option<&PathBuf>, field: &str) -> Result
 }
 
 impl TlsSpec {
-    fn build(&self, base: &Path, mode: Mode, protocol: Protocol, dynamic: bool) -> Result<TlsConfig, Error> {
+    fn build(&self, base: &Path, mode: Mode, protocol: Protocol, requires_mtls: bool) -> Result<TlsConfig, Error> {
         let enabled = self.enabled.unwrap_or(protocol == Protocol::H2 ||
             self.cert.is_some() || self.key.is_some() || self.ca.is_some());
         if !enabled {
-            if dynamic { return Err("dynamic CONNECT requires mutually authenticated TLS 1.3".into()); }
+            if requires_mtls { return Err("dynamic CONNECT or client permissions require mutually authenticated TLS 1.3".into()); }
             if self.ca.is_some() || self.server_name.is_some() || self.cert.is_some()
                 || self.key.is_some() || self.client_ca.is_some() {
                 return Err("TLS credentials supplied with tls.enabled=false".into());
@@ -117,7 +119,7 @@ impl TlsSpec {
                 if self.client_ca.is_some() { return Err("tls.client_ca is accept-only".into()); }
                 args.push(certificate_path(base, self.ca.as_ref(), "ca")?);
                 args.push(self.server_name.clone().ok_or("tls.server_name is required")?);
-                if self.cert.is_some() || self.key.is_some() || dynamic {
+                if self.cert.is_some() || self.key.is_some() || requires_mtls {
                     args.push(certificate_path(base, self.cert.as_ref(), "cert")?);
                     args.push(certificate_path(base, self.key.as_ref(), "key")?);
                 }
@@ -128,7 +130,7 @@ impl TlsSpec {
                 }
                 args.push(certificate_path(base, self.cert.as_ref(), "cert")?);
                 args.push(certificate_path(base, self.key.as_ref(), "key")?);
-                if self.client_ca.is_some() || dynamic {
+                if self.client_ca.is_some() || requires_mtls {
                     args.push(certificate_path(base, self.client_ca.as_ref(), "client_ca")?);
                 }
             }
@@ -246,6 +248,19 @@ impl FileConfig {
                     .map_err(|e| format!("services.{name}: {e}"))?;
             }
         }
+        if let Some(clients) = &self.clients {
+            if self.mode != Mode::Accept || self.services.is_empty() {
+                return Err("clients requires accept mode with named services".into());
+            }
+            for (identity, client) in clients {
+                services::validate_name(identity)?;
+                for service in &client.services {
+                    if !self.services.contains_key(service) {
+                        return Err(format!("clients.{identity} references unknown service {service}").into());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -286,8 +301,9 @@ impl Settings {
 
     fn from_config(config: FileConfig, base: &Path) -> Result<Self, Error> {
         config.validate()?;
-        let dynamic = config.has_dynamic();
-        let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, dynamic)?;
+        let requires_mtls = config.has_dynamic() || config.clients.is_some();
+        let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, requires_mtls)?;
+        let client_permissions = config.clients.map(|clients| ClientPermissions::load(base, clients)).transpose()?;
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
         if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
         let fixed_bps = config.rate_mbps.map(|r| r.checked_mul(1_000_000)
@@ -295,7 +311,7 @@ impl Settings {
         Ok(Self {
             protocol: config.protocol, mode: config.mode, interface, local_ip, peer_ip: config.peer,
             wire_port: config.port, listen: config.listen, target: config.target, dynamic: config.dynamic,
-            socks_auth: config.socks5, services: config.services, tls, manage_firewall: config.manage_firewall,
+            socks_auth: config.socks5, services: config.services, tls, client_permissions, manage_firewall: config.manage_firewall,
             max_connections: config.max_connections, fixed_bps,
         })
     }
@@ -314,7 +330,7 @@ impl Settings {
             protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
-            dynamic: false, socks_auth: None, services: BTreeMap::new(), tls, manage_firewall: false,
+            dynamic: false, socks_auth: None, services: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
             max_connections: default_connections(), fixed_bps,
         })
     }
@@ -365,6 +381,29 @@ target = "127.0.0.1:8081"
 target = "127.0.0.1:8080"
 "#).unwrap();
         assert!(mixed.validate().is_err());
+    }
+
+    #[test]
+    fn client_permissions_require_named_accept_services_and_tls() {
+        let server = r#"
+protocol = "tcp"
+mode = "accept"
+[services.web]
+target = "127.0.0.1:8080"
+[clients.workstation]
+cert = "workstation.pem"
+services = ["web"]
+"#;
+        let config: FileConfig = toml::from_str(server).unwrap();
+        assert!(config.validate().is_ok());
+        assert!(config.clients.is_some());
+        // Even fixed TCP must authenticate clients when permissions exist.
+        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::Tcp, true).is_err());
+        let unknown: FileConfig = toml::from_str(&server.replace(r#"["web"]"#, r#"["unknown"]"#)).unwrap();
+        assert!(unknown.validate().is_err());
+        let dial: FileConfig = toml::from_str(&server.replace("accept", "dial")
+            .replace("target", "listen").replace(r#"mode = "dial""#, "mode = \"dial\"\npeer = \"192.0.2.1\"")).unwrap();
+        assert!(dial.validate().is_err());
     }
 
     #[test]

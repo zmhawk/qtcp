@@ -165,7 +165,8 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             None => None,
         };
         let Some(egress) = routing.select(name) else {
-            reply.send_response(Response::builder().status(StatusCode::NOT_FOUND).body(())?, true)?;
+            let status = if routing.is_forbidden(name) { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
+            reply.send_response(Response::builder().status(status).body(())?, true)?;
             continue;
         };
         let target = match (egress, req.uri().authority()) {

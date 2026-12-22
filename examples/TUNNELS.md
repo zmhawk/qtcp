@@ -119,7 +119,26 @@ listen = "127.0.0.1:28080"
 
 这里两个 `web` 分别匹配各自服务端的 `[services.web]`，不发生冲突；本地监听地址应不同。不同连接组可以使用不同协议、端口、TLS 证书、固定发包预算；每组只有一个 qtcp 数据面和自己的路径历史，并且在该组内共享传输配置。也可配置多个 `mode = "accept"` 的独立入口。单组时仍可使用原来的顶层配置，不必写 `connections`。普通服务连接失败不会使其他端点的服务停止；不合法的整体配置或入口启动错误会明确报错，避免部分监听造成误判。
 
-服务端同一个入口可接受多个客户端程序，客户端可配置服务端所声明服务的任意子集。所有通过该入口认证的客户端使用同一名称映射表；服务名本身不是权限凭据。
+服务端同一个入口可接受多个客户端程序，客户端可配置服务端所声明服务的任意子集。所有客户端使用同一名称映射表；服务名本身不是权限凭据。可通过下面的客户端授权表限定每个身份可访问的服务。
+
+## 客户端证书身份与逐服务权限
+
+TCP 和 H2 均支持基于 mTLS 的客户端权限。服务端的 `[tls]` 必须包含服务端证书、私钥和 `client_ca`，并定义命名服务。随后在同一连接组中配置：
+
+```toml
+[clients.workstation]
+cert = "workstation.pem"   # 客户端公开叶证书，不是私钥
+services = ["web", "ssh"]
+
+[clients.laptop]
+cert = "laptop.pem"
+services = ["web"]
+```
+
+客户端只需在自己的 `[tls]` 中配置相应的证书和私钥；不需要传递用户名或配置源 IP。服务端先按 CA 验证证书链和私钥持有证明，再比对客户端实际提交的叶证书。证书文件路径相对于服务端配置文件。多连接组使用 `[connections.NAME.clients.workstation]`。每张叶证书只允许绑定一个身份；CA 证书不能代替客户端叶证书。更新证书时需同步更新服务端授权表并重启示例程序。
+
+启用 `clients` 后，未列出的证书（即使同 CA 签发）也会被拒绝；只有列出的服务名被授权。H2 对越权服务返回 403，TCP 关闭连接，均不会连接后端。空服务列表不授予任何权限；显式空的 `[clients]` 表拒绝所有客户端。完全省略 `clients` 则保持此前的 CA 认证行为（适用于管理独立专用 CA 的部署）。任意目标服务具有访问服务端网络的能力，仅应授权给可信客户端。
+
 
 ## 配置参考
 
@@ -167,6 +186,7 @@ qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback
 - `tunnel/qtcp_stream.rs`：统一的 qtcp 异步数据面。
 - `tunnel/tls_config.rs`：TLS 1.3 配置。
 - `tunnel/services.rs`：命名映射和服务名选择协议。
+- `tunnel/permissions.rs`：客户端叶证书身份与服务授权。
 - `tunnel/http2.rs`、`tunnel/socks5.rs`：CONNECT、流量控制和本地请求适配。
 
 ### Experimental Linux kernel pacing

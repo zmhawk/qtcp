@@ -46,3 +46,13 @@ target = "127.0.0.1:8080"
 
 [services.ssh]
 target = "127.0.0.1:22"
+
+# 逐客户端服务授权（启用时上面的 [tls] 和 client_ca 必须同时启用）。
+# 证书是客户端公开叶证书，不是私钥；未列出的证书一律拒绝。
+# [clients.workstation]
+# cert = "workstation.pem"
+# services = ["web", "ssh"]
+#
+# [clients.laptop]
+# cert = "laptop.pem"
+# services = ["web"]

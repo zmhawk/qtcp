@@ -51,3 +51,16 @@ target = "127.0.0.1:22"
 # 支持 IPv4、IPv6、域名；存在此服务时必须使用 mTLS。
 [services.proxy]
 dynamic = true
+
+# 可选的逐客户端授权：启用后，即使证书由 client_ca 签发，
+# 未列出的证书也无法访问任何服务。省略 clients 表沿用仅 CA 认证模式。
+# cert 是客户端公开证书（PEM 的第一张叶证书），不是私钥。
+# services 只列允许的服务名；空数组不授予任何服务。
+# 同一证书只能绑定一个客户端身份，名称仅用于本地管理和日志。
+# [clients.workstation]
+# cert = "workstation.pem"
+# services = ["web", "ssh", "proxy"]
+#
+# [clients.laptop]
+# cert = "laptop.pem"
+# services = ["web"]

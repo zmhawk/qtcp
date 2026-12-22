@@ -14,7 +14,7 @@ pub enum TlsConfig {
 }
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
+pub(super) fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
     let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(path)?))
         .collect::<Result<Vec<_>, _>>()?;
     if certs.is_empty() {

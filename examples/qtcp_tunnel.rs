@@ -17,6 +17,9 @@ mod http2;
 #[path = "tunnel/qtcp_stream.rs"]
 mod qtcp_stream;
 #[cfg(target_os = "linux")]
+#[path = "tunnel/permissions.rs"]
+mod permissions;
+#[cfg(target_os = "linux")]
 #[path = "tunnel/services.rs"]
 mod services;
 #[cfg(target_os = "linux")]
@@ -33,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { linux::run()
 mod linux {
     use super::{
         config::{Mode, Protocol, Settings},
-        firewall::Firewall, http2, qtcp_stream::{self, Dialer, QStream},
+        firewall::Firewall, http2, permissions::{self, ClientPermissions}, qtcp_stream::{self, Dialer, QStream},
         services::{self, Egress, Routing}, socks5::{self, SocksAuth}, tls_config::TlsConfig,
     };
     use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -116,6 +119,8 @@ mod linux {
         } else { None };
         match routing.select(name.as_deref()) {
             Some(Egress::Fixed(target)) => Ok(target),
+            _ if routing.is_forbidden(name.as_deref()) =>
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "TCP service forbidden for authenticated client").into()),
             _ => Err(io::Error::new(io::ErrorKind::NotFound, "unknown TCP service").into()),
         }
     }
@@ -123,9 +128,13 @@ mod linux {
     async fn accept(
         mut io: QStream,
         routing: Routing,
+        permissions: Option<ClientPermissions>,
         config: TlsConfig,
         protocol: Protocol,
     ) -> Result<(), Error> {
+        if permissions.is_some() && !matches!(&config, TlsConfig::Accept(_)) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "client permissions require mTLS").into());
+        }
         if protocol == Protocol::Tcp {
             return match config {
                 TlsConfig::Plain => {
@@ -136,6 +145,7 @@ mod linux {
                 }
                 TlsConfig::Accept(config) => {
                     let mut tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
+                    let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
                     let target = tcp_target(&mut tls, &routing).await?;
                     let local = timeout(SETUP, TcpStream::connect(target)).await??;
                     local.set_nodelay(true)?;
@@ -149,6 +159,7 @@ mod linux {
             TlsConfig::Accept(config) => {
                 let tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                 verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
+                let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
                 http2::accept(tls, routing).await
             }
             _ => Err("wrong TLS role".into()),
@@ -240,8 +251,9 @@ mod linux {
                 let tls = config.tls.clone();
                 let protocol = config.protocol;
                 let routing = routing.clone();
+                let permissions = config.client_permissions.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = accept(io, routing, tls, protocol).await {
+                    if let Err(e) = accept(io, routing, permissions, tls, protocol).await {
                         eprintln!("qtcp tunnel connection: {e}");
                     }
                 });
