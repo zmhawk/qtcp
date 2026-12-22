@@ -5,6 +5,9 @@ use alloc::{boxed::Box, collections::{BTreeSet, VecDeque}, vec::Vec};
 #[path = "../verified/rack_bitmap.rs"]
 mod rack_bitmap;
 
+#[path = "../verified/sack_delta.rs"]
+mod sack_delta;
+
 const TRACKED: usize = 8192;
 
 #[derive(Debug)]
@@ -230,37 +233,10 @@ impl SackHistory {
         let prior = self.ack.filter(|old| *old <= ack);
         let shift = prior.map_or(0, |old| (ack - old) as u32);
         let old = &self.spans[..if prior.is_some() { self.len } else { 0 }];
-        let mut i = 0;
-        let mut n = 0;
-        for &(lo, hi) in spans {
-            let mut at = lo;
-            while at < hi && i < old.len() {
-                let (a, b) = old[i];
-                let (a, b) = (a.saturating_sub(shift), b.saturating_sub(shift));
-                if b <= at {
-                    i += 1;
-                } else if a >= hi {
-                    break;
-                } else {
-                    if a > at {
-                        work[n] = (at, a);
-                        n += 1;
-                    }
-                    at = b;
-                    if b <= hi { i += 1; }
-                }
-            }
-            if at < hi {
-                work[n] = (at, hi);
-                n += 1;
-            }
-        }
+        let n = sack_delta::difference(spans, old, shift, work);
         // Direct reports not covered by the bounded scoreboard still count,
         // including fresh receipts outside the oldest 32 runs.
-        for span in extra.into_iter().flatten() {
-            work[n] = span;
-            n += 1;
-        }
+        let n = sack_delta::append_direct(work, n, &extra);
         self.ack = Some(ack);
         self.len = spans.len();
         self.spans[..self.len].copy_from_slice(spans);
