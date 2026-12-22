@@ -122,6 +122,125 @@ impl QStream {
         }
     }
 }
+/// Write the qtcp receive buffer straight to the local TCP socket. The
+/// upload keeps a reusable contiguous read buffer so a kernel read never
+/// holds the protocol lock. TLS and HTTP/2 still use AsyncRead/AsyncWrite.
+pub async fn relay_plain_tcp(local: tokio::net::TcpStream, wire: QStream) -> io::Result<()> {
+    use std::future::poll_fn;
+    let upload = async {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = poll_fn(|cx| loop {
+                // Do not hold the protocol lock while reading a kernel TCP
+                // socket into this reusable application buffer.
+                match local.poll_read_ready(cx) {
+                    Poll::Ready(Ok(())) => match local.try_read(&mut buf) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        other => return Poll::Ready(other),
+                    },
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {
+                        let mut shared = wire.lock_shared()?;
+                        if shared.failed { return Poll::Ready(Err(dead())); }
+                        if !shared.active.contains_key(&wire.handle) { return Poll::Ready(Err(reset())); }
+                        shared.sockets.get_mut::<Socket>(wire.handle).lab_delivery_workload(false);
+                        return Poll::Pending;
+                    }
+                }
+            }).await?;
+            if n == 0 { break; }
+            let mut sent = 0;
+            while sent < n {
+                sent += poll_fn(|cx| wire.poll_stage(cx, &buf[sent..n])).await?;
+            }
+        }
+        poll_fn(|cx| wire.poll_close_tx(cx)).await
+    };
+    let download = async {
+        loop {
+            let n = poll_fn(|cx| wire.poll_egress(cx, &local)).await?;
+            if n == 0 { break; }
+        }
+        // SAFETY: the descriptor belongs to this live TcpStream. Only close
+        // the write half, so the upload may continue independently.
+        if unsafe { libc::shutdown(local.as_raw_fd(), libc::SHUT_WR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    tokio::try_join!(upload, download)?;
+    Ok(())
+}
+
+impl QStream {
+    fn poll_stage(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let mut shared = self.lock_shared()?;
+        let Shared { sockets, active, failed } = &mut *shared;
+        if *failed { return Poll::Ready(Err(dead())); }
+        let rec = active.get_mut(&self.handle).ok_or_else(reset)?;
+        let socket = sockets.get_mut::<Socket>(self.handle);
+        if socket.can_send() && socket.send_room() != 0 {
+            let wake = socket.unsent_bytes() == 0;
+            let n = socket.send_slice(data).map_err(io::Error::other)?;
+            socket.lab_delivery_workload(true);
+            drop(shared);
+            if wake && n != 0 { self.notify.wake(); }
+            Poll::Ready(Ok(n))
+        } else if !connecting(socket.state()) && !socket.may_send() {
+            Poll::Ready(Err(reset()))
+        } else {
+            rec.write = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    fn poll_egress(&self, cx: &mut Context<'_>, local: &tokio::net::TcpStream) -> Poll<io::Result<usize>> {
+        loop {
+            let mut shared = self.lock_shared()?;
+            let Shared { sockets, active, failed } = &mut *shared;
+            if *failed { return Poll::Ready(Err(dead())); }
+            let rec = active.get_mut(&self.handle).ok_or_else(reset)?;
+            let socket = sockets.get_mut::<Socket>(self.handle);
+            if !socket.can_recv() {
+                if rec.peer_fin || remote_fin(socket.state()) { return Poll::Ready(Ok(0)); }
+                if socket.state() == State::Closed { return Poll::Ready(Err(reset())); }
+                rec.read = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            match local.poll_write_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => result?,
+            }
+            let result = socket.recv(|data| {
+                let r = local.try_write(data);
+                (r.as_ref().copied().unwrap_or(0), r)
+            }).map_err(io::Error::other)?;
+            let update_due = socket.receive_window_update_due();
+            drop(shared);
+            if update_due { self.notify.wake(); }
+            match result {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                other => return Poll::Ready(other),
+            }
+        }
+    }
+
+    fn poll_close_tx(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut shared = self.lock_shared()?;
+        if shared.failed { return Poll::Ready(Err(dead())); }
+        if !shared.active.contains_key(&self.handle) { return Poll::Ready(Err(reset())); }
+        if connecting(shared.sockets.get::<Socket>(self.handle).state()) {
+            shared.active.get_mut(&self.handle).unwrap().write = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        shared.sockets.get_mut::<Socket>(self.handle).close();
+        drop(shared);
+        self.notify.wake();
+        Poll::Ready(Ok(()))
+    }
+}
+
 fn dead() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "qtcp device stopped")
 }
@@ -194,30 +313,7 @@ impl AsyncWrite for QStream {
         if this.shutdown {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let mut shared = this.lock_shared()?;
-        let Shared {
-            sockets,
-            active,
-            failed,
-        } = &mut *shared;
-        if *failed {
-            return Poll::Ready(Err(dead()));
-        }
-        let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
-        let socket = sockets.get_mut::<Socket>(this.handle);
-        if socket.can_send() && socket.send_room() != 0 {
-            let wake = socket.unsent_bytes() == 0;
-            let n = socket.send_slice(data).map_err(io::Error::other)?;
-            socket.lab_delivery_workload(true);
-            drop(shared);
-            if wake && n != 0 { this.notify.wake(); }
-            Poll::Ready(Ok(n))
-        } else if !connecting(socket.state()) && !socket.may_send() {
-            Poll::Ready(Err(reset()))
-        } else {
-            rec.write = Some(cx.waker().clone());
-            Poll::Pending
-        }
+        this.poll_stage(cx, data)
     }
     fn is_write_vectored(&self) -> bool { true }
 
@@ -269,24 +365,10 @@ impl AsyncWrite for QStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.shutdown {
-            let mut shared = this.lock_shared()?;
-            if shared.failed {
-                return Poll::Ready(Err(dead()));
+            match this.poll_close_tx(cx) {
+                Poll::Ready(Ok(())) => this.shutdown = true,
+                other => return other,
             }
-            if !shared.active.contains_key(&this.handle) {
-                return Poll::Ready(Err(reset()));
-            }
-            let state = shared.sockets.get::<Socket>(this.handle).state();
-            if connecting(state) {
-                // A local application may half-close before the handshake
-                // completes (e.g. a server-first protocol with no upload).
-                shared.active.get_mut(&this.handle).unwrap().write = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            shared.sockets.get_mut::<Socket>(this.handle).close();
-            drop(shared);
-            this.shutdown = true;
-            this.notify.wake();
         }
         Poll::Ready(Ok(()))
     }
@@ -627,9 +709,9 @@ impl Reactor {
                 if let Ok(shared) = self.shared.lock() {
                     for &h in shared.active.keys() {
                         let s = shared.sockets.get::<Socket>(h);
-                        eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} brutal={:?}",
+                        eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} brutal={:?}",
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
-                            s.lab_pacing_clock_ledger(), s.lab_brutal_snap());
+                            s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_brutal_snap());
                     }
                 }
                 stat_at = std::time::Instant::now();

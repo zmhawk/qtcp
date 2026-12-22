@@ -764,6 +764,8 @@ struct LabPacer {
     short_gap_cap_us: Option<u64>,
     // Scheduled send time, discarded phase time, discard count; microseconds.
     lab_clock_ledger: [u64; 3],
+    idle_reason: usize,
+    idle_discard_us: [u64; 6],
 }
 
 impl LabPacer {
@@ -980,6 +982,9 @@ impl LabPacer {
             self.lab_clock_ledger[0] = self.lab_clock_ledger[0].saturating_add(delay as u64);
             self.lab_clock_ledger[1] = self.lab_clock_ledger[1].saturating_add(skipped);
             self.lab_clock_ledger[2] = self.lab_clock_ledger[2].saturating_add(u64::from(skipped != 0));
+            if self.elapsed_credit && self.credit_idle {
+                self.idle_discard_us[self.idle_reason] = self.idle_discard_us[self.idle_reason].saturating_add(skipped);
+            }
         }
         self.next = Some(Instant::from_micros(base.saturating_add(delay)));
         self.credit_idle = false;
@@ -2598,6 +2603,25 @@ impl<'a> Socket<'a> {
     /// Scheduled and discarded phase microseconds, and number of discards.
     pub fn lab_pacing_clock_ledger(&self) -> [u64; 3] {
         self.lab_pacer.lab_clock_ledger
+    }
+
+    /// Discarded pacing credit by the gate observed when entering an idle
+    /// period: empty queue, both windows, congestion window, receiver
+    /// window, journal full, other. Enabled only with pacing tracing.
+    pub fn lab_pacing_idle_reasons(&self) -> [u64; 6] {
+        self.lab_pacer.idle_discard_us
+    }
+
+    fn pacing_idle_reason(&self) -> usize {
+        let flight = self.flight_size();
+        let cwnd = self.cwnd_remaining();
+        let rwnd = self.remote_win_len.saturating_sub(flight);
+        if self.tx_queued() <= flight { 0 }
+        else if cwnd == 0 && rwnd == 0 { 1 }
+        else if cwnd == 0 { 2 }
+        else if rwnd == 0 { 3 }
+        else if self.lab_sparse_new_segment_budget() == 0 { 4 }
+        else { 5 }
     }
 
     #[cfg(feature = "alloc")]
@@ -5530,6 +5554,9 @@ impl<'a> Socket<'a> {
             || tlp_due
             || (!data_gated && self.seq_to_transmit(cx));
         if !data_ready && !pace_hold {
+            if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
+                self.lab_pacer.idle_reason = self.pacing_idle_reason();
+            }
             self.lab_pacer.mark_credit_idle();
         }
         if data_ready {
@@ -6298,6 +6325,9 @@ impl<'a> Socket<'a> {
             #[cfg(not(feature = "alloc"))]
             let repair_pending = false;
             if !repair_pending {
+                if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
+                    self.lab_pacer.idle_reason = self.pacing_idle_reason();
+                }
                 self.lab_pacer.mark_credit_idle();
             }
         }
@@ -11833,9 +11863,12 @@ mod test {
         }
         assert_eq!(p.deadline(false), Some(us(5100)));
         assert_eq!(p.lab_clock_ledger[1], 0);
+        p.idle_reason = 2;
         p.mark_credit_idle();
         p.sent(us(100_000), 1000, 0, 0, false);
         assert_eq!(p.next, Some(us(100_100)));
+        assert_eq!(p.idle_discard_us, [0, 0, 94_900, 0, 0, 0]);
+        assert_eq!(p.lab_clock_ledger[1], p.idle_discard_us.iter().sum());
     }
 
     #[cfg(feature = "alloc")]

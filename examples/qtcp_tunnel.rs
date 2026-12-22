@@ -101,6 +101,10 @@ mod linux {
     ) -> Result<(), Error> {
         let upstream = timeout(SETUP, dialer.connect()).await??;
         match config {
+            TlsConfig::Plain if protocol == Protocol::Tcp => {
+                qtcp_stream::relay_plain_tcp(local, upstream).await?;
+                Ok(())
+            }
             TlsConfig::Plain => dial_protocol(local, upstream, protocol).await,
             TlsConfig::Dial(config, name) => {
                 let tls =
@@ -118,6 +122,12 @@ mod linux {
         protocol: Protocol,
     ) -> Result<(), Error> {
         match config {
+            TlsConfig::Plain if protocol == Protocol::Tcp => {
+                let local = timeout(SETUP, TcpStream::connect(target)).await??;
+                local.set_nodelay(true)?;
+                qtcp_stream::relay_plain_tcp(local, io).await?;
+                Ok(())
+            }
             TlsConfig::Plain => accept_protocol(io, target, protocol).await,
             TlsConfig::Accept(config) => {
                 let tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
