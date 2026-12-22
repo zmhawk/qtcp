@@ -3,11 +3,12 @@
 //! actual IPv4 route and neighbor table. No shell commands, route edits or
 //! probes. Resolution failure leaves the normal routed backend available.
 use std::{
+    collections::HashMap,
     io,
     net::Ipv4Addr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -16,6 +17,16 @@ use std::{
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_ROUTE_AGE: Duration = Duration::from_secs(2);
+const IDLE_ROUTE_AGE: Duration = Duration::from_secs(30);
+const MAX_CACHED_ROUTES: usize = 256;
+// Linux rtnetlink UAPI route metric attribute.
+const RTAX_MTU: u16 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RouteKey {
+    pub local: Ipv4Addr,
+    pub peer: Ipv4Addr,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LinkRoute {
@@ -36,11 +47,68 @@ impl RouteSnapshot {
     }
 }
 
-/// Per-device route monitor. Netlink notifications invalidate the published
-/// route before re-resolution; periodic refresh also recovers from missed events
-/// and unresolved neighbors. No route lookup runs on the transmit thread.
+struct RouteEntry {
+    snapshot: RouteSnapshot,
+    last_used: Instant,
+    refresh_at: Instant,
+}
+
+#[derive(Default)]
+struct RouteCache {
+    entries: HashMap<RouteKey, RouteEntry>,
+}
+
+impl RouteCache {
+    fn request(&mut self, key: RouteKey, now: Instant) -> (Option<LinkRoute>, bool) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = now;
+            return (entry.snapshot.current(now), false);
+        }
+        if self.entries.len() >= MAX_CACHED_ROUTES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| *key)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            RouteEntry {
+                snapshot: RouteSnapshot::default(),
+                last_used: now,
+                refresh_at: now,
+            },
+        );
+        (None, true)
+    }
+
+    fn invalidate(&mut self, now: Instant) {
+        for entry in self.entries.values_mut() {
+            entry.snapshot.route = None;
+            entry.refresh_at = now;
+        }
+    }
+
+    fn next_refresh(&mut self, now: Instant) -> Option<(RouteKey, Instant)> {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.last_used) < IDLE_ROUTE_AGE);
+        self.entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.refresh_at)
+            .map(|(key, entry)| (*key, entry.refresh_at))
+    }
+}
+
+/// A single background worker shares a bounded route cache across all peers
+/// on this device. Routes are resolved independently using the packet's actual
+/// source and destination; unresolved peers use ordinary routed transmission.
 pub(super) struct RouteService {
-    snapshot: Arc<RwLock<RouteSnapshot>>,
+    cache: Arc<Mutex<RouteCache>>,
+    fixed: Option<RouteKey>,
+    wake: Arc<OwnedFd>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -50,83 +118,162 @@ impl RouteService {
         fd: OwnedFd,
         interface: String,
         index: u32,
-        local: Ipv4Addr,
-        peer: Ipv4Addr,
+        initial: Option<RouteKey>,
         mtu: usize,
     ) -> io::Result<Self> {
         let monitor = route_monitor()?;
-        let snapshot = Arc::new(RwLock::new(RouteSnapshot::default()));
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if wake < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(wake) });
+        let mut initial_cache = RouteCache::default();
+        if let Some(key) = initial {
+            initial_cache.request(key, Instant::now());
+        }
+        let cache = Arc::new(Mutex::new(initial_cache));
         let stop = Arc::new(AtomicBool::new(false));
-        let published = Arc::clone(&snapshot);
+        let published = Arc::clone(&cache);
         let stopped = Arc::clone(&stop);
+        let wake_worker = Arc::clone(&wake);
         let worker = thread::Builder::new()
             .name("qtcp-link-route".into())
             .spawn(move || {
-                let mut refresh_at = Instant::now();
                 while !stopped.load(Ordering::Relaxed) {
-                    let mut poll = libc::pollfd {
-                        fd: monitor.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
+                    let now = Instant::now();
+                    let next = published.lock().unwrap().next_refresh(now);
+                    let delay = next
+                        .map_or(REFRESH_INTERVAL, |(_, at)| {
+                            at.saturating_duration_since(now)
+                        })
+                        .min(REFRESH_INTERVAL);
+                    // Round up to avoid repeated nonblocking polls when the
+                    // next refresh is less than one millisecond away.
+                    let timeout = delay.as_nanos().div_ceil(1_000_000) as i32;
+                    let mut polls = [
+                        libc::pollfd {
+                            fd: monitor.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_worker.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let result = unsafe {
+                        libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, timeout)
                     };
-                    let timeout = refresh_at
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(100))
-                        .as_millis() as i32;
-                    let result = unsafe { libc::poll(&mut poll, 1, timeout) };
                     if result < 0 {
                         if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
                         break;
                     }
-                    if poll.revents & (libc::POLLNVAL | libc::POLLHUP) != 0 {
+                    if polls[1].revents != 0 {
+                        let mut value = 0u64;
+                        unsafe {
+                            libc::read(wake_worker.as_raw_fd(), (&mut value as *mut u64).cast(), 8);
+                        }
+                    }
+                    if stopped.load(Ordering::Relaxed) {
                         break;
                     }
-                    if poll.revents != 0 {
-                        published.write().unwrap().route = None;
+                    if polls[0].revents & (libc::POLLNVAL | libc::POLLHUP) != 0 {
+                        break;
+                    }
+                    if polls[0].revents != 0 {
+                        published.lock().unwrap().invalidate(Instant::now());
                         if drain_notifications(&monitor).is_err() {
                             break;
                         }
-                        refresh_at = Instant::now();
                     }
-                    if Instant::now() < refresh_at {
+                    let now = Instant::now();
+                    let next = published.lock().unwrap().next_refresh(now);
+                    let Some((key, at)) = next else {
+                        continue;
+                    };
+                    if at > now {
                         continue;
                     }
-                    let route =
-                        resolve_checked(fd.as_raw_fd(), &interface, index, local, peer, mtu).ok();
-                    // Do not publish a result if the kernel reported another
-                    // change during the lookup. Retry with the latest tables.
+                    let route = resolve_checked(
+                        fd.as_raw_fd(),
+                        &interface,
+                        index,
+                        key.local,
+                        key.peer,
+                        mtu,
+                    )
+                    .ok();
+                    // Discard an in-flight result after a route event. Never hold
+                    // the cache lock over kernel lookups.
                     match drain_notifications(&monitor) {
                         Ok(false) => {
                             let now = Instant::now();
-                            published.write().unwrap().route = route.map(|route| (route, now));
-                            refresh_at = now + REFRESH_INTERVAL;
+                            if let Some(entry) = published.lock().unwrap().entries.get_mut(&key) {
+                                entry.snapshot.route = route.map(|route| (route, now));
+                                entry.refresh_at = now + REFRESH_INTERVAL;
+                            }
                         }
-                        Ok(true) => {
-                            published.write().unwrap().route = None;
-                            refresh_at = Instant::now();
-                        }
+                        Ok(true) => published.lock().unwrap().invalidate(Instant::now()),
                         Err(_) => break,
                     }
                 }
-                published.write().unwrap().route = None;
+                published.lock().unwrap().invalidate(Instant::now());
             })?;
         Ok(Self {
-            snapshot,
+            cache,
+            fixed: initial,
+            wake,
             stop,
             worker: Some(worker),
         })
     }
 
-    pub fn current(&self) -> Option<LinkRoute> {
-        self.snapshot.try_read().ok()?.current(Instant::now())
+    pub fn current(&self, key: RouteKey) -> Option<LinkRoute> {
+        if self.fixed.is_some_and(|fixed| fixed != key)
+            || key.local.is_unspecified()
+            || key.peer.is_unspecified()
+            || key.peer.is_multicast()
+            || key.peer.is_broadcast()
+        {
+            return None;
+        }
+        let (route, added) = self.cache.try_lock().ok()?.request(key, Instant::now());
+        if added {
+            self.notify();
+        }
+        route
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let Ok(cache) = self.cache.try_lock() else {
+            return (0, 0);
+        };
+        let now = Instant::now();
+        (
+            cache.entries.len(),
+            cache
+                .entries
+                .values()
+                .filter(|entry| entry.snapshot.current(now).is_some())
+                .count(),
+        )
+    }
+
+    fn notify(&self) {
+        let value = 1u64;
+        unsafe {
+            libc::write(self.wake.as_raw_fd(), (&value as *const u64).cast(), 8);
+        }
     }
 }
 
 impl Drop for RouteService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.notify();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -207,6 +354,8 @@ fn resolve_checked(
     if unsafe { libc::if_nametoindex(name.as_ptr()) } != index {
         return Err(invalid("configured Ethernet interface changed"));
     }
+    // Connected sockets also expose their cached path MTU. An unconnected
+    // listener has no socket-wide PMTU; use its selected route metrics below.
     let mut route_mtu = 0i32;
     let mut size = core::mem::size_of_val(&route_mtu) as libc::socklen_t;
     if unsafe {
@@ -217,14 +366,18 @@ fn resolve_checked(
             (&mut route_mtu as *mut i32).cast(),
             &mut size,
         )
-    } != 0
+    } == 0
     {
-        return Err(io::Error::last_os_error());
+        if route_mtu < 0 || (route_mtu as usize) < mtu {
+            return Err(invalid("route MTU below qtcp device MTU"));
+        }
+    } else {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOTCONN) {
+            return Err(error);
+        }
     }
-    if route_mtu < 0 || (route_mtu as usize) < mtu {
-        return Err(invalid("route MTU below qtcp device MTU"));
-    }
-    let (source, next_hop) = resolve(fd, interface, local, peer)?;
+    let (source, next_hop) = resolve(fd, interface, local, peer, mtu)?;
     if source == [0; 6]
         || next_hop == [0; 6]
         || source[0] & 1 != 0
@@ -268,7 +421,35 @@ fn route_request(local: Ipv4Addr, peer: Ipv4Addr, mark: u32) -> Vec<u8> {
     data
 }
 
-fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Result<Ipv4Addr> {
+#[derive(Debug, PartialEq, Eq)]
+struct SelectedRoute {
+    next_hop: Ipv4Addr,
+    mtu: Option<u32>,
+}
+
+fn route_metric_mtu(mut metrics: &[u8]) -> io::Result<Option<u32>> {
+    let mut mtu = None;
+    while metrics.len() >= 4 {
+        let len = u16::from_ne_bytes(metrics[..2].try_into().unwrap()) as usize;
+        let kind = u16::from_ne_bytes(metrics[2..4].try_into().unwrap()) & 0x3fff;
+        if len < 4 || len.next_multiple_of(4) > metrics.len() {
+            return Err(invalid("invalid route metric"));
+        }
+        if kind == RTAX_MTU {
+            if len != 8 {
+                return Err(invalid("invalid route MTU"));
+            }
+            mtu = Some(u32::from_ne_bytes(metrics[4..8].try_into().unwrap()));
+        }
+        metrics = &metrics[len.next_multiple_of(4)..];
+    }
+    if !metrics.is_empty() {
+        return Err(invalid("truncated route metrics"));
+    }
+    Ok(mtu)
+}
+
+fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Result<SelectedRoute> {
     if message.len() < 16 {
         return Err(invalid("short route response"));
     }
@@ -298,6 +479,7 @@ fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Res
     let mut at = 28;
     let mut iface = None;
     let mut gateway = None;
+    let mut mtu = None;
     while at + 4 <= len {
         let n = u16::from_ne_bytes(message[at..at + 2].try_into().unwrap()) as usize;
         let kind = u16::from_ne_bytes(message[at + 2..at + 4].try_into().unwrap()) & 0x3fff;
@@ -312,6 +494,7 @@ fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Res
             libc::RTA_GATEWAY if v.len() == 4 => {
                 gateway = Some(Ipv4Addr::from(<[u8; 4]>::try_from(v).unwrap()))
             }
+            libc::RTA_METRICS => mtu = route_metric_mtu(v)?,
             // Multihop, encapsulated and cross-family routes need L3 handling.
             libc::RTA_MULTIPATH | 18 | 21 | 22 | 30 => {
                 return Err(invalid("complex route requires routed backend"));
@@ -325,10 +508,13 @@ fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Res
             "route egress differs from configured Ethernet link",
         ));
     }
-    Ok(gateway.unwrap_or(peer))
+    Ok(SelectedRoute {
+        next_hop: gateway.unwrap_or(peer),
+        mtu,
+    })
 }
 
-fn next_hop(fd: RawFd, local: Ipv4Addr, peer: Ipv4Addr, index: u32) -> io::Result<Ipv4Addr> {
+fn next_hop(fd: RawFd, local: Ipv4Addr, peer: Ipv4Addr, index: u32) -> io::Result<SelectedRoute> {
     let mut mark = 0u32;
     let mut mark_len = core::mem::size_of_val(&mark) as libc::socklen_t;
     if unsafe {
@@ -401,6 +587,7 @@ fn resolve(
     interface: &str,
     local: Ipv4Addr,
     peer: Ipv4Addr,
+    mtu: usize,
 ) -> io::Result<([u8; 6], [u8; 6])> {
     let name = std::ffi::CString::new(interface)?;
     if name.as_bytes().is_empty()
@@ -413,7 +600,11 @@ fn resolve(
     if index == 0 {
         return Err(io::Error::last_os_error());
     }
-    let hop = next_hop(fd, local, peer, index)?;
+    let route = next_hop(fd, local, peer, index)?;
+    if route.mtu.is_some_and(|limit| (limit as usize) < mtu) {
+        return Err(invalid("route MTU below qtcp device MTU"));
+    }
+    let hop = route.next_hop;
     let mut req: libc::arpreq = unsafe { core::mem::zeroed() };
     let mut ip: libc::sockaddr_in = unsafe { core::mem::zeroed() };
     ip.sin_family = libc::AF_INET as _;
@@ -447,6 +638,13 @@ fn resolve(
     if flags & (libc::IFF_UP | libc::IFF_RUNNING) != (libc::IFF_UP | libc::IFF_RUNNING) {
         return Err(invalid("Ethernet link is down"));
     }
+    if unsafe { libc::ioctl(fd, libc::SIOCGIFMTU as _, &mut link) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let link_mtu = unsafe { link.ifr_ifru.ifru_mtu };
+    if link_mtu < 0 || (link_mtu as usize) < mtu {
+        return Err(invalid("link MTU below qtcp device MTU"));
+    }
     if unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR as _, &mut link) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -461,6 +659,34 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_cache_bounds_and_expires_address_pairs() {
+        let now = Instant::now();
+        let mut cache = RouteCache::default();
+        let first = RouteKey {
+            local: Ipv4Addr::new(192, 0, 2, 1),
+            peer: Ipv4Addr::new(192, 0, 2, 2),
+        };
+        assert_eq!(cache.request(first, now), (None, true));
+        for index in 0..MAX_CACHED_ROUTES {
+            let key = RouteKey {
+                local: Ipv4Addr::new(192, 0, 2, 3),
+                peer: Ipv4Addr::from(0xc6336400 + index as u32),
+            };
+            assert_eq!(
+                cache.request(key, now + Duration::from_millis(index as u64 + 1)),
+                (None, true)
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_ROUTES);
+        assert!(!cache.entries.contains_key(&first));
+        assert!(
+            cache
+                .next_refresh(now + IDLE_ROUTE_AGE + Duration::from_secs(1))
+                .is_none()
+        );
+    }
+
     #[test]
     fn snapshot_expires_and_invalidates() {
         let now = Instant::now();
@@ -513,14 +739,23 @@ mod tests {
         let socket = UdpSocket::bind((local, 0)).unwrap();
         socket.connect((peer, 12345)).unwrap();
         let index = unsafe { libc::if_nametoindex(c"qtcp-test".as_ptr()) };
-        let monitor =
-            RouteService::start(socket.into(), "qtcp-test".into(), index, local, peer, 1200)
-                .unwrap();
+        let monitor = RouteService::start(
+            socket.into(),
+            "qtcp-test".into(),
+            index,
+            Some(RouteKey { local, peer }),
+            1200,
+        )
+        .unwrap();
         let wait_for = |expected: Option<[u8; 6]>| {
             let deadline = Instant::now() + Duration::from_secs(4);
             let mut matching_since = None;
             loop {
-                if monitor.current().map(|route| route.next_hop) == expected {
+                if monitor
+                    .current(RouteKey { local, peer })
+                    .map(|route| route.next_hop)
+                    == expected
+                {
                     let since = matching_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= Duration::from_millis(200) {
                         break;
@@ -531,7 +766,7 @@ mod tests {
                 assert!(
                     Instant::now() < deadline,
                     "route did not reach {expected:?}: {:?}",
-                    monitor.current()
+                    monitor.current(RouteKey { local, peer })
                 );
                 thread::sleep(Duration::from_millis(20));
             }
@@ -590,12 +825,18 @@ mod tests {
         msg[23] = libc::RTN_UNICAST;
         attr(&mut msg, libc::RTA_OIF, &7u32.to_ne_bytes());
         attr(&mut msg, libc::RTA_GATEWAY, &[192, 0, 2, 1]);
+        let mut metrics = Vec::new();
+        attr(&mut metrics, RTAX_MTU, &1200u32.to_ne_bytes());
+        attr(&mut msg, libc::RTA_METRICS, &metrics);
         let n = msg.len() as u32;
         msg[..4].copy_from_slice(&n.to_ne_bytes());
         let peer = Ipv4Addr::new(198, 51, 100, 2);
         assert_eq!(
             parse_route(&msg, 7, peer).unwrap(),
-            Ipv4Addr::new(192, 0, 2, 1)
+            SelectedRoute {
+                next_hop: Ipv4Addr::new(192, 0, 2, 1),
+                mtu: Some(1200)
+            }
         );
         assert!(parse_route(&msg, 8, peer).is_err());
         msg[23] = 6; // blackhole
