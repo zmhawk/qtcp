@@ -2,8 +2,8 @@
 use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode, Version, uri::Authority};
-use super::socks5;
-use std::{future::poll_fn, io, net::SocketAddr, time::Duration};
+use super::{socks5, services::{self, Egress, Routing}};
+use std::{future::poll_fn, io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -64,6 +64,7 @@ pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
     local: &mut TcpStream,
     upstream: T,
     destination: Option<&Authority>,
+    service_name: Option<&str>,
     socks_connected: &mut bool,
 ) -> Result<(), Error> {
     let (client, connection) = timeout(
@@ -78,11 +79,14 @@ pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
     .await??;
     let request = async {
         let mut client = timeout(SETUP, client.ready()).await??;
-        let connect = Request::builder()
+        let mut request = Request::builder()
             .method(Method::CONNECT)
             .version(Version::HTTP_2)
-            .uri(destination.map_or(AUTHORITY, Authority::as_str))
-            .body(())?;
+            .uri(destination.map_or(AUTHORITY, Authority::as_str));
+        if let Some(name) = service_name {
+            request = request.header(services::HEADER, http::HeaderValue::from_bytes(name.as_bytes())?);
+        }
+        let connect = request.body(())?;
         let (reply, send) = client.send_request(connect, false)?;
         let reply = timeout(SETUP, reply).await??;
         if !reply.status().is_success() {
@@ -112,12 +116,6 @@ pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Egress {
-    Fixed(SocketAddr),
-    Dynamic,
-}
-
 fn requested_target(authority: &Authority) -> Option<(String, u16)> {
     // CONNECT must be an authority, not a URL or user-info. DNS resolution
     // belongs to the acceptor; bracketed IPv6 literals work as well.
@@ -130,7 +128,7 @@ fn requested_target(authority: &Authority) -> Option<(String, u16)> {
 
 pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     io: T,
-    egress: Egress,
+    routing: Routing,
 ) -> Result<(), Error> {
     let mut conn = timeout(
         SETUP,
@@ -151,6 +149,25 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             )?;
             continue;
         }
+        let mut headers = req.headers().get_all(services::HEADER).iter();
+        let name = match headers.next() {
+            Some(value) => {
+                let Ok(name) = std::str::from_utf8(value.as_bytes()) else {
+                    reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+                    continue;
+                };
+                if headers.next().is_some() || services::validate_name(name).is_err() {
+                    reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+                    continue;
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        let Some(egress) = routing.select(name) else {
+            reply.send_response(Response::builder().status(StatusCode::NOT_FOUND).body(())?, true)?;
+            continue;
+        };
         let target = match (egress, req.uri().authority()) {
             (Egress::Fixed(addr), Some(authority)) if authority.as_str() == AUTHORITY =>
                 Some((addr.ip().to_string(), addr.port())),

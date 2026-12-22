@@ -10,13 +10,10 @@ mode = "dial"
 # 接收端的 IPv4 地址。
 peer = "192.0.2.1"
 
-# 本地应用入口。默认示例只绑定回环；按需设为局域网 IP。
-listen = "127.0.0.1:18080"
-
 # qtcp 专用网络端口，两端一致。默认 41000。
 # port = 41000
 
-# 固定发包预算，单位 Mbps（十进制 bit/s）；包含 TCP/IP 头、重传和副本。
+# 单连接固定发包预算，单位 Mbps（十进制 bit/s）；包含 TCP/IP 头、重传和副本。
 # 省略则使用 Smart Brutal 自动探速及历史带宽记忆。
 # rate_mbps = 250
 
@@ -38,3 +35,12 @@ listen = "127.0.0.1:18080"
 # server_name = "tunnel.example" # 必须匹配服务端证书 DNS/IP SAN
 # cert = "client.pem"         # 服务端要求 mTLS 时提供客户端证书链
 # key = "client.key"          # 客户端私钥
+
+
+# 服务名必须与接收端匹配；listen 是该服务在本机发布的端口。
+# 默认示例绑定回环，按需改为局域网监听地址。
+[services.web]
+listen = "127.0.0.1:18080"
+
+[services.ssh]
+listen = "127.0.0.1:10022"

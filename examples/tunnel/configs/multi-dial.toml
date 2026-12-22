@@ -1,0 +1,46 @@
+# 多服务端发起端 · 一个进程，一份 TOML
+# 启动：sudo ./qtcp_tunnel -c multi-dial.toml
+# connections 下每个名称代表一个独立 qtcp 网络端点；
+# services 下每个名称与对应接收端的服务名匹配。
+# 可继续添加 connections.NAME，不需要启动另一个客户端进程。
+
+# 第一个服务端：H2 + 双向 TLS，多个映射共用该端点。
+[connections.primary]
+protocol = "h2"                 # tcp 或 h2；与对应接收端一致
+mode = "dial"                   # dial 发起端；也可配置 accept 组
+peer = "192.0.2.1"              # 第一个服务端 IPv4
+# port = 41000                  # qtcp 入口端口，两端一致
+# rate_mbps = 250               # 单连接固定总发包预算（Mbps）；省略 = Smart Brutal
+# max_connections = 8           # 该端点所有服务共享的并发连接数
+# interface = "eth0"            # 默认自动识别
+# local_ip = "192.0.2.2"        # 默认自动识别
+# manage_firewall = true        # 自动隔离及清理此端点的内核 TCP 流
+
+[connections.primary.tls]
+ca = "primary-server-ca.pem"    # 路径相对整个配置文件
+server_name = "primary.example"
+cert = "primary-client.pem"     # mTLS 客户端证书链
+key = "primary-client.key"
+
+# 同一端点上的两个本地服务，服务名需与对应接收端一致。
+[connections.primary.services.web]
+listen = "127.0.0.1:18080"
+
+[connections.primary.services.ssh]
+listen = "127.0.0.1:10022"
+
+# 第二个服务端：独立 qtcp 端点，可选不同协议、TLS、带宽或端口。
+[connections.secondary]
+protocol = "tcp"
+mode = "dial"
+peer = "198.51.100.1"
+# port = 41000
+# rate_mbps = 100
+# max_connections = 8
+
+# 不同端点可使用同一服务名；本地监听端口必须不同。
+[connections.secondary.services.web]
+listen = "127.0.0.1:28080"
+
+[connections.secondary.services.ssh]
+listen = "127.0.0.1:20022"

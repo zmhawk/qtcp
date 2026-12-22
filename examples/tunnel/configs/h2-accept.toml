@@ -11,16 +11,10 @@ mode = "accept"
 # 如确实需要限制为一个固定来源，可选填下方 peer（服务端实际看到的地址）。
 # peer = "192.0.2.2"
 
-# true：由客户端每个 CONNECT 请求指定任意目标，支持 IPv4、IPv6 和域名；
-#       DNS 在本端解析。任意出站必须使用双向 TLS。
-# false：只转发到固定 target，需要取消下方 target 的注释。
-dynamic = true
-# target = "127.0.0.1:8080"
-
 # qtcp 专用 TCP 端口，两端一致，默认 41000；不得与系统 TCP 监听重叠。
 # port = 41000
 
-# 固定 IP 层总发包预算，单位 Mbps；包含头部、重传及副本。
+# 单连接固定 IP 层总发包预算，单位 Mbps；包含头部、重传及副本。
 # 未设置时使用 Smart Brutal 自动探速及历史带宽记忆。
 # rate_mbps = 250
 
@@ -43,3 +37,17 @@ dynamic = true
 cert = "server.pem"            # 服务端证书链，包含客户端校验的 DNS/IP SAN
 key = "server.key"             # 服务端私钥
 client_ca = "client-ca.pem"    # 认证客户端证书的 CA；任意出站模式必填
+
+
+# 每个服务名匹配客户端中的同名配置。一个 qtcp 入口即可提供多个映射。
+# 固定映射将本端指定目标交给客户端的对应本地端口。
+[services.web]
+target = "127.0.0.1:8080"
+
+[services.ssh]
+target = "127.0.0.1:22"
+
+# 任意目标服务：由客户端 CONNECT 请求指定远端目标；DNS 在本端解析。
+# 支持 IPv4、IPv6、域名；存在此服务时必须使用 mTLS。
+[services.proxy]
+dynamic = true

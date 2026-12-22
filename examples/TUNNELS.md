@@ -29,23 +29,97 @@ sudo ./qtcp_tunnel -c dial.toml
 
 客户端必须填写服务端 IPv4；服务端默认接受不同来源的 IPv4 连接，客户端公网地址变化后可直接建立新连接。仅当确实需要限制固定来源时，服务端才设置 peer（NAT 时为实际看到的公网源地址）。两端统一 `port`，默认 41000；该专用 TCP 端口不可与系统 TCP 服务重叠。
 
-## 固定端口映射
+## 以服务名定义多个端口映射
 
-- 服务端：[tcp-accept.toml](tunnel/configs/tcp-accept.toml)，`target` 是后端地址。
-- 客户端：[tcp-dial.toml](tunnel/configs/tcp-dial.toml)，`listen` 是应用连接的本地地址。
+参考常见隧道的命名服务模型：一份配置、一个 qtcp 网络入口、多个本地应用端口。两端按相同的服务名匹配，不必为每个后端单独开放 qtcp 端口。
 
-使用示例地址时，本地应用访问 `127.0.0.1:18080`，通过 qtcp 到达服务端的 `127.0.0.1:8080`。可以显式指定其他本地监听地址和固定后端 IPv4/IPv6 地址。
+接收端 `accept.toml`：
 
-要启用 H2 固定映射，将两端 `protocol` 改为 `"h2"`，保留固定地址、`dynamic = false`（默认），添加下述 TLS 配置。可信隔离测试可显式启用 `[tls] enabled = false` 使用 h2c。TCP 固定模式的 TLS 可选；启用时同样只用 TLS 1.3，不跳过验证。
+```toml
+protocol = "tcp"
+mode = "accept"
+# port = 41000
 
-## H2 任意 TCP 目标
+[services.web]
+target = "127.0.0.1:8080"
 
-- 服务端：[h2-accept.toml](tunnel/configs/h2-accept.toml)，`dynamic = true`，不需要 `target`。
-- 客户端：[h2-dial.toml](tunnel/configs/h2-dial.toml)，`dynamic = true`，默认示例在回环 1080 提供 SOCKS5 CONNECT。
+[services.ssh]
+target = "127.0.0.1:22"
+```
 
-客户端在标准 SOCKS5 请求中指定域名、IPv4 或 IPv6 和端口；程序将其作为 HTTP/2 CONNECT 的 authority 发送，服务端解析和连接目的地址。只有远端确认成功后才返回 SOCKS5 成功；连接失败则返回错误，支持两个方向的半关闭。此模式仍使用 qtcp 而非操作系统 TCP 作为两端间的传输层。当前支持 TCP CONNECT，不支持 SOCKS5 UDP ASSOCIATE 或 BIND，每条本地 TCP 连接独立建连，不复用 H2 会话。一个 accept 可同时接收不同 IPv4 来源的连接，各来源沿各自的系统路由发送并独立学习带宽历史。
+发起端 `dial.toml`：
 
-任意出站必须使用双向 TLS 1.3：服务端信任的客户端证书可访问服务端能连接的 TCP 目标，请使用专用客户端 CA、只签发给受信客户端。默认示例 SOCKS5 仅监听回环；需要在局域网提供入口时，显式修改 `listen` 并配置 `[socks5]` 用户名、密码，按网络环境限制访问。SOCKS5 本地认证不是加密协议；两端间数据由 TLS 保护。不得把证书私钥、认证密码提交仓库；本地含密码的 TOML 配置建议设置为仅所有者可读取（0600）。
+```toml
+protocol = "tcp"
+mode = "dial"
+peer = "192.0.2.1"
+# port = 41000
+
+[services.web]
+listen = "127.0.0.1:18080"
+
+[services.ssh]
+listen = "127.0.0.1:10022"
+```
+
+一个本地端口对应一个命名服务。TCP 命名模式在每条 qtcp 连接开头递交服务名，不等待额外往返；接收端选择固定目标后只转发原始应用字节。H2 通过 CONNECT 的服务名请求头选择服务。未知或错配服务不会回退到其他目标。服务名不是身份认证；跨公共网络建议按需启用 TLS（任意目标必须 mTLS），TCP 固定端口映射在可信环境仍可明文。单服务旧的顶层 `target` / `listen` 配置保持兼容、不增加服务名开销。
+
+现成的完整注释模板：[tcp-accept.toml](tunnel/configs/tcp-accept.toml)、[tcp-dial.toml](tunnel/configs/tcp-dial.toml)。
+
+## H2：固定映射与任意 TCP 目标混用
+
+接收端 [h2-accept.toml](tunnel/configs/h2-accept.toml) 和发起端 [h2-dial.toml](tunnel/configs/h2-dial.toml) 既有 `web`、`ssh` 固定服务，也有 `proxy` 任意出站服务。例如：
+
+```toml
+# 接收端
+[services.web]
+target = "127.0.0.1:8080"
+
+[services.proxy]
+dynamic = true
+```
+
+```toml
+# 发起端
+[services.web]
+listen = "127.0.0.1:18080"
+
+[services.proxy]
+dynamic = true
+listen = "127.0.0.1:1080"
+```
+
+`proxy` 的客户端在标准 SOCKS5 请求中指定域名、IPv4 或 IPv6 和端口；程序将其作为 HTTP/2 CONNECT authority 发送，服务端解析和连接目的地址。只有远端确认成功后才返回 SOCKS5 成功；连接失败则返回错误，支持两个方向的半关闭。此模式仍使用 qtcp，而非操作系统 TCP，作为两端间的传输层。支持 TCP CONNECT，不支持 SOCKS5 UDP ASSOCIATE 或 BIND。每条本地 TCP 连接仍独立使用 qtcp，不会让不同服务在同一条字节流中互相阻塞。
+
+如果有任意出站服务，整个 H2 入口必须使用双向 TLS 1.3，请使用专用客户端 CA，只签发给受信客户端。SOCKS5 示例仅监听回环；需要局域网入口时，显式修改对应服务的 `listen`，并配置 `[services.NAME.socks5]` 用户名、密码。SOCKS5 本地认证不加密局域网流量；两端间数据由 TLS 加密认证。不得把证书私钥、认证密码提交仓库；本地含密码的 TOML 配置建议设置为仅所有者可读取（0600）。
+
+一个 accept 可同时接收不同 IPv4 来源的连接，客户端公网地址变化后无需修改服务端。各来源沿各自系统路由发送并独立学习带宽历史。
+
+## 一个客户端连接多个服务端
+
+以 [multi-dial.toml](tunnel/configs/multi-dial.toml) 为模板，将各远端入口放入 `[connections.NAME]`，在每个入口的 `[connections.NAME.services.SERVICE]` 中配置命名映射。例如：
+
+```toml
+[connections.site_a]
+protocol = "tcp"
+mode = "dial"
+peer = "192.0.2.1"
+
+[connections.site_a.services.web]
+listen = "127.0.0.1:18080"
+
+[connections.site_b]
+protocol = "tcp"
+mode = "dial"
+peer = "198.51.100.1"
+
+[connections.site_b.services.web]
+listen = "127.0.0.1:28080"
+```
+
+这里两个 `web` 分别匹配各自服务端的 `[services.web]`，不发生冲突；本地监听地址应不同。不同连接组可以使用不同协议、端口、TLS 证书、固定发包预算；每组只有一个 qtcp 数据面和自己的路径历史，并且在该组内共享传输配置。也可配置多个 `mode = "accept"` 的独立入口。单组时仍可使用原来的顶层配置，不必写 `connections`。普通服务连接失败不会使其他端点的服务停止；不合法的整体配置或入口启动错误会明确报错，避免部分监听造成误判。
+
+服务端同一个入口可接受多个客户端程序，客户端可配置服务端所声明服务的任意子集。所有通过该入口认证的客户端使用同一名称映射表；服务名本身不是权限凭据。
 
 ## 配置参考
 
@@ -55,16 +129,16 @@ sudo ./qtcp_tunnel -c dial.toml
 | `mode` | 必填，`dial` 或 `accept` |
 | `peer` | dial 必填服务器 IPv4；accept 默认任意来源，可选固定来源 |
 | `port` | 41000，qtcp 专用端口 |
-| `listen` | dial 本地 TCP 监听地址 |
-| `target` | 固定 accept 后端地址，任意目标模式不填 |
-| `dynamic` | false，true 为 H2 CONNECT 任意目标 |
-| `rate_mbps` | 不填使用 Smart Brutal；填写即为固定 IP 层总发包预算，包括重传及副本 |
+| `services.NAME.listen` | dial 每个服务本地 TCP 监听地址 |
+| `services.NAME.target` | 固定 accept 后端地址，任意目标模式不填 |
+| `services.NAME.dynamic` | false，true 为 H2 CONNECT 任意目标 |
+| `rate_mbps` | 不填使用 Smart Brutal；填写即为单连接固定 IP 层总发包预算，包括重传及副本 |
 | `max_connections` | 8，可根据内存及并发需要修改 |
 | `interface` / `local_ip` | 可选，多网卡环境覆盖系统路由自动识别 |
 | `manage_firewall` | true；false 表示调用方已自行隔离所选 TCP 流，程序不修改防火墙 |
-| `[socks5]` | 可选本地认证，仅 H2 任意目标 dial 支持 |
+| `[services.NAME.socks5]` | 可选本地认证，仅 H2 任意目标 dial 支持 |
 
-TLS 参数放入 `[tls]`。H2 默认启用、有 TLS 的 TCP 必须实际提供对应凭据。路径相对当前配置文件所在目录。
+每条服务的 `listen` / `target` / `dynamic` 放在自己的命名表，传输参数、TLS 和最大并发数放在顶层，共用同一个入口。旧单服务配置可以省略 `services` 表、直接在顶层填写这些映射字段。TLS 参数放入 `[tls]`。H2 默认启用、有 TLS 的 TCP 必须实际提供对应凭据。路径相对当前配置文件所在目录。
 
 | 角色 | 必填 TLS 字段 | 双向认证追加 |
 | --- | --- | --- |
@@ -92,6 +166,7 @@ qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback
 - `tunnel/firewall.rs`：精确连接的内核 TCP 隔离与清理。
 - `tunnel/qtcp_stream.rs`：统一的 qtcp 异步数据面。
 - `tunnel/tls_config.rs`：TLS 1.3 配置。
+- `tunnel/services.rs`：命名映射和服务名选择协议。
 - `tunnel/http2.rs`、`tunnel/socks5.rs`：CONNECT、流量控制和本地请求适配。
 
 ### Experimental Linux kernel pacing

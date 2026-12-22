@@ -1,7 +1,8 @@
 //! Configuration belongs to the example, not the TCP protocol core.
-use super::{socks5::SocksAuth, tls_config::TlsConfig};
+use super::{services, socks5::SocksAuth, tls_config::TlsConfig};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -28,6 +29,7 @@ pub struct Settings {
     pub target: Option<SocketAddr>,
     pub dynamic: bool,
     pub socks_auth: Option<SocksAuth>,
+    pub services: BTreeMap<String, Service>,
     pub tls: TlsConfig,
     pub manage_firewall: bool,
     pub max_connections: usize,
@@ -49,12 +51,30 @@ struct FileConfig {
     #[serde(default)]
     dynamic: bool,
     socks5: Option<SocksAuth>,
+    #[serde(default)]
+    services: BTreeMap<String, Service>,
     tls: Option<TlsSpec>,
     #[serde(default = "yes")]
     manage_firewall: bool,
     #[serde(default = "default_connections")]
     max_connections: usize,
     rate_mbps: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiFileConfig {
+    connections: BTreeMap<String, FileConfig>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub listen: Option<SocketAddr>,
+    pub target: Option<SocketAddr>,
+    #[serde(default)]
+    pub dynamic: bool,
+    pub socks5: Option<SocksAuth>,
 }
 
 #[derive(Default, Deserialize)]
@@ -175,32 +195,28 @@ fn parse_route(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> R
     Ok((device, source))
 }
 
-impl FileConfig {
-    fn validate(&self) -> Result<(), Error> {
-        if self.port == 0 || (super::qtcp_stream::FIRST..=super::qtcp_stream::LAST).contains(&self.port) {
-            return Err("port must be nonzero and outside the qtcp local source-port pool".into());
-        }
-        if self.max_connections == 0 { return Err("max_connections must be positive".into()); }
-        if self.rate_mbps == Some(0) { return Err("rate_mbps must be positive (omit it for Smart Brutal)".into()); }
-        if self.dynamic && self.protocol != Protocol::H2 { return Err("dynamic=true requires h2".into()); }
-        match self.mode {
+impl Service {
+    fn validate(&self, mode: Mode, protocol: Protocol) -> Result<(), Error> {
+        if self.dynamic && protocol != Protocol::H2 { return Err("dynamic=true requires h2".into()); }
+        match mode {
             Mode::Dial => {
-                if self.peer.is_none() { return Err("dial requires peer (server IPv4)".into()); }
-                let listen = self.listen.ok_or("dial requires listen")?;
-                if listen.port() == 0 || self.target.is_some() { return Err("dial requires a nonzero listen port, not target".into()); }
-                if self.dynamic && !listen.ip().is_loopback() && self.socks5.is_none() {
-                    return Err("non-loopback SOCKS5 listener requires [socks5] username and password".into());
+                let listen = self.listen.ok_or("dial service requires listen")?;
+                if listen.port() == 0 || self.target.is_some() {
+                    return Err("dial service requires a nonzero listen port, not target".into());
                 }
-                if self.socks5.is_some() && !self.dynamic { return Err("[socks5] only applies to dynamic H2 dial".into()); }
+                if self.dynamic && !listen.ip().is_loopback() && self.socks5.is_none() {
+                    return Err("non-loopback SOCKS5 listener requires username and password".into());
+                }
+                if self.socks5.is_some() && !self.dynamic { return Err("socks5 only applies to dynamic H2 dial".into()); }
             }
             Mode::Accept => {
                 if self.listen.is_some() || self.socks5.is_some() {
-                    return Err("accept does not take listen or [socks5]".into());
+                    return Err("accept service does not take listen or socks5".into());
                 }
                 match (self.dynamic, self.target) {
                     (true, None) => {},
                     (false, Some(target)) if target.port() != 0 => {},
-                    _ => return Err("accept requires either dynamic=true or a nonzero fixed target, not both".into()),
+                    _ => return Err("accept service requires either dynamic=true or a nonzero fixed target, not both".into()),
                 }
             }
         }
@@ -209,13 +225,69 @@ impl FileConfig {
     }
 }
 
+impl FileConfig {
+    fn validate(&self) -> Result<(), Error> {
+        if self.port == 0 || (super::qtcp_stream::FIRST..=super::qtcp_stream::LAST).contains(&self.port) {
+            return Err("port must be nonzero and outside the qtcp local source-port pool".into());
+        }
+        if self.max_connections == 0 { return Err("max_connections must be positive".into()); }
+        if self.rate_mbps == Some(0) { return Err("rate_mbps must be positive (omit it for Smart Brutal)".into()); }
+        if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IPv4)".into()); }
+        if self.services.is_empty() {
+            Service { listen: self.listen, target: self.target, dynamic: self.dynamic, socks5: self.socks5.clone() }
+                .validate(self.mode, self.protocol)?;
+        } else {
+            if self.listen.is_some() || self.target.is_some() || self.dynamic || self.socks5.is_some() {
+                return Err("use either top-level single-service options or [services.NAME], not both".into());
+            }
+            for (name, service) in &self.services {
+                services::validate_name(name)?;
+                service.validate(self.mode, self.protocol)
+                    .map_err(|e| format!("services.{name}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn has_dynamic(&self) -> bool {
+        self.dynamic || self.services.values().any(|service| service.dynamic)
+    }
+}
+
 impl Settings {
-    pub fn load(path: &Path) -> Result<Self, Error> {
+    /// A flat file selects one connection group. A [connections.NAME]
+    /// table can hold independent endpoints, each with its own services.
+    pub fn load_all(path: &Path) -> Result<Vec<(String, Self)>, Error> {
         let text = std::fs::read_to_string(path)?;
-        let config: FileConfig = toml::from_str(&text)?;
+        let value: toml::Value = toml::from_str(&text)?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        let groups = if value.get("connections").is_some() {
+            let multi: MultiFileConfig = value.try_into()?;
+            if multi.connections.is_empty() { return Err("connections must define at least one group".into()); }
+            multi.connections.into_iter().map(|(name, config)| {
+                services::validate_name(&name)?;
+                let settings = Self::from_config(config, base)
+                    .map_err(|e| format!("connections.{name}: {e}"))?;
+                Ok((name, settings))
+            }).collect::<Result<Vec<_>, Error>>()?
+        } else {
+            vec![("default".to_owned(), Self::from_config(value.try_into()?, base)?)]
+        };
+        for (index, (name, a)) in groups.iter().enumerate() {
+            for (other, b) in &groups[..index] {
+                if a.mode == b.mode && a.local_ip == b.local_ip && a.interface == b.interface
+                    && a.wire_port == b.wire_port && (a.mode == Mode::Accept || a.peer_ip == b.peer_ip) {
+                    return Err(format!("connections.{name} conflicts with connections.{other}; combine their named services in one connection group").into());
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    fn from_config(config: FileConfig, base: &Path) -> Result<Self, Error> {
         config.validate()?;
-        let tls = config.tls.unwrap_or_default().build(
-            path.parent().unwrap_or(Path::new(".")), config.mode, config.protocol, config.dynamic)?;
+        let dynamic = config.has_dynamic();
+        let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, dynamic)?;
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
         if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
         let fixed_bps = config.rate_mbps.map(|r| r.checked_mul(1_000_000)
@@ -223,7 +295,7 @@ impl Settings {
         Ok(Self {
             protocol: config.protocol, mode: config.mode, interface, local_ip, peer_ip: config.peer,
             wire_port: config.port, listen: config.listen, target: config.target, dynamic: config.dynamic,
-            socks_auth: config.socks5, tls, manage_firewall: config.manage_firewall,
+            socks_auth: config.socks5, services: config.services, tls, manage_firewall: config.manage_firewall,
             max_connections: config.max_connections, fixed_bps,
         })
     }
@@ -242,7 +314,7 @@ impl Settings {
             protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
-            dynamic: false, socks_auth: None, tls, manage_firewall: false,
+            dynamic: false, socks_auth: None, services: BTreeMap::new(), tls, manage_firewall: false,
             max_connections: default_connections(), fixed_bps,
         })
     }
@@ -251,6 +323,49 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiple_connection_groups_have_independent_services() {
+        let parsed: MultiFileConfig = toml::from_str(r#"
+[connections.one]
+protocol = "tcp"
+mode = "dial"
+peer = "192.0.2.1"
+[connections.one.services.web]
+listen = "127.0.0.1:8080"
+[connections.two]
+protocol = "tcp"
+mode = "dial"
+peer = "198.51.100.1"
+[connections.two.services.web]
+listen = "127.0.0.1:8081"
+"#).unwrap();
+        assert_eq!(parsed.connections.len(), 2);
+        assert_ne!(parsed.connections["one"].peer, parsed.connections["two"].peer);
+        assert!(parsed.connections.values().all(|c| c.validate().is_ok()));
+    }
+
+    #[test]
+    fn named_services_share_transport_and_can_mix_fixed_and_dynamic_h2() {
+        let parsed: FileConfig = toml::from_str(r#"
+protocol = "h2"
+mode = "accept"
+[services.web]
+target = "127.0.0.1:8080"
+[services."出站"]
+dynamic = true
+"#).unwrap();
+        assert!(parsed.validate().is_ok());
+        assert!(parsed.has_dynamic());
+        let mixed: FileConfig = toml::from_str(r#"
+protocol = "tcp"
+mode = "accept"
+target = "127.0.0.1:8081"
+[services.web]
+target = "127.0.0.1:8080"
+"#).unwrap();
+        assert!(mixed.validate().is_err());
+    }
 
     #[test]
     fn route_lookup_parses_gateway_and_direct_route() {
