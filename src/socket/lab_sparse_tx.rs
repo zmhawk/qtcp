@@ -1,5 +1,5 @@
 // Test-only payload backing for an explicitly negotiated irrevocable receipt.
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard};
 
 pub(super) const BLOCK_BYTES: usize = 1400;
@@ -72,6 +72,45 @@ impl Queue {
         self.resident += n;
         self.peak = self.peak.max(self.resident);
         n
+    }
+
+    /// Append a scatter/gather write in wire-sized blocks across slice
+    /// boundaries. No temporary concatenation and no short TCP segment just
+    /// because a TLS record or HTTP frame ended within this write.
+    pub(super) fn append_slices<'b>(&mut self, slices: impl IntoIterator<Item = &'b [u8]>) -> usize {
+        let mut it = slices.into_iter().filter(|s| !s.is_empty());
+        let mut current = it.next().unwrap_or(&[]);
+        let mut remaining = self.room();
+        let mut written = 0;
+        while remaining != 0 && !current.is_empty() {
+            let limit = self.block_size.min(remaining);
+            let block: Box<[u8]> = if current.len() >= limit {
+                let (head, rest) = current.split_at(limit);
+                current = rest;
+                head.into()
+            } else {
+                let mut block = Vec::with_capacity(limit);
+                while block.len() < limit {
+                    if current.is_empty() {
+                        let Some(next) = it.next() else { break; };
+                        current = next;
+                    }
+                    let n = current.len().min(limit - block.len());
+                    block.extend_from_slice(&current[..n]);
+                    current = &current[n..];
+                }
+                block.into_boxed_slice()
+            };
+            let n = block.len();
+            self.blocks.insert(self.end, block);
+            self.end += n as u64;
+            written += n;
+            remaining -= n;
+            if current.is_empty() { current = it.next().unwrap_or(&[]); }
+        }
+        self.resident += written;
+        self.peak = self.peak.max(self.resident);
+        written
     }
 
     pub(super) fn release(&mut self, n: usize) {
@@ -171,6 +210,21 @@ impl Queue {
 mod tests {
     use super::*;
     use crate::wire::TcpSeqNumber;
+
+    #[test]
+    fn vectored_append_packs_slice_edges_and_respects_existing_budget() {
+        let mut q = Queue::new(11, 22);
+        q.set_block_size(4);
+        assert_eq!(q.append_slices([b"ab".as_slice(), b"", b"cdefg", b"hijklmn"]), 11);
+        assert_eq!(q.len(), 11);
+        assert_eq!(q.bytes(0, 99), b"abcd");
+        assert_eq!(q.bytes(4, 99), b"efgh");
+        assert_eq!(q.bytes(8, 99), b"ijk");
+        assert_eq!(q.append_slices([b"lmn".as_slice()]), 0);
+        q.release(8);
+        assert_eq!(q.append_slices([b"l".as_slice(), b"mn"]), 3);
+        assert_eq!(q.bytes(3, 99), b"lmn");
+    }
 
     #[cfg(feature = "segmentation-offload")]
     #[test]

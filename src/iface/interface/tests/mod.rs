@@ -345,3 +345,14 @@ fn live_poll_refreshes_time_after_each_receive() {
     iface.poll(Instant::from_millis(15), &mut device, &mut sockets);
     assert_eq!(iface.inner.now(), Instant::from_millis(15));
 }
+
+#[test]
+#[cfg(feature = "medium-ip")]
+fn cooperative_poll_yields_without_dropping_buffered_ingress() {
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+    for _ in 0..3 { device.rx_queue.push_back(vec![]); }
+    iface.poll_cooperative(Instant::ZERO, &mut device, &mut sockets, || true);
+    assert_eq!(device.rx_queue.len(), 2);
+    iface.poll_cooperative(Instant::ZERO, &mut device, &mut sockets, || false);
+    assert!(device.rx_queue.is_empty());
+}

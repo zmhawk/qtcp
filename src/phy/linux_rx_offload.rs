@@ -153,16 +153,43 @@ impl Split {
         })
     }
 
-    pub fn next(&mut self, src: &[u8], out: &mut [u8]) -> Option<usize> {
+    /// Only plain ACK/data trains are eligible for stack-level coalescing.
+    /// Control flags, including FIN/CWR/ECN, must keep per-segment semantics.
+    pub fn aggregate_candidate(&self, frame: &[u8]) -> bool {
+        let t = self.tcp;
+        !t.v6 && t.end - t.header > self.mss
+            && matches!(frame[t.start + 13], 0x10 | 0x18)
+            && frame[t.start + 12] & 0x0f == 0
+    }
+
+    /// The stack has accepted the full contiguous train. Normalize its
+    /// checksums in place, without reconstructing/copying each wire segment.
+    pub fn normalize_aggregate(&self, frame: &mut [u8]) -> usize {
+        let t = self.tcp;
+        debug_assert!(self.aggregate_candidate(frame));
+        put16(frame, 24, 0);
+        let check = finalize(words(&frame[14..t.start]));
+        put16(frame, 24, check);
+        t.checksum(frame);
+        t.end
+    }
+
+    pub fn segment_count(&self) -> usize {
+        (self.tcp.end - self.tcp.header).div_ceil(self.mss)
+    }
+
+    /// Prepare just the segment header and borrow its payload range from the
+    /// aggregate. TCP/IP header lengths are multiples of four, so one's
+    /// complement sums of the header and payload can be combined directly.
+    pub fn next_parts(&mut self, src: &[u8], out: &mut [u8]) -> Option<(usize, core::ops::Range<usize>)> {
         let t = self.tcp;
         let pos = t.header + self.offset;
-        if pos >= t.end {
+        if pos >= t.end || out.len() < t.header {
             return None;
         }
         let n = self.mss.min(t.end - pos);
         let end = t.header + n;
         out[..t.header].copy_from_slice(&src[..t.header]);
-        out[t.header..end].copy_from_slice(&src[pos..pos + n]);
         let seq = u32::from_be_bytes(src[t.start + 4..t.start + 8].try_into().unwrap());
         out[t.start + 4..t.start + 8]
             .copy_from_slice(&seq.wrapping_add(self.offset as u32).to_be_bytes());
@@ -184,15 +211,68 @@ impl Split {
             let check = finalize(words(&out[14..t.start]));
             put16(out, 24, check);
         }
-        Tcp { end, ..t }.checksum(out);
+        let addresses = if t.v6 { &out[22..54] } else { &out[26..34] };
+        let pseudo = words(addresses) + 6 + (end - t.start) as u32;
+        put16(out, t.start + 16, 0);
+        let tcp_check = finalize(pseudo + words(&out[t.start..t.header]) + words(&src[pos..pos+n]));
+        put16(out, t.start + 16, tcp_check);
         self.offset += n;
+        Some((t.header, pos..pos+n))
+    }
+
+    pub fn next(&mut self, src: &[u8], out: &mut [u8]) -> Option<usize> {
+        let (header, payload) = self.next_parts(src, out)?;
+        let end = header + payload.len();
+        out[header..end].copy_from_slice(&src[payload]);
         Some(end)
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesced_aggregate_preserves_data_and_recomputes_checksum() {
+        let (meta, mut frame, header) = record(false);
+        let split = Split::new(Virtio::parse(&meta).unwrap(), &frame, 2000).unwrap();
+        assert!(!split.aggregate_candidate(&frame)); // FIN/CWR must split.
+        frame[47] = 0x18;
+        let payload = frame[header..].to_vec();
+        assert!(split.aggregate_candidate(&frame));
+        assert_eq!(split.segment_count(), 3);
+        assert_eq!(split.normalize_aggregate(&mut frame), frame.len());
+        assert_eq!(&frame[header..], &payload);
+        assert_eq!(finalize(words(&frame[14..34])), 0);
+        let tcp = Tcp::parse(&frame).unwrap();
+        let sum = be16(&frame, tcp.start + 16);
+        tcp.checksum(&mut frame);
+        assert_eq!(sum, be16(&frame, tcp.start + 16));
+    }
+
+    #[test]
+    fn header_only_segments_match_contiguous_wire_bytes() {
+        for v6 in [false, true] {
+            let (meta, frame, _) = record(v6);
+            let v = Virtio::parse(&meta).unwrap();
+            let mut direct = Split::new(v, &frame, 2000).unwrap();
+            let mut contiguous = Split::new(v, &frame, 2000).unwrap();
+            let mut header = [0u8; 134];
+            let mut out = [0u8; 2000];
+            while let Some((n, data)) = direct.next_parts(&frame, &mut header) {
+                let end = contiguous.next(&frame, &mut out).unwrap();
+                let mut expected = header[..n].to_vec();
+                expected.extend_from_slice(&frame[data]);
+                assert_eq!(&expected, &out[..end]);
+                let tcp = Tcp::parse(&expected).unwrap();
+                let old = be16(&expected, tcp.start + 16);
+                tcp.checksum(&mut expected);
+                assert_eq!(be16(&expected, tcp.start + 16), old);
+            }
+            assert!(contiguous.next(&frame, &mut out).is_none());
+        }
+    }
 
     fn record(v6: bool) -> (Vec<u8>, Vec<u8>, usize) {
         let start = if v6 { 54 } else { 34 };

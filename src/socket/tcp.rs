@@ -2396,6 +2396,34 @@ impl<'a> Socket<'a> {
         })
     }
 
+    /// Enqueue the longest prefix of a scatter/gather write that fits.
+    /// Controlled-SACK storage packs across slice boundaries, avoiding
+    /// gratuitous short segments at TLS record or application frame boundaries.
+    /// The returned byte count has the same semantics as send_slice.
+    pub fn send_slices<'b>(&mut self, slices: impl IntoIterator<Item = &'b [u8]>) -> Result<usize, SendError> {
+        #[cfg(feature = "alloc")]
+        if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
+        #[cfg(feature = "alloc")]
+        if self.lab_sparse_tx.is_some() {
+            if !self.may_send() { return Err(SendError::InvalidState); }
+            let old_length = self.tx_queued();
+            let n = self.lab_sparse_tx.as_mut().unwrap().append_slices(slices);
+            if n != 0 {
+                Self::on_enqueued(old_length, self.remote_win_len, &self.rtte, &mut self.remote_last_ts, &mut self.timer);
+            }
+            return Ok(n);
+        }
+        self.send_impl(|tx_buffer| {
+            let mut total = 0;
+            for slice in slices {
+                let n = tx_buffer.enqueue_slice(slice);
+                total += n;
+                if n < slice.len() { break; }
+            }
+            (total, total)
+        })
+    }
+
     #[cfg(feature = "alloc")]
     pub fn lab_enable_owned_tx(&mut self) -> bool {
         if self.tx_queued() != 0 || self.lab_sparse_tx.is_some() { return false; }
@@ -2468,6 +2496,14 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
+    }
+
+    /// Whether reading has made a standalone receive-window update due.
+    /// An event-driven adapter can wake its reactor only when this is true:
+    /// reading never advances the cumulative ACK (the bytes were acknowledged
+    /// on receipt), and the ordinary delayed-ACK timer is already scheduled.
+    pub fn receive_window_update_due(&self) -> bool {
+        self.window_to_update()
     }
 
     /// Dequeue a sequence of received octets, and fill a slice from it.
@@ -2827,9 +2863,15 @@ impl<'a> Socket<'a> {
     }
 
     /// Bytes queued by the application but not yet emitted by TCP.
-    pub fn lab_tx_unsent(&self) -> usize {
+    /// Async adapters with Nagle disabled need to wake their reactor when
+    /// this transitions from zero to nonzero; existing unsent work already
+    /// has a pacing, receive-window or retransmission wakeup scheduled.
+    pub fn unsent_bytes(&self) -> usize {
         self.tx_queued().saturating_sub(self.flight_size())
     }
+
+    /// Compatibility accessor for the lab sender.
+    pub fn lab_tx_unsent(&self) -> usize { self.unsent_bytes() }
 
     /// Benchmark-only wait classification. Credits are measured after the current service pass.
     pub fn lab_tx_gate(&self, now: Instant) -> ([usize; 4], usize) {
@@ -3126,6 +3168,29 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// The Linux GRO fast path is deliberately restricted to a complete,
+    /// in-order train on a negotiated Brutal connection. The same cumulative
+    /// ACK carried by its data packets is applied once (data-bearing packets
+    /// do not count as duplicate ACKs). SACK, out-of-order, overlapping-window
+    /// and control traffic retain the per-segment path.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn accepts_coalesced_data(&self, repr: &TcpRepr) -> bool {
+        let next = self.remote_seq_no + self.rx_buffer.len();
+        let Some(last_ack) = self.remote_last_ack else { return false; };
+        let end = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
+        self.state == State::Established
+            && self.controlled_peer_sack_active()
+            && self.lab_brutal.is_some()
+            && self.assembler.is_empty()
+            && repr.ack_number.is_some_and(|ack| self.local_seq_no <= ack && ack <= self.remote_last_seq)
+            && repr.sack_ranges.iter().all(Option::is_none)
+            && matches!(repr.control, TcpControl::None | TcpControl::Psh)
+            && !repr.payload.is_empty()
+            && repr.seq_number == next
+            && next + repr.payload.len() <= end
+            && repr.payload.len() <= self.rx_buffer.window()
+    }
+
     /// Lab-only: try one oldest-hole repair per advancing ACK during fast recovery.
     pub fn set_lab_sack_followup(&mut self, enabled: bool) {
         self.lab_sack_followup = enabled;
@@ -3411,13 +3476,33 @@ impl<'a> Socket<'a> {
     /// Returns false for invalid input or a socket that is no longer closed.
     #[cfg(feature = "alloc")]
     pub fn set_smart_brutal(&mut self, config: SmartBrutalConfig) -> bool {
+        self.configure_brutal(config, None)
+    }
+
+    /// Apply the same qtcp recovery, buffers and pacing as Smart Brutal, but
+    /// use an explicit IP-layer data wire-rate budget instead of auto control.
+    /// Path history does not override the fixed target.
+    #[cfg(feature = "alloc")]
+    pub fn set_fixed_brutal(&mut self, target_bps: u64, config: SmartBrutalConfig) -> bool {
+        self.configure_brutal(config, Some(target_bps))
+    }
+
+    #[cfg(feature = "alloc")]
+    fn configure_brutal(&mut self, config: SmartBrutalConfig, fixed_bps: Option<u64>) -> bool {
         let capacity = self.send_capacity();
         let span = config.controlled_sack.then(|| {
             config.controlled_send_span.unwrap_or_else(|| default_controlled_send_span(capacity, self.recv_capacity()))
         });
-        if span.is_some_and(|n| n < capacity || n > MAX_CONTROLLED_SEND_SPAN)
-            || !self.set_lab_brutal_auto(config.historical_bps, config.fallback_bps, config.window_gain_tenths)
-        {
+        if span.is_some_and(|n| n < capacity || n > MAX_CONTROLLED_SEND_SPAN) {
+            return false;
+        }
+        if let Some(rate) = fixed_bps {
+            if self.state != State::Closed || rate == 0 || !(5..=100).contains(&config.window_gain_tenths) {
+                return false;
+            }
+            self.set_lab_brutal(rate, config.window_gain_tenths);
+            self.configure_brutal_bookkeeping();
+        } else if !self.set_lab_brutal_auto(config.historical_bps, config.fallback_bps, config.window_gain_tenths) {
             return false;
         }
 
@@ -3452,15 +3537,19 @@ impl<'a> Socket<'a> {
         self.lab_brutal.as_mut().unwrap().auto=Some(alloc::boxed::Box::new(lab_brutal_auto::AutoRate::new(
             lab_brutal_auto::Config { initial, floor, historical_bps: historical_bps.unwrap_or(0) }
         )));
-        // Use the same bounded ACK/SACK bookkeeping in deployed Smart Brutal
-        // as in the WAN sender. No congestion thresholds or delivery rules change.
+        self.configure_brutal_bookkeeping();
+        true
+    }
+
+    #[cfg(feature = "alloc")]
+    fn configure_brutal_bookkeeping(&mut self) {
+        // Share optimized ACK/SACK bookkeeping across fixed and automatic modes.
         let mature = self.lab_mature.as_mut().expect("Brutal initializes mature recovery");
         mature.unsacked_bits = Some(alloc::boxed::Box::default());
         mature.sack_cursor = true;
         mature.sack_history = Some(alloc::boxed::Box::default());
         mature.cache_pipe = true;
         mature.defer_ack_marks = true;
-        true
     }
 
     #[cfg(feature = "alloc")]
@@ -3499,10 +3588,10 @@ impl<'a> Socket<'a> {
         true
     }
 
-    /// Whether Smart Brutal is using incremental WAN ACK/SACK bookkeeping.
+    /// Whether the configured Brutal profile uses incremental WAN ACK/SACK bookkeeping.
     #[cfg(feature = "alloc")]
     pub fn lab_brutal_ack_fast_path(&self) -> bool {
-        self.lab_brutal.as_ref().is_some_and(|brutal| brutal.auto.is_some())
+        self.lab_brutal.is_some()
             && self.lab_mature.as_ref().is_some_and(|m| {
                 m.unsacked_bits.is_some() && m.sack_cursor && m.sack_history.is_some()
                     && m.cache_pipe && m.defer_ack_marks
@@ -4893,11 +4982,31 @@ impl<'a> Socket<'a> {
             tcp_trace!("assembler: {}", self.assembler);
         }
 
+        // In a controlled Brutal connection, a contiguous data-only batch
+        // may carry a cumulative ACK for the whole sub-millisecond interval.
+        // Never delay a gap, a gap fill, a control packet or a window update.
+        // Derive the interval from measured RTT, at most 500 us, so short
+        // paths do not inherit a WAN batching delay.
+        #[cfg(feature = "alloc")]
+        let ack_batch = (self.controlled_peer_sack_active()
+            && self.lab_brutal.is_some()
+            && self.rtte.have_measurement
+            && assembler_was_empty && self.assembler.is_empty()
+            && matches!(repr.control, TcpControl::None | TcpControl::Psh)
+            && payload_len > 0)
+            .then(|| Duration::from_micros((u64::from(self.rtte.srtt) * 1000 / 256).min(500)));
+        #[cfg(not(feature = "alloc"))]
+        let ack_batch: Option<Duration> = None;
         // Handle delayed acks
         if let Some(ack_delay) = self.ack_delay
             && self.ack_to_transmit()
         {
             self.ack_delay_timer = match self.ack_delay_timer {
+                AckDelayTimer::Idle if ack_batch.is_some_and(|d| d != Duration::ZERO) =>
+                    AckDelayTimer::Waiting(cx.now() + ack_delay.min(ack_batch.unwrap())),
+                AckDelayTimer::Waiting(t) if ack_batch.is_some_and(|d| d != Duration::ZERO) =>
+                    AckDelayTimer::Waiting(t.min(cx.now() + ack_delay.min(ack_batch.unwrap()))),
+                AckDelayTimer::Idle if self.immediate_ack_to_transmit() => AckDelayTimer::Immediate,
                 AckDelayTimer::Idle => {
                     tcp_trace!("starting delayed ack timer");
                     AckDelayTimer::Waiting(cx.now() + ack_delay)
@@ -11074,6 +11183,139 @@ mod test {
         assert!(m.copy_loss_feedback.is_some());
         assert!(m.rack_sack_threshold && !m.rack_retrans_evidence);
         assert!(m.preserve_on_rto && m.rack_rto_age && !m.rack_rto_zero_reo);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn fixed_brutal_retains_production_recovery_and_ignores_history() {
+        let mut s = socket_with_buffer_sizes(4096, 4096);
+        assert!(!s.set_fixed_brutal(0, SmartBrutalConfig::default()));
+        assert!(s.set_fixed_brutal(2_000_000_000, SmartBrutalConfig::default()));
+        let local: IpAddress = LOCAL_ADDR.into();
+        let remote: IpAddress = REMOTE_ADDR.into();
+        s.cx.remember_brutal_path_bandwidth(local, remote, 200_000_000);
+        s.socket.connect(&mut s.cx, (remote, 9000), (local, 12345)).unwrap();
+        assert_eq!(s.lab_brutal_snap().unwrap()[0], 2_000_000_000);
+        assert!(s.lab_brutal_auto_stats().is_none());
+        assert!(s.lab_brutal_ack_fast_path());
+        assert!(s.lab_pacer.phase && s.lab_pacer.elapsed_credit);
+        assert_eq!(s.qtcp_sack_span, Some(6144));
+        assert_eq!(s.lab_second_copy_probability_inputs(), Some([100_000, 10]));
+        let m = s.lab_mature.as_ref().unwrap();
+        assert!(m.copy_loss_feedback.is_some());
+        assert!(m.preserve_on_rto && m.rack_rto_age);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn coalesced_receive_only_accepts_safe_in_order_trains() {
+        let mut s = socket_established_with_buffer_sizes(4096, 4096);
+        let payload = [7; 3000];
+        let repr = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload: &payload,
+            ..SEND_TEMPL
+        };
+        assert!(!s.accepts_coalesced_data(&repr)); // ordinary peer
+        s.state = State::Closed;
+        assert!(s.set_fixed_brutal(2_000_000_000, SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+        assert!(s.accepts_coalesced_data(&repr));
+        assert!(!s.accepts_coalesced_data(&TcpRepr { seq_number: repr.seq_number + 1, ..repr }));
+        assert!(!s.accepts_coalesced_data(&TcpRepr { control: TcpControl::Fin, ..repr }));
+        assert!(!s.accepts_coalesced_data(&TcpRepr { ack_number: Some(LOCAL_SEQ), ..repr }));
+        assert!(!s.accepts_coalesced_data(&TcpRepr { payload: &[0; 4097], ..repr }));
+        s.remote_last_seq += 1;
+        assert!(s.accepts_coalesced_data(&repr)); // repeated data-bearing ACK, no new evidence
+        assert!(s.accepts_coalesced_data(&TcpRepr { ack_number: Some(LOCAL_SEQ + 2), ..repr }));
+        assert!(!s.accepts_coalesced_data(&TcpRepr { ack_number: Some(LOCAL_SEQ + 3), ..repr }));
+        assert!(!s.accepts_coalesced_data(&TcpRepr { sack_ranges: [Some((2, 3)), None, None], ..repr }));
+        s.remote_last_seq = s.remote_last_seq - 1;
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        send(&mut s, Instant::ZERO, &repr);
+        assert_eq!(s.recv_queue(), payload.len());
+        assert!(s.delayed_ack_expired(Instant::ZERO));
+        let mut got = [0; 3000];
+        assert_eq!(s.recv_slice(&mut got).unwrap(), got.len());
+        assert_eq!(got, payload);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn coalesced_data_and_repeated_piggyback_ack_match_segmented_delivery() {
+        let make = || {
+            let mut s = socket_established_with_buffer_sizes(4096, 4096);
+            s.state = State::Closed;
+            assert!(s.set_fixed_brutal(2_000_000_000, SmartBrutalConfig::default()));
+            s.state = State::Established;
+            s.remote_has_sack = true;
+            s.remote_mss = 1000;
+            assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+            s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+            assert_eq!(s.send_slice(b"return").unwrap(), 6);
+            recv(&mut s, Instant::from_millis(1), |p| assert_eq!(p.unwrap().payload, b"return"));
+            s
+        };
+        let mut aggregate = make();
+        let mut split = make();
+        let payload = [13u8; 3000];
+        let repr = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 7),
+            payload: &payload, ..SEND_TEMPL
+        };
+        assert!(aggregate.accepts_coalesced_data(&repr));
+        send(&mut aggregate, Instant::from_millis(300), &repr);
+        for (i, part) in payload.chunks(1000).enumerate() {
+            send(&mut split, Instant::from_millis(300), &TcpRepr {
+                seq_number: repr.seq_number + i * 1000, payload: part, ..repr
+            });
+        }
+        assert_eq!(aggregate.local_seq_no, split.local_seq_no);
+        assert_eq!(aggregate.tx_queued(), 0);
+        assert_eq!(aggregate.tx_queued(), split.tx_queued());
+        assert_eq!(aggregate.local_rx_dup_acks, split.local_rx_dup_acks);
+        assert_eq!(aggregate.lab_brutal_snap(), split.lab_brutal_snap());
+        assert_eq!(aggregate.recv_queue(), split.recv_queue());
+        assert_eq!(aggregate.delayed_ack_expired(Instant::from_millis(300)), split.delayed_ack_expired(Instant::from_millis(300)));
+        let mut a = [0; 3000]; let mut b = [0; 3000];
+        assert_eq!(aggregate.recv_slice(&mut a).unwrap(), 3000);
+        assert_eq!(split.recv_slice(&mut b).unwrap(), 3000);
+        assert_eq!(a, b);
+        assert_eq!(a, payload);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn controlled_ack_batch_never_delays_gap_feedback() {
+        let mut s = socket_established_with_buffer_sizes(4096, 4096);
+        s.state = State::Closed;
+        assert!(s.set_fixed_brutal(500_000_000, SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        s.remote_mss = 1000;
+        assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+        s.rtte.sample(300);
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        let payload = [7; 1000];
+        let repr = TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(LOCAL_SEQ + 1),
+            payload: &payload, ..SEND_TEMPL
+        };
+        assert!(send(&mut s, Instant::from_micros(0), &repr).is_none());
+        assert!(send(&mut s, Instant::from_micros(100), &TcpRepr {
+            seq_number: repr.seq_number + 1000, ..repr
+        }).is_none());
+        assert!(!s.delayed_ack_expired(Instant::from_micros(499)));
+        assert!(s.delayed_ack_expired(Instant::from_micros(500)));
+        let gap = send(&mut s, Instant::from_micros(200), &TcpRepr {
+            seq_number: repr.seq_number + 3000, ..repr
+        }).unwrap();
+        assert_eq!(gap.ack_number, Some(repr.seq_number + 2000));
+        assert!(gap.sack_ranges[0].is_some());
     }
 
     #[cfg(feature = "alloc")]

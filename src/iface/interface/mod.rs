@@ -564,6 +564,20 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollResult {
+        self.poll_cooperative(timestamp, device, sockets, || false)
+    }
+
+    /// Like poll(), but let a hosted event loop release a shared socket lock
+    /// when an application thread is waiting. The callback is checked only
+    /// after actual ingress/egress work, with no fixed batch or rate limit.
+    /// The caller must continue polling before sleeping if work remains.
+    pub fn poll_cooperative(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_>,
+        mut should_yield: impl FnMut() -> bool,
+    ) -> PollResult {
         let clock = PollClock::new(timestamp, device.poll_clock());
         self.inner.now = timestamp;
 
@@ -578,6 +592,7 @@ impl Interface {
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
+            if should_yield() { break; }
         }
 
         // Process egress using a fresh epoch rather than the old RX entry time.
@@ -587,6 +602,7 @@ impl Interface {
                 PollResult::None => break,
                 PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
+            if should_yield() { break; }
         }
 
         res
@@ -605,6 +621,10 @@ impl Interface {
         sockets: &mut SocketSet<'_>,
     ) -> PollResult {
         self.inner.now = timestamp;
+        if !device.poll_tx() {
+            return PollResult::None;
+        }
+
 
         match self.inner.caps.medium {
             #[cfg(feature = "medium-ieee802154")]
@@ -730,7 +750,13 @@ impl Interface {
         sockets: &mut SocketSet<'_>,
         clock: PollClock,
     ) -> PollIngressSingleResult {
-        let Some((rx_token, tx_token)) = device.receive(self.inner.now) else {
+        #[cfg(all(feature = "alloc", feature = "medium-ip", feature = "proto-ipv4", feature = "socket-tcp"))]
+        let tokens = device.receive_coalesced(self.inner.now, |frame, _segments| {
+            self.inner.accepts_coalesced_ipv4(sockets, frame)
+        });
+        #[cfg(not(all(feature = "alloc", feature = "medium-ip", feature = "proto-ipv4", feature = "socket-tcp")))]
+        let tokens = device.receive(self.inner.now);
+        let Some((rx_token, tx_token)) = tokens else {
             return PollIngressSingleResult::None;
         };
 
@@ -738,6 +764,8 @@ impl Interface {
         // not make the last ACK look as early as the first one.
         self.inner.now = clock.now().max(self.inner.now);
         let rx_meta = rx_token.meta();
+        #[cfg(feature = "medium-ip")]
+        let tcp_prevalidated = rx_token.tcp_checksum_prevalidated();
         rx_token.consume(|frame| {
             if frame.is_empty() {
                 return PollIngressSingleResult::PacketProcessed;
@@ -757,9 +785,17 @@ impl Interface {
                 }
                 #[cfg(feature = "medium-ip")]
                 Medium::Ip => {
-                    if let Some(packet) =
-                        self.inner
-                            .process_ip(sockets, rx_meta, frame, &mut self.fragments)
+                    // Linux GRO split and CHECKSUM_PARTIAL normalization have
+                    // just computed this checksum in software. Avoid reading
+                    // the payload a second time. Ordinary wire packets still
+                    // undergo the normal TCP checksum verification.
+                    let saved = self.inner.caps.checksum.tcp.clone();
+                    if tcp_prevalidated {
+                        self.inner.caps.checksum.tcp = crate::phy::Checksum::Tx;
+                    }
+                    let packet = self.inner.process_ip(sockets, rx_meta, frame, &mut self.fragments);
+                    self.inner.caps.checksum.tcp = saved;
+                    if let Some(packet) = packet
                         && let Err(err) = self.inner.dispatch_ip(
                             tx_token,
                             PacketMeta::default(),
@@ -1060,6 +1096,25 @@ impl InterfaceInner {
             #[allow(unreachable_patterns)]
             _ => false,
         }
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip", feature = "proto-ipv4", feature = "socket-tcp"))]
+    fn accepts_coalesced_ipv4(&mut self, sockets: &mut SocketSet, frame: &[u8]) -> bool {
+        if self.caps.medium != Medium::Ip { return false; }
+        #[cfg(feature = "socket-raw")]
+        if sockets.iter().any(|(_, s)| matches!(s, Socket::Raw(_))) { return false; }
+
+        let Ok(ip) = Ipv4Packet::new_checked(frame) else { return false; };
+        let checksums = ChecksumCapabilities::ignored(); // device normalizes after acceptance
+        let Ok(ip_repr) = Ipv4Repr::parse(&ip, &checksums) else { return false; };
+        if ip_repr.next_header != IpProtocol::Tcp { return false; }
+        let ip_repr: IpRepr = ip_repr.into();
+        let Ok(packet) = TcpPacket::new_checked(ip.payload()) else { return false; };
+        let Ok(repr) = TcpRepr::parse(&packet, &ip_repr.src_addr(), &ip_repr.dst_addr(), &checksums)
+            else { return false; };
+        sockets.items().filter_map(|i| crate::socket::tcp::Socket::downcast(&i.socket)).any(|s| {
+            s.accepts(self, &ip_repr, &repr) && s.accepts_coalesced_data(&repr)
+        })
     }
 
     #[cfg(feature = "medium-ip")]

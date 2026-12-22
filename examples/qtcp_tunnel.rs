@@ -63,7 +63,7 @@ mod linux {
     ) -> Result<(), Error> {
         // Let Tokio handle backpressure and half-close. The wire side writes
         // into qtcp directly; the local side is the existing application.
-        tokio::io::copy_bidirectional_with_sizes(&mut local, &mut wire, 64 * 1024, 64 * 1024)
+        tokio::io::copy_bidirectional_with_sizes(&mut local, &mut wire, 256 * 1024, 256 * 1024)
             .await?;
         Ok(())
     }

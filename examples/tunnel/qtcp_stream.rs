@@ -15,8 +15,8 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     task::{Context, Poll, Waker},
@@ -46,6 +46,7 @@ struct Shared {
 struct Notify {
     fd: OwnedFd,
     pending: AtomicBool,
+    app_waiters: AtomicUsize,
 }
 impl Notify {
     fn new() -> io::Result<Self> {
@@ -57,6 +58,7 @@ impl Notify {
         Ok(Self {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             pending: AtomicBool::new(false),
+            app_waiters: AtomicUsize::new(0),
         })
     }
     fn wake(&self) {
@@ -102,6 +104,15 @@ pub struct QStream {
     shutdown: bool,
 }
 impl QStream {
+    fn lock_shared(&self) -> io::Result<MutexGuard<'_, Shared>> {
+        // A busy device pass should release the lock promptly for a reader or
+        // producer; the producer may otherwise starve despite having data.
+        self.notify.app_waiters.fetch_add(1, Ordering::AcqRel);
+        let result = self.shared.lock().map_err(|_| dead());
+        self.notify.app_waiters.fetch_sub(1, Ordering::AcqRel);
+        result
+    }
+
     fn new(shared: &Arc<Mutex<Shared>>, notify: &Arc<Notify>, handle: SocketHandle) -> Self {
         Self {
             shared: shared.clone(),
@@ -137,7 +148,7 @@ impl AsyncRead for QStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
-        let mut shared = this.shared.lock().map_err(|_| dead())?;
+        let mut shared = this.lock_shared()?;
         let Shared {
             sockets,
             active,
@@ -149,12 +160,16 @@ impl AsyncRead for QStream {
         let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
         let socket = sockets.get_mut::<Socket>(this.handle);
         if socket.can_recv() {
-            let n = socket
-                .recv_slice(buf.initialize_unfilled())
-                .map_err(io::Error::other)?;
-            buf.advance(n);
+            // Copy only actual received bytes into ReadBuf; avoid initializing
+            // the entire unused capacity (notably rustls's record buffers).
+            socket.recv(|data| {
+                let n = data.len().min(buf.remaining());
+                buf.put_slice(&data[..n]);
+                (n, ())
+            }).map_err(io::Error::other)?;
+            let update_due = socket.receive_window_update_due();
             drop(shared);
-            this.notify.wake();
+            if update_due { this.notify.wake(); }
             Poll::Ready(Ok(()))
         } else if rec.peer_fin || remote_fin(socket.state()) {
             Poll::Ready(Ok(()))
@@ -179,7 +194,7 @@ impl AsyncWrite for QStream {
         if this.shutdown {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let mut shared = this.shared.lock().map_err(|_| dead())?;
+        let mut shared = this.lock_shared()?;
         let Shared {
             sockets,
             active,
@@ -191,10 +206,11 @@ impl AsyncWrite for QStream {
         let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
         let socket = sockets.get_mut::<Socket>(this.handle);
         if socket.can_send() && socket.send_room() != 0 {
+            let wake = socket.unsent_bytes() == 0;
             let n = socket.send_slice(data).map_err(io::Error::other)?;
             socket.lab_delivery_workload(true);
             drop(shared);
-            this.notify.wake();
+            if wake && n != 0 { this.notify.wake(); }
             Poll::Ready(Ok(n))
         } else if !connecting(socket.state()) && !socket.may_send() {
             Poll::Ready(Err(reset()))
@@ -203,9 +219,39 @@ impl AsyncWrite for QStream {
             Poll::Pending
         }
     }
+    fn is_write_vectored(&self) -> bool { true }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.iter().all(|b| b.is_empty()) { return Poll::Ready(Ok(0)); }
+        let this = self.get_mut();
+        if this.shutdown { return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())); }
+        let mut shared = this.lock_shared()?;
+        let Shared { sockets, active, failed } = &mut *shared;
+        if *failed { return Poll::Ready(Err(dead())); }
+        let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
+        let socket = sockets.get_mut::<Socket>(this.handle);
+        if socket.can_send() && socket.send_room() != 0 {
+            let wake = socket.unsent_bytes() == 0;
+            let n = socket.send_slices(bufs.iter().map(|b| &b[..])).map_err(io::Error::other)?;
+            socket.lab_delivery_workload(true);
+            drop(shared);
+            if wake && n != 0 { this.notify.wake(); }
+            Poll::Ready(Ok(n))
+        } else if !connecting(socket.state()) && !socket.may_send() {
+            Poll::Ready(Err(reset()))
+        } else {
+            rec.write = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut shared = this.shared.lock().map_err(|_| dead())?;
+        let mut shared = this.lock_shared()?;
         if shared.failed {
             return Poll::Ready(Err(dead()));
         }
@@ -223,7 +269,7 @@ impl AsyncWrite for QStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.shutdown {
-            let mut shared = this.shared.lock().map_err(|_| dead())?;
+            let mut shared = this.lock_shared()?;
             if shared.failed {
                 return Poll::Ready(Err(dead()));
             }
@@ -238,8 +284,8 @@ impl AsyncWrite for QStream {
                 return Poll::Pending;
             }
             shared.sockets.get_mut::<Socket>(this.handle).close();
-            this.shutdown = true;
             drop(shared);
+            this.shutdown = true;
             this.notify.wake();
         }
         Poll::Ready(Ok(()))
@@ -247,7 +293,7 @@ impl AsyncWrite for QStream {
 }
 impl Drop for QStream {
     fn drop(&mut self) {
-        if let Ok(mut shared) = self.shared.lock() {
+        if let Ok(mut shared) = self.lock_shared() {
             if let Some(rec) = shared.active.get_mut(&self.handle) {
                 rec.dropped = true;
                 rec.read = None;
@@ -282,6 +328,15 @@ pub fn start(
         }
     } else {
         LinuxTcpPorts::Accept { local_port: port }
+    };
+    let fixed_bps = match std::env::var("QTCP_BRUTAL_BPS") {
+        Ok(value) => {
+            let rate: u64 = value.parse()?;
+            if rate == 0 { return Err("QTCP_BRUTAL_BPS must be positive".into()); }
+            Some(rate)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => return Err(err.into()),
     };
     let mut dev = LinuxTcpDevice::<MTU>::new(interface, local, peer, ports)?;
     // Explicit lab-only link selection. Default stays on IP-routed TX.
@@ -354,6 +409,7 @@ pub fn start(
                 dial,
                 peer,
                 port,
+                fixed_bps,
                 limit,
                 shared: shared.clone(),
                 notify,
@@ -383,14 +439,21 @@ pub fn start(
 }
 
 fn qtcp_now() -> Instant { Instant::from(std::time::Instant::now()) }
-fn socket() -> Socket<'static> {
+fn socket(fixed_bps: Option<u64>) -> Socket<'static> {
     let mut s = Socket::new_hosted(HostedBufferConfig::default());
-    assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+    assert!(match fixed_bps {
+        Some(rate) => s.set_fixed_brutal(rate, SmartBrutalConfig::default()),
+        None => s.set_smart_brutal(SmartBrutalConfig::default()),
+    });
+    if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
+        s.set_lab_pacing_clock(true, true, false);
+    }
     s.set_timeout(Some(QDuration::from_secs(60)));
     s
 }
 struct Reactor {
     dial: bool,
+    fixed_bps: Option<u64>,
     peer: Ipv4Addr,
     port: u16,
     limit: usize,
@@ -407,7 +470,8 @@ impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
         let mut stat_at = std::time::Instant::now();
-        let native_gso_stats = std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
+        let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
+            || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
         loop {
             self.notify.clear();
@@ -428,7 +492,7 @@ impl Reactor {
                     && live + awaiting.len() < self.limit
                     && active.len() + awaiting.len() < total_limit
                 {
-                    let mut s = socket();
+                    let mut s = socket(self.fixed_bps);
                     s.listen(self.port).map_err(io::Error::other)?;
                     awaiting.push(sockets.add(s));
                 }
@@ -465,7 +529,7 @@ impl Reactor {
                             ));
                             continue;
                         };
-                        let mut s = socket();
+                        let mut s = socket(self.fixed_bps);
                         match s.connect(self.iface.context(), (self.peer, self.port), port) {
                             Ok(()) => {
                                 let handle = sockets.add(s);
@@ -481,7 +545,8 @@ impl Reactor {
                 }
 
                 let progressed = matches!(
-                    self.iface.poll(qtcp_now(), &mut self.dev, sockets),
+                    self.iface.poll_cooperative(qtcp_now(), &mut self.dev, sockets,
+                        || self.notify.app_waiters.load(Ordering::Acquire) != 0),
                     PollResult::SocketStateChanged
                 );
                 for i in (0..awaiting.len()).rev() {
@@ -525,7 +590,8 @@ impl Reactor {
                         w.wake();
                     }
                 }
-                let flushed = matches!(
+                let app_waiting = self.notify.app_waiters.load(Ordering::Acquire) != 0;
+                let flushed = !app_waiting && matches!(
                     self.iface
                         .poll_egress(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
@@ -534,7 +600,9 @@ impl Reactor {
                     sockets.remove(h);
                     active.remove(&h);
                 }
-                if self.dev.tx_pending() {
+                if app_waiting {
+                    0
+                } else if self.dev.tx_pending() {
                     self.dev
                         .tx_retry_delay()
                         .map_or(10_000, |d| d.as_micros().clamp(1, 10_000) as u64)
@@ -554,9 +622,16 @@ impl Reactor {
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|
                     self.iface.brutal_path_bandwidth(addr.address(), IpAddress::Ipv4(self.peer)));
-                eprintln!("NATIVE-GSO trains={} fallback={} backpressure={} last_errno={} segments={} history_bps={:?}",
-                    tx.native_gso_trains, tx.native_gso_fallbacks, tx.native_gso_backpressure,
-                    tx.native_gso_last_errno, tx.accepted_segments, history);
+                eprintln!("TX-STATS sndbuf={:?} tx={:?} rx={:?} history_bps={:?}",
+                    self.dev.tx_socket_buffer_bytes(), tx, self.dev.rx_stats(), history);
+                if let Ok(shared) = self.shared.lock() {
+                    for &h in shared.active.keys() {
+                        let s = shared.sockets.get::<Socket>(h);
+                        eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} brutal={:?}",
+                            s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
+                            s.lab_pacing_clock_ledger(), s.lab_brutal_snap());
+                    }
+                }
                 stat_at = std::time::Instant::now();
             }
             // Deliver outside the lock: a canceled receiver can drop a stream.
@@ -573,25 +648,18 @@ impl Reactor {
                 std::thread::yield_now();
                 continue;
             }
+            // Watch ingress and egress independently. Even if sending is
+            // temporarily blocked, ACKs must be delivered to the TCP engine.
             let mut watched = [
-                libc::pollfd {
-                    fd: self.notify.fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: -1,
-                    events: 0,
-                    revents: 0,
-                },
+                libc::pollfd { fd: self.notify.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: self.dev.rx_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: -1, events: 0, revents: 0 },
             ];
-            if !self.dev.tx_pending() {
-                watched[1].fd = self.dev.rx_fd();
-                watched[1].events = libc::POLLIN;
-            } else if self.dev.tx_retry_delay().is_none() {
-                watched[1].fd = self.dev.tx_fd();
-                watched[1].events = libc::POLLOUT;
+            if self.dev.tx_pending() && self.dev.tx_retry_delay().is_none() {
+                watched[2].fd = self.dev.tx_fd();
+                watched[2].events = libc::POLLOUT;
             }
+            if self.dev.rx_buffered() { continue; }
             let timeout = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: (micros * 1000) as _,

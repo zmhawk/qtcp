@@ -58,6 +58,7 @@ pub struct LinuxTcpRxStats {
     pub offload_aware: bool,
     pub gro_records: u64,
     pub decoded_segments: u64,
+    pub coalesced_records: u64,
     pub rejected_records: u64,
 }
 
@@ -85,6 +86,7 @@ pub struct LinuxTcpTxStats {
     pub backpressure_events: u64,
     pub deferred_segments: u64,
     pub deferred_sent: u64,
+    pub deferred_batch_calls: u64,
     pub last_send_errno: i32,
     pub timed_segments: u64,
     /// Kernel-accepted GSO aggregates (one sendmsg per aggregate).
@@ -104,13 +106,13 @@ struct LinuxTcpTx {
     native_gso: Option<NativeGso>,
     #[cfg(feature = "segmentation-offload")]
     work: Vec<u8>,
-    #[cfg(feature = "segmentation-offload")]
-    segments: Vec<u8>,
 }
 
-#[cfg(feature = "segmentation-offload")]
 const TX_BATCH: usize = 32;
-const MAX_TX_TRAIN_VALUE: usize = 16 * 1024;
+// A software train may cover the full IPv4 datagram length; the common
+// pacer still decides how many wire segments are due. sendmmsg splits into
+// bounded syscall batches and each packet traverses normal IP routing.
+const MAX_TX_TRAIN_VALUE: usize = u16::MAX as usize;
 #[cfg(feature = "segmentation-offload")]
 const MAX_NATIVE_TX_TRAIN_VALUE: usize = u16::MAX as usize;
 
@@ -304,10 +306,62 @@ impl LinuxTcpTx {
         }
     }
 
+    fn send_batch(&mut self, fd: RawFd, msgs: &mut [libc::mmsghdr]) -> Result<usize, i32> {
+        loop {
+            self.stats.batch_calls += 1;
+            let n = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), msgs.len() as _, 0) };
+            if n >= 0 {
+                let n = n as usize;
+                self.stats.partial_batches += u64::from(n > 0 && n < msgs.len());
+                self.stats.accepted_segments += n as u64;
+                return Ok(n);
+            }
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+            if errno == libc::EINTR { continue; }
+            self.stats.batch_errors += 1;
+            self.stats.last_send_errno = errno;
+            return Err(errno);
+        }
+    }
+
     fn flush_pending(&mut self, fd: RawFd) -> bool {
         if self.retry_at.is_some_and(|at| std::time::Instant::now() < at) { return false; }
         self.retry_at = None;
-        while let Some((bytes,due)) = self.pending.pop_front() {
+        while !self.pending.is_empty() {
+            // Retry an accepted train prefix/suffix as a batch, not as one
+            // syscall per segment. Keep order and retain any unaccepted suffix.
+            if self.pending.len() > 1 {
+                let count = self.pending.len().min(TX_BATCH);
+                let mut iov: [libc::iovec; TX_BATCH] = unsafe { core::mem::zeroed() };
+                let mut msgs: [libc::mmsghdr; TX_BATCH] = unsafe { core::mem::zeroed() };
+                let mut controls = [TxtimeControl([0;32]); TX_BATCH];
+                for (i, (bytes, due)) in self.pending.iter().take(count).enumerate() {
+                    iov[i] = libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+                    msgs[i].msg_hdr.msg_iov = &mut iov[i];
+                    msgs[i].msg_hdr.msg_iovlen = 1;
+                    if let Some(due) = due {
+                        attach_txtime(&mut msgs[i].msg_hdr, &mut controls[i], *due);
+                    }
+                }
+                self.stats.deferred_batch_calls += 1;
+                match self.send_batch(fd, &mut msgs[..count]) {
+                    Ok(n) if n != 0 => {
+                        self.stats.deferred_sent += n as u64;
+                        for _ in 0..n {
+                            let (_, due) = self.pending.pop_front().unwrap();
+                            self.stats.timed_segments += u64::from(due.is_some());
+                        }
+                        if n < count { return false; }
+                        continue;
+                    }
+                    Err(errno) if matches!(errno, libc::EAGAIN | libc::ENOBUFS) => {
+                        self.on_send_error(errno);
+                        return false;
+                    }
+                    _ => {} // classify just the first invalid packet individually
+                }
+            }
+            let (bytes,due) = self.pending.pop_front().unwrap();
             let accepted = self.stats.accepted_segments;
             if !self.try_send_one(fd, &bytes, due) {
                 self.pending.push_front((bytes,due));
@@ -355,65 +409,69 @@ impl LinuxTcpTx {
                 }
             }
         }
-        // Split reparses the same frame and computes checksums for each
-        // segment, including after a rejected native GSO submission.
-        let mut segments = std::mem::take(&mut self.segments);
-        segments.resize(TX_BATCH * (mtu + 14), 0);
+        // Build only per-packet headers. sendmmsg gathers each header and
+        // its borrowed payload directly from the aggregate; the routed socket
+        // still performs its normal kernel copy and firewall processing.
+        const HEADER: usize = 14 + 60 + 60;
         loop {
-            let mut iov: [libc::iovec; TX_BATCH] = unsafe { std::mem::zeroed() };
+            let mut headers = [[0u8; HEADER]; TX_BATCH];
+            let mut iov: [[libc::iovec; 2]; TX_BATCH] = unsafe { std::mem::zeroed() };
             let mut msgs: [libc::mmsghdr; TX_BATCH] = unsafe { std::mem::zeroed() };
             let mut count = 0;
             let mut control = [TxtimeControl([0;32]);TX_BATCH];
             let mut times = [None;TX_BATCH];
-            for chunk in segments.chunks_exact_mut(mtu + 14) {
-                let Some(end) = split.next(frame, chunk) else {
-                    break;
+            let mut parts = [(0usize, 0usize, 0usize); TX_BATCH];
+            for header in &mut headers {
+                let Some((n, payload)) = split.next_parts(frame, header) else { break; };
+                let header_len = n - 14;
+                let payload_len = payload.len();
+                iov[count][0] = libc::iovec {
+                    iov_base: header[14..n].as_ptr().cast_mut().cast(), iov_len: header_len,
                 };
-                iov[count] = libc::iovec {
-                    iov_base: chunk[14..end].as_mut_ptr().cast(),
-                    iov_len: end - 14,
+                iov[count][1] = libc::iovec {
+                    iov_base: frame[payload.clone()].as_ptr().cast_mut().cast(), iov_len: payload_len,
                 };
-                msgs[count].msg_hdr.msg_iov = &mut iov[count];
-                msgs[count].msg_hdr.msg_iovlen = 1;
+                parts[count] = (n, payload.start, payload.end);
+                msgs[count].msg_hdr.msg_iov = iov[count].as_mut_ptr();
+                msgs[count].msg_hdr.msg_iovlen = 2;
                 if let Some(schedule) = schedule.as_mut() {
-                    let due = schedule.next(end - 14);
+                    let due = schedule.next(header_len + payload_len);
                     times[count] = Some(due);
                     attach_txtime(&mut msgs[count].msg_hdr, &mut control[count], due);
                 }
                 count += 1;
             }
-            if count == 0 {
-                break;
-            }
-            // No AF_PACKET TX: every segment still goes through the connected
-            // IPv4 raw socket and its normal routing/firewall processing.
+            if count == 0 { break; }
             let mut sent = 0;
-            if self.pending.is_empty() {
-                let n = loop {
-                    self.stats.batch_calls += 1;
-                    let n = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), count as _, 0) };
-                    if n >= 0 { break n; }
-                    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
-                    if errno == libc::EINTR { continue; }
-                    self.stats.batch_errors += 1;
-                    // Send the remainder individually: this also finds the
-                    // failing packet and errno when sendmmsg only returned a prefix.
-                    self.stats.last_send_errno = errno;
-                    break 0;
-                };
-                sent = n as usize;
-                self.stats.accepted_segments += sent as u64;
-                if schedule.is_some() { self.stats.timed_segments += sent as u64; }
-                self.stats.partial_batches += u64::from(sent > 0 && sent < count);
+            let mut defer_suffix = !self.pending.is_empty();
+            if !defer_suffix {
+                match self.send_batch(fd, &mut msgs[..count]) {
+                    Ok(n) => {
+                        sent = n;
+                        if schedule.is_some() { self.stats.timed_segments += n as u64; }
+                        defer_suffix = n < count;
+                    }
+                    Err(errno) if matches!(errno, libc::EAGAIN | libc::ENOBUFS) => {
+                        self.on_send_error(errno);
+                        defer_suffix = true;
+                    }
+                    Err(_) => {} // classify a rare permanent error individually
+                }
             }
-            // Do not duplicate the accepted prefix. On local backpressure
-            // this and the rest of the train are retained in sequence.
-            for (i,due) in iov[sent..count].iter().zip(&times[sent..count]) {
-                let bytes = unsafe { std::slice::from_raw_parts(i.iov_base.cast::<u8>(), i.iov_len) };
-                self.send_one_at(fd, bytes,*due);
+            // Only unaccepted packets need owned, contiguous retry storage.
+            for i in sent..count {
+                let (header, lo, hi) = parts[i];
+                let mut bytes = Vec::with_capacity(header - 14 + hi - lo);
+                bytes.extend_from_slice(&headers[i][14..header]);
+                bytes.extend_from_slice(&frame[lo..hi]);
+                if defer_suffix {
+                    self.pending.push_back((bytes, times[i]));
+                    self.stats.deferred_segments += 1;
+                } else {
+                    self.send_one_at(fd, &bytes, times[i]);
+                }
             }
         }
-        self.segments = segments;
         self.work = work;
     }
 }
@@ -503,6 +561,7 @@ pub struct LinuxTcpDevice<const MTU: usize> {
     rx_segment: Vec<u8>,
     rx_gro: u64,
     rx_segments: u64,
+    rx_coalesced: u64,
     rx_rejected: u64,
     rx_queue_stats: LinuxPacketRxQueueStats,
     local: Ipv4Addr,
@@ -565,6 +624,25 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         if ret < 0 {
             return Err(io::Error::last_os_error());
         }
+        // Leave per-socket headroom for gigabit bursts. As with the receive
+        // queue, normal SO_SNDBUF respects wmem_max. Only if the process
+        // already has CAP_NET_ADMIN may it request the per-socket override;
+        // CAP_NET_RAW alone still works with the ordinary kernel limit.
+        let send_buffer: libc::c_int = 4 * 1024 * 1024;
+        unsafe {
+            libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF,
+                (&send_buffer as *const libc::c_int).cast(),
+                std::mem::size_of_val(&send_buffer) as _);
+        }
+        let mut actual: libc::c_int = 0;
+        let mut cap_len = core::mem::size_of_val(&actual) as libc::socklen_t;
+        if unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF,
+            (&mut actual as *mut libc::c_int).cast(), &mut cap_len) } == 0
+            && actual < send_buffer * 2
+        {
+            unsafe { libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUFFORCE,
+                (&send_buffer as *const libc::c_int).cast(), core::mem::size_of_val(&send_buffer) as _); }
+        }
         let local_addr = addr(local);
         let ret = unsafe {
             libc::bind(
@@ -609,6 +687,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             rx_segment: vec![0; MTU + 14],
             rx_gro: 0,
             rx_segments: 0,
+            rx_coalesced: 0,
             rx_rejected: 0,
             rx_queue_stats: LinuxPacketRxQueueStats::default(),
             local,
@@ -723,6 +802,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             offload_aware: self.rx.is_some(),
             gro_records: self.rx_gro,
             decoded_segments: self.rx_segments,
+            coalesced_records: self.rx_coalesced,
             rejected_records: self.rx_rejected,
         }
     }
@@ -748,6 +828,16 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         self.rx_queue_stats.packets += u64::from(stats[0]);
         self.rx_queue_stats.dropped += u64::from(stats[1]);
         Ok(Some(self.rx_queue_stats))
+    }
+
+    /// Actual Linux send socket memory budget (Linux reports the doubled value).
+    pub fn tx_socket_buffer_bytes(&self) -> io::Result<usize> {
+        let mut bytes: libc::c_int = 0;
+        let mut len = core::mem::size_of_val(&bytes) as libc::socklen_t;
+        let rc = unsafe { libc::getsockopt(self.fd.as_raw_fd(), libc::SOL_SOCKET,
+            libc::SO_SNDBUF, (&mut bytes as *mut libc::c_int).cast(), &mut len) };
+        if rc != 0 { return Err(io::Error::last_os_error()); }
+        Ok(bytes.max(0) as usize)
     }
 
     /// Observe the routed TX backend, including batches and kernel send failures.
@@ -912,7 +1002,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     }
 }
 #[doc(hidden)]
-pub struct Inbound<'a>(&'a [u8]);
+pub struct Inbound<'a>(&'a [u8], bool);
 #[doc(hidden)]
 pub struct Outbound<'a, const MTU: usize> {
     fd: RawFd,
@@ -936,6 +1026,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     }
 }
 impl RxToken for Inbound<'_> {
+    fn tcp_checksum_prevalidated(&self) -> bool { self.1 }
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(self.0)
     }
@@ -988,15 +1079,21 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
 impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
     type RxToken<'a> = Inbound<'a>;
     type TxToken<'a> = Outbound<'a, MTU>;
-    fn receive(&mut self, _: Instant) -> Option<(Inbound<'_>, Outbound<'_, MTU>)> {
-        if !self.tx.flush_pending(self.fd.as_raw_fd()) { return None; }
+    fn receive(&mut self, timestamp: Instant) -> Option<(Inbound<'_>, Outbound<'_, MTU>)> {
+        self.receive_coalesced(timestamp, |_, _| false)
+    }
+    fn receive_coalesced(&mut self, _: Instant, mut accept: impl FnMut(&[u8], usize) -> bool)
+        -> Option<(Inbound<'_>, Outbound<'_, MTU>)>
+    {
+        // RX must remain live while TX is backpressured, notably for SACKs
+        // and cumulative ACKs that release the sender's window.
         if let Some((split, offset, len)) = self.rx_gro_cursor.as_mut() {
             if let Some(end) = split.next(
                 &self.rx_batch.records[*offset..*offset + *len], &mut self.rx_segment
             ) {
                 self.rx_segments += 1;
                 return Some((
-                    Inbound(&self.rx_segment[14..end]),
+                    Inbound(&self.rx_segment[14..end], true),
                     Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
                 ));
             }
@@ -1004,7 +1101,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
         }
         let fd = self.rx_fd();
         let mut inspected = 0;
-        let (offset, len) = loop {
+        let (offset, len, checksum_prevalidated) = loop {
             // Preserve the compatibility backend's limited scan of unrelated
             // packets, but never strand records already read from the kernel.
             if inspected >= 64 && self.rx_batch.next == self.rx_batch.count {
@@ -1015,7 +1112,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
             let record = &mut self.rx_batch.records[start..start + n];
             if self.rx.is_none() {
                 if Self::accepts(self.local, self.peer, self.ports, record) {
-                    break (start, n);
+                    break (start, n, false);
                 }
                 continue;
             }
@@ -1033,13 +1130,19 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                     continue;
                 };
                 self.rx_gro += 1;
+                if split.aggregate_candidate(frame) && accept(&frame[14..], split.segment_count()) {
+                    let end = split.normalize_aggregate(frame);
+                    self.rx_coalesced += 1;
+                    self.rx_segments += split.segment_count() as u64;
+                    break (start + l3, end - 14, true);
+                }
                 if let Some(end) = split.next(frame, &mut self.rx_segment) {
                     self.rx_segments += 1;
                     // Keep the original GRO record alive until its last
                     // segment has been consumed. No per-segment heap buffer.
                     self.rx_gro_cursor = Some((split, start + VNET_LEN, n - VNET_LEN));
                     return Some((
-                        Inbound(&self.rx_segment[14..end]),
+                        Inbound(&self.rx_segment[14..end], true),
                         Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
                     ));
                 }
@@ -1048,19 +1151,22 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                     self.rx_rejected += 1;
                     continue;
                 }
-                break (start + l3, n - l3);
+                break (start + l3, n - l3, meta.partial);
             }
         };
         // The RX token borrows the slot until protocol processing finishes.
         // The TX token borrows only the disjoint transmit state.
         Some((
-            Inbound(&self.rx_batch.records[offset..offset + len]),
+            Inbound(&self.rx_batch.records[offset..offset + len], checksum_prevalidated),
             Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
         ))
     }
     fn transmit(&mut self, _: Instant) -> Option<Outbound<'_, MTU>> {
         if !self.tx.flush_pending(self.fd.as_raw_fd()) { return None; }
         Some(Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx))
+    }
+    fn poll_tx(&mut self) -> bool {
+        self.tx.flush_pending(self.fd.as_raw_fd())
     }
     fn poll_clock(&self) -> Option<fn() -> Instant> {
         Some(|| Instant::from(std::time::Instant::now()))
@@ -1079,9 +1185,8 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
             let native = self.tx.native_gso.is_some();
             c.segmentation.tcpv4 = core::num::NonZeroUsize::new(
                 if native { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
-            if native {
-                c.segmentation.sparse_train_bytes = core::num::NonZeroUsize::new(MAX_NATIVE_TX_TRAIN_VALUE);
-            }
+            c.segmentation.sparse_train_bytes = core::num::NonZeroUsize::new(
+                if native { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
             c.segmentation.kernel_txtime = self.tx.kernel_txtime_offset.is_some();
             // The device writes TCP checksums on both the ordinary path and
             // every split segment, while incoming data is still verified.
@@ -1147,15 +1252,26 @@ mod tx_tests {
         ip[2..4].copy_from_slice(&40u16.to_be_bytes());
         ip[24..28].copy_from_slice(&202u32.to_be_bytes());
         sender.send_to(&next, rx.local_addr().unwrap()).unwrap();
+        let mut pair = [-1; 2];
+        assert_eq!(unsafe {
+            libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0, pair.as_mut_ptr())
+        }, 0);
+        let tx_fd = unsafe { OwnedFd::from_raw_fd(pair[0]) };
+        let sink = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+        let filler = [0u8; 1024];
+        while unsafe { libc::send(tx_fd.as_raw_fd(), filler.as_ptr().cast(), filler.len(), 0) } > 0 {}
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
         let mut dev = LinuxTcpDevice::<1500> {
-            fd: sender.into(), tx: LinuxTcpTx::default(),
+            fd: tx_fd, tx: LinuxTcpTx::default(),
             rx: Some(rx.into()), rx_batch: RxBatch::new(),
             rx_gro_cursor: None, rx_segment: vec![0; 1514],
-            rx_gro: 0, rx_segments: 0, rx_rejected: 0,
+            rx_gro: 0, rx_segments: 0, rx_coalesced: 0, rx_rejected: 0,
             rx_queue_stats: LinuxPacketRxQueueStats::default(),
             local, peer, ports: LinuxTcpPorts::Accept { local_port: 443 },
             history_key: String::from("test"),
         };
+        dev.tx.defer(b"pending", None);
+        assert!(!dev.poll_tx());
         let now = Instant::from_millis(0);
         let mut received = Vec::new();
         for (index, seq) in [100u32, 140, 180, 202].into_iter().enumerate() {
@@ -1163,6 +1279,7 @@ mod tx_tests {
                 assert!(dev.rx_buffered());
             }
             let (token, _) = dev.receive(now).unwrap();
+            assert_eq!(token.tcp_checksum_prevalidated(), index < 3);
             token.consume(|ip| {
                 assert_eq!(u32::from_be_bytes(ip[24..28].try_into().unwrap()), seq);
                 received.extend_from_slice(&ip[40..]);
@@ -1172,6 +1289,12 @@ mod tx_tests {
         assert!(dev.receive(now).is_none());
         assert!(!dev.rx_buffered());
         assert_eq!(dev.rx_stats().decoded_segments, 3);
+        assert_eq!(dev.tx.pending.len(), 1); // RX did not wait for or drop TX
+        let mut bytes = [0u8; 1024];
+        while unsafe { libc::recv(sink.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len(), 0) } > 0 {}
+        assert!(dev.poll_tx());
+        assert_eq!(unsafe { libc::recv(sink.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len(), 0) }, 7);
+        assert_eq!(&bytes[..7], b"pending");
     }
 
     #[test]
@@ -1211,7 +1334,10 @@ mod tx_tests {
             libc::recv(rx_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0)
         };
         while recv() > 0 {}
+        let prior_single = tx.stats.single_calls;
         assert!(tx.flush_pending(tx_fd.as_raw_fd()));
+        assert_eq!(tx.stats.single_calls, prior_single);
+        assert!(tx.stats.deferred_batch_calls > 0);
         for expected in [b"first".as_slice(), b"next".as_slice()] {
             let n = unsafe { libc::recv(rx_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
             assert_eq!(n, expected.len() as isize);
@@ -1219,6 +1345,55 @@ mod tx_tests {
         }
         assert_eq!(tx.stats.deferred_sent, 2);
         assert_eq!(tx.stats.dropped_segments, 0);
+    }
+
+    #[test]
+    fn gathered_train_retries_multiple_batches_in_order() {
+        let mut pair = [-1; 2];
+        assert_eq!(unsafe {
+            libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0, pair.as_mut_ptr())
+        }, 0);
+        let source = unsafe { OwnedFd::from_raw_fd(pair[0]) };
+        let sink = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+        let filler = [0u8; 1024];
+        while unsafe { libc::send(source.as_raw_fd(), filler.as_ptr().cast(), filler.len(), 0) } > 0 {}
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+
+        let payload: Vec<_> = (0..(43*40+3)).map(|i| i as u8).collect();
+        let len = 40 + payload.len();
+        let mut tx = LinuxTcpTx { work: vec![0; len+14], ..Default::default() };
+        let ip = &mut tx.work[14..];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        ip[8] = 64; ip[9] = 6;
+        ip[12..20].copy_from_slice(&[192,0,2,1,192,0,2,2]);
+        ip[20..24].copy_from_slice(&[0x12,0x34,1,0xbb]);
+        let first = u32::MAX - 19;
+        ip[24..28].copy_from_slice(&first.to_be_bytes());
+        ip[32] = 0x50; ip[33] = 0x99;
+        ip[40..].copy_from_slice(&payload);
+        tx.send_train(source.as_raw_fd(), 1500, len, 40, None);
+        assert_eq!(tx.stats.accepted_segments, 0);
+        assert_eq!(tx.pending.len(), 44);
+        let mut buf = [0u8;1024];
+        while unsafe { libc::recv(sink.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) } > 0 {}
+        assert!(tx.flush_pending(source.as_raw_fd()));
+        let mut checked = Vec::new();
+        for i in 0..44 {
+            let n = unsafe { libc::recv(sink.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            assert_eq!(n, if i == 43 { 43 } else { 80 });
+            assert_eq!(u32::from_be_bytes(buf[24..28].try_into().unwrap()), first.wrapping_add(i*40));
+            assert_eq!(buf[33], if i == 0 { 0x90 } else if i == 43 { 0x19 } else { 0x10 });
+            let src = crate::wire::IpAddress::Ipv4(Ipv4Addr::new(192,0,2,1));
+            let dst = crate::wire::IpAddress::Ipv4(Ipv4Addr::new(192,0,2,2));
+            assert!(crate::wire::TcpPacket::new_checked(&buf[20..n as usize]).unwrap().verify_checksum(&src,&dst));
+            checked.extend_from_slice(&buf[40..n as usize]);
+        }
+        assert_eq!(checked, payload);
+        assert_eq!(tx.stats.deferred_sent, 44);
+        assert_eq!(tx.stats.deferred_batch_calls, 2);
+        assert_eq!(tx.stats.dropped_segments, 0);
+        assert!(tx.pending.is_empty());
     }
 
     #[test]

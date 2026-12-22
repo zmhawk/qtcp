@@ -1,5 +1,5 @@
 //! HTTP/2 CONNECT framing. Transport is supplied by the unified qtcp entry point.
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode, Version};
 use std::{future::poll_fn, io, net::SocketAddr, time::Duration};
@@ -20,14 +20,15 @@ const READ_BATCH: usize = 256 * 1024;
 const SETUP: Duration = Duration::from_secs(10);
 
 async fn upload(mut src: impl AsyncRead + Unpin, mut dst: SendStream<Bytes>) -> Result<(), Error> {
-    let mut buf = vec![0; READ_BATCH];
+    let mut buf = BytesMut::with_capacity(READ_BATCH);
     loop {
-        let n = src.read(&mut buf).await?;
+        if buf.capacity() == 0 { buf.reserve(READ_BATCH); }
+        let n = src.read_buf(&mut buf).await?;
         if n == 0 {
             dst.send_data(Bytes::new(), true)?;
             return Ok(());
         }
-        let mut rest = Bytes::copy_from_slice(&buf[..n]);
+        let mut rest = buf.split_to(n).freeze();
         while !rest.is_empty() {
             dst.reserve_capacity(rest.len());
             let granted = match poll_fn(|cx| dst.poll_capacity(cx)).await {

@@ -7,7 +7,7 @@
 | `tcp` | 透明字节流直接走 qtcp | 关闭，可用 `--tls` 启用 |
 | `h2` | [HTTP/2 CONNECT](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5) → TLS → qtcp | TLS 1.3，ALPN 必须为 `h2`；仅显式 `--h2c` 时关闭 |
 
-两种模式共用同一份 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。Smart Brutal 的同接口同向地址路径历史由 qtcp 库默认共享和分时持久化，重启自动恢复，无须示例单独配置或维护。H2 的 256 MiB 接收窗口（与 qtcp 默认接收缓存同步）属于 HTTP/2 流量控制，不是 qtcp 的窗口。两端之间不经过系统内核 TCP 转发，也不需要额外的中转程序。H2 示例为每条本地连接新建一条 H2 连接，不演示连接复用。H2 本地编码队列为 4 MiB，允许 64 KiB DATA 帧并使用 256 KiB 读取批量，以减少高吞吐下的调度开销。
+两种模式共用同一份 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。Smart Brutal 的同接口同向地址路径历史由 qtcp 库默认共享和分时持久化，重启自动恢复，无须示例单独配置或维护。H2 的 256 MiB 接收窗口（与 qtcp 默认接收缓存同步）属于 HTTP/2 流量控制，不是 qtcp 的窗口。两端之间不经过系统内核 TCP 转发，也不需要额外的中转程序。H2 示例为每条本地连接新建一条 H2 连接，不演示连接复用。H2 本地编码队列为 4 MiB，允许 64 KiB DATA 帧并使用 256 KiB 读取批量，以减少高吞吐下的调度开销。Tokio 适配层支持向量写入并直接使用库的 `send_slices()`；使用 `unsent_bytes()` 和 `receive_window_update_due()` 合并不必要的唤醒，不改变实际 pacing 或窗口策略；设备线程在应用等待同一 socket 锁时使用 `Interface::poll_cooperative()` 主动让出锁，而非固定降低协议处理频率。
 
 **仅用于可信隔离实验。** 示例的本地应用端与固定后端使用回环地址；不提供任意目标代理。未启用 TLS 时不加密，仅启用服务端证书时不认证客户端；不适合直接暴露在不可信网络。涉及身份认证的场景应使用双向 TLS 并按需限制访问。核心库不依赖 TLS 或 HTTP/2。
 
@@ -25,7 +25,7 @@ cargo build --release --example qtcp_tunnel --features phy-linux-tcp
 qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback-app:port [TLS_ARGS]
 ```
 
-`dial` 的最后一个地址是本地应用监听端口；`accept` 中则是固定后端地址。两端选择相同协议与 TLS 模式。
+`dial` 的最后一个地址是本地应用监听端口；`accept` 中则是固定后端地址。两端选择相同协议与 TLS 模式。默认使用 Smart Brutal；可在各端显式设置环境变量 `QTCP_BRUTAL_BPS`（bit/s）指定该端的固定 IP 层发包预算，其他协议优化保持不变。
 
 ## 公共测试环境
 
@@ -101,7 +101,7 @@ sudo ip netns exec qtcp-left target/release/examples/qtcp_tunnel h2 dial qtcp-vl
 
 ### Experimental Linux kernel pacing
 
-专用测试 Ethernet 链路可通过 `QTCP_NATIVE_LINK_GSO=1` 显式选择原生 GSO；库自动根据内核路由及邻居表识别源 MAC 和下一跳，不需手填，各种不适用路径或发送失败会回退原路由发送。它走 AF_PACKET 链路层发送而不是普通 IPv4 OUTPUT，必须确认链路和安全策略允许，不适合直接替换一般公网路由模式。默认仍是正常 IPv4 路由。原有 `QTCP_NATIVE_LINK_GSO_NEXT_HOP=<下一跳MAC>` 仅用于明确指定专用链路。
+专用测试 Ethernet 链路可通过 `QTCP_NATIVE_LINK_GSO=1` 显式选择原生 GSO；库自动根据内核路由及邻居表识别源 MAC 和下一跳，不需手填，各种不适用路径或发送失败会回退原路由发送。它走 AF_PACKET 链路层发送而不是普通 IPv4 OUTPUT，必须确认链路和安全策略允许，不适合直接替换一般公网路由模式。默认仍是正常 IPv4 路由。设置 `QTCP_TX_STATS=1` 可以只读查看发送缓冲容量、批次、重试和丢弃等设备统计，不改变发送策略。原有 `QTCP_NATIVE_LINK_GSO_NEXT_HOP=<下一跳MAC>` 仅用于明确指定专用链路。
 
 `QTCP_KERNEL_TXTIME=1` opts the tunnel example into `SO_TXTIME` on Linux.
 The example verifies a root `fq` qdisc on the configured interface using

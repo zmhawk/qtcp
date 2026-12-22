@@ -432,11 +432,28 @@ pub trait Device {
     /// arbitrary moment in time, such as system startup.
     fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)>;
 
+    /// Where a device receives trusted kernel TCP GRO metadata, let the
+    /// stack accept an entire in-order data train instead of splitting it.
+    /// Ordinary devices and rejected trains keep the original receive path.
+    /// The callback sees the IP packet before its checksum is normalized.
+    fn receive_coalesced(&mut self, timestamp: Instant, _accept: impl FnMut(&[u8], usize) -> bool)
+        -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)>
+    {
+        self.receive(timestamp)
+    }
+
     /// Construct a transmit token.
     ///
     /// The timestamp must be a number of milliseconds, monotonically increasing since an
     /// arbitrary moment in time, such as system startup.
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>>;
+
+    /// Flush previously accepted device-owned transmit work, even if no
+    /// socket currently has data to dispatch. False means egress is blocked;
+    /// ingress remains independent and may still deliver ACKs.
+    fn poll_tx(&mut self) -> bool {
+        true
+    }
 
     /// Optional live monotonic clock for devices that receive real traffic.
     /// Interface::poll maps elapsed clock time to the caller's timestamp
@@ -468,6 +485,11 @@ pub trait RxToken {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R;
+
+    /// The device has already verified or synthesized the TCP checksum over
+    /// exactly the bytes delivered by this token. Default false. A wrapper
+    /// that changes bytes must not preserve this assertion.
+    fn tcp_checksum_prevalidated(&self) -> bool { false }
 
     /// The Packet ID associated with the frame received by this [`RxToken`]
     fn meta(&self) -> PacketMeta {
