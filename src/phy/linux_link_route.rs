@@ -1,11 +1,11 @@
 #![allow(unsafe_code)]
 //! Resolve an explicitly authorized native Ethernet TX path using Linux's
-//! actual IPv4 route and neighbor table. No shell commands, route edits or
+//! actual IP route and neighbor table. No shell commands, route edits or
 //! probes. Resolution failure leaves the normal routed backend available.
 use std::{
     collections::HashMap,
     io,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         Arc, Mutex,
@@ -21,11 +21,13 @@ const IDLE_ROUTE_AGE: Duration = Duration::from_secs(30);
 const MAX_CACHED_ROUTES: usize = 256;
 // Linux rtnetlink UAPI route metric attribute.
 const RTAX_MTU: u16 = 2;
+// RTNLGRP_IPV6_RULE (19) has no legacy RTMGRP constant.
+const IPV6_RULE_GROUP: u32 = 1 << (19 - 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RouteKey {
-    pub local: Ipv4Addr,
-    pub peer: Ipv4Addr,
+    pub local: IpAddr,
+    pub peer: IpAddr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +238,8 @@ impl RouteService {
             || key.local.is_unspecified()
             || key.peer.is_unspecified()
             || key.peer.is_multicast()
-            || key.peer.is_broadcast()
+            || key.peer == IpAddr::V4(Ipv4Addr::BROADCAST)
+            || key.local.is_ipv4() != key.peer.is_ipv4()
         {
             return None;
         }
@@ -328,7 +331,11 @@ fn route_monitor() -> io::Result<OwnedFd> {
         | libc::RTMGRP_NEIGH
         | libc::RTMGRP_IPV4_IFADDR
         | libc::RTMGRP_IPV4_ROUTE
-        | libc::RTMGRP_IPV4_RULE) as u32;
+        | libc::RTMGRP_IPV4_RULE
+        | libc::RTMGRP_IPV6_IFADDR
+        | libc::RTMGRP_IPV6_ROUTE
+        | libc::RTMGRP_IPV6_IFINFO) as u32
+        | IPV6_RULE_GROUP;
     if unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -346,8 +353,8 @@ fn resolve_checked(
     fd: RawFd,
     interface: &str,
     index: u32,
-    local: Ipv4Addr,
-    peer: Ipv4Addr,
+    local: IpAddr,
+    peer: IpAddr,
     mtu: usize,
 ) -> io::Result<LinkRoute> {
     let name = std::ffi::CString::new(interface)?;
@@ -361,8 +368,16 @@ fn resolve_checked(
     if unsafe {
         libc::getsockopt(
             fd,
-            libc::IPPROTO_IP,
-            libc::IP_MTU,
+            if local.is_ipv6() {
+                libc::IPPROTO_IPV6
+            } else {
+                libc::IPPROTO_IP
+            },
+            if local.is_ipv6() {
+                libc::IPV6_MTU
+            } else {
+                libc::IP_MTU
+            },
             (&mut route_mtu as *mut i32).cast(),
             &mut size,
         )
@@ -401,16 +416,31 @@ fn attr(message: &mut Vec<u8>, kind: u16, value: &[u8]) {
     message.resize(message.len().next_multiple_of(4), 0);
 }
 
-fn route_request(local: Ipv4Addr, peer: Ipv4Addr, mark: u32) -> Vec<u8> {
+fn address_family(address: IpAddr) -> u8 {
+    if address.is_ipv6() {
+        libc::AF_INET6 as u8
+    } else {
+        libc::AF_INET as u8
+    }
+}
+
+fn address_octets(address: IpAddr) -> Vec<u8> {
+    match address {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    }
+}
+
+fn route_request(local: IpAddr, peer: IpAddr, mark: u32) -> Vec<u8> {
     let mut data = vec![0; 28]; // nlmsghdr (16) + rtmsg (12)
     data[4..6].copy_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
     data[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
     data[8..12].copy_from_slice(&1u32.to_ne_bytes());
-    data[16] = libc::AF_INET as u8;
-    data[17] = 32; // dst prefix length
-    data[18] = 32; // src prefix length
-    attr(&mut data, libc::RTA_DST, &peer.octets());
-    attr(&mut data, libc::RTA_SRC, &local.octets());
+    data[16] = address_family(peer);
+    data[17] = if peer.is_ipv6() { 128 } else { 32 };
+    data[18] = data[17];
+    attr(&mut data, libc::RTA_DST, &address_octets(peer));
+    attr(&mut data, libc::RTA_SRC, &address_octets(local));
     attr(&mut data, libc::RTA_MARK, &mark.to_ne_bytes());
     // L3 policy route query for this TCP sender. RTA_IP_PROTO and RTA_UID
     // are documented Linux rtnetlink UAPI attribute numbers.
@@ -423,7 +453,7 @@ fn route_request(local: Ipv4Addr, peer: Ipv4Addr, mark: u32) -> Vec<u8> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct SelectedRoute {
-    next_hop: Ipv4Addr,
+    next_hop: IpAddr,
     mtu: Option<u32>,
 }
 
@@ -449,7 +479,7 @@ fn route_metric_mtu(mut metrics: &[u8]) -> io::Result<Option<u32>> {
     Ok(mtu)
 }
 
-fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Result<SelectedRoute> {
+fn parse_route(message: &[u8], expected_ifindex: u32, peer: IpAddr) -> io::Result<SelectedRoute> {
     if message.len() < 16 {
         return Err(invalid("short route response"));
     }
@@ -471,10 +501,10 @@ fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Res
     }
     if kind != libc::RTM_NEWROUTE
         || len < 28
-        || message[16] != libc::AF_INET as u8
+        || message[16] != address_family(peer)
         || message[23] != libc::RTN_UNICAST
     {
-        return Err(invalid("not a simple IPv4 unicast route"));
+        return Err(invalid("not a simple IP unicast route"));
     }
     let mut at = 28;
     let mut iface = None;
@@ -491,8 +521,17 @@ fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Res
             libc::RTA_OIF if v.len() == 4 => {
                 iface = Some(u32::from_ne_bytes(v.try_into().unwrap()))
             }
-            libc::RTA_GATEWAY if v.len() == 4 => {
-                gateway = Some(Ipv4Addr::from(<[u8; 4]>::try_from(v).unwrap()))
+            libc::RTA_GATEWAY => {
+                gateway = Some(match peer {
+                    IpAddr::V4(_) => Ipv4Addr::from(
+                        <[u8; 4]>::try_from(v).map_err(|_| invalid("invalid IPv4 gateway"))?,
+                    )
+                    .into(),
+                    IpAddr::V6(_) => Ipv6Addr::from(
+                        <[u8; 16]>::try_from(v).map_err(|_| invalid("invalid IPv6 gateway"))?,
+                    )
+                    .into(),
+                });
             }
             libc::RTA_METRICS => mtu = route_metric_mtu(v)?,
             // Multihop, encapsulated and cross-family routes need L3 handling.
@@ -514,7 +553,7 @@ fn parse_route(message: &[u8], expected_ifindex: u32, peer: Ipv4Addr) -> io::Res
     })
 }
 
-fn next_hop(fd: RawFd, local: Ipv4Addr, peer: Ipv4Addr, index: u32) -> io::Result<SelectedRoute> {
+fn next_hop(fd: RawFd, local: IpAddr, peer: IpAddr, index: u32) -> io::Result<SelectedRoute> {
     let mut mark = 0u32;
     let mut mark_len = core::mem::size_of_val(&mark) as libc::socklen_t;
     if unsafe {
@@ -529,8 +568,12 @@ fn next_hop(fd: RawFd, local: Ipv4Addr, peer: Ipv4Addr, index: u32) -> io::Resul
     {
         return Err(io::Error::last_os_error());
     }
-    // NETLINK_ROUTE returns the route selected by the kernel, including policy
-    // routing. Read-only request; no interface or firewall changes.
+    let reply = netlink_query(&route_request(local, peer, mark))?;
+    parse_route(&reply, index, peer)
+}
+
+// Read-only rtnetlink query for both routes and NDP entries.
+fn netlink_query(request: &[u8]) -> io::Result<Vec<u8>> {
     let nl = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -560,7 +603,6 @@ fn next_hop(fd: RawFd, local: Ipv4Addr, peer: Ipv4Addr, index: u32) -> io::Resul
     }
     let mut kernel: libc::sockaddr_nl = unsafe { core::mem::zeroed() };
     kernel.nl_family = libc::AF_NETLINK as _;
-    let request = route_request(local, peer, mark);
     let n = unsafe {
         libc::sendto(
             nl.as_raw_fd(),
@@ -579,14 +621,14 @@ fn next_hop(fd: RawFd, local: Ipv4Addr, peer: Ipv4Addr, index: u32) -> io::Resul
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    parse_route(&reply[..n as usize], index, peer)
+    Ok(reply[..n as usize].to_vec())
 }
 
 fn resolve(
     fd: RawFd,
     interface: &str,
-    local: Ipv4Addr,
-    peer: Ipv4Addr,
+    local: IpAddr,
+    peer: IpAddr,
     mtu: usize,
 ) -> io::Result<([u8; 6], [u8; 6])> {
     let name = std::ffi::CString::new(interface)?;
@@ -604,27 +646,10 @@ fn resolve(
     if route.mtu.is_some_and(|limit| (limit as usize) < mtu) {
         return Err(invalid("route MTU below qtcp device MTU"));
     }
-    let hop = route.next_hop;
-    let mut req: libc::arpreq = unsafe { core::mem::zeroed() };
-    let mut ip: libc::sockaddr_in = unsafe { core::mem::zeroed() };
-    ip.sin_family = libc::AF_INET as _;
-    ip.sin_addr.s_addr = u32::from_ne_bytes(hop.octets());
-    unsafe {
-        core::ptr::write_unaligned(
-            (&mut req.arp_pa as *mut libc::sockaddr).cast::<libc::sockaddr_in>(),
-            ip,
-        );
-    }
-    for (dst, &byte) in req.arp_dev.iter_mut().zip(name.as_bytes()) {
-        *dst = byte as _;
-    }
-    if unsafe { libc::ioctl(fd, libc::SIOCGARP as _, &mut req) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if req.arp_flags & libc::ATF_COM == 0 || req.arp_ha.sa_family != libc::ARPHRD_ETHER {
-        return Err(invalid("next-hop neighbor is not resolved Ethernet"));
-    }
-    let destination = std::array::from_fn(|i| req.arp_ha.sa_data[i] as u8);
+    let destination = match route.next_hop {
+        IpAddr::V4(hop) => arp_neighbor(fd, &name, hop)?,
+        IpAddr::V6(hop) => ndp_neighbor(index, hop)?,
+    };
     // Query through the socket's network namespace instead of sysfs, which
     // may have been mounted in a different network namespace.
     let mut link: libc::ifreq = unsafe { core::mem::zeroed() };
@@ -656,6 +681,79 @@ fn resolve(
     Ok((source, destination))
 }
 
+fn arp_neighbor(fd: RawFd, name: &std::ffi::CStr, hop: Ipv4Addr) -> io::Result<[u8; 6]> {
+    let mut req: libc::arpreq = unsafe { core::mem::zeroed() };
+    let mut ip: libc::sockaddr_in = unsafe { core::mem::zeroed() };
+    ip.sin_family = libc::AF_INET as _;
+    ip.sin_addr.s_addr = u32::from_ne_bytes(hop.octets());
+    unsafe {
+        core::ptr::write_unaligned(
+            (&mut req.arp_pa as *mut libc::sockaddr).cast::<libc::sockaddr_in>(),
+            ip,
+        );
+    }
+    for (dst, &byte) in req.arp_dev.iter_mut().zip(name.to_bytes()) {
+        *dst = byte as _;
+    }
+    if unsafe { libc::ioctl(fd, libc::SIOCGARP as _, &mut req) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if req.arp_flags & libc::ATF_COM == 0 || req.arp_ha.sa_family != libc::ARPHRD_ETHER {
+        return Err(invalid("next-hop neighbor is not resolved Ethernet"));
+    }
+    Ok(std::array::from_fn(|i| req.arp_ha.sa_data[i] as u8))
+}
+
+fn ndp_neighbor(index: u32, hop: Ipv6Addr) -> io::Result<[u8; 6]> {
+    let mut request = vec![0u8; 28]; // nlmsghdr + ndmsg
+    request[4..6].copy_from_slice(&libc::RTM_GETNEIGH.to_ne_bytes());
+    request[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    request[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    request[16] = libc::AF_INET6 as u8;
+    request[20..24].copy_from_slice(&index.to_ne_bytes());
+    attr(&mut request, libc::NDA_DST, &hop.octets());
+    let len = request.len() as u32;
+    request[..4].copy_from_slice(&len.to_ne_bytes());
+    let reply = netlink_query(&request)?;
+    if reply.len() < 28 {
+        return Err(invalid("no resolved IPv6 neighbor"));
+    }
+    let len = u32::from_ne_bytes(reply[..4].try_into().unwrap()) as usize;
+    let state = u16::from_ne_bytes(reply[24..26].try_into().unwrap());
+    // REACHABLE, STALE, DELAY, PROBE, NOARP or PERMANENT.
+    if len < 28
+        || len > reply.len()
+        || u16::from_ne_bytes(reply[4..6].try_into().unwrap()) != libc::RTM_NEWNEIGH
+        || u32::from_ne_bytes(reply[8..12].try_into().unwrap()) != 1
+        || reply[16] != libc::AF_INET6 as u8
+        || u32::from_ne_bytes(reply[20..24].try_into().unwrap()) != index
+        || state & 0xde == 0
+    {
+        return Err(invalid("no resolved IPv6 neighbor"));
+    }
+    let mut at = 28;
+    let mut destination = None;
+    let mut address = None;
+    while at + 4 <= len {
+        let size = u16::from_ne_bytes(reply[at..at + 2].try_into().unwrap()) as usize;
+        let kind = u16::from_ne_bytes(reply[at + 2..at + 4].try_into().unwrap());
+        if size < 4 || at + size > len {
+            return Err(invalid("invalid neighbor attribute"));
+        }
+        let value = &reply[at + 4..at + size];
+        match kind {
+            libc::NDA_DST => address = <[u8; 16]>::try_from(value).ok(),
+            libc::NDA_LLADDR => destination = <[u8; 6]>::try_from(value).ok(),
+            _ => (),
+        }
+        at += size.next_multiple_of(4);
+    }
+    if address != Some(hop.octets()) {
+        return Err(invalid("unexpected IPv6 neighbor"));
+    }
+    destination.ok_or_else(|| invalid("missing IPv6 neighbor MAC"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,14 +762,14 @@ mod tests {
         let now = Instant::now();
         let mut cache = RouteCache::default();
         let first = RouteKey {
-            local: Ipv4Addr::new(192, 0, 2, 1),
-            peer: Ipv4Addr::new(192, 0, 2, 2),
+            local: Ipv4Addr::new(192, 0, 2, 1).into(),
+            peer: Ipv4Addr::new(192, 0, 2, 2).into(),
         };
         assert_eq!(cache.request(first, now), (None, true));
         for index in 0..MAX_CACHED_ROUTES {
             let key = RouteKey {
-                local: Ipv4Addr::new(192, 0, 2, 3),
-                peer: Ipv4Addr::from(0xc6336400 + index as u32),
+                local: Ipv4Addr::new(192, 0, 2, 3).into(),
+                peer: Ipv4Addr::from(0xc6336400 + index as u32).into(),
             };
             assert_eq!(
                 cache.request(key, now + Duration::from_millis(index as u64 + 1)),
@@ -743,7 +841,10 @@ mod tests {
             socket.into(),
             "qtcp-test".into(),
             index,
-            Some(RouteKey { local, peer }),
+            Some(RouteKey {
+                local: local.into(),
+                peer: peer.into(),
+            }),
             1200,
         )
         .unwrap();
@@ -752,7 +853,10 @@ mod tests {
             let mut matching_since = None;
             loop {
                 if monitor
-                    .current(RouteKey { local, peer })
+                    .current(RouteKey {
+                        local: local.into(),
+                        peer: peer.into(),
+                    })
                     .map(|route| route.next_hop)
                     == expected
                 {
@@ -766,7 +870,10 @@ mod tests {
                 assert!(
                     Instant::now() < deadline,
                     "route did not reach {expected:?}: {:?}",
-                    monitor.current(RouteKey { local, peer })
+                    monitor.current(RouteKey {
+                        local: local.into(),
+                        peer: peer.into()
+                    })
                 );
                 thread::sleep(Duration::from_millis(20));
             }
@@ -817,6 +924,29 @@ mod tests {
     }
 
     #[test]
+    fn route_parser_accepts_ipv6_gateway_and_on_link_routes() {
+        let peer: IpAddr = "2001:db8:2::1".parse().unwrap();
+        let gateway: Ipv6Addr = "fe80::1".parse().unwrap();
+        let mut message = vec![0u8; 28];
+        message[4..6].copy_from_slice(&libc::RTM_NEWROUTE.to_ne_bytes());
+        message[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        message[16] = libc::AF_INET6 as u8;
+        message[23] = libc::RTN_UNICAST;
+        attr(&mut message, libc::RTA_OIF, &7u32.to_ne_bytes());
+        let len = message.len() as u32;
+        message[..4].copy_from_slice(&len.to_ne_bytes());
+        assert_eq!(parse_route(&message, 7, peer).unwrap().next_hop, peer);
+        attr(&mut message, libc::RTA_GATEWAY, &gateway.octets());
+        let len = message.len() as u32;
+        message[..4].copy_from_slice(&len.to_ne_bytes());
+        assert_eq!(
+            parse_route(&message, 7, peer).unwrap().next_hop,
+            IpAddr::V6(gateway)
+        );
+        assert!(parse_route(&message, 8, peer).is_err());
+    }
+
+    #[test]
     fn route_parser_accepts_only_matching_simple_ipv4_egress() {
         let mut msg = vec![0u8; 28];
         msg[4..6].copy_from_slice(&libc::RTM_NEWROUTE.to_ne_bytes());
@@ -832,14 +962,14 @@ mod tests {
         msg[..4].copy_from_slice(&n.to_ne_bytes());
         let peer = Ipv4Addr::new(198, 51, 100, 2);
         assert_eq!(
-            parse_route(&msg, 7, peer).unwrap(),
+            parse_route(&msg, 7, peer.into()).unwrap(),
             SelectedRoute {
-                next_hop: Ipv4Addr::new(192, 0, 2, 1),
+                next_hop: Ipv4Addr::new(192, 0, 2, 1).into(),
                 mtu: Some(1200)
             }
         );
-        assert!(parse_route(&msg, 8, peer).is_err());
+        assert!(parse_route(&msg, 8, peer.into()).is_err());
         msg[23] = 6; // blackhole
-        assert!(parse_route(&msg, 7, peer).is_err());
+        assert!(parse_route(&msg, 7, peer.into()).is_err());
     }
 }

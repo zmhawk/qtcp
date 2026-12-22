@@ -17,10 +17,12 @@ pub enum Protocol { Tcp, H2 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode { #[default] Dial, Accept }
 
+#[derive(Clone)]
 pub struct Settings {
     pub protocol: Protocol,
     pub mode: Mode,
     pub interface: String,
+    pub transport_namespace: Option<String>,
     pub local_ip: IpAddr,
     pub dual_stack: bool,
     pub peer_ip: Option<IpAddr>,
@@ -50,6 +52,7 @@ struct FileConfig {
     peer: Option<IpAddr>,
     port: u16,
     interface: Option<String>,
+    transport_namespace: Option<String>,
     local_ip: Option<IpAddr>,
     #[serde(skip)]
     services: BTreeMap<String, Service>,
@@ -232,7 +235,7 @@ impl TlsSpec {
 
 /// Use the OS's actual route lookup; overrides are useful for multihomed hosts.
 /// No route, address, or interface is changed.
-fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
+fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>, namespace: Option<&str>) -> Result<(String, IpAddr), Error> {
     if peer.is_none() && local.is_none_or(|ip| ip.is_unspecified()) {
         return Ok((interface.unwrap_or("").to_owned(), local.unwrap_or(Ipv4Addr::UNSPECIFIED.into())));
     }
@@ -244,6 +247,7 @@ fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>) -
     let family_v6 = peer.or(local).is_some_and(|p| p.is_ipv6());
     let query = peer.unwrap_or(if family_v6 { "2606:4700:4700::1111".parse().unwrap() } else { Ipv4Addr::new(1, 1, 1, 1).into() });
     let mut command = Command::new("ip");
+    if let Some(namespace) = namespace { command.args(["-n", namespace]); }
     command.args([if family_v6 { "-6" } else { "-4" }, "route", "get", &query.to_string()]);
     if let Some(source) = local { command.args(["from", &source.to_string()]); }
     if let Some(device) = interface { command.args(["oif", device]); }
@@ -258,7 +262,9 @@ fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>) -
     }
     // An isolated or directly connected listener may have no default route.
     // In that case a unique matching non-loopback IPv4 address is sufficient.
-    let result = Command::new("ip").args(["-o", if family_v6 { "-6" } else { "-4" }, "addr", "show", "scope", "global"]).output()?;
+    let mut command = Command::new("ip");
+    if let Some(namespace) = namespace { command.args(["-n", namespace]); }
+    let result = command.args(["-o", if family_v6 { "-6" } else { "-4" }, "addr", "show", "scope", "global"]).output()?;
     if !result.status.success() { return Err("cannot enumerate local IP addresses".into()); }
     unique_local_address(&String::from_utf8(result.stdout)?, interface, local)
 }
@@ -325,6 +331,12 @@ impl FileConfig {
     fn validate(&self) -> Result<(), Error> {
         if self.port == 0 || (super::qtcp_stream::FIRST..=super::qtcp_stream::LAST).contains(&self.port) {
             return Err("port must be nonzero and outside the qtcp local source-port pool".into());
+        }
+        if let Some(namespace) = &self.transport_namespace {
+            super::network_namespace::validate_name(namespace)?;
+            if self.interface.as_deref().is_none_or(str::is_empty) {
+                return Err("transport_namespace requires an explicit veth interface".into());
+            }
         }
         if !super::qtcp_stream::connection_admission::valid_connection_limit(
             self.mode==Mode::Dial || self.dual_stack(),self.max_connections,tokio::sync::Semaphore::MAX_PERMITS) {
@@ -470,7 +482,7 @@ impl Settings {
         }
         for (index, (name, a)) in groups.iter().enumerate() {
             for (other, b) in &groups[..index] {
-                if a.mode == b.mode && a.local_ip.is_ipv4() == b.local_ip.is_ipv4() && (a.local_ip == b.local_ip || a.local_ip.is_unspecified() || b.local_ip.is_unspecified()) && (a.interface == b.interface || a.interface.is_empty() || b.interface.is_empty())
+                if a.transport_namespace == b.transport_namespace && a.mode == b.mode && a.local_ip.is_ipv4() == b.local_ip.is_ipv4() && (a.local_ip == b.local_ip || a.local_ip.is_unspecified() || b.local_ip.is_unspecified()) && (a.interface == b.interface || a.interface.is_empty() || b.interface.is_empty())
                     && a.wire_port == b.wire_port && (a.mode == Mode::Accept || a.peer_ip == b.peer_ip) {
                     return Err(format!("{name} conflicts with {other}; combine their named services in one peer configuration").into());
                 }
@@ -486,7 +498,7 @@ impl Settings {
         let tls_spec=config.tls.unwrap_or_default();
         let client_permissions=config.clients.map(|clients|ClientPermissions::load(base,clients,tls_spec.raw_public_keys())).transpose()?;
         let tls=tls_spec.build(base,config.mode,config.protocol,requires_mtls,client_permissions.as_ref())?;
-        let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
+        let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip, config.transport_namespace.as_deref())?;
         if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IP addresses".into()); }
         let tuning = config.tuning.unwrap_or_default().resolve(defaults)?;
         tuning.validate_endpoint()?;
@@ -521,7 +533,7 @@ impl Settings {
             }
         }
         Ok(Self {
-            protocol: config.protocol, mode: config.mode, interface, local_ip, dual_stack, peer_ip: config.peer,
+            protocol: config.protocol, mode: config.mode, interface, transport_namespace: config.transport_namespace, local_ip, dual_stack, peer_ip: config.peer,
             wire_port: config.port, listen: None, target: None, dynamic: false,
             socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
             max_connections: config.max_connections, tuning, send_cache, service_tuning, forward_tuning,
@@ -545,7 +557,7 @@ impl Settings {
         if !app.ip().is_loopback() || app.port() == 0 { return Err("legacy invocation requires loopback app endpoint; use TOML for other endpoints".into()); }
         let fixed_bps = std::env::var("QTCP_BRUTAL_BPS").ok().map(|s| s.parse::<u64>()).transpose()?;
         Ok(Self {
-            protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?, dual_stack:false,
+            protocol, mode, interface: interface.clone(), transport_namespace: None, local_ip: local_ip.parse()?, dual_stack:false,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
             dynamic: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
@@ -994,8 +1006,8 @@ dynamic=true
         let server = endpoint("[listen]\nprotocol='tcp'\nport=41000\n[services.web]\ntarget='127.0.0.1:80'", "listen");
         assert!(server.validate().is_ok());
         assert!(server.peer.is_none());
-        assert_eq!(route(None, None, None).unwrap(), (String::new(), "0.0.0.0".parse().unwrap()));
-        assert_eq!(route(None, None, Some("::".parse().unwrap())).unwrap(), (String::new(), "::".parse().unwrap()));
+        assert_eq!(route(None, None, None, None).unwrap(), (String::new(), "0.0.0.0".parse().unwrap()));
+        assert_eq!(route(None, None, Some("::".parse().unwrap()), None).unwrap(), (String::new(), "::".parse().unwrap()));
         let client = endpoint("[peers.main]\nprotocol='tcp'\nport=41000\n[forwards.web]\npeer='main'\nservice='web'\nlisten='127.0.0.1:80'", "peers.main");
         assert!(client.validate().is_err());
         let one = "2: veth0@if3 inet 192.0.2.1/30 scope global veth0";

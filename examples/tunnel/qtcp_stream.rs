@@ -8,7 +8,12 @@ use smoltcp::{
     time::{Instant},
     wire::{HardwareAddress, IpAddress, IpCidr},
 };
-use super::{config::SendCache, tuning::Tuning};
+use super::{
+    config::{Mode, Settings, SendCache},
+    firewall::Firewall,
+    network_namespace,
+    tuning::Tuning,
+};
 use std::{
     collections::BTreeMap,
     io::{self, Read},
@@ -785,33 +790,102 @@ impl Drop for QStream {
     }
 }
 
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct TransportGuard {
+    stop: Arc<AtomicBool>,
+    notify: std::sync::Weak<Notify>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for TransportGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(notify) = self.notify.upgrade() { notify.wake(); }
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+type Transport = (TransportGuard, Dialer, async_mpsc::UnboundedReceiver<QStream>);
+
 #[cfg(test)]
 pub fn start(dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16, limit: usize,
-             tuning: Tuning, require_peer_admission: bool) -> Result<(Dialer, async_mpsc::UnboundedReceiver<QStream>), Box<dyn std::error::Error+Send+Sync>> {
-    start_with_storage(dial,interface,local,peer,port,limit,tuning,require_peer_admission,None)
-}
-pub fn start_with_storage(
-    dial: bool,
-    interface: &str,
-    local: IpAddr,
-    peer: Option<IpAddr>,
-    port: u16,
-    limit: usize,
-    tuning: Tuning,
-    require_peer_admission: bool,
-    send_cache: Option<SendCache>,
-) -> Result<
-    (Dialer, async_mpsc::UnboundedReceiver<QStream>),
-    Box<dyn std::error::Error + Send + Sync>,
-> {
-    start_with_shared_listener_limit(dial,interface,local,peer,port,limit,tuning,require_peer_admission,send_cache,None)
+             tuning: Tuning, require_peer_admission: bool) -> Result<Transport, Error> {
+    start_inner(dial,interface,local,peer,port,limit,tuning,require_peer_admission,None,None,None)
 }
 
-pub(super) fn start_with_shared_listener_limit(
-    dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16,
-    limit: usize, tuning: Tuning, require_peer_admission: bool, send_cache: Option<SendCache>,
-    accept_slots: Option<Arc<Semaphore>>,
-) -> Result<(Dialer, async_mpsc::UnboundedReceiver<QStream>), Box<dyn std::error::Error+Send+Sync>> {
+pub(super) fn start_config(config: &Settings, local: IpAddr, accept_slots: Option<Arc<Semaphore>>)
+    -> Result<Transport, Error>
+{
+    let mut config = config.clone();
+    config.local_ip = local;
+    config.dual_stack = false; // each worker owns and cleans up only its family's firewall rule
+    let require_peer_admission = matches!(&config.tls, super::tls_config::TlsConfig::Accept(_));
+    let interface = config.interface.clone();
+    start_inner(config.mode == Mode::Dial,&interface,local,config.peer_ip,
+        config.wire_port,config.max_connections,config.tuning,require_peer_admission,
+        config.send_cache.clone(),accept_slots,Some(config))
+}
+
+fn start_inner(
+    dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16, limit: usize,
+    tuning: Tuning, require_peer_admission: bool, send_cache: Option<SendCache>,
+    accept_slots: Option<Arc<Semaphore>>, config: Option<Settings>,
+) -> Result<Transport, Error> {
+    let shared = Arc::new(Mutex::new(Shared {
+        sockets: SocketSet::new(vec![]), active: BTreeMap::new(), failed: false,
+    }));
+    let notify = Arc::new(Notify::with_fec_profile(tuning.configured_fec())?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (requests, rx) = mpsc::channel();
+    let (accepted, accept_rx) = async_mpsc::unbounded_channel();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let dialer = Dialer { requests, notify: notify.clone() };
+    let worker_notify = notify.clone();
+    let worker_stop = stop.clone();
+    let interface = interface.to_owned();
+    let worker = std::thread::Builder::new().name("qtcp-device".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let initialize = || -> Result<_, Error> {
+                if let Some(namespace) = config.as_ref().and_then(|config| config.transport_namespace.as_ref()) {
+                    network_namespace::enter(namespace, &interface)?;
+                }
+                let firewall = config.as_ref().map(Firewall::install).transpose()?;
+                let routed_transport = config.as_ref().is_some_and(|config| config.transport_namespace.is_some());
+                let reactor = build_reactor(dial,&interface,local,peer,port,limit,tuning,
+                    require_peer_admission,send_cache,accept_slots,shared.clone(),
+                    worker_notify,worker_stop,rx,accepted,routed_transport)?;
+                Ok((reactor, firewall))
+            };
+            match initialize() {
+                Ok((reactor, _firewall)) => {
+                    if ready_tx.send(Ok(())).is_ok() {
+                        if let Err(error) = reactor.run() { eprintln!("qtcp device: {error}"); }
+                    }
+                }
+                Err(error) => { let _ = ready_tx.send(Err(error)); }
+            }
+            let mut failed_dials = Vec::new();
+            if let Ok(mut shared) = shared.lock() {
+                shared.failed = true;
+                for rec in shared.active.values_mut() {
+                    if let Some(reply)=rec.dial_reply.take() { failed_dials.push(reply); }
+                    rec.notify_failure();
+                }
+            }
+            for reply in failed_dials { publish_reply(reply, Err(dead())); }
+        })?;
+    let guard = TransportGuard { stop, notify: Arc::downgrade(&notify), worker: Some(worker) };
+    ready_rx.recv()??;
+    Ok((guard,dialer,accept_rx))
+}
+
+fn build_reactor(
+    dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16, limit: usize,
+    tuning: Tuning, require_peer_admission: bool, send_cache: Option<SendCache>,
+    accept_slots: Option<Arc<Semaphore>>, shared: Arc<Mutex<Shared>>, notify: Arc<Notify>,
+    stop: Arc<AtomicBool>, rx: mpsc::Receiver<(Tuning,Reply)>,
+    accepted: async_mpsc::UnboundedSender<QStream>, routed_transport: bool,
+) -> Result<Reactor, Error> {
     if Some(local) == peer || (dial && peer.is_none()) || port == 0 || (FIRST..=LAST).contains(&port) {
         return Err("use distinct peer IP addresses and qtcp port outside 24000–24999".into());
     }
@@ -833,19 +907,23 @@ pub(super) fn start_with_shared_listener_limit(
         None => LinuxTcpDevice::<MTU>::listen_ip(interface, local, port)?,
     };
     if tuning.configured_fec() { dev.enable_ingress_sack_union(); }
-    // Explicit lab-only link selection. Default stays on IP-routed TX.
-    if std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1") {
+    // Routed namespaces opt in automatically; the explicit environment switch is for labs.
+    if routed_transport
+        || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1")
+    {
         match dev.enable_native_link_gso_auto(interface) {
             Ok(()) => eprintln!("qtcp native link GSO route monitor started"),
             Err(e) => eprintln!("qtcp native GSO fallback to routed backend: {e}"),
         }
     } else if let Ok(mac) = std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP") {
-        let parse = |text: &str| -> io::Result<[u8;6]> {
-            let mut out = [0;6];
+        let parse = |text: &str| -> io::Result<[u8; 6]> {
+            let mut out = [0; 6];
             let parts: Vec<_> = text.trim().split(':').collect();
-            if parts.len() != 6 { return Err(io::Error::other("invalid MAC")); }
+            if parts.len() != 6 {
+                return Err(io::Error::other("invalid MAC"));
+            }
             for (dst, part) in out.iter_mut().zip(parts) {
-                *dst = u8::from_str_radix(part,16).map_err(io::Error::other)?;
+                *dst = u8::from_str_radix(part, 16).map_err(io::Error::other)?;
             }
             Ok(out)
         };
@@ -857,14 +935,18 @@ pub(super) fn start_with_shared_listener_limit(
         // An unconfigured or incompatible qdisc must not silently accept a
         // future pacing plan and transmit it immediately. Never modify qdisc.
         let fq = std::process::Command::new("tc")
-            .args(["qdisc", "show", "dev", interface]).output().ok()
+            .args(["qdisc", "show", "dev", interface])
+            .output()
+            .ok()
             .filter(|o| o.status.success())
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).lines()
-                .any(|line| {
+            .is_some_and(|o| {
+                String::from_utf8_lossy(&o.stdout).lines().any(|line| {
                     let mut words = line.split_whitespace();
-                    words.next() == Some("qdisc") && words.next() == Some("fq")
+                    words.next() == Some("qdisc")
+                        && words.next() == Some("fq")
                         && words.any(|word| word == "root")
-                }));
+                })
+            });
         if fq {
             match dev.enable_kernel_txtime(qtcp_now()) {
                 Ok(()) => eprintln!("qtcp experimental kernel pacing enabled"),
@@ -885,63 +967,43 @@ pub(super) fn start_with_shared_listener_limit(
         // the accepted socket's local endpoint, not the wildcard address.
         iface.set_any_ip(true);
     } else {
-        iface.update_ip_addrs(|a| a.push(IpCidr::new(local.into(), if local.is_ipv4() { 32 } else { 128 })).unwrap());
+        iface.update_ip_addrs(|a| {
+            a.push(IpCidr::new(
+                local.into(),
+                if local.is_ipv4() { 32 } else { 128 },
+            ))
+            .unwrap()
+        });
     }
     // The kernel performs actual routed transmission.
     match peer.unwrap_or(local) {
-        IpAddr::V4(ip) => { iface.routes_mut().add_default_ipv4_route(if ip.is_unspecified() { Ipv4Addr::LOCALHOST } else { ip })?; }
-        IpAddr::V6(ip) => { iface.routes_mut().add_default_ipv6_route(if ip.is_unspecified() { Ipv6Addr::LOCALHOST } else { ip })?; }
+        IpAddr::V4(ip) => {
+            iface
+                .routes_mut()
+                .add_default_ipv4_route(if ip.is_unspecified() {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    ip
+                })?;
+        }
+        IpAddr::V6(ip) => {
+            iface
+                .routes_mut()
+                .add_default_ipv6_route(if ip.is_unspecified() {
+                    Ipv6Addr::LOCALHOST
+                } else {
+                    ip
+                })?;
+        }
     }
     if !iface.brutal_path_persistence_active() {
         eprintln!("qtcp bandwidth history storage unavailable; keeping in-memory history");
     }
-    let shared = Arc::new(Mutex::new(Shared {
-        sockets: SocketSet::new(vec![]),
-        active: BTreeMap::new(),
-        failed: false,
-    }));
-    let notify = Arc::new(Notify::with_fec_profile(tuning.configured_fec())?);
-    let (requests, rx) = mpsc::channel();
-    let (accepted, accept_rx) = async_mpsc::unbounded_channel();
-    let dialer = Dialer {
-        requests,
-        notify: notify.clone(),
-    };
-    std::thread::Builder::new()
-        .name("qtcp-device".into())
-        .spawn(move || {
-            let result = Reactor {
-                dial,
-                peer,
-                port,
-                tuning,
-                limit,
-                require_peer_admission,
-                accept_slots,
-                send_cache,
-                shared: shared.clone(),
-                notify,
-                iface,
-                dev,
-                rx,
-                accepted,
-                next_port: FIRST + u16::from_ne_bytes([seed[0], seed[1]]) % (LAST - FIRST + 1),
-            }
-            .run();
-            if let Err(e) = result {
-                eprintln!("qtcp device: {e}");
-            }
-            let mut failed_dials=Vec::new();
-            if let Ok(mut shared) = shared.lock() {
-                shared.failed = true;
-                for rec in shared.active.values_mut() {
-                    if let Some(reply)=rec.dial_reply.take() {failed_dials.push(reply);}
-                    rec.notify_failure();
-                }
-            }
-            for reply in failed_dials {publish_reply(reply,Err(dead()));}
-        })?;
-    Ok((dialer, accept_rx))
+    Ok(Reactor {
+        dial, peer, port, tuning, limit, require_peer_admission, accept_slots, send_cache,
+        shared, notify, stop, iface, dev, rx, accepted, routed_transport,
+        next_port: FIRST + u16::from_ne_bytes([seed[0], seed[1]]) % (LAST - FIRST + 1),
+    })
 }
 
 fn qtcp_now() -> Instant { Instant::from(std::time::Instant::now()) }
@@ -956,6 +1018,8 @@ struct Reactor {
     send_cache: Option<SendCache>,
     shared: Arc<Mutex<Shared>>,
     notify: Arc<Notify>,
+    stop: Arc<AtomicBool>,
+    routed_transport: bool,
     iface: Interface,
     dev: LinuxTcpDevice<MTU>,
     rx: mpsc::Receiver<(Tuning, Reply)>,
@@ -1016,7 +1080,7 @@ impl Reactor {
         let egress_probe = (egress_probe_us != 0).then(|| smoltcp::time::Duration::from_micros(egress_probe_us));
         let storage_stats = std::env::var("QTCP_LAB_STORAGE_STATS").as_deref() == Ok("1");
         let stream_io_stats=std::env::var("QTCP_LAB_QSTREAM_STATS").as_deref()==Ok("1");
-        let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
+        let native_gso_stats = self.routed_transport || std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
         let mut trace = ReactorTrace::new();
@@ -1027,6 +1091,7 @@ impl Reactor {
         #[cfg(feature="repair-fec-experiment")]
         let mut forced_fec_passes=0u64;
         loop {
+            if self.stop.load(Ordering::Acquire) { return Ok(()); }
             trace.mark("notify_clear");
             self.notify.clear();
             trace.mark("lock");
@@ -1125,7 +1190,7 @@ impl Reactor {
                 let quantum_elapsed = || poll_started.zip(poll_quantum).is_some_and(|(started, duration)| started.elapsed() >= duration);
                 let (poll_result, ingress_ready) =
                     self.iface.poll_cooperative_egress_probe(qtcp_now(), &mut self.dev, sockets,
-                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready() || self.notify.socket_read_ready() || quantum_elapsed(),
+                        || self.stop.load(Ordering::Acquire) || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready() || self.notify.socket_read_ready() || quantum_elapsed(),
                         ingress_first, egress_probe);
                 let progressed = matches!(poll_result, PollResult::SocketStateChanged);
                 if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
@@ -1382,7 +1447,7 @@ mod stream_tests {
             ..Tuning::default()
         };
         for dial in [true,false] {
-            let (dialer,inbound)=start(dial,"lo","127.0.0.1".parse().unwrap(),
+            let (_guard,dialer,inbound)=start(dial,"lo","127.0.0.1".parse().unwrap(),
                 dial.then(||"127.0.0.2".parse().unwrap()),36500,1,tuning,false).unwrap();
             let weak=Arc::downgrade(&dialer.notify);
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1405,8 +1470,8 @@ mod stream_tests {
         };
         let a="127.0.0.1".parse().unwrap();
         let b="127.0.0.2".parse().unwrap();
-        let (client,unused)=start(true,"lo",a,Some(b),36500,1,tuning,false).unwrap();
-        let (server,mut incoming)=start(false,"lo",b,Some(a),36500,1,tuning,false).unwrap();
+        let (_client_guard,client,unused)=start(true,"lo",a,Some(b),36500,1,tuning,false).unwrap();
+        let (_server_guard,server,mut incoming)=start(false,"lo",b,Some(a),36500,1,tuning,false).unwrap();
         let weak_client=Arc::downgrade(&client.notify);
         let weak_server=Arc::downgrade(&server.notify);
         let limit=std::time::Duration::from_secs(5);

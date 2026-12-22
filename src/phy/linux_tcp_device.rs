@@ -75,7 +75,7 @@ pub struct LinuxPacketRxQueueStats {
     pub dropped: u64,
 }
 
-/// IPv4 raw transmit counters. Batching segments in software is not native TSO.
+/// IP raw transmit counters. Batching segments in software is not native TSO.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinuxTcpTxStats {
     pub software_batching: bool,
@@ -246,7 +246,7 @@ struct NativeGso {
 }
 #[cfg(feature = "segmentation-offload")]
 impl NativeGso {
-    fn new(interface: &str, source: [u8; 6], next_hop: [u8; 6]) -> io::Result<Self> {
+    fn new(interface: &str, source: [u8; 6], next_hop: [u8; 6], ipv6: bool) -> io::Result<Self> {
         let name = std::ffi::CString::new(interface)?;
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         if index == 0 {
@@ -278,14 +278,19 @@ impl NativeGso {
         }
         let mut destination: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
         destination.sll_family = libc::AF_PACKET as _;
-        destination.sll_protocol = (libc::ETH_P_IP as u16).to_be();
+        let ethertype = if ipv6 {
+            libc::ETH_P_IPV6
+        } else {
+            libc::ETH_P_IP
+        } as u16;
+        destination.sll_protocol = ethertype.to_be();
         destination.sll_ifindex = index as _;
         destination.sll_halen = 6;
         destination.sll_addr[..6].copy_from_slice(&next_hop);
         let mut ethernet = [0; 14];
         ethernet[..6].copy_from_slice(&next_hop);
         ethernet[6..12].copy_from_slice(&source);
-        ethernet[12..14].copy_from_slice(&[8,0]);
+        ethernet[12..14].copy_from_slice(&ethertype.to_be_bytes());
         Ok(Self { fd, destination, ethernet, plain_pair:None, txtime_enabled:false })
     }
 
@@ -333,33 +338,38 @@ impl NativeGso {
         }
     }
 
-    fn prepare(frame: &mut [u8], mss: u16, ethernet: &[u8;14]) -> Option<([u8;VNET_LEN], u64)> {
+    fn prepare(frame: &mut [u8], mss: u16, ethernet: &[u8; 14]) -> Option<([u8; VNET_LEN], u64)> {
         if frame.len() < 54 || mss == 0 || frame.len() > 14 + u16::MAX as usize {
             return None;
         }
-        let ip_start = 14;
-        let tcp_start = ip_start + usize::from(frame[14] & 15) * 4;
-        if tcp_start < 34 || frame.len() < tcp_start + 20 || frame[23] != 6 {
+        let (_, _, ip_header) = packet_tuple(&frame[14..])?;
+        let ipv6 = frame[14] >> 4 == 6;
+        let tcp_start = 14 + ip_header;
+        let tcp_header = usize::from(frame[tcp_start + 12] >> 4) * 4;
+        let header = tcp_start + tcp_header;
+        if tcp_header < 20 || header >= frame.len() {
             return None;
         }
-        let tcp_header = usize::from(frame[tcp_start+12] >> 4) * 4;
-        let header = tcp_start + tcp_header;
-        if tcp_header < 20 || header >= frame.len() { return None; }
         let count = (frame.len() - header).div_ceil(usize::from(mss));
-        if count < 2 { return None; }
-        frame[..14].copy_from_slice(ethernet);
-        // CHECKSUM_PARTIAL seed: folded IPv4 pseudo header without complement.
-        let mut pseudo = 6 + (frame.len() - tcp_start) as u32;
-        for word in frame[26..34].chunks_exact(2) {
-            pseudo += u32::from(u16::from_be_bytes([word[0],word[1]]));
+        if count < 2 {
+            return None;
         }
-        while pseudo > 0xffff { pseudo = (pseudo & 0xffff) + (pseudo >> 16); }
-        frame[tcp_start+16..tcp_start+18].copy_from_slice(&(pseudo as u16).to_be_bytes());
-        let mut vnet = [0;VNET_LEN];
+        frame[..14].copy_from_slice(ethernet);
+        // CHECKSUM_PARTIAL seed: folded IP pseudo header without complement.
+        let mut pseudo = 6 + (frame.len() - tcp_start) as u32;
+        let addresses = if ipv6 { &frame[22..54] } else { &frame[26..34] };
+        for word in addresses.chunks_exact(2) {
+            pseudo += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while pseudo > 0xffff {
+            pseudo = (pseudo & 0xffff) + (pseudo >> 16);
+        }
+        frame[tcp_start + 16..tcp_start + 18].copy_from_slice(&(pseudo as u16).to_be_bytes());
+        let mut vnet = [0; VNET_LEN];
         vnet[0] = 1; // NEEDS_CSUM
-        vnet[1] = 1; // TCPv4 GSO
+        vnet[1] = if ipv6 { 4 } else { 1 }; // TCPv6 or TCPv4
         for (i, val) in [(2, header as u16), (4, mss), (6, tcp_start as u16), (8, 16)] {
-            vnet[i..i+2].copy_from_slice(&val.to_ne_bytes());
+            vnet[i..i + 2].copy_from_slice(&val.to_ne_bytes());
         }
         Some((vnet, count as u64))
     }
@@ -412,8 +422,6 @@ impl NativeGso {
             return Err(error);
         }
     }
-
-
 }
 
 // A generated pure TCP ACK carrying no application data and no control
@@ -834,7 +842,7 @@ impl LinuxTcpTx {
         // Pending raw packets may not be overtaken by a newly submitted
         // aggregate. Timed GSO is allowed only for a bounded batch.
         if self.pending.is_empty() {
-            if let Some(native) = self.native_gso.as_mut().filter(|_| !v6) {
+            if let Some(native) = self.native_gso.as_mut() {
                 let due = schedule.as_ref().and_then(|plan| {
                     if !native.txtime_enabled { return None; }
                     plan.gso_due(split.segment_count(), split.full_ip_segment_len())
@@ -843,9 +851,8 @@ impl LinuxTcpTx {
                     self.stats.native_gso_timing_fallbacks += 1;
                 } else {
                     let route_ready = match &self.route_service {
-                        Some(service) => match service.current(super::linux_link_route::RouteKey {
-                            local: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[26..30]).unwrap()),
-                            peer: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[30..34]).unwrap()),
+                        Some(service) => match packet_tuple(&frame[14..]).and_then(|(local, peer, _)| {
+                            service.current(super::linux_link_route::RouteKey { local, peer })
                         }) {
                             Some(route) => {
                                 native.ethernet[..6].copy_from_slice(&route.next_hop);
@@ -1354,6 +1361,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             LinuxTcpRxMode::OffloadAware => Some(Self::packet_rx(interface, local, peer, ports)?),
             LinuxTcpRxMode::LegacyIpv4 => None,
         };
+        #[cfg(feature = "socket-tcp")]
+        let history_key = Self::history_key(fd.as_raw_fd(), interface, local, peer);
         Ok(Self {
             fd,
             tx: LinuxTcpTx {
@@ -1388,24 +1397,37 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             local_addresses: if local.is_unspecified() { local_ip_addresses(interface, local)? } else { vec![local] },
             addresses_checked: std::time::Instant::now(),
             #[cfg(feature = "socket-tcp")]
-            history_key: Self::history_key(interface, local, peer),
+            history_key,
         })
     }
     #[cfg(feature = "socket-tcp")]
-    fn history_key(interface: &str, local: IpAddr, peer: Option<IpAddr>) -> String {
+    fn history_key(fd: RawFd, interface: &str, local: IpAddr, peer: Option<IpAddr>) -> String {
         use std::fmt::Write;
         let mut name = String::new();
-        for b in interface.as_bytes() { let _ = write!(&mut name, "{b:02x}"); }
-        // MAC keeps unrelated interfaces with the same name and test IPs
-        // apart. Stable physical/virtual NICs retain it through restart.
-        let mac = if !interface.contains('/') && !interface.is_empty() {
-            std::fs::read_to_string(format!("/sys/class/net/{interface}/address")).ok()
-                .map(|s| s.trim().replace(':',""))
-                .filter(|s| s.len()==12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        } else { None };
+        for byte in interface.as_bytes() {
+            let _ = write!(&mut name, "{byte:02x}");
+        }
+        // Query the socket's actual network namespace. A sysfs mount can
+        // expose interfaces from the application namespace instead.
+        let mut mac = String::new();
+        if !interface.is_empty() && interface.len() < libc::IFNAMSIZ {
+            let mut request: libc::ifreq = unsafe { core::mem::zeroed() };
+            for (dst, &byte) in request.ifr_name.iter_mut().zip(interface.as_bytes()) {
+                *dst = byte as _;
+            }
+            if unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR as _, &mut request) } == 0 {
+                let hardware = unsafe { request.ifr_ifru.ifru_hwaddr };
+                if matches!(hardware.sa_family, libc::ARPHRD_ETHER | libc::ARPHRD_LOOPBACK) {
+                    for &byte in &hardware.sa_data[..6] {
+                        let _ = write!(&mut mac, "{:02x}", byte as u8);
+                    }
+                }
+            }
+        }
+        let mac = if mac.is_empty() { "nomac" } else { &mac };
         let suffix = peer.map(crate::socket::brutal_history::ip_key).unwrap_or_default();
         let local = crate::socket::brutal_history::ip_key(local);
-        format!("l{name}-{}-{local}-{suffix}",mac.as_deref().unwrap_or("nomac"))
+        format!("l{name}-{mac}-{local}-{suffix}")
     }
 
     /// Resolve and enable an explicitly selected native link backend, without
@@ -1414,22 +1436,10 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     /// OUTPUT, NAT or other L3 security policy equivalence.
     #[cfg(feature = "segmentation-offload")]
     pub fn enable_native_link_gso_auto(&mut self, interface: &str) -> io::Result<()> {
-        let IpAddr::V4(local) = self.local else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "native link GSO is IPv4-only; routed IPv6 batching remains available",
-            ));
-        };
-        let initial = match self.peer {
-            Some(IpAddr::V4(peer)) => Some(super::linux_link_route::RouteKey { local, peer }),
-            None => None,
-            Some(IpAddr::V6(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "native link GSO is IPv4-only",
-                ));
-            }
-        };
+        let initial = self.peer.map(|peer| super::linux_link_route::RouteKey {
+            local: self.local,
+            peer,
+        });
         if interface.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1438,7 +1448,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         }
         // The link socket is installed only after the monitor starts. Its
         // placeholder addresses are never used without a resolved route.
-        let mut native = NativeGso::new(interface, [0; 6], [0; 6])?;
+        let mut native = NativeGso::new(interface, [0; 6], [0; 6], self.local.is_ipv6())?;
         self.check_native_rx(&native)?;
         if self.tx.kernel_txtime_offset.is_some() {
             native.enable_txtime();
@@ -1456,7 +1466,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     }
 
     /// Opt-in native GSO on a dedicated, explicitly selected Ethernet link.
-    /// AF_PACKET TX bypasses the IPv4 route and IP OUTPUT firewall; the caller
+    /// AF_PACKET TX bypasses the IP route and IP OUTPUT firewall; the caller
     /// must own the interface, select the actual next-hop MAC, and arrange
     /// routing and policy. The ordinary routed backend remains the default.
     #[cfg(feature = "segmentation-offload")]
@@ -1466,7 +1476,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         source: [u8; 6],
         next_hop: [u8; 6],
     ) -> io::Result<()> {
-        if self.peer.is_none() || self.local.is_ipv6() {
+        if self.peer.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "native link GSO requires one explicitly configured peer",
@@ -1478,7 +1488,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
                 "unicast Ethernet addresses required",
             ));
         }
-        let mut native = NativeGso::new(interface, source, next_hop)?;
+        let mut native = NativeGso::new(interface, source, next_hop, self.local.is_ipv6())?;
         if std::env::var("QTCP_LAB_NATIVE_PLAIN").as_deref()==Ok("1")
             && let (IpAddr::V4(local),Some(IpAddr::V4(peer)))=(self.local,self.peer)
         {
@@ -2799,12 +2809,12 @@ mod tx_tests {
             LinuxTcpDevice::<1200>::listen("qtcp-test", Ipv4Addr::UNSPECIFIED, 12345).unwrap();
         device.enable_native_link_gso_auto("qtcp-test").unwrap();
         let first = RouteKey {
-            local: Ipv4Addr::new(192, 0, 2, 1),
-            peer: Ipv4Addr::new(192, 0, 2, 2),
+            local: Ipv4Addr::new(192, 0, 2, 1).into(),
+            peer: Ipv4Addr::new(192, 0, 2, 2).into(),
         };
         let second = RouteKey {
-            local: Ipv4Addr::new(192, 0, 2, 4),
-            peer: Ipv4Addr::new(192, 0, 2, 3),
+            local: Ipv4Addr::new(192, 0, 2, 4).into(),
+            peer: Ipv4Addr::new(192, 0, 2, 3).into(),
         };
         let first_mac = [2, 0, 0, 0, 0, 2];
         let second_mac = [2, 0, 0, 0, 0, 3];
@@ -2864,8 +2874,9 @@ mod tx_tests {
             ip[2..4].copy_from_slice(&(len as u16).to_be_bytes());
             ip[8] = 64;
             ip[9] = 6;
-            ip[12..16].copy_from_slice(&key.local.octets());
-            ip[16..20].copy_from_slice(&key.peer.octets());
+            let (IpAddr::V4(local), IpAddr::V4(peer)) = (key.local, key.peer) else { panic!("expected IPv4") };
+            ip[12..16].copy_from_slice(&local.octets());
+            ip[16..20].copy_from_slice(&peer.octets());
             ip[20..24].copy_from_slice(&[0x30, 0x39, 0x30, 0x3a]);
             ip[32] = 0x50;
             ip[33] = 0x10;
@@ -3154,9 +3165,9 @@ mod tx_tests {
         let service = device.tx.route_service.as_ref().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
         loop {
-            let first = service.current(super::super::linux_link_route::RouteKey { local, peer });
+            let first = service.current(super::super::linux_link_route::RouteKey { local: local.into(), peer: peer.into() });
             let second =
-                service.current(super::super::linux_link_route::RouteKey { local, peer: other });
+                service.current(super::super::linux_link_route::RouteKey { local: local.into(), peer: other.into() });
             if first.is_some() && second.is_some() {
                 break;
             }
@@ -3178,6 +3189,28 @@ mod tx_tests {
         );
         receive(other, 5800, [early + 70_400; 3]);
         receive(peer, 4600, [late + 70_400; 3]);
+    }
+
+    #[test]
+    fn native_ipv6_gso_metadata_and_partial_checksum_seed() {
+        let mut frame = vec![0u8; 14 + 60 + 102];
+        let ip = &mut frame[14..];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&122u16.to_be_bytes());
+        ip[6] = 6;
+        ip[8..24].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        ip[24..40].copy_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
+        ip[52] = 0x50;
+        let ethernet = [2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x86, 0xdd];
+        let (vnet, count) = NativeGso::prepare(&mut frame, 40, &ethernet).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(&frame[..14], &ethernet);
+        assert_eq!(&vnet[..2], &[1, 4]);
+        for (offset, expected) in [(2, 74), (4, 40), (6, 54), (8, 16)] {
+            assert_eq!(u16::from_ne_bytes(vnet[offset..offset + 2].try_into().unwrap()), expected);
+        }
+        let seed = 2 * (0x2001u16 + 0x0db8) + 1 + 2 + 6 + 122;
+        assert_eq!(u16::from_be_bytes(frame[70..72].try_into().unwrap()), seed);
     }
 
     #[test]
