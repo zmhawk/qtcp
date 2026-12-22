@@ -426,7 +426,7 @@ impl Brutal {
         self.ack_percent = if total < 50 * mss.max(1) as u128 {
             100
         } else {
-            ((100 * delivered / total) as u64).max(80)
+            (100 * delivered / total) as u64
         };
     }
 
@@ -435,8 +435,9 @@ impl Brutal {
     }
 
     pub(super) fn rate(&self) -> u64 {
-        (u128::from(self.target()) * 100 / u128::from(self.ack_percent)).min(u128::from(u64::MAX))
-            as u64
+        // The target is the IP-layer send budget, not a goodput promise.
+        // Loss feedback must not create extra pacing credit.
+        self.target()
     }
 
     pub(super) fn window(&self, mss: usize, srtt: Duration) -> usize {
@@ -705,15 +706,17 @@ mod tests {
     }
 
     #[test]
-    fn compensation_warms_up_caps_and_expires() {
+    fn loss_telemetry_does_not_inflate_wire_budget() {
         let mut cc = Brutal::new(100_000_000, 15);
         let t = Instant::from_millis(1);
         cc.observe(t, 30_000, 10_000, 1000);
         assert_eq!(cc.rate(), 100_000_000);
         cc.observe(t, 60_000, 10_000, 1000);
-        assert_eq!(cc.snapshot(), [100_000_000, 111_111_111, 90, 10_000]);
+        assert_eq!(cc.snapshot(), [100_000_000, 100_000_000, 90, 10_000]);
         cc.observe(t, 0, 120_000, 1000);
-        assert_eq!(cc.rate(), 125_000_000);
+        assert_eq!(cc.rate(), 100_000_000);
+        assert_eq!(cc.snapshot()[2], 42);
+        assert_eq!(cc.window(1000, Duration::from_millis(300)), 5_625_000);
         cc.observe(Instant::from_millis(4000), 50_000, 120_000, 1000);
         assert_eq!(cc.rate(), 100_000_000);
         cc.reset();

@@ -7,16 +7,21 @@
 Linux 应用启用 Cargo 的 `phy-linux-tcp`（默认 Cargo 功能已包含），使用
 `phy::LinuxTcpDevice::<1400>::new(interface, local_ip, peer_ip, ports)`。这里的
 `1400` 是示例 IP MTU，`ports` 使用 `LinuxTcpPorts` 限定对端端口和本地端口。
+Linux 接收路径默认使用非阻塞 `recvmmsg` 批量获取报文，不等待凑满批次；普通报文直接借用接收缓冲区，GRO 记录逐段拆分并复用同一段缓冲区，避免每包分配。这里减少的是用户态接收路径的复制，不是端到端零拷贝。
+
 后端自动读取 Linux 网卡给出的 Virtio 元数据、拆分 GRO 记录，并补全明确标记
 为 partial 的校验和，不需要关闭网卡卸载。默认模式在元数据不可用时明确报错；
 只有调用方显式选择 `LinuxTcpRxMode::LegacyIpv4` 才禁用这项能力。接收侧计数
-通过 `rx_stats()` 获取，接收事件循环可等待 `rx_fd()`。
+通过 `rx_stats()` 获取，接收事件循环可等待 `rx_fd()`；若使用单包轮询，应先通过 `rx_buffered()` 判断是否仍有已读入用户态的记录，再决定是否休眠。
 
 该后端仅用于 Linux 上受控 IPv4 TCP 两端和无 VLAN 标签的 Ethernet 接口，
-需要 `CAP_NET_RAW`。它不接管路由、防火墙或系统 TCP 的 RST。应用若提供
+需要 `CAP_NET_RAW`。它不接管路由、防火墙或系统 TCP 的 RST。 AF_PACKET 接收队列默认申请 32 MiB（Linux 通常将记账值加倍）；具备 CAP_NET_ADMIN 时，如普通套接字受系统上限裁剪，会自动尝试仅此套接字的 RCVBUFFORCE，不修改全系统参数。可通过 `packet_rx_queue_stats()` 查看实际队列容量及累计接收丢包。应用若提供
 自定义 `Device`，需要自行交给协议栈正常的数据报；不会自动适配网卡元数据。
 
-启用 `std` 的实际构建，TCP 乱序重组默认容纳 **512 段**，不依赖下游的
+专用 Ethernet 链路可显式调用 `LinuxTcpDevice::enable_native_link_gso(interface, source_mac, next_hop_mac)` 开启原生 IPv4 TCP GSO。此模式将最多 65535 字节的 IP 聚合交给内核分段，失败时仍走原有路由发送。该接口必须与接收设备一致；调用方负责正确的源 MAC、下一跳、MTU 和链路策略。**它不是普通 IPv4 OUTPUT 路径，不默认启用，也不适用于需要 IP OUTPUT 防火墙、NAT 或策略路由处理的发送链路。** 不改变宿主机 qdisc、路由或网卡卸载配置。
+
+
+启用 `std` 的实际构建，TCP 乱序重组默认容纳 **8192 个不连续区间**，不依赖下游的
 构建脚本或环境变量；`no_std` 默认仍为 4，保留嵌入式内存预算。显式
 `assembler-max-segment-count-*` 功能和 `SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT`
 仍可覆盖默认值（环境变量优先）。这里的分段容量与接收窗口字节数是两回事。
@@ -38,11 +43,17 @@ Linux TCP 后端默认支持把成组的 TCP 数据段一次交给 `sendmmsg`：
 受控协商成立且设备支持批发时才启用小块批发路径；`tx_stats()` 可查实际组数、
 发送调用与丢弃，不能仅凭设备能力标记宣称发送已经合批。
 
-`socket::brutal_history::History` 提供按路径和四小时时段的记忆。调用方为
-每条路径提供明确的标签和私有状态目录，只记录 `lab_brutal_auto_stats()[1]`
-给出的实测交付峰值，不把配置目标或重传算成带宽。监听器可在新 TCP 连接
-建立后、尚未入队应用数据时调用 `prime_brutal_path_history`；较低的历史
-不拖慢当前冷启动值。历史不足时直接用正常 Smart Brutal。
+Smart Brutal 默认在 `Interface` 内按有向的本地 IP、对端 IP 自动共享已验证的交付峰值。
+按每天六个四小时时段保存各自的最高有效交付率；同一时段有记录时以该时段为启动依据，
+没有记录时参考全时段历史峰值，旧峰值仍可指导后续探速。不会因空闲、低负载或时间经过删除峰值。
+
+内置 Linux TCP 设备还默认把历史写入用户状态目录 `$XDG_STATE_HOME/qtcp/bandwidth`
+（未设置时为 `$HOME/.local/state/qtcp/bandwidth`）。根据接口、MAC、本地 IP、对端 IP
+生成有向路径标识，不包含连接临时端口。下次启动设备时自动读取，后台线程合并持久化峰值，
+ACK 路径不进行磁盘读写。存储不可用时保留内存记忆，`brutal_path_persistence_active()`
+可查询是否可用。自定义设备提供稳定身份的 `Device::brutal_history_path()` 后同样自动持久化；
+没有稳定身份的设备仍默认共享进程内历史。应用可用 `brutal_path_bandwidth`
+与 `remember_brutal_path_bandwidth` 导出或导入其它可信历史，但不需要为普通隧道重复实现。
 
 ## 1. 添加依赖
 
@@ -69,7 +80,7 @@ fn new_sender(online_repair: bool) -> Socket<'static> {
     let tx = SocketBuffer::new(vec![0u8; 4 * 1024 * 1024]);
     let mut socket = Socket::new(rx, tx);
 
-    socket.set_lab_brutal(100_000_000, 15); // 目标 100 Mbps；窗口倍率 1.5×
+    socket.set_lab_brutal(100_000_000, 15); // IP 层总发包目标 100 Mbps；窗口倍率 1.5×
 
     if online_repair {
         // 固定估计占位 0 ppm，模型目标 10 ppm，间隔 40 ms，有效期 280 ms。
@@ -91,7 +102,7 @@ fn new_sender(online_repair: bool) -> Socket<'static> {
 
 | API | 配置含义 |
 | --- | --- |
-| `set_lab_brutal(target_bps, gain_tenths)` | 有效载荷目标，单位 bit/s，必须大于 0；窗口倍率以十分之一为单位，`5–100` 对应 0.5×–10×。不保证实收速率。 |
+| `set_lab_brutal(target_bps, gain_tenths)` | IP 层总数据发包目标（新数据、重传、副本及 TCP/IP 头），单位 bit/s，必须大于 0；窗口倍率以十分之一为单位，`5–100` 对应 0.5×–10×。不保证实收速率。 |
 | `set_lab_bbr(true)` | 实验 BBRv1，对照用。与 Brutal、独立 pacing 三选一，不要叠用。 |
 | `set_lab_second_copy_target(loss_ppm, target_ppm, spacing_ms, lifetime_ms)` | 先启用 Brutal，再配置副本预算。固定估计范围 0–100000 ppm，目标 1–1000000 ppm，间隔 1–100 ms；`None` 表示自动计算有效期。返回 `false` 表示预算参数未被接受。应用读入外部配置时，应先验证范围，因为部分非法值会触发断言。 |
 | `set_lab_every_repair_copy()` | 配好预算后调用，使用固定丢包估计。可先用 `set_lab_second_copy_cap(1..=5)` 限制额外份数。 |
@@ -100,10 +111,10 @@ fn new_sender(online_repair: bool) -> Socket<'static> {
 ### Hosted TCP 收发缓冲区
 
 运行在普通操作系统上的 qtcp 集成应调用 `Socket::new_hosted(HostedBufferConfig::default())`，
-由库统一提供每连接 **接收 64 MiB、发送 16 MiB** 的默认值，不按客户端或服务端区分。
+由库统一提供每连接 **接收 256 MiB、发送 128 MiB** 的默认值，不按客户端或服务端区分。
 接收缓存用于保留乱序数据，由库按 TCP 窗口缩放规则通告给对端；它不是网卡队列。
 有内存预算或链路需求时，使用 `HostedBufferConfig::new(rx_bytes, tx_bytes)?` 分别覆盖。
-不可撤销 SACK 的默认逻辑发送跨度为 24 MiB，不是额外分配 24 MiB 载荷内存。
+不可撤销 SACK 的默认逻辑发送跨度为 256 MiB，不是额外分配 256 MiB 载荷内存。默认容量按 2 Gbps、300 ms RTT 留余量（带宽时延积约 71.5 MiB），接收缓存约为 3.6 倍 BDP，发送缓存约为 1.8 倍 BDP；这不是链路速率上限。实际占用取决于分配器和负载；内存受限时可显式配置更小的缓存。
 嵌入式调用方仍通过 `Socket::new(rx, tx)` 自带存储，库不会替它分配缓冲。
 
 ### 智能 Brutal（qtcp 转发器默认档）
@@ -116,21 +127,18 @@ fn new_sender(online_repair: bool) -> Socket<'static> {
 use smoltcp::socket::tcp::SmartBrutalConfig;
 
 // 在 connect/listen 前。默认冷启动 40 Mbps，拥塞窗口倍率 2.0×。
-assert!(socket.set_smart_brutal(SmartBrutalConfig {
-    historical_bps: history_bps,
-    ..Default::default()
-}));
+assert!(socket.set_smart_brutal(SmartBrutalConfig::default()));
 ```
 
-该档统一开启相位 pacing、RACK 丢包恢复和按发送时间筛选超时重传、二次及之后按反馈发副本（8 ms 间隔、最多 5 份额外副本、10 ppm 整组失败目标），以及不可撤销 SACK 私有握手。普通对端仍用标准 SACK。默认逻辑发送跨度是发送缓存的 1.5 倍。对照实验可显式覆盖配置；通用 TCP 和固定 Brutal 的默认行为不变。
+该档统一开启相位 pacing、RACK 丢包恢复和按发送时间筛选超时重传、二次及之后按反馈发副本（8 ms 间隔、最多 5 份额外副本、10 ppm 整组失败目标），以及不可撤销 SACK 私有握手。普通对端仍用标准 SACK。默认逻辑发送跨度取接收缓存和发送缓存 1.5 倍中较大者（默认 256 MiB）；物理发送缓存默认 128 MiB，已确认数据可回收，记录按实际在途跨度增长，带宽采样的报文和选择确认区间预算也随该跨度扩展。 在发送队列暂时没有新数据、当前队首属于恢复期或已经重传过、且没有已判丢待重传段时，如果累计确认仍堵在旧缺口，Brutal 可以在该段最后一次发送后两倍平滑 RTT 启动静默尾部探测，并批量安排其余未确认重传段在各自的探测时限到达后发送。不同缺口不必等待队首逐个恢复，正常 RACK/RTO 调度及副本策略保留。对照实验可显式覆盖配置；通用 TCP 不受影响。
 
-`history_bps: Option<u64>` 来自应用对**同出站路径、同目标、同传输方向、同时段**的历史记录。无可信记录传 `None`；不要把不同接口或路径混用。有历史时，仍以历史实收的 90% 起步。 建连后仍保留已确认的历史和本连接测到的高点，不随近期交付窗口滚出。巡航和排队阶段继续用近期交付率；若历史高点高于常规上探目标，上探阶段会尝试历史高点，一个最小 RTT 后进入排空队列阶段，不把上探目标当成已交付带宽。没有有效的网络交付样本前，使用配置的起点，不拿握手小包或应用空闲估带宽。
+`SmartBrutalConfig::historical_bps` 仅用于显式提供进程外已验证路径历史，默认 `None` 不代表关闭自动历史。库在同一 Interface 内按本地地址与目标地址的有向路径查找已学习峰值。有历史时，仍以历史实收的 90% 起步。 建连后仍保留已确认的历史和本连接测到的高点，不随近期交付窗口滚出。巡航和排队阶段继续用近期交付率；若历史高点高于常规上探目标，上探阶段会尝试历史高点，一个最小 RTT 后进入排空队列阶段，不把上探目标当成已交付带宽。没有有效的网络交付样本前，使用配置的起点，不拿握手小包或应用空闲估带宽。
 
 自动档按 ACK/SACK 的有效交付样本估带宽，保留最近 10 个有效交付轮次的峰值。冷启动用约 2.89 倍的估计交付率作为目标；连续 3 个有效轮次没有至少 25% 的带宽增长，先降速排空队列，再进入 1.25、0.75、1.0 倍的周期探速。阶段按实测 RTT 和在途数据推进，不按固定秒数逐档验收。
 
-发包节拍、正常重传、丢包补偿和副本策略仍由 Brutal/TCP 负责。Brutal 设置的是 **payload 目标**，不是限速；线路发包会根据交付率做丢包补偿。接口 `lab_brutal_auto_stats()` 返回 `[交付率模型, 可保存的实收峰值, 有效带宽样本数, 目标上调次数, 目标下调次数]`。历史只存由连续有效交付轮次支持的实收，不存探速目标或补偿后的发速。
+固定和自动 Brutal 的节拍统一使用 **IP 层总数据发包目标**：新数据、正常重传、副本以及每个数据报文的 TCP/IP 头均占用同一预算，不再以丢包率或协议头额外放大目标。纯 ACK、建连及关闭等控制报文保持独立及时发送，不含以太网等链路层开销。固定档直接填写线路带宽；自动档可按交付样本持续上探或降速，目标不是探速硬上限。接口 `lab_brutal_auto_stats()` 返回 `[交付率模型, 可保存的实收峰值, 有效带宽样本数, 目标上调次数, 目标下调次数]`。历史只存由连续有效交付轮次支持的实收，不存探速目标或发送速率。
 
-第一版每条路径建议只运行一个自动探速的传输连接。库不内置跨进程协调或历史写盘，生产应用必须管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md#智能-brutal-自动档)。
+同路径的连接自动共享历史知识，但尚不共享发送预算。库默认跨进程持久化路径历史，但不内置跨进程发送预算协调，生产应用仍需管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md#智能-brutal-自动档)。
 
 ### BBR 短流节奏对照（实验）
 
@@ -150,26 +158,25 @@ assert!(socket.set_smart_brutal(SmartBrutalConfig {
 **协商与回退。** 拥塞控制本身是发送端策略，手动选 Next 不要求改对端。若希望只有已确认能力的连接才选 Next，应用先把发送 socket 设成 BBRv1，然后在 TCP 已连接、这一方向还没发送任何数据时，把当前连接经过验证的对端应用握手版本交给 `negotiate_lab_bbr_next(Some(LAB_BBR_NEXT_V1))`。无版本、未知版本或太晚收到，继续用 BBRv1，已选 Next 不因重复调用而退回。对于建连之前就已确认能力的场景，可以用 `set_lab_bbr_negotiated(verified_peer_version)` 直接选择；`None` 选择 BBRv1。两种接口都不会添加线上的 TCP 选项或流字节，也不会代替不可撤销 SACK 的独立协商。
 
 
-#### 两端受控桌面客户端：64 MiB 接收档
+#### 两端受控桌面客户端的接收缓冲
 
-已知是自己的桌面客户端时，在建连或监听前分配 **64 MiB** 的 TCP 接收缓冲。
-把原来的小窗口留给普通对端和内存受限设备，不改系统 TCP，不假设普通客户端能调整窗口。
+普通操作系统集成统一使用上述 Hosted TCP 默认缓冲（接收 256 MiB），
+不因选择 BBR Next 改成另一套默认值。不改系统 TCP，不假设普通对端能调整窗口。
 窗口大小由接收端自己通告；BBR Next 和不可撤销 SACK 的能力协商仍然独立。
 
-```rust
-use smoltcp::socket::tcp::{Socket, SocketBuffer};
+需要显式调整发送容量而保留默认接收容量时：
 
-fn new_managed_desktop_receiver(tx_bytes: usize) -> Socket<'static> {
-    const DESKTOP_RX_BYTES: usize = 64 * 1024 * 1024;
-    Socket::new(
-        SocketBuffer::new(vec![0u8; DESKTOP_RX_BYTES]),
-        SocketBuffer::new(vec![0u8; tx_bytes]),
-    )
+```rust
+use smoltcp::socket::tcp::{HostedBufferConfig, HostedBufferError, Socket};
+
+fn new_managed_desktop_receiver(tx_bytes: usize) -> Result<Socket<'static>, HostedBufferError> {
+    let buffers = HostedBufferConfig::new(HostedBufferConfig::DEFAULT_RX_BYTES, tx_bytes)?;
+    Ok(Socket::new_hosted(buffers))
 }
 ```
 
-这是每条连接的接收内存预算，不是要求发送端也分配 64 MiB。它给缺口后的乱序数据留空间，
-不能跳过队首缺口，也不会替代拥塞窗口。多连接应用应单独限制大窗口连接数；没有受控身份或内存预算时用普通档。
+接收缓存给缺口后的乱序数据留空间，不能跳过队首缺口，也不会替代拥塞窗口。
+内存受限设备可以显式选择更小的容量，多连接应用应按实际总内存预算安排并发。
 
 原始实验 BBRv1 继续使用 `socket.set_lab_bbr(true)`，本档不自动启用不可撤销 SACK 或重传副本。对端支持时，可按下文协商不可撤销 SACK。需要做副本对照时，再调用 `socket.set_lab_bbr_repair_feedback(10, 40, 280)`（目标 ppm、间隔 ms、有效期 ms），它用 BBR 的节拍和在途窗口，不启用 Brutal。BBRv1 若单独试副本，也须在建连前配置成熟 SACK/RACK 恢复。副本开关在实验发送端对应 `SMOL_BBR_REPAIR_FEEDBACK=1`；不是库自动读取的变量。
 

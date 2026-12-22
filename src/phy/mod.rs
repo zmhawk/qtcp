@@ -104,7 +104,7 @@ pub mod linux_rx_offload;
 #[cfg(all(feature = "phy-linux-tcp", target_os = "linux"))]
 mod linux_tcp_device;
 #[cfg(all(feature = "phy-linux-tcp", target_os = "linux"))]
-pub use linux_tcp_device::{LinuxTcpDevice, LinuxTcpPorts, LinuxTcpRxMode, LinuxTcpRxStats};
+pub use linux_tcp_device::{LinuxPacketRxQueueStats, LinuxTcpDevice, LinuxTcpPorts, LinuxTcpRxMode, LinuxTcpRxStats};
 
 mod fault_injector;
 #[cfg(feature = "alloc")]
@@ -189,6 +189,11 @@ pub struct PacketMeta {
     /// If `None`, no segmentation will be performed by the device.
     #[cfg(feature = "segmentation-offload")]
     pub segmentation_offload_size: Option<NonZeroU16>,
+
+    /// Experimental per-train pacing plan: first slot on the
+    /// stack clock (microseconds), and wire bits per second.
+    #[cfg(feature = "segmentation-offload")]
+    pub tx_pacing: Option<(i64, u64)>,
 }
 
 /// A description of checksum behavior for a particular protocol.
@@ -270,6 +275,11 @@ impl ChecksumCapabilities {
 #[non_exhaustive]
 #[cfg(feature = "segmentation-offload")]
 pub struct SegmentationCapabilities {
+    /// Device can submit timed IPv4 packets to a verified kernel scheduler.
+    pub kernel_txtime: bool,
+    /// Preferred maximum sparse TCP aggregate payload; absent keeps the
+    /// portable software-train size. This is a device buffer size, not a rate.
+    pub sparse_train_bytes: Option<NonZeroUsize>,
     #[cfg(all(feature = "socket-tcp", feature = "proto-ipv4"))]
     pub tcpv4: Option<NonZeroUsize>,
     #[cfg(all(feature = "socket-tcp", feature = "proto-ipv6"))]
@@ -425,6 +435,15 @@ pub trait Device {
     /// The timestamp must be a number of milliseconds, monotonically increasing since an
     /// arbitrary moment in time, such as system startup.
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>>;
+
+    /// A stable, directed hosted path identity for default persistent Smart
+    /// Brutal history. Generic devices without a stable path still get
+    /// automatic interface-local history. No application needs to implement
+    /// this for the built-in Linux TCP device.
+    #[cfg(all(feature = "std", feature = "socket-tcp"))]
+    fn brutal_history_path(&self) -> Option<(crate::wire::IpAddress, crate::wire::IpAddress, std::string::String)> {
+        None
+    }
 
     /// Get a description of device capabilities.
     fn capabilities(&self) -> DeviceCapabilities;

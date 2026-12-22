@@ -19,14 +19,14 @@ fn hosted_receive_reassembly_keeps_wan_ranges_without_build_overrides() {
     {
         return; // Explicit overrides remain supported for downstream projects.
     }
-    assert_eq!(ASSEMBLER_MAX_SEGMENT_COUNT, 512);
+    assert_eq!(ASSEMBLER_MAX_SEGMENT_COUNT, 8192);
 
     let mut assembler = Assembler::new();
-    for i in 0..512 {
+    for i in 0..ASSEMBLER_MAX_SEGMENT_COUNT {
         assembler.add(2 * i + 1, 1).unwrap();
     }
-    assert_eq!(assembler.iter_data().count(), 512);
-    assert!(assembler.add(1025, 1).is_err());
+    assert_eq!(assembler.iter_data().count(), ASSEMBLER_MAX_SEGMENT_COUNT);
+    assert!(assembler.add(2 * ASSEMBLER_MAX_SEGMENT_COUNT + 1, 1).is_err());
 }
 
 #[cfg(feature = "socket-tcp")]
@@ -35,10 +35,10 @@ fn hosted_tcp_receive_and_transmit_defaults_are_asymmetric() {
     use smoltcp::socket::tcp::{HostedBufferConfig, Socket, SocketBuffer};
 
     let defaults = HostedBufferConfig::default();
-    assert_eq!(defaults.controlled_send_span(), 24 * 1024 * 1024);
+    assert_eq!(defaults.controlled_send_span(), 256 * 1024 * 1024);
     let s = Socket::new_hosted(defaults);
-    assert_eq!(s.recv_capacity(), 64 * 1024 * 1024);
-    assert_eq!(s.send_capacity(), 16 * 1024 * 1024);
+    assert_eq!(s.recv_capacity(), 256 * 1024 * 1024);
+    assert_eq!(s.send_capacity(), 128 * 1024 * 1024);
 
     let config = HostedBufferConfig::new(2 * 1024 * 1024, 1024 * 1024).unwrap();
     let s = Socket::new_hosted(config);

@@ -92,7 +92,7 @@ impl Contig {
 
 /// A buffer (re)assembler.
 ///
-/// Currently, up to a hardcoded limit of 4 or 32 holes can be tracked in the buffer.
+/// The configured number of discontiguous receive ranges can be tracked.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Assembler {
     contigs: [Contig; ASSEMBLER_MAX_SEGMENT_COUNT],
@@ -166,15 +166,13 @@ impl Assembler {
     fn remove_contig_at(&mut self, at: usize) {
         debug_assert!(self.contigs[at].has_data());
 
-        for i in at..self.contigs.len() - 1 {
-            if !self.contigs[i].has_data() {
-                return;
-            }
-            self.contigs[i] = self.contigs[i + 1];
+        if self.contigs.get(at + 1).is_none_or(|c| !c.has_data()) {
+            self.contigs[at] = Contig::empty();
+            return;
         }
-
-        // Removing the last one.
-        self.contigs[self.contigs.len() - 1] = Contig::empty();
+        let used = self.contigs.partition_point(Contig::has_data);
+        self.contigs.copy_within(at + 1..used, at);
+        self.contigs[used - 1] = Contig::empty();
     }
 
     /// Add a contig at the given index, and return a pointer to it.
@@ -183,10 +181,9 @@ impl Assembler {
             return Err(TooManyHolesError);
         }
 
-        for i in (at + 1..self.contigs.len()).rev() {
-            self.contigs[i] = self.contigs[i - 1];
-        }
-
+        let used = self.contigs.partition_point(Contig::has_data);
+        // Only move the occupied prefix, not thousands of unused slots.
+        self.contigs.copy_within(at..used, at + 1);
         self.contigs[at] = Contig::empty();
         Ok(&mut self.contigs[at])
     }
@@ -324,16 +321,11 @@ impl Assembler {
     /// Would return the ranges: ``(0, 100), (300, 400)``
     pub fn iter_data(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         let mut offset = 0;
-        self.contigs.iter().filter_map(move |contig| {
+        self.contigs.iter().take_while(|c| c.has_data()).map(move |contig| {
             offset += contig.hole_size;
             let left = offset;
             offset += contig.data_size;
-            let right = offset;
-            if left < right {
-                Some((left, right))
-            } else {
-                None
-            }
+            (left, offset)
         })
     }
 }

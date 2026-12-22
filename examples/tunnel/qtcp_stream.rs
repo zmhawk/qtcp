@@ -284,13 +284,52 @@ pub fn start(
         LinuxTcpPorts::Accept { local_port: port }
     };
     let mut dev = LinuxTcpDevice::<MTU>::new(interface, local, peer, ports)?;
+    // Explicit lab-only link selection. Default stays on IP-routed TX.
+    if let Ok(mac) = std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP") {
+        let parse = |text: &str| -> io::Result<[u8;6]> {
+            let mut out = [0;6];
+            let parts: Vec<_> = text.trim().split(':').collect();
+            if parts.len() != 6 { return Err(io::Error::other("invalid MAC")); }
+            for (dst, part) in out.iter_mut().zip(parts) {
+                *dst = u8::from_str_radix(part,16).map_err(io::Error::other)?;
+            }
+            Ok(out)
+        };
+        let local_mac = std::fs::read_to_string(format!("/sys/class/net/{interface}/address"))?;
+        dev.enable_native_link_gso(interface, parse(&local_mac)?, parse(&mac)?)?;
+        eprintln!("qtcp explicit native link GSO enabled");
+    }
+    if std::env::var("QTCP_KERNEL_TXTIME").as_deref() == Ok("1") {
+        // An unconfigured or incompatible qdisc must not silently accept a
+        // future pacing plan and transmit it immediately. Never modify qdisc.
+        let fq = std::process::Command::new("tc")
+            .args(["qdisc", "show", "dev", interface]).output().ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).lines()
+                .any(|line| {
+                    let mut words = line.split_whitespace();
+                    words.next() == Some("qdisc") && words.next() == Some("fq")
+                        && words.any(|word| word == "root")
+                }));
+        if fq {
+            match dev.enable_kernel_txtime(qtcp_now()) {
+                Ok(()) => eprintln!("qtcp experimental kernel pacing enabled"),
+                Err(e) => eprintln!("qtcp kernel pacing fallback: {e}"),
+            }
+        } else {
+            eprintln!("qtcp kernel pacing fallback: verified root fq not found");
+        }
+    }
     let mut seed = [0; 8];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
     let mut config = Config::new(HardwareAddress::Ip);
     config.random_seed = u64::from_ne_bytes(seed);
-    let mut iface = Interface::new(config, &mut dev, Instant::now());
+    let mut iface = Interface::new(config, &mut dev, qtcp_now());
     iface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(local), 32)).unwrap());
     iface.routes_mut().add_default_ipv4_route(peer)?;
+    if !iface.brutal_path_persistence_active() {
+        eprintln!("qtcp bandwidth history storage unavailable; keeping in-memory history");
+    }
     let shared = Arc::new(Mutex::new(Shared {
         sockets: SocketSet::new(vec![]),
         active: BTreeMap::new(),
@@ -338,6 +377,7 @@ pub fn start(
     Ok((dialer, accept_rx))
 }
 
+fn qtcp_now() -> Instant { Instant::from(std::time::Instant::now()) }
 fn socket() -> Socket<'static> {
     let mut s = Socket::new_hosted(HostedBufferConfig::default());
     assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
@@ -361,6 +401,8 @@ struct Reactor {
 impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
+        let mut stat_at = std::time::Instant::now();
+        let native_gso_stats = std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some();
         loop {
             self.notify.clear();
             let mut replies = Vec::new();
@@ -433,7 +475,7 @@ impl Reactor {
                 }
 
                 let progressed = matches!(
-                    self.iface.poll(Instant::now(), &mut self.dev, sockets),
+                    self.iface.poll(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
                 );
                 for i in (0..awaiting.len()).rev() {
@@ -479,7 +521,7 @@ impl Reactor {
                 }
                 let flushed = matches!(
                     self.iface
-                        .poll_egress(Instant::now(), &mut self.dev, sockets),
+                        .poll_egress(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
                 );
                 for h in retired {
@@ -493,7 +535,7 @@ impl Reactor {
                 } else {
                     let delay = self
                         .iface
-                        .poll_delay(Instant::now(), sockets)
+                        .poll_delay(qtcp_now(), sockets)
                         .map_or(10_000, |d| d.total_micros());
                     if delay == 0 && (progressed || flushed) {
                         0
@@ -502,6 +544,14 @@ impl Reactor {
                     }
                 }
             };
+            if native_gso_stats && stat_at.elapsed().as_secs() >= 1 {
+                let tx = self.dev.tx_stats();
+                let history = self.iface.ip_addrs().first().and_then(|addr|
+                    self.iface.brutal_path_bandwidth(addr.address(), IpAddress::Ipv4(self.peer)));
+                eprintln!("NATIVE-GSO trains={} fallback={} segments={} history_bps={:?}",
+                    tx.native_gso_trains, tx.native_gso_fallbacks, tx.accepted_segments, history);
+                stat_at = std::time::Instant::now();
+            }
             // Deliver outside the lock: a canceled receiver can drop a stream.
             for (reply, value) in replies {
                 let _ = reply.send(value);

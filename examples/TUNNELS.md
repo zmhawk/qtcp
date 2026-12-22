@@ -7,7 +7,7 @@
 | `tcp` | 透明字节流直接走 qtcp | 关闭，可用 `--tls` 启用 |
 | `h2` | [HTTP/2 CONNECT](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5) → TLS → qtcp | TLS 1.3，ALPN 必须为 `h2`；仅显式 `--h2c` 时关闭 |
 
-两种模式共用同一份 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。H2 的 64 MiB 接收窗口属于 HTTP/2 流量控制，不是 qtcp 的窗口。两端之间不经过系统内核 TCP 转发，也不需要额外的中转程序。H2 示例为每条本地连接新建一条 H2 连接，不演示连接复用。
+两种模式共用同一份 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。Smart Brutal 的同接口同向地址路径历史由 qtcp 库默认共享和分时持久化，重启自动恢复，无须示例单独配置或维护。H2 的 256 MiB 接收窗口（与 qtcp 默认接收缓存同步）属于 HTTP/2 流量控制，不是 qtcp 的窗口。两端之间不经过系统内核 TCP 转发，也不需要额外的中转程序。H2 示例为每条本地连接新建一条 H2 连接，不演示连接复用。H2 本地编码队列为 4 MiB，允许 64 KiB DATA 帧并使用 256 KiB 读取批量，以减少高吞吐下的调度开销。
 
 **仅用于可信隔离实验。** 示例的本地应用端与固定后端使用回环地址；不提供任意目标代理。未启用 TLS 时不加密，仅启用服务端证书时不认证客户端；不适合直接暴露在不可信网络。涉及身份认证的场景应使用双向 TLS 并按需限制访问。核心库不依赖 TLS 或 HTTP/2。
 
@@ -16,8 +16,7 @@
 两个模式都是同一可执行文件，数据面需要 Linux 和 CAP_NET_RAW：
 
 ```sh
-SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT=512 \
-  cargo build --release --example qtcp_tunnel --features phy-linux-tcp
+cargo build --release --example qtcp_tunnel --features phy-linux-tcp
 ```
 
 通用语法：
@@ -99,3 +98,21 @@ sudo ip netns exec qtcp-left target/release/examples/qtcp_tunnel h2 dial qtcp-vl
 - `tunnel/http2.rs`：仅负责 HTTP/2 CONNECT 与流量控制。
 
 退出两个隧道进程及本地后端后清理命名空间：`sudo ip netns del qtcp-left`、`sudo ip netns del qtcp-right`。
+
+### Experimental Linux kernel pacing
+
+专用测试 Ethernet 链路可通过 `QTCP_NATIVE_LINK_GSO_NEXT_HOP=<下一跳MAC>` 显式试用原生 GSO。源 MAC 从所选设备读取，实际实现及回退在 qtcp 库内。它走 AF_PACKET 链路层发送而不是普通 IPv4 OUTPUT，必须确认链路和安全策略允许，不适合直接替换一般公网路由模式。默认仍是正常 IPv4 路由。
+
+`QTCP_KERNEL_TXTIME=1` opts the tunnel example into `SO_TXTIME` on Linux.
+The example verifies a root `fq` qdisc on the configured interface using
+`tc`; if it cannot verify the qdisc or enable the socket option, the
+established user-space pacing remains active. It does not modify qdisc or
+host settings. The library exposes `LinuxTcpDevice::enable_kernel_txtime`
+for applications that have verified their own egress qdisc and provide a
+monotonic stack clock. Only the controlled-peer Smart Brutal path uses
+timed trains; the ordinary congestion and receive-window constraints
+remain. Short RTTs that cannot accommodate one train within the recovery
+timing budget fall back to user-space pacing.
+
+This is an experimental backend, not the default; throughput and CPU
+benefits depend on the workload and kernel.

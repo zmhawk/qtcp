@@ -14,6 +14,15 @@ struct Segment {
     lost: bool,
     retries: u8,
     feedback_sampled: u8,
+    tail_probed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RecoveryTailProbe {
+    pub(super) seq: TcpSeqNumber,
+    pub(super) len: usize,
+    pub(super) sent: Instant,
+    pub(super) due: Instant,
 }
 
 impl Segment {
@@ -419,6 +428,55 @@ impl Engine {
     pub(super) fn has_head(&self, ack: TcpSeqNumber) -> bool {
         self.until.is_none() && self.tx.front().is_some_and(|x| x.lo == ack)
     }
+    /// If recovery has no declared loss work left, a silent head repair
+    /// can need a probe before the coarse RTO. Use its last wire send time.
+    pub(super) fn recovery_tail_head(&self, ack: TcpSeqNumber, win: usize)
+        -> Option<(TcpSeqNumber, usize, Instant)> {
+        if !self.has_head(ack) || self.has_loss() || self.waiting_for_rto_head() {
+            return None;
+        }
+        // An episode may already have ended at its earlier recovery boundary
+        // even though a later retransmission is still missing.
+        let in_recovery = self.in_recovery();
+        self.tx.front().filter(|x| !x.sacked && !x.lost && x.len() <= win
+            && !x.tail_probed && (in_recovery || x.retries != 0))
+            .map(|x| (x.lo, x.len(), x.sent))
+    }
+
+    /// Once the tail is quiet, snapshot all unconfirmed repair candidates,
+    /// not merely SND.UNA. Each has its own age-based deadline. This scan
+    /// happens once per tail episode, not on every ACK or dispatch.
+    pub(super) fn recovery_tail_candidates(&self, ack: TcpSeqNumber, win: usize, delay: Duration)
+        -> VecDeque<RecoveryTailProbe> {
+        if !self.has_head(ack) || self.has_loss() || self.waiting_for_rto_head() {
+            return VecDeque::new();
+        }
+        let in_recovery = self.in_recovery();
+        let mut candidates: Vec<_> = self.tx.iter().filter(|x| !x.sacked && !x.lost
+            && !x.tail_probed && x.hi - ack <= win
+            && (x.retries != 0 || (in_recovery && x.lo == ack)))
+            .map(|x| RecoveryTailProbe {seq:x.lo, len:x.len(), sent:x.sent, due:x.sent + delay})
+            .collect();
+        candidates.sort_unstable_by_key(|p| (p.due, p.seq - ack));
+        candidates.into()
+    }
+
+    pub(super) fn recovery_tail_candidate_valid(&self, p: RecoveryTailProbe, ack: TcpSeqNumber, win: usize) -> bool {
+        if self.until.is_some() || p.seq < ack || p.seq + p.len - ack > win {
+            return false;
+        }
+        self.tx.binary_search_by(|x| if x.lo == p.seq { core::cmp::Ordering::Equal } else if x.lo < p.seq { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }).ok().is_some_and(|i| {
+            let x = &self.tx[i];
+            !x.sacked && !x.lost && !x.tail_probed && x.len() == p.len && x.sent == p.sent
+        })
+    }
+
+    pub(super) fn recovery_tail_probe_sent(&mut self, p: RecoveryTailProbe) {
+        if let Ok(i) = self.tx.binary_search_by(|x| if x.lo == p.seq { core::cmp::Ordering::Equal } else if x.lo < p.seq { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }) {
+            self.tx[i].tail_probed = true;
+        }
+    }
+
     pub(super) fn next_head_retransmit_number(&self, ack: TcpSeqNumber) -> Option<u8> {
         self.tx.front().filter(|s| s.lo == ack && !s.sacked)
             .map(|s| s.retries.saturating_add(1))
@@ -495,7 +553,7 @@ impl Engine {
         // Keep known SACKed data unless the cumulative head looks reneged.
         // Classify outstanding unsacked segments outside pipe so recovery can start.
         // A Brutal timeout does not prove every outstanding unsacked packet was
-        // lost. Don't let the repair sweep inflate its loss-compensation rate.
+        // lost. Don't let the repair sweep inflate its loss estimate.
         self.rto_head_end = None;
         self.rto_head_deadline = None;
         self.rto_first_repair = None;
@@ -616,6 +674,7 @@ impl Engine {
                 sent: now,
                 retries: 0,
                 feedback_sampled: 0,
+                tail_probed: false,
                 lost: false,
                 sacked: false,
             });
@@ -1201,6 +1260,41 @@ mod tests {
         Instant::from_millis(n)
     }
 
+
+    #[test]
+    fn silent_tail_batches_multiple_unconfirmed_repairs_without_waiting_for_head_ack() {
+        let mut e = Engine::default();
+        let lo = TcpSeqNumber(100);
+        for i in 0..3 {
+            let seq = lo + i * 100;
+            e.sent(seq, seq + 100, seq, ms(0), lo);
+        }
+        // Only the first and third original packets needed a normal retry.
+        e.sent(lo, lo + 100, lo + 300, ms(300), lo);
+        e.sent(lo + 200, lo + 300, lo + 300, ms(310), lo);
+        let q = e.recovery_tail_candidates(lo, 300, Duration::from_millis(600));
+        assert_eq!(q.len(), 2);
+        assert_eq!((q[0].seq,q[0].due),(lo,ms(900)));
+        assert_eq!((q[1].seq,q[1].due),(lo+200,ms(910)));
+        assert!(e.recovery_tail_candidate_valid(q[0],lo,300));
+        assert!(e.recovery_tail_candidate_valid(q[1],lo,300));
+        e.recovery_tail_probe_sent(q[0]);
+        assert!(!e.recovery_tail_candidate_valid(q[0],lo,300));
+        assert!(e.recovery_tail_candidate_valid(q[1],lo,300));
+        assert_eq!(e.recovery_tail_candidates(lo,300,Duration::from_millis(600)).len(),1);
+    }
+
+    #[test]
+    fn silent_head_retry_remains_probe_eligible_after_recovery_episode() {
+        let mut e = Engine::default();
+        let lo = TcpSeqNumber(100);
+        e.sent(lo, lo + 100, lo, ms(0), lo);
+        assert_eq!(e.recovery_tail_head(lo, 100), None);
+        e.sent(lo, lo + 100, lo + 100, ms(300), lo);
+        assert!(!e.in_recovery());
+        assert_eq!(e.recovery_tail_head(lo, 100), Some((lo, 100, ms(300))));
+        assert_eq!(e.recovery_tail_head(lo, 99), None);
+    }
 
     #[test]
     fn repair_lower_bound_tracks_ack_and_is_invalidated_by_new_older_loss() {

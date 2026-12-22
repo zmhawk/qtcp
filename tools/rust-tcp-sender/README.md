@@ -28,18 +28,19 @@ The data-integrity runs were not throughput remeasurements.
 
 [本测试工具的环境变量与复测命令](lab-configuration.md) · [Rust 库接入文档](../../CONFIGURATION.md)
 
-`SMOL_BRUTAL_MBPS=100 SMOL_BRUTAL_GAIN=15` selects a 100 Mbps TCP payload
+`SMOL_BRUTAL_MBPS=100 SMOL_BRUTAL_GAIN=15` selects a 100 Mbps IP-layer data wire-rate
 target and a 1.5× window gain. Omit both to keep the previous behavior.
 Do not set `SMOL_BBR_V1=1` or `SMOL_PACING` alongside Brutal.
 
-The first implementation follows the single-socket rate/window policy of
-[HyNetworks TCP Brutal v2.0.2](https://github.com/HyNetworks/tcp-brutal/tree/v2.0.2):
-four one-second bins, 50-segment-equivalent warm-up, minimum 80% ACK ratio
-(maximum 1.25× pacing compensation), and a window of compensated rate × SRTT ×
-gain (minimum four segments). The Rust estimator uses bytes rather than
-Linux's segment counters. It consumes deduplicated ACK/SACK delivery and loss
+The original implementation followed the single-socket rate/window policy of
+[HyNetworks TCP Brutal v2.0.2](https://github.com/HyNetworks/tcp-brutal/tree/v2.0.2).
+The current implementation uses four one-second bins and a 50-segment-equivalent
+warm-up for delivery telemetry, with no loss-rate gross-up. The send window is
+configured wire rate × SRTT × gain (minimum four segments). The Rust estimator
+uses bytes rather than Linux's segment counters. Historical experiments with
+the original payload-target semantics must not be compared as equal wire budgets. It consumes deduplicated ACK/SACK delivery and loss
 declared by the mature recovery journal; fallback loss outside that journal
-is not included. New data and retransmissions share the existing pacer;
+is not included. New data, retransmissions, extra copies and their IP/TCP headers share the existing pacer;
 actual goodput can still be limited by the peer's advertised window, recovery
 latency or the path. No TCP wire change, no new peer requirement, no FEC and
 no multi-socket group scheduling. It does not discover capacity and should
@@ -170,8 +171,8 @@ use the resulting samples only for same-fixture comparisons.
 
 With `LINK_MBIT=100 QUEUE_PACKETS=1800`, compare `linux-bbr` and
 `rust-brutal-profile-base` with the receiver's existing automatic buffer.
-Set the link rate in the isolated fixture; the sender uses a payload target,
-not an additional wire cap.
+Set the link rate in the isolated fixture; the sender uses an IP-layer data wire-rate target,
+not an additional payload-rate target.
 
 Use `RX_SOCKET_MIB=8` for a socket-local controlled receiver buffer
 (Linux reports twice the request through `SO_RCVBUF`; this is not the

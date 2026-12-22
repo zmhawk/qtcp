@@ -12,7 +12,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const TTL: i64 = 7 * 86400;
 const SLOT_SECONDS: i64 = 4 * 3600;
 const SLOTS: i64 = 6;
 const LIMIT_PER_SLOT: usize = 96;
@@ -115,7 +114,7 @@ fn read_rows(path: &Path, now: i64) -> io::Result<Vec<Row>> {
         else {
             continue;
         };
-        if !(now - TTL..=now).contains(&at) || bps == 0 {
+        if at > now || bps == 0 {
             continue;
         }
         rows.push(Row {
@@ -132,21 +131,16 @@ fn read_rows(path: &Path, now: i64) -> io::Result<Vec<Row>> {
 
 fn prior(rows: &[Row], at: i64, offset: i64) -> Option<u64> {
     let slot = bucket(at, offset);
-    let mut rates: Vec<_> = rows
-        .iter()
+    rows.iter()
         .filter(|r| bucket(r.at, offset) == slot)
         .map(|r| r.bps)
-        .collect();
-    rates.sort_unstable();
-    match rates.len() {
-        0 => None,
-        1..=2 => Some(rates[0]),
-        n => Some(rates[(4 * n).div_ceil(5) - 1]),
-    }
+        .max()
 }
 
 fn prune(rows: &mut Vec<Row>, offset: i64) {
-    rows.sort_by_key(|r| std::cmp::Reverse(r.at));
+    // Keep the best measured rates, not just the newest. A bounded file
+    // must never evict the slot peak merely because it is old.
+    rows.sort_by_key(|r| (std::cmp::Reverse(r.bps), std::cmp::Reverse(r.at)));
     let mut n = [0; SLOTS as usize];
     rows.retain(|r| {
         let slot = bucket(r.at, offset) as usize;
@@ -188,8 +182,8 @@ impl History {
         })
     }
 
-    /// Starting history estimate in bits per second, if the current
-    /// four-hour local-time slot has an observation in the last seven days.
+    /// Highest verified delivery rate in the current four-hour local-time
+    /// slot. Previously verified observations do not expire.
     pub fn prior(&self) -> Option<u64> {
         self.prior
     }
@@ -236,6 +230,164 @@ impl History {
     }
 }
 
+// Default hosted path memory. Six four-hour slots retain the highest
+// qualified rate indefinitely. This is intentionally separate from the
+// legacy session-sample format above; no TTL or percentile can erase a peak.
+pub(crate) const PEAK_SLOTS: usize = 6;
+
+pub(crate) fn current_slot() -> usize {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|t| ((t.as_secs() / SLOT_SECONDS as u64) % PEAK_SLOTS as u64) as usize)
+        .unwrap_or(0)
+}
+
+fn default_state_dir() -> Option<PathBuf> {
+    #[allow(deprecated)]
+    let home = std::env::var_os("HOME").filter(|p| !p.is_empty()).map(PathBuf::from)
+        .or_else(std::env::home_dir);
+    let root = std::env::var_os("XDG_STATE_HOME").filter(|p| !p.is_empty())
+        .map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| home.map(|p| p.join(".local/state")))?;
+    Some(root.join("qtcp").join("bandwidth"))
+}
+
+fn read_peaks(path: &Path) -> io::Result<[u64; PEAK_SLOTS]> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok([0;PEAK_SLOTS]),
+        Err(e) => return Err(e),
+    };
+    if f.metadata()?.len() > MAX_HISTORY_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized qtcp peak file"));
+    }
+    let mut lines = BufReader::new(f).lines();
+    if lines.next().transpose()?.as_deref() != Some("qtcp-peaks-v1") {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid qtcp peak file"));
+    }
+    let mut out = [0;PEAK_SLOTS];
+    for v in &mut out {
+        *v = lines.next().transpose()?.and_then(|s| s.parse().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid qtcp peak rate"))?;
+    }
+    Ok(out)
+}
+
+fn write_peaks(dir: &Path, key: &str, pending: &[u64; PEAK_SLOTS]) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    let path = dir.join(format!("{key}.peaks"));
+    let lock = dir.join(format!("{key}.peaks.lock"));
+    let _guard = lock_file(&lock)?;
+    let mut peaks = read_peaks(&path)?;
+    let before = peaks;
+    for (v, new) in peaks.iter_mut().zip(pending) { *v = (*v).max(*new); }
+    if peaks == before { return Ok(()); }
+    let (_, nonce) = clock()?;
+    let temp = path.with_extension(format!("pending.{nonce}"));
+    let mut file = options().write(true).create_new(true).open(&temp)?;
+    let result = (|| {
+        writeln!(file,"qtcp-peaks-v1")?;
+        for v in peaks { writeln!(file,"{v}")?; }
+        file.sync_data()?;
+        drop(file);
+        fs::rename(&temp,&path)?;
+        // Ensure the atomic rename itself survives a clean filesystem flush.
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result
+}
+
+struct Writer {
+    sender: Option<std::sync::mpsc::Sender<(usize,u64)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
+/// Each hosted interface loads its stable directed path once. Only newly
+/// qualified slot peaks are sent to a lazily started background writer.
+/// The ACK/packet loop never performs file I/O or waits on a file lock.
+pub(crate) struct PersistentPeaks {
+    dir: PathBuf,
+    key: String,
+    peaks: [u64; PEAK_SLOTS],
+    writer: Option<Writer>,
+    healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PersistentPeaks {
+    pub(crate) fn open_default(key: &str) -> io::Result<Option<Self>> {
+        let Some(dir) = default_state_dir() else { return Ok(None); };
+        Self::open(dir, key).map(Some)
+    }
+
+    fn open(dir: PathBuf, key: &str) -> io::Result<Self> {
+        if !path_key(key) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid qtcp path key"));
+        }
+        let peaks = read_peaks(&dir.join(format!("{key}.peaks")))?;
+        Ok(Self {
+            dir, key: key.to_owned(), peaks, writer: None,
+            healthy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        })
+    }
+
+    pub(crate) fn peaks(&self) -> [u64; PEAK_SLOTS] { self.peaks }
+    pub(crate) fn healthy(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record(&mut self, slot: usize, bps: u64) {
+        if bps <= self.peaks[slot] { return; }
+        if self.writer.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel::<(usize,u64)>();
+            let (dir, key, healthy) = (self.dir.clone(), self.key.clone(), self.healthy.clone());
+            let thread = std::thread::Builder::new().name("qtcp-history".into()).spawn(move || {
+                let mut pending = [0u64;PEAK_SLOTS];
+                loop {
+                    let disconnected = match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
+                        Ok((slot, rate)) => { pending[slot] = pending[slot].max(rate); false }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
+                    };
+                    for (slot, rate) in receiver.try_iter() { pending[slot] = pending[slot].max(rate); }
+                    if pending.iter().any(|&v| v != 0) {
+                        let result = write_peaks(&dir,&key,&pending);
+                        healthy.store(result.is_ok(),Ordering::Relaxed);
+                        if result.is_ok() { pending = [0;PEAK_SLOTS]; }
+                    }
+                    if disconnected { break; }
+                }
+            });
+            let Ok(thread) = thread else {
+                self.healthy.store(false,Ordering::Relaxed);
+                return;
+            };
+            self.writer = Some(Writer { sender: Some(sender), thread: Some(thread) });
+        }
+        if self.writer.as_ref().unwrap().sender.as_ref().unwrap().send((slot,bps)).is_ok() {
+            self.peaks[slot] = bps;
+        } else {
+            self.healthy.store(false,Ordering::Relaxed);
+            self.writer.take();
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,7 +409,27 @@ mod tests {
     }
 
     #[test]
-    fn history_excludes_other_slots_stale_and_future_records() -> io::Result<()> {
+    fn default_peaks_merge_across_process_handles_and_reopen_without_expiry() -> io::Result<()> {
+        let dir = Directory::unique()?;
+        {
+            let mut a = PersistentPeaks::open(dir.0.clone(), "path")?;
+            let mut b = PersistentPeaks::open(dir.0.clone(), "path")?;
+            assert_eq!(a.peaks(), [0; PEAK_SLOTS]);
+            a.record(0, 1_800_000_000);
+            b.record(1, 800_000_000);
+            b.record(0, 900_000_000);
+            a.record(0, 100_000_000); // never replaces a higher peak
+        } // writers flush on drop; independent writers merge under lock
+        let reopened = PersistentPeaks::open(dir.0.clone(), "path")?;
+        assert_eq!(reopened.peaks(), [1_800_000_000, 800_000_000, 0, 0, 0, 0]);
+        assert_eq!(PersistentPeaks::open(dir.0.clone(), "other")?.peaks(), [0; PEAK_SLOTS]);
+        // Peak format has no timestamp or age-based pruning.
+        assert!(fs::read_to_string(dir.0.join("path.peaks"))?.starts_with("qtcp-peaks-v1\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn history_preserves_old_peaks_and_excludes_other_slots_and_future_records() -> io::Result<()> {
         let dir = Directory::unique()?;
         let now = clock()?.0;
         fs::create_dir_all(&dir.0)?;
@@ -272,7 +444,7 @@ mod tests {
                 now + 86400
             ),
         )?;
-        assert_eq!(History::open(&dir.0, "wan", 480)?.prior(), Some(100));
+        assert_eq!(History::open(&dir.0, "wan", 480)?.prior(), Some(999));
         assert_eq!(History::open(&dir.0, "another", 480)?.prior(), None);
         Ok(())
     }
@@ -303,12 +475,12 @@ mod tests {
     }
 
     #[test]
-    fn history_uses_p80_when_enough_samples_exist() -> io::Result<()> {
+    fn history_retains_the_peak_when_more_samples_exist() -> io::Result<()> {
         let dir = Directory::unique()?;
         for rate in [10, 20, 30, 40, 50] {
             History::open(&dir.0, "wan", 480)?.record(rate)?;
         }
-        assert_eq!(History::open(&dir.0, "wan", 480)?.prior(), Some(40));
+        assert_eq!(History::open(&dir.0, "wan", 480)?.prior(), Some(50));
         assert_eq!(
             History::open(&dir.0, "../outside", 480)
                 .err()

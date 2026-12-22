@@ -107,6 +107,7 @@ pub(super) struct Sampler {
     // the last valid wire SACK ranges as hints, not as the receipt authority.
     previous_journal_sacks: [(u64, u64); 3],
     pub(super) journal_budget: Option<usize>,
+    controlled_span_budget: Option<usize>,
     selectively_delivered: BTreeMap<u64, u64>,
     #[cfg(test)]
     walk_all_nonjournal: bool,
@@ -230,7 +231,9 @@ impl Sampler {
         let units = if stride == 0 { 1 } else { len.div_ceil(stride as usize) };
         let used = if self.lab_fifo_train && self.fifo.is_some() { self.fifo_units }
             else { self.fifo.as_ref().map_or(self.records.len(), VecDeque::len) };
-        if used.saturating_add(units) > self.journal_budget.unwrap_or(MAX_RECORDS) {
+        let limit = self.journal_budget.unwrap_or(MAX_RECORDS)
+            .max(self.controlled_span_budget.unwrap_or(0));
+        if used.saturating_add(units) > limit {
             self.fail_closed(3);
             return;
         }
@@ -319,6 +322,13 @@ impl Sampler {
         // of disjoint SACKs. The factor of two leaves room for tree overhead.
         let estimate = 2 * (core::mem::size_of::<Packet>() + core::mem::size_of::<u64>());
         self.journal_budget = Some((tx_bytes / estimate).max(1));
+    }
+
+    /// Scale delivery metadata with the negotiated logical span, not only
+    /// the physical payload budget. Do not switch the selected SACK algorithm.
+    pub(super) fn provision_controlled_span(&mut self, span_bytes: usize) {
+        let records = span_bytes.div_ceil(super::lab_sparse_tx::BLOCK_BYTES / 2).max(MAX_RECORDS);
+        self.controlled_span_budget = Some(records);
     }
 
     pub(super) fn select_fifo(&mut self, enable: bool) {
@@ -585,7 +595,8 @@ impl Sampler {
         self.anchor = Some(wire_ack);
         #[cfg(test)]
         let mut last = ack;
-        let max_ranges = if self.large_sack { 8192 } else { MAX_RANGES };
+        let max_ranges = (if self.large_sack { 8192 } else { MAX_RANGES })
+            .max(self.controlled_span_budget.unwrap_or(0));
         for (a, b) in reports.into_iter().flatten() {
             let (a, b) = (
                 self.offset(TcpSeqNumber(a as i32)),
@@ -711,6 +722,28 @@ mod tests {
     use super::*;
     fn us(n: i64) -> Instant {
         Instant::from_micros(n)
+    }
+
+    #[test]
+    fn hosted_controlled_sampler_supports_gigabit_sequence_span() {
+        let mut s = Sampler::default();
+        s.provision_controlled_span(256 * 1024 * 1024);
+        assert!(!s.shares_receipts());
+        let start = TcpSeqNumber(100);
+        let n = MAX_RECORDS + 4096;
+        // More in-flight records than the legacy guard could represent.
+        for i in 0..n { s.sent(start + i * 1360, 1360, us(i as i64 + 1)); }
+        assert_eq!(s.guard_snap()[0], 0);
+        // Thousands of disjoint receipts must not disable delivery sampling.
+        for i in 0..2048 {
+            let lo = start + (2 * i + 1) * 1360;
+            s.ack(start, [Some((lo.0 as u32,(lo+1360).0 as u32)),None,None], us(400_000+i as i64));
+        }
+        assert_eq!(s.guard_snap()[0], 0);
+        let end = start + n * 1360;
+        s.ack(end, [None;3], us(800_000));
+        assert_eq!(s.feedback().0, (n * 1360) as u64);
+        assert_eq!(s.feedback().1, 0);
     }
 
     #[test]

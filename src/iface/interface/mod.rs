@@ -153,6 +153,10 @@ pub struct InterfaceInner {
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_updated: Instant,
     routes: Routes,
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    brutal_path_history: alloc::collections::BTreeMap<(IpAddress, IpAddress), [u64; 6]>,
+    #[cfg(all(feature = "std", feature = "socket-tcp"))]
+    brutal_path_persistence: Option<(IpAddress, IpAddress, crate::socket::brutal_history::PersistentPeaks)>,
     #[cfg(feature = "multicast")]
     multicast: multicast::State,
 }
@@ -263,6 +267,22 @@ impl Interface {
             }
         }
 
+        #[cfg(all(feature = "std", feature = "socket-tcp"))]
+        let brutal_path_persistence = device.brutal_history_path().and_then(|(local, remote, key)| {
+            crate::socket::brutal_history::PersistentPeaks::open_default(&key)
+                .ok().flatten().map(|store| (local, remote, store))
+        });
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let brutal_path_history = {
+            #[allow(unused_mut)]
+            let mut history = alloc::collections::BTreeMap::new();
+            #[cfg(feature = "std")]
+            if let Some((local, remote, store)) = &brutal_path_persistence {
+                history.insert((*local, *remote), store.peaks());
+            }
+            history
+        };
+
         Interface {
             fragments: FragmentsBuffer {
                 #[cfg(feature = "proto-sixlowpan")]
@@ -281,6 +301,10 @@ impl Interface {
                 ip_addrs: Vec::new(),
                 any_ip: false,
                 routes: Routes::new(),
+                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+                brutal_path_history,
+                #[cfg(all(feature = "std", feature = "socket-tcp"))]
+                brutal_path_persistence,
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
                 #[cfg(feature = "multicast")]
@@ -304,6 +328,37 @@ impl Interface {
                 rand,
             },
         }
+    }
+
+    /// Highest qualified payload delivery rate on this interface's directed
+    /// source/destination path. Shared automatically by Smart Brutal sockets.
+    /// No traffic is generated for learning, and idle or low-load samples do
+    /// not expire an already learned value.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub fn brutal_path_bandwidth(&self, local: IpAddress, remote: IpAddress) -> Option<u64> {
+        self.inner.brutal_path_bandwidth(local, remote)
+    }
+
+    /// The peak from the current four-hour slot, or the overall peak if
+    /// there is no observation in the current slot.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub fn brutal_path_starting_bandwidth(&self, local: IpAddress, remote: IpAddress) -> Option<u64> {
+        self.inner.brutal_path_starting_bandwidth(local, remote)
+    }
+
+    /// Whether a stable hosted path has persistent storage available. A
+    /// storage error never disables the in-memory history or the connection.
+    #[cfg(all(feature = "std", feature = "socket-tcp"))]
+    pub fn brutal_path_persistence_active(&self) -> bool {
+        self.inner.brutal_path_persistence.as_ref().is_some_and(|(_, _, p)| p.healthy())
+    }
+
+    /// Import a previously measured path rate, for example from an application
+    /// restoring its persisted path history. Normal connections need not call
+    /// this: the interface records qualified feedback automatically.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub fn remember_brutal_path_bandwidth(&mut self, local: IpAddress, remote: IpAddress, bps: u64) {
+        self.inner.remember_brutal_path_bandwidth(local, remote, bps);
     }
 
     /// Get the socket context.
@@ -832,6 +887,43 @@ impl Interface {
 }
 
 impl InterfaceInner {
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) fn brutal_path_bandwidth(&self, local: IpAddress, remote: IpAddress) -> Option<u64> {
+        self.brutal_path_history.get(&(local, remote))
+            .and_then(|peaks| peaks.iter().copied().max().filter(|&v| v != 0))
+    }
+
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    fn brutal_path_slot() -> usize {
+        #[cfg(feature = "std")]
+        return crate::socket::brutal_history::current_slot();
+        #[cfg(not(feature = "std"))]
+        return 0;
+    }
+
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) fn brutal_path_starting_bandwidth(&self, local: IpAddress, remote: IpAddress) -> Option<u64> {
+        let peaks = self.brutal_path_history.get(&(local, remote))?;
+        let slot = peaks[Self::brutal_path_slot()];
+        if slot != 0 { Some(slot) } else { peaks.iter().copied().max().filter(|&v| v != 0) }
+    }
+
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) fn remember_brutal_path_bandwidth(&mut self, local: IpAddress, remote: IpAddress, bps: u64) {
+        if bps == 0 { return; }
+        let slot = Self::brutal_path_slot();
+        let old = self.brutal_path_history.entry((local, remote)).or_default();
+        if bps > old[slot] {
+            old[slot] = bps;
+            #[cfg(feature = "std")]
+            if let Some((src, dst, store)) = self.brutal_path_persistence.as_mut() {
+                if *src == local && *dst == remote {
+                    store.record(slot, bps);
+                }
+            }
+        }
+    }
+
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn now(&self) -> Instant {
         self.now

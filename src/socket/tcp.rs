@@ -107,13 +107,14 @@ pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
 pub struct SmartBrutalConfig {
     /// Previously verified payload bit/s on the same path and direction, if known.
     pub historical_bps: Option<u64>,
+    /// Cold-start IP-layer send budget in bit/s.
     pub fallback_bps: u64,
     pub window_gain_tenths: u16,
     pub phase_pacing: bool,
     pub repair_copies: bool,
     /// Offer irrevocable SACK on SYN; ordinary peers continue with standard SACK.
     pub controlled_sack: bool,
-    /// Override the default logical span of 1.5× the socket's send buffer.
+    /// Override the default logical span, at least the receive buffer or 1.5× send buffer.
     pub controlled_send_span: Option<usize>,
 }
 
@@ -135,8 +136,12 @@ impl Default for SmartBrutalConfig {
 #[cfg(feature = "alloc")]
 const MAX_CONTROLLED_SEND_SPAN: usize = (i32::MAX as usize) / 2;
 #[cfg(feature = "alloc")]
-fn default_controlled_send_span(send_capacity: usize) -> usize {
-    send_capacity.saturating_add(send_capacity / 2).min(MAX_CONTROLLED_SEND_SPAN)
+fn default_controlled_send_span(send_capacity: usize, receive_capacity: usize) -> usize {
+    // A controlled receiver can keep out-of-order data across its full
+    // receive window. The sender's logical sequence span should not cut that
+    // window short merely because already-SACKed payload has been reclaimed.
+    send_capacity.saturating_add(send_capacity / 2)
+        .max(receive_capacity).min(MAX_CONTROLLED_SEND_SPAN)
 }
 
 /// Per-connection payload capacities for hosted qtcp integrations.
@@ -150,8 +155,8 @@ pub struct HostedBufferConfig {
 
 #[cfg(feature = "std")]
 impl HostedBufferConfig {
-    pub const DEFAULT_RX_BYTES: usize = 64 * 1024 * 1024;
-    pub const DEFAULT_TX_BYTES: usize = 16 * 1024 * 1024;
+    pub const DEFAULT_RX_BYTES: usize = 256 * 1024 * 1024;
+    pub const DEFAULT_TX_BYTES: usize = 128 * 1024 * 1024;
     pub const MAX_CONTROLLED_SEND_SPAN: usize = MAX_CONTROLLED_SEND_SPAN;
 
     /// Create an explicit asymmetric buffer configuration, in bytes.
@@ -170,9 +175,9 @@ impl HostedBufferConfig {
     pub const fn tx_bytes(self) -> usize { self.tx_bytes }
 
     /// Logical send span for a peer that negotiates irrevocable SACK.
-    /// It is 24 MiB by default and does not allocate additional payload storage.
+    /// It is 256 MiB by default and does not allocate additional payload storage.
     pub fn controlled_send_span(self) -> usize {
-        default_controlled_send_span(self.tx_bytes)
+        default_controlled_send_span(self.tx_bytes, self.rx_bytes)
     }
 }
 
@@ -427,6 +432,9 @@ struct LabTlp {
     sacked_end: Option<TcpSeqNumber>,
     recovery_end: Option<TcpSeqNumber>,
     probe: Option<(TcpSeqNumber, TcpSeqNumber, bool)>,
+    recovery_probe_head: Option<TcpSeqNumber>,
+    #[cfg(feature = "alloc")]
+    recovery_probes: alloc::collections::VecDeque<lab_mature::RecoveryTailProbe>,
     last_sample: u64,
     new_probes: u64,
     retrans_probes: u64,
@@ -449,6 +457,9 @@ impl LabTlp {
         is_window_update: bool,
     ) -> bool {
         if ack > una {
+            if self.recovery_probe_head.is_some_and(|head| ack > head) {
+                self.recovery_probe_head = None;
+            }
             self.anchor = Some(now);
             if self.recovery_end.is_some_and(|end| ack >= end) {
                 self.recovery_end = None;
@@ -724,6 +735,7 @@ struct LabPacer {
     // Production Smart Brutal: preserve elapsed wire credit while runnable,
     // but do not bank credit during application/window stalls.
     elapsed_credit: bool,
+    kernel_timing: bool,
     credit_idle: bool,
     // Optional small-flight pacing credit. Never changes BBR's rate estimate or window.
     short_spacing_us: u32,
@@ -1040,6 +1052,7 @@ pub struct Socket<'a> {
     timer: Timer,
     rtte: RttEstimator,
     assembler: Assembler,
+    lab_rx_assembler_drops: u64,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
@@ -1049,6 +1062,8 @@ pub struct Socket<'a> {
     lab_sparse_tx: Option<lab_sparse_tx::Queue>,
     #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
     lab_sparse_gso_train: bool,
+    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+    lab_sparse_train_scratch: alloc::vec::Vec<u8>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -1203,6 +1218,7 @@ impl<'a> Socket<'a> {
             timer: Timer::new(),
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
+            lab_rx_assembler_drops: 0,
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
@@ -1210,6 +1226,8 @@ impl<'a> Socket<'a> {
             lab_sparse_tx: None,
             #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
             lab_sparse_gso_train: false,
+            #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+            lab_sparse_train_scratch: alloc::vec::Vec::new(),
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
@@ -1620,6 +1638,7 @@ impl<'a> Socket<'a> {
         self.timer = Timer::new();
         self.rtte.reset();
         self.assembler = Assembler::new();
+        self.lab_rx_assembler_drops = 0;
         self.tx_buffer.clear();
         #[cfg(feature = "alloc")]
         if let Some(q) = self.lab_owned_tx.as_mut() { *q = LabOwnedTx::default(); }
@@ -1893,6 +1912,8 @@ impl<'a> Socket<'a> {
             local: local_endpoint,
             remote: remote_endpoint,
         });
+        #[cfg(feature = "alloc")]
+        self.seed_brutal_from_interface(cx);
         self.set_state(State::SynSent);
 
         let seq = Self::random_seq_no(cx);
@@ -2133,6 +2154,11 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     fn activate_controlled_peer_sack(&mut self, cx: &Context, ip: &IpRepr) {
+        // A listener may have been created before another connection learned
+        // the path. Import the latest prior before any application bytes send.
+        if self.tx_queued() == 0 {
+            self.seed_brutal_from_interface(cx);
+        }
         let Some(span) = self.qtcp_sack_span.filter(|_| self.qtcp_sack_peer_offer) else { return; };
         if self.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), span) {
             let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(ip.header_len() + TCP_HEADER_LEN))
@@ -2148,6 +2174,7 @@ impl<'a> Socket<'a> {
                     IpRepr::Ipv6(_) => caps.tcpv6.is_some(),
                 };
                 if capable && self.set_lab_sparse_gso_train(true) {
+                    self.lab_pacer.kernel_timing = self.lab_pacer.elapsed_credit && caps.kernel_txtime;
                     self.set_lab_pacing_quantum(1600);
                     if !self.lab_pacer.elapsed_credit {
                         self.set_lab_pacing_debt_cap(3200);
@@ -2213,6 +2240,9 @@ impl<'a> Socket<'a> {
         }
         if reclaim {
             self.lab_mature.as_mut().unwrap().provision_sparse_span(span_limit);
+            if self.lab_brutal.is_some() && let Some(obs) = self.lab_delivery.as_mut() {
+                obs.provision_controlled_span(span_limit);
+            }
         }
         let mut q = lab_sparse_tx::Queue::new(budget, span_limit);
         q.enabled = reclaim;
@@ -2479,6 +2509,11 @@ impl<'a> Socket<'a> {
     }
 
     /// Paced payload-bearing packets and associated IP wire bytes.
+    /// Receive segments dropped because the reassembly range table is full.
+    pub fn lab_rx_assembler_drops(&self) -> u64 {
+        self.lab_rx_assembler_drops
+    }
+
     pub fn lab_pacing_counts(&self) -> [u64; 2] {
         [self.lab_pacer.packets, self.lab_pacer.wire_bytes]
     }
@@ -2489,6 +2524,7 @@ impl<'a> Socket<'a> {
         self.lab_pacer.phase = phase;
         if !phase {
             self.lab_pacer.elapsed_credit = false;
+            self.lab_pacer.kernel_timing = false;
             self.lab_pacer.credit_idle = false;
         }
         self.lab_pacer.trace = trace;
@@ -2794,6 +2830,27 @@ impl<'a> Socket<'a> {
         self.lab_pacer.late_us
     }
 
+    // Submit at most one device train ahead, bounded by the measured RTT.
+    // This is queue lookahead, not a rate limit or a congestion window change.
+    #[cfg(feature = "segmentation-offload")]
+    fn kernel_pacing_lookahead(&self) -> Duration {
+        if !self.lab_pacer.kernel_timing { return Duration::ZERO; }
+        let LabPacing::Fixed(rate) = self.lab_pacer.mode else { return Duration::ZERO; };
+        #[cfg(feature = "alloc")]
+        let bytes = lab_sparse_tx::TRAIN_BYTES as u64;
+        #[cfg(not(feature = "alloc"))]
+        let bytes = 0u64;
+        let train_us = bytes.saturating_mul(8_000_000).div_ceil(rate.max(1));
+        // If the recovery reordering budget cannot accommodate a whole train,
+        // there is no useful lookahead; use the established user-space path.
+        // Keeping the launch lead inside this budget avoids making short-RTT
+        // measurements depend on an artificially long kernel queue.
+        if train_us == 0 || train_us > u64::from(self.rtte.srtt) * 250 {
+            return Duration::ZERO;
+        }
+        Duration::from_micros(train_us)
+    }
+
     // Control-only timers (SYN, FIN-only, zero-window probe) are not paced.
     fn lab_pace_data_deadline(&self) -> Option<Instant> {
         if self.tx_queued() != 0
@@ -2810,6 +2867,10 @@ impl<'a> Socket<'a> {
             let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
             #[cfg(not(feature = "alloc"))]
             let startup = false;
+            #[cfg(feature = "segmentation-offload")]
+            if self.kernel_pacing_lookahead() != Duration::ZERO {
+                return self.lab_pacer.next.map(|next| next - self.kernel_pacing_lookahead());
+            }
             self.lab_pacer.deadline(startup)
         } else {
             None
@@ -3308,7 +3369,9 @@ impl<'a> Socket<'a> {
     }
 
     /// Enable experimental per-connection Brutal. Configure before connect/listen.
-    /// The target is TCP payload bits/s before loss compensation.
+    /// The target is IP-layer data wire bits/s, including TCP/IP headers,
+    /// original packets, retransmissions and repair copies. No loss gross-up.
+    /// Pure ACKs and connection-control packets are not delayed by data pacing.
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal(&mut self, target_bps: u64, gain_tenths: u16) {
         assert_eq!(self.state, State::Closed);
@@ -3332,7 +3395,7 @@ impl<'a> Socket<'a> {
     pub fn set_smart_brutal(&mut self, config: SmartBrutalConfig) -> bool {
         let capacity = self.send_capacity();
         let span = config.controlled_sack.then(|| {
-            config.controlled_send_span.unwrap_or_else(|| default_controlled_send_span(capacity))
+            config.controlled_send_span.unwrap_or_else(|| default_controlled_send_span(capacity, self.recv_capacity()))
         });
         if span.is_some_and(|n| n < capacity || n > MAX_CONTROLLED_SEND_SPAN)
             || !self.set_lab_brutal_auto(config.historical_bps, config.fallback_bps, config.window_gain_tenths)
@@ -3354,7 +3417,8 @@ impl<'a> Socket<'a> {
         true
     }
 
-    /// Enable automatic Brutal; rates are payload bits/s, not wire bits/s.
+    /// Enable automatic Brutal; the fallback and pacing targets are IP-layer wire bits/s.
+    /// The historical hint remains measured payload delivery bits/s.
     /// A prior is optional, and application code owns path identity and storage.
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal_auto(
@@ -3379,6 +3443,19 @@ impl<'a> Socket<'a> {
         mature.cache_pipe = true;
         mature.defer_ack_marks = true;
         true
+    }
+
+    #[cfg(feature = "alloc")]
+    fn seed_brutal_from_interface(&mut self, cx: &Context) {
+        let Some(tuple) = self.tuple else { return; };
+        let Some(bps) = cx.brutal_path_starting_bandwidth(tuple.local.addr, tuple.remote.addr) else { return; };
+        let Some(b) = self.lab_brutal.as_mut() else { return; };
+        let Some(auto) = b.auto.as_mut() else { return; };
+        auto.seed_path(bps);
+        if let Some(peak) = cx.brutal_path_bandwidth(tuple.local.addr, tuple.remote.addr) {
+            auto.remember_path_peak(peak);
+        }
+        self.lab_pacer.mode = LabPacing::Fixed(b.rate());
     }
 
     /// Prime an established Smart Brutal connection with an independently
@@ -3614,7 +3691,7 @@ impl<'a> Socket<'a> {
         Some((len, at))
     }
 
-    /// Target, compensated payload bits/s, ACK percentage, declared lost bytes.
+    /// Target wire bits/s, pacing wire bits/s, observed ACK percentage, declared lost bytes.
     #[cfg(feature = "alloc")]
     pub fn lab_brutal_snap(&self) -> Option<[u64; 4]> {
         self.lab_brutal.as_deref().map(lab_brutal::Brutal::snapshot)
@@ -3781,7 +3858,37 @@ impl<'a> Socket<'a> {
         ]
     }
 
+    // When the application has finished its current flight, RACK may no
+    // longer receive later-send evidence for a lost repair. Probe the actual
+    // outstanding head once after two measured RTTs, not the SACKed tail.
+    // The ordinary RTO remains armed and ordinary repairs always have priority.
+    fn lab_recovery_tail_probe(&self) -> Option<(TcpSeqNumber, usize, Instant)> {
+        #[cfg(feature = "alloc")]
+        {
+            let Timer::Retransmit { expires_at } = self.timer else { return None; };
+            if !self.lab_tlp.enabled || self.lab_brutal.is_none() || !self.lab_mature_head()
+                || !self.rtte.have_measurement || self.pending_fast_retransmit
+                || self.lab_pending_repair != 0 || self.lab_tx_unsent() != 0 {
+                return None;
+            }
+            let m = self.lab_mature.as_ref()?;
+            if m.has_loss() || m.waiting_for_rto_head() { return None; }
+            if let Some(p) = self.lab_tlp.recovery_probes.front() {
+                return (p.due < expires_at).then_some((p.seq, p.len, p.due));
+            }
+            if self.lab_tlp.recovery_probe_head == Some(self.local_seq_no) { return None; }
+            let (seq, len, sent) = m.recovery_tail_head(self.local_seq_no, self.remote_win_len)?;
+            let at = sent + Duration::from_millis(u64::from(self.rtte.srtt).max(1) * 2);
+            return (at < expires_at).then_some((seq, len, at));
+        }
+        #[cfg(not(feature = "alloc"))]
+        None
+    }
+
     fn lab_tlp_deadline(&self) -> Option<Instant> {
+        if let Some((_, _, at)) = self.lab_recovery_tail_probe() {
+            return Some(at);
+        }
         if self.lab_waiting_rto_head() {
             return None;
         }
@@ -4213,6 +4320,8 @@ impl<'a> Socket<'a> {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
                 });
+                #[cfg(feature = "alloc")]
+                self.seed_brutal_from_interface(cx);
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
@@ -4606,12 +4715,33 @@ impl<'a> Socket<'a> {
                     } else {
                         sampled_flight
                     };
+                    let before = auto.history_state();
                     auto.observe(cx.now(), lab_brutal_auto::Feedback {
                         delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,
                         lost: m.declared_loss_bytes,
                     });
+                    let after = auto.history_state();
+                    if let Some(tuple) = self.tuple {
+                        if after.0 != before.0 && after.1 != 0 {
+                            cx.remember_brutal_path_bandwidth(tuple.local.addr, tuple.remote.addr, after.1);
+                        }
+                        if after.0 != before.0
+                            && let Some(shared) = cx.brutal_path_bandwidth(tuple.local.addr, tuple.remote.addr)
+                        {
+                            auto.remember_path_peak(shared);
+                        }
+                    }
                 }
                 b.observe(cx.now(), brutal_delivered, m.declared_loss_bytes, self.remote_mss);
+                if b.auto.is_some() && matches!(self.lab_pacer.mode, LabPacing::Fixed(_)) {
+                    // Apply the new target before selecting the next data or repair.
+                    // Kernel-scheduled bytes already own their previous slots.
+                    if self.lab_pacer.kernel_timing {
+                        self.lab_pacer.mode = LabPacing::Fixed(b.rate());
+                    } else {
+                        self.lab_pacer.update_wire_rate(cx.now(), b.rate());
+                    }
+                }
                 b.head_copy.on_cumulative_ack(ack_number, cx.now());
             }
             self.local_seq_no = ack_number;
@@ -4698,6 +4828,7 @@ impl<'a> Socket<'a> {
             .assembler
             .add_then_remove_front(payload_offset, payload_len)
         else {
+            self.lab_rx_assembler_drops += 1;
             net_debug!(
                 "assembler: too many holes to add {} octets at offset {}",
                 payload_len,
@@ -4939,14 +5070,19 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
-        let mut scratch = None;
-        self.dispatch_inner(cx, emit, Some(&mut scratch))
+        // Reuse the storage across sends. A device with a native aggregate
+        // capability can use larger trains without clearing a 64KiB stack
+        // buffer on every small send or changing the software default.
+        let mut scratch = mem::take(&mut self.lab_sparse_train_scratch);
+        let result = self.dispatch_inner(cx, emit, Some(&mut scratch));
+        self.lab_sparse_train_scratch = scratch;
+        result
     }
 
     fn dispatch_inner<F, E>(
         &mut self, cx: &mut Context, emit: F,
         #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
-        sparse_scratch: Option<&mut Option<[u8; lab_sparse_tx::TRAIN_BYTES]>>,
+        sparse_scratch: Option<&mut alloc::vec::Vec<u8>>,
     ) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
@@ -5184,6 +5320,28 @@ impl<'a> Socket<'a> {
         #[cfg(not(feature = "alloc"))]
         let head_copy: Option<usize> = None;
 
+        // Retire stale queued probes (ACK or a normal repair won), and
+        // snapshot the other missing ranges when the tail probe is first due.
+        // Normal marked losses are still transmitted before these probes.
+        #[cfg(feature = "alloc")]
+        if let Some(m) = self.lab_mature.as_ref() {
+            while self.lab_tlp.recovery_probes.front().is_some_and(|p|
+                !m.recovery_tail_candidate_valid(*p, self.local_seq_no, self.remote_win_len))
+            {
+                self.lab_tlp.recovery_probes.pop_front();
+            }
+            if !pace_hold && multi.is_none() && rack_repair.is_none()
+                && self.lab_tlp.recovery_probes.is_empty()
+                && let Some((seq, _, at)) = self.lab_recovery_tail_probe()
+                && at <= cx.now()
+            {
+                let delay = Duration::from_millis(u64::from(self.rtte.srtt).max(1) * 2);
+                self.lab_tlp.recovery_probes = m.recovery_tail_candidates(
+                    self.local_seq_no, self.remote_win_len, delay);
+                self.lab_tlp.recovery_probe_head = Some(seq);
+            }
+        }
+
         // Decide whether we're sending a packet.
         let tlp_due = !pace_hold
             && multi.is_none()
@@ -5240,6 +5398,7 @@ impl<'a> Socket<'a> {
         let mut sent_lab_repair = false;
         let mut sent_lab_rack = false;
         let mut sent_lab_tlp = None;
+        let mut sent_recovery_tail_probe = false;
         // Construct the lowered IP representation.
         // We might need this to calculate the MSS, so do it early.
         let mut ip_repr = IpRepr::new(
@@ -5382,6 +5541,27 @@ impl<'a> Socket<'a> {
                     repr.seq_number = seq;
                     repr.payload = lab_tx_payload!(self, offset, len);
                     offset
+                } else if tlp_due && let Some((seq, len, _)) = self.lab_recovery_tail_probe() {
+                    if len > effective_mss {
+                        // A PMTU reduction can make the exact journal range
+                        // unrepresentable. Fall back to ordinary RTO without spinning.
+                        self.lab_tlp.recovery_probe_head = Some(seq);
+                        #[cfg(feature = "alloc")]
+                        self.lab_tlp.recovery_probes.pop_front();
+                        return Ok(());
+                    }
+                    repr.seq_number = seq;
+                    repr.payload = lab_tx_payload!(self, seq - self.local_seq_no, len);
+                    if repr.payload.len() == len {
+                        sent_lab_tlp = Some(true);
+                        sent_recovery_tail_probe = true;
+                    } else {
+                        self.lab_tlp.recovery_probe_head = Some(seq);
+                        #[cfg(feature = "alloc")]
+                        self.lab_tlp.recovery_probes.pop_front();
+                        return Ok(());
+                    }
+                    seq - self.local_seq_no
                 } else if tlp_due {
                     let in_flight = self.flight_size();
                     let new_len = self
@@ -5481,7 +5661,8 @@ impl<'a> Socket<'a> {
                             usize::MAX
                         } else {
                             offload_mss.saturating_mul(self.lab_pacer.segment_credit(
-                                cx.now(), offload_mss + ip_repr.header_len() + TCP_HEADER_LEN + options_len, startup))
+                                cx.now() + self.kernel_pacing_lookahead(),
+                                offload_mss + ip_repr.header_len() + TCP_HEADER_LEN + options_len, startup))
                         };
                         let segmentation_caps = cx.segmentation_caps();
                         match ip_repr.version() {
@@ -5524,10 +5705,15 @@ impl<'a> Socket<'a> {
                     if train && offload_mss > 0 && size / offload_mss >= 2
                         && let (Some(q), Some(scratch)) = (self.lab_sparse_tx.as_ref(), sparse_scratch)
                     {
-                        let bytes = scratch.insert([0; lab_sparse_tx::TRAIN_BYTES]);
-                        let count = q.copy_train(offset, size, offload_mss, bytes);
+                        let train_limit = cx.segmentation_caps().sparse_train_bytes
+                            .map_or(lab_sparse_tx::TRAIN_BYTES, |n| n.get());
+                        let size = size.min(train_limit);
+                        if scratch.len() < size {
+                            scratch.resize(size, 0);
+                        }
+                        let count = q.copy_train(offset, size, offload_mss, scratch);
                         if count / offload_mss >= 2 {
-                            repr.payload = &bytes[..count];
+                            repr.payload = &scratch[..count];
                         }
                     }
 
@@ -5621,6 +5807,16 @@ impl<'a> Socket<'a> {
         if (head_copy.is_some() || repair_copy.is_some()) && !repr.payload.is_empty() {
             packet_meta.id = 0x5843;
         }
+        #[cfg(feature = "segmentation-offload")]
+        if self.kernel_pacing_lookahead() != Duration::ZERO && !repr.payload.is_empty()
+            && !is_zero_window_probe && !is_keep_alive
+            && let LabPacing::Fixed(rate) = self.lab_pacer.mode
+        {
+            let now = cx.now();
+            let first = self.lab_pacer.next.unwrap_or(now);
+            let first = if self.lab_pacer.credit_idle { first.max(now) } else { first };
+            packet_meta.tx_pacing = Some((first.total_micros(), rate));
+        }
         emit(cx, packet_meta, (ip_repr, repr))?;
         #[cfg(feature = "alloc")]
         if borrowed_head && repr.seq_number == self.local_seq_no && !repr.payload.is_empty()
@@ -5696,6 +5892,11 @@ impl<'a> Socket<'a> {
             && !repr.payload.is_empty()
         {
             if let Some(m) = self.lab_mature.as_mut() {
+                if sent_recovery_tail_probe {
+                    if let Some(probe) = self.lab_tlp.recovery_probes.pop_front() {
+                        m.recovery_tail_probe_sent(probe);
+                    }
+                }
                 if m.head_rescue_probe == Some(repr.seq_number) {
                     m.head_rescue_probe = None;
                     // Like a TLP, a sent rescue needs one fresh ACK window.
@@ -5760,21 +5961,40 @@ impl<'a> Socket<'a> {
             } else if let Some(b) = self.lab_brutal.as_mut() {
                 let lost = self.lab_mature.as_ref().map_or(0, |m| m.declared_loss_bytes);
                 b.observe(cx.now(), 0, lost, self.remote_mss);
-                // The common pacer charges IP/TCP headers. Convert the payload target
-                // using full-size data segments; tiny packets still pay their headers.
-                let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(wire_headers)).max(1) as u64;
-                let wire_rate = b.rate().saturating_mul(mss + wire_headers as u64).div_ceil(mss);
-                self.lab_pacer.update_wire_rate(cx.now(), wire_rate);
+                // The common pacer already charges every IP/TCP header and
+                // all data copies. The configured rate needs no gross-up.
+                let wire_rate = b.rate();
+                #[cfg(feature = "segmentation-offload")]
+                let scheduled = packet_meta.tx_pacing.is_some();
+                #[cfg(not(feature = "segmentation-offload"))]
+                let scheduled = false;
+                if scheduled {
+                    // The device already accepted slots at the previous rate.
+                    // Do not reprice them as though they were unsent credit.
+                    self.lab_pacer.mode = LabPacing::Fixed(wire_rate);
+                } else {
+                    self.lab_pacer.update_wire_rate(cx.now(), wire_rate);
+                }
             }
             #[cfg(feature = "alloc")]
             let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
             #[cfg(not(feature = "alloc"))]
             let startup = false;
             let segments = repr.payload.len().div_ceil(wire_mss);
+            #[cfg(feature = "segmentation-offload")]
+            let next_mode = {
+                let mode = self.lab_pacer.mode;
+                if let Some((_, rate)) = packet_meta.tx_pacing {
+                    self.lab_pacer.mode = LabPacing::Fixed(rate);
+                }
+                mode
+            };
             self.lab_pacer.sent(
                 cx.now(), wire_headers * segments + repr.payload.len(),
                 self.congestion_controller.inner().window(), self.rtte.srtt, startup,
             );
+            #[cfg(feature = "segmentation-offload")]
+            { self.lab_pacer.mode = next_mode; }
             self.lab_pacer.packets += (segments - 1) as u64;
         }
         if sent_lab_rack {
@@ -5830,16 +6050,22 @@ impl<'a> Socket<'a> {
                 self.lab_tlp.anchor = Some(cx.now());
             }
             if let Some(retransmitted) = sent_lab_tlp {
-                self.lab_tlp.probe = Some((repr.seq_number, end, retransmitted));
-                self.lab_tlp.last_sample = self.rtte.sample_count;
+                // Recovery-tail batches track each missing record separately.
+                // Karn's rule may suppress fresh RTT samples for several
+                // repairs; do not consume ordinary TLP's sample or state.
+                if !sent_recovery_tail_probe {
+                    self.lab_tlp.probe = Some((repr.seq_number, end, retransmitted));
+                    self.lab_tlp.last_sample = self.rtte.sample_count;
+                }
                 if retransmitted {
                     self.lab_tlp.retrans_probes += 1;
                     self.rtte.on_retransmit();
                 } else {
                     self.lab_tlp.new_probes += 1;
                 }
-                self.timer
-                    .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+                if !sent_recovery_tail_probe {
+                    self.timer.set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+                }
             }
         }
 
@@ -10821,6 +11047,40 @@ mod test {
 
     #[cfg(feature = "alloc")]
     #[test]
+    fn smart_brutal_automatically_seeds_active_and_passive_connections_from_path() {
+        let mut s = socket_with_buffer_sizes(4096, 4096);
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        let local: IpAddress = LOCAL_ADDR.into();
+        let remote: IpAddress = REMOTE_ADDR.into();
+        s.cx.remember_brutal_path_bandwidth(local, remote, 200_000_000);
+        s.cx.remember_brutal_path_bandwidth(local, remote, 20_000_000);
+        assert_eq!(s.cx.brutal_path_bandwidth(local, remote), Some(200_000_000));
+        assert_eq!(s.cx.brutal_path_bandwidth(remote, local), None);
+
+        s.socket.connect(&mut s.cx, (remote, 9000), (local, 12345)).unwrap();
+        assert_eq!(s.lab_brutal_snap().unwrap()[0], 180_000_000);
+        // Resetting/reusing a socket for an unrelated destination must never
+        // carry the previous automatically learned path into its startup.
+        s.socket.reset();
+        assert_eq!(s.lab_brutal_snap().unwrap()[0], 40_000_000);
+        s.listen(LOCAL_PORT).unwrap();
+        send(&mut s, Instant::from_millis(1), &TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: None,
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.state(), State::SynReceived);
+        assert_eq!(s.lab_brutal_snap().unwrap()[0], 180_000_000);
+        // A separate socket with the same interface context shares the peak.
+        let mut other = Socket::new(SocketBuffer::new(vec![0;4096]), SocketBuffer::new(vec![0;4096]));
+        assert!(other.set_smart_brutal(SmartBrutalConfig::default()));
+        other.connect(&mut s.cx, (remote, 9001), (local, 12346)).unwrap();
+        assert_eq!(other.lab_brutal_snap().unwrap()[0], 180_000_000);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
     fn smart_brutal_explicit_test_overrides_do_not_keep_old_defaults() {
         let mut s = Socket::new(SocketBuffer::new(vec![0; 4096]), SocketBuffer::new(vec![0; 4096]));
         assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
@@ -10869,7 +11129,11 @@ mod test {
         assert_eq!(s.lab_copy_loss_feedback(Instant::from_millis(3_001)).unwrap().0, None);
         assert_eq!(s.lab_every_repair_copy_stats().unwrap()[0], 1);
         assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(4_000));
+        let before_copy = s.lab_pacing_counts();
         expect_data(&mut s, 3_009);   // Deliver the copy without a third timeout.
+        let after_copy = s.lab_pacing_counts();
+        assert_eq!(before_copy, [3, 3 * 48]);
+        assert_eq!(after_copy, [4, 4 * 48]);
         assert_eq!(s.lab_brutal_head_copies()[0], 1);
         assert_eq!(s.lab_recovery_counts()[1], 2);
 
@@ -10877,6 +11141,44 @@ mod test {
             seq_number: REMOTE_SEQ + 1, ack_number: Some(start + 8), ..SEND_TEMPL
         });
         assert_eq!(s.send_queue(), 0);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn brutal_silent_recovery_tail_probes_missing_head_before_rto() {
+        let mut s = socket_established();
+        s.state = State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        s.rtte.sample(300);
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        s.send_slice(b"fooBAR").unwrap();
+        recv!(s,time 100,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"foo",..RECV_TEMPL}));
+        recv!(s,time 101,Ok(TcpRepr{seq_number:start+3,ack_number:Some(peer),payload:b"BAR",..RECV_TEMPL}));
+        send!(s,time 401,TcpRepr{seq_number:peer,ack_number:Some(start),
+            sack_ranges:[Some(((start+3).0 as u32,(start+6).0 as u32)),None,None],..SEND_TEMPL});
+        // Force the first ordinary recovery, then lose that repair too.
+        assert!(s.lab_mature.as_mut().unwrap().force_head() || s.lab_mature.as_ref().unwrap().has_loss());
+        recv!(s,time 402,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"foo",..RECV_TEMPL}));
+        let rto = s.timer;
+        // A previous TLP may have consumed the most recent valid RTT sample;
+        // a distinct recovery head must still be eligible.
+        s.lab_tlp.last_sample = s.rtte.sample_count;
+        let at = s.lab_recovery_tail_probe().unwrap().2;
+        assert!(at < match rto { Timer::Retransmit{expires_at} => expires_at, _ => panic!("RTO not armed") });
+        recv(&mut s, at, |result| {
+            let packet = result.expect("recovery-tail probe");
+            assert_eq!(packet.seq_number,start);
+            assert_eq!(packet.payload,b"foo");
+        });
+        assert_eq!(s.lab_tlp_counts()[1], 1);
+        assert_eq!(s.lab_recovery_counts()[1], 0);
+        assert_eq!(s.timer, rto);
+        assert_eq!(s.lab_every_repair_copy_stats().unwrap()[0], 1);
+        assert_eq!(s.lab_recovery_tail_probe(), None);
     }
 
     #[test]
@@ -11070,6 +11372,23 @@ mod test {
         recv_nothing!(s,time 789);
     }
 
+    #[cfg(feature = "segmentation-offload")]
+    #[test]
+    fn kernel_pacing_lookahead_fits_one_train_inside_rtt_budget() {
+        let mut s = socket_established();
+        s.lab_pacer.kernel_timing = true;
+        s.lab_pacer.mode = LabPacing::Fixed(220_000_000);
+        s.rtte.srtt = 1;
+        assert_eq!(s.kernel_pacing_lookahead(), Duration::ZERO);
+        s.rtte.srtt = 200;
+        assert_eq!(s.kernel_pacing_lookahead(), Duration::from_micros(408));
+        s.lab_pacer.next = Some(Instant::from_micros(1000));
+        s.send_slice(b"abcdefgh").unwrap();
+        assert_eq!(s.lab_pace_data_deadline(), Some(Instant::from_micros(592)));
+        s.lab_pacer.kernel_timing = false;
+        assert_eq!(s.lab_pace_data_deadline(), Some(Instant::from_micros(1000)));
+    }
+
     #[test]
     fn elapsed_pacing_keeps_late_credit_drains_it_and_resets_only_on_idle() {
         let mut p = LabPacer {
@@ -11242,6 +11561,29 @@ mod test {
         assert_eq!(p.next, Some(Instant::from_micros(245)));
         p.sent(Instant::from_micros(292), 1000, 0, 0, false);
         assert_eq!(p.next, Some(Instant::from_micros(345)));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn brutal_fixed_target_charges_headers_without_gross_up() {
+        let mut s = socket_established();
+        s.state = State::Closed;
+        // 43 IPv4/TCP bytes take 10 ms at the configured wire rate.
+        s.set_lab_brutal(34_400, 20);
+        s.state = State::Established;
+        s.remote_mss = 3;
+        s.lab_brutal.as_mut().unwrap().observe(Instant::ZERO, 1000, 1000, 3);
+        assert_eq!(s.lab_brutal_snap().unwrap()[1], 34_400);
+        s.send_slice(b"aaaBBB").unwrap();
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"aaa", ..RECV_TEMPL }));
+        assert_eq!(s.lab_pacer.mode, LabPacing::Fixed(34_400));
+        assert_eq!(s.lab_pacer.next, Some(Instant::from_millis(110)));
+        recv_nothing!(s, time 109);
+        recv!(s, time 110, Ok(TcpRepr { seq_number:start+3, ack_number:Some(peer), payload:b"BBB", ..RECV_TEMPL }));
+        assert_eq!(s.lab_pacing_counts(), [2, 86]);
+        assert_eq!(s.lab_pacer.next, Some(Instant::from_millis(120)));
     }
 
     #[test]

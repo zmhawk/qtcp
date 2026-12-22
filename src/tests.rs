@@ -193,6 +193,8 @@ pub(crate) mod segmentation_offload {
                     ..Default::default()
                 },
                 segmentation: SegmentationCapabilities {
+                    kernel_txtime: false,
+                    sparse_train_bytes: None,
                     tcpv4: Some(MAX_SEGMENTABLE_SIZE.try_into().unwrap()),
                     tcpv6: Some(MAX_SEGMENTABLE_SIZE.try_into().unwrap()),
                 },

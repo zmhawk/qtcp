@@ -61,6 +61,15 @@ pub struct LinuxTcpRxStats {
     pub rejected_records: u64,
 }
 
+/// AF_PACKET receive queue telemetry. Linux resets packet statistics on
+/// each read; the device maintains cumulative counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinuxPacketRxQueueStats {
+    pub buffer_bytes: usize,
+    pub packets: u64,
+    pub dropped: u64,
+}
+
 /// IPv4 raw transmit counters. Batching segments in software is not native TSO.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinuxTcpTxStats {
@@ -77,13 +86,20 @@ pub struct LinuxTcpTxStats {
     pub deferred_segments: u64,
     pub deferred_sent: u64,
     pub last_send_errno: i32,
+    pub timed_segments: u64,
+    /// Kernel-accepted GSO aggregates (one sendmsg per aggregate).
+    pub native_gso_trains: u64,
+    pub native_gso_fallbacks: u64,
 }
 
 #[derive(Default)]
 struct LinuxTcpTx {
     stats: LinuxTcpTxStats,
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<(Vec<u8>, Option<u64>)>,
+    kernel_txtime_offset: Option<i128>,
     retry_at: Option<std::time::Instant>,
+    #[cfg(feature = "segmentation-offload")]
+    native_gso: Option<NativeGso>,
     #[cfg(feature = "segmentation-offload")]
     work: Vec<u8>,
     #[cfg(feature = "segmentation-offload")]
@@ -93,6 +109,139 @@ struct LinuxTcpTx {
 #[cfg(feature = "segmentation-offload")]
 const TX_BATCH: usize = 32;
 const MAX_TX_TRAIN_VALUE: usize = 16 * 1024;
+#[cfg(feature = "segmentation-offload")]
+const MAX_NATIVE_TX_TRAIN_VALUE: usize = u16::MAX as usize;
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct TxtimeControl([u8; 32]);
+
+fn monotonic_ns() -> u64 {
+    let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) }, 0);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+// One aligned control message per packet, including per-segment sendmmsg.
+fn attach_txtime(msg: &mut libc::msghdr, ctrl: &mut TxtimeControl, due: u64) {
+    unsafe {
+        msg.msg_control = ctrl.0.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(8) as _;
+        let c = libc::CMSG_FIRSTHDR(msg);
+        (*c).cmsg_len = libc::CMSG_LEN(8) as _;
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_TXTIME;
+        core::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<u64>(), due);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WireSchedule { origin: u64, rate: u64, bytes: u64 }
+impl WireSchedule {
+    fn new(plan: (i64,u64), offset: i128) -> Self {
+        let origin = (offset + i128::from(plan.0) * 1000).clamp(0,i128::from(u64::MAX)) as u64;
+        Self { origin, rate: plan.1.max(1), bytes: 0 }
+    }
+    fn next(&mut self, len: usize) -> u64 {
+        let due = (u128::from(self.origin) + u128::from(self.bytes) * 8_000_000_000 / u128::from(self.rate))
+            .min(u128::from(u64::MAX)) as u64;
+        self.bytes = self.bytes.saturating_add(len as u64);
+        due
+    }
+}
+
+// Explicit link-layer backend. It sends only an already selected Ethernet
+// next hop; ordinary IP routing is the default. Never enable this implicitly
+// on an arbitrary interface (AF_PACKET is not the IP output firewall path).
+#[cfg(feature = "segmentation-offload")]
+struct NativeGso {
+    fd: OwnedFd,
+    destination: libc::sockaddr_ll,
+    ethernet: [u8; 14],
+}
+#[cfg(feature = "segmentation-offload")]
+impl NativeGso {
+    fn new(interface: &str, source: [u8;6], next_hop: [u8;6]) -> io::Result<Self> {
+        let name = std::ffi::CString::new(interface)?;
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 { return Err(io::Error::last_os_error()); }
+        let fd = unsafe {
+            libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)
+        };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let on = 1i32;
+        if unsafe { libc::setsockopt(fd.as_raw_fd(), libc::SOL_PACKET, libc::PACKET_VNET_HDR,
+            (&on as *const i32).cast(), core::mem::size_of_val(&on) as _) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut destination: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
+        destination.sll_family = libc::AF_PACKET as _;
+        destination.sll_protocol = (libc::ETH_P_IP as u16).to_be();
+        destination.sll_ifindex = index as _;
+        destination.sll_halen = 6;
+        destination.sll_addr[..6].copy_from_slice(&next_hop);
+        let mut ethernet = [0;14];
+        ethernet[..6].copy_from_slice(&next_hop);
+        ethernet[6..12].copy_from_slice(&source);
+        ethernet[12..14].copy_from_slice(&[8,0]);
+        Ok(Self { fd, destination, ethernet })
+    }
+
+    fn prepare(frame: &mut [u8], mss: u16, ethernet: &[u8;14]) -> Option<([u8;VNET_LEN], u64)> {
+        if frame.len() < 54 || mss == 0 || frame.len() > 14 + u16::MAX as usize {
+            return None;
+        }
+        let ip_start = 14;
+        let tcp_start = ip_start + usize::from(frame[14] & 15) * 4;
+        if tcp_start < 34 || frame.len() < tcp_start + 20 || frame[23] != 6 {
+            return None;
+        }
+        let tcp_header = usize::from(frame[tcp_start+12] >> 4) * 4;
+        let header = tcp_start + tcp_header;
+        if tcp_header < 20 || header >= frame.len() { return None; }
+        let count = (frame.len() - header).div_ceil(usize::from(mss));
+        if count < 2 { return None; }
+        frame[..14].copy_from_slice(ethernet);
+        // CHECKSUM_PARTIAL seed: folded IPv4 pseudo header without complement.
+        let mut pseudo = 6 + (frame.len() - tcp_start) as u32;
+        for word in frame[26..34].chunks_exact(2) {
+            pseudo += u32::from(u16::from_be_bytes([word[0],word[1]]));
+        }
+        while pseudo > 0xffff { pseudo = (pseudo & 0xffff) + (pseudo >> 16); }
+        frame[tcp_start+16..tcp_start+18].copy_from_slice(&(pseudo as u16).to_be_bytes());
+        let mut vnet = [0;VNET_LEN];
+        vnet[0] = 1; // NEEDS_CSUM
+        vnet[1] = 1; // TCPv4 GSO
+        for (i, val) in [(2, header as u16), (4, mss), (6, tcp_start as u16), (8, 16)] {
+            vnet[i..i+2].copy_from_slice(&val.to_ne_bytes());
+        }
+        Some((vnet, count as u64))
+    }
+
+    // Returns the number of logical segments accepted, or None if the
+    // original aggregate can still be split and sent by the routed backend.
+    fn send(&self, frame: &mut [u8], mss: u16) -> Option<u64> {
+        let (mut vnet, count) = Self::prepare(frame, mss, &self.ethernet)?;
+        let mut iov = [
+            libc::iovec { iov_base: vnet.as_mut_ptr().cast(), iov_len: vnet.len() },
+            libc::iovec { iov_base: frame.as_mut_ptr().cast(), iov_len: frame.len() },
+        ];
+        let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+        msg.msg_name = (&self.destination as *const libc::sockaddr_ll).cast_mut().cast();
+        msg.msg_namelen = core::mem::size_of_val(&self.destination) as _;
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = iov.len() as _;
+        loop {
+            let n = unsafe { libc::sendmsg(self.fd.as_raw_fd(), &msg, libc::MSG_DONTWAIT) };
+            if n == (frame.len() + vnet.len()) as isize { return Some(count); }
+            if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return None;
+        }
+    }
+}
 
 impl LinuxTcpTx {
     // false means the kernel has not accepted this packet yet. The caller
@@ -113,12 +262,21 @@ impl LinuxTcpTx {
         }
     }
 
-    fn try_send_one(&mut self, fd: RawFd, bytes: &[u8]) -> bool {
+    fn try_send_one(&mut self, fd: RawFd, bytes: &[u8], due: Option<u64>) -> bool {
         loop {
             self.stats.single_calls += 1;
-            let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) };
+            let n = if let Some(due) = due {
+                let mut iov = libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+                let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+                let mut ctrl = TxtimeControl([0;32]);
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1;
+                attach_txtime(&mut msg, &mut ctrl, due);
+                unsafe { libc::sendmsg(fd, &msg, 0) }
+            } else { unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) } };
             if n == bytes.len() as isize {
                 self.stats.accepted_segments += 1;
+                self.stats.timed_segments += u64::from(due.is_some());
                 return true;
             }
             let errno = if n < 0 {
@@ -128,24 +286,28 @@ impl LinuxTcpTx {
         }
     }
 
-    fn defer(&mut self, bytes: &[u8]) {
-        self.pending.push_back(bytes.to_vec());
+    fn defer(&mut self, bytes: &[u8], due: Option<u64>) {
+        self.pending.push_back((bytes.to_vec(),due));
         self.stats.deferred_segments += 1;
     }
 
     fn send_one(&mut self, fd: RawFd, bytes: &[u8]) {
-        if !self.pending.is_empty() || !self.try_send_one(fd, bytes) {
-            self.defer(bytes);
+        self.send_one_at(fd,bytes,None);
+    }
+
+    fn send_one_at(&mut self, fd: RawFd, bytes: &[u8], due: Option<u64>) {
+        if !self.pending.is_empty() || !self.try_send_one(fd, bytes, due) {
+            self.defer(bytes, due);
         }
     }
 
     fn flush_pending(&mut self, fd: RawFd) -> bool {
         if self.retry_at.is_some_and(|at| std::time::Instant::now() < at) { return false; }
         self.retry_at = None;
-        while let Some(bytes) = self.pending.pop_front() {
+        while let Some((bytes,due)) = self.pending.pop_front() {
             let accepted = self.stats.accepted_segments;
-            if !self.try_send_one(fd, &bytes) {
-                self.pending.push_front(bytes);
+            if !self.try_send_one(fd, &bytes, due) {
+                self.pending.push_front((bytes,due));
                 return false;
             }
             self.stats.deferred_sent += self.stats.accepted_segments - accepted;
@@ -154,7 +316,7 @@ impl LinuxTcpTx {
     }
 
     #[cfg(feature = "segmentation-offload")]
-    fn send_train(&mut self, fd: RawFd, mtu: usize, len: usize, mss: u16) {
+    fn send_train(&mut self, fd: RawFd, mtu: usize, len: usize, mss: u16, mut schedule: Option<WireSchedule>) {
         let mut work = std::mem::take(&mut self.work);
         let frame = &mut work[..len + 14];
         // Shared splitter is Ethernet-shaped; these bytes never leave userspace.
@@ -168,12 +330,29 @@ impl LinuxTcpTx {
             return;
         };
         self.stats.trains += 1;
+        // A kernel-timed schedule requires per-segment deadlines, and pending
+        // raw packets may not be overtaken by a newly submitted aggregate.
+        if schedule.is_none() && self.pending.is_empty() {
+            if let Some(native) = self.native_gso.as_ref() {
+                if let Some(count) = native.send(frame, mss) {
+                    self.stats.native_gso_trains += 1;
+                    self.stats.accepted_segments += count;
+                    self.work = work;
+                    return;
+                }
+                self.stats.native_gso_fallbacks += 1;
+            }
+        }
+        // Split reparses the same frame and computes checksums for each
+        // segment, including after a rejected native GSO submission.
         let mut segments = std::mem::take(&mut self.segments);
         segments.resize(TX_BATCH * (mtu + 14), 0);
         loop {
             let mut iov: [libc::iovec; TX_BATCH] = unsafe { std::mem::zeroed() };
             let mut msgs: [libc::mmsghdr; TX_BATCH] = unsafe { std::mem::zeroed() };
             let mut count = 0;
+            let mut control = [TxtimeControl([0;32]);TX_BATCH];
+            let mut times = [None;TX_BATCH];
             for chunk in segments.chunks_exact_mut(mtu + 14) {
                 let Some(end) = split.next(frame, chunk) else {
                     break;
@@ -184,6 +363,11 @@ impl LinuxTcpTx {
                 };
                 msgs[count].msg_hdr.msg_iov = &mut iov[count];
                 msgs[count].msg_hdr.msg_iovlen = 1;
+                if let Some(schedule) = schedule.as_mut() {
+                    let due = schedule.next(end - 14);
+                    times[count] = Some(due);
+                    attach_txtime(&mut msgs[count].msg_hdr, &mut control[count], due);
+                }
                 count += 1;
             }
             if count == 0 {
@@ -207,13 +391,14 @@ impl LinuxTcpTx {
                 };
                 sent = n as usize;
                 self.stats.accepted_segments += sent as u64;
+                if schedule.is_some() { self.stats.timed_segments += sent as u64; }
                 self.stats.partial_batches += u64::from(sent > 0 && sent < count);
             }
             // Do not duplicate the accepted prefix. On local backpressure
             // this and the rest of the train are retained in sequence.
-            for i in &iov[sent..count] {
+            for (i,due) in iov[sent..count].iter().zip(&times[sent..count]) {
                 let bytes = unsafe { std::slice::from_raw_parts(i.iov_base.cast::<u8>(), i.iov_len) };
-                self.send_one(fd, bytes);
+                self.send_one_at(fd, bytes,*due);
             }
         }
         self.segments = segments;
@@ -232,6 +417,68 @@ fn addr(ip: Ipv4Addr) -> libc::sockaddr_in {
     }
 }
 
+// Nonblocking batched ingress. Each slot can hold a full GRO record;
+// bounds are a per-syscall batch size, not a byte-rate or receive-window cap.
+const RX_BATCH: usize = 32;
+struct RxBatch {
+    records: Vec<u8>,
+    lengths: [usize; RX_BATCH],
+    next: usize,
+    count: usize,
+}
+impl RxBatch {
+    fn new() -> Self {
+        Self {
+            records: vec![0; RX_BATCH * RECORD_LEN],
+            lengths: [0; RX_BATCH],
+            next: 0,
+            count: 0,
+        }
+    }
+    fn advance(&mut self, fd: RawFd) -> Option<(usize, usize)> {
+        if self.next == self.count {
+            let mut iov: [libc::iovec; RX_BATCH] = unsafe { core::mem::zeroed() };
+            let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { core::mem::zeroed() };
+            for (i, slot) in self.records.chunks_exact_mut(RECORD_LEN).enumerate() {
+                iov[i] = libc::iovec {
+                    iov_base: slot.as_mut_ptr().cast(),
+                    iov_len: slot.len(),
+                };
+                msgs[i].msg_hdr.msg_iov = &mut iov[i];
+                msgs[i].msg_hdr.msg_iovlen = 1;
+            }
+            // Never wait to fill a batch; one ready packet is sufficient.
+            let n = loop {
+                let n = unsafe {
+                    libc::recvmmsg(
+                        fd, msgs.as_mut_ptr(), RX_BATCH as _,
+                        libc::MSG_DONTWAIT as _, core::ptr::null_mut(),
+                    )
+                };
+                if n > 0 {
+                    break n as usize;
+                }
+                if n == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return None;
+                }
+            };
+            self.next = 0;
+            self.count = n;
+            for (len, msg) in self.lengths.iter_mut().zip(&msgs[..n]) {
+                *len = if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                    0
+                } else {
+                    msg.msg_len as usize
+                };
+            }
+        }
+        let i = self.next;
+        self.next += 1;
+        let start = i * RECORD_LEN;
+        Some((start, self.lengths[i]))
+    }
+}
+
 /// An IPv4 TCP device scoped to one untagged Ethernet interface, two addresses,
 /// and explicit ports. TX uses the OS IPv4 route. The caller must isolate the
 /// selected tuple from host TCP; this device does not change firewall rules.
@@ -239,15 +486,18 @@ pub struct LinuxTcpDevice<const MTU: usize> {
     fd: OwnedFd,
     tx: LinuxTcpTx,
     rx: Option<OwnedFd>,
-    rx_buf: Vec<u8>,
-    rx_decoded: VecDeque<Vec<u8>>,
+    rx_batch: RxBatch,
+    rx_gro_cursor: Option<(Split, usize, usize)>,
     rx_segment: Vec<u8>,
     rx_gro: u64,
     rx_segments: u64,
     rx_rejected: u64,
+    rx_queue_stats: LinuxPacketRxQueueStats,
     local: Ipv4Addr,
     peer: Ipv4Addr,
     ports: LinuxTcpPorts,
+    #[cfg(feature = "socket-tcp")]
+    history_key: String,
 }
 impl<const MTU: usize> LinuxTcpDevice<MTU> {
     /// Open the default offload-aware backend. Requires CAP_NET_RAW.
@@ -342,17 +592,77 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
                 ..Default::default()
             },
             rx,
-            rx_buf: vec![0; RECORD_LEN],
-            rx_decoded: VecDeque::with_capacity(32),
+            rx_batch: RxBatch::new(),
+            rx_gro_cursor: None,
             rx_segment: vec![0; MTU + 14],
             rx_gro: 0,
             rx_segments: 0,
             rx_rejected: 0,
+            rx_queue_stats: LinuxPacketRxQueueStats::default(),
             local,
             peer,
             ports,
+            #[cfg(feature = "socket-tcp")]
+            history_key: Self::history_key(interface, local, peer),
         })
     }
+    #[cfg(feature = "socket-tcp")]
+    fn history_key(interface: &str, local: Ipv4Addr, peer: Ipv4Addr) -> String {
+        use std::fmt::Write;
+        let mut name = String::new();
+        for b in interface.as_bytes() { let _ = write!(&mut name, "{b:02x}"); }
+        // MAC keeps unrelated interfaces with the same name and test IPs
+        // apart. Stable physical/virtual NICs retain it through restart.
+        let mac = if !interface.contains('/') && !interface.is_empty() {
+            std::fs::read_to_string(format!("/sys/class/net/{interface}/address")).ok()
+                .map(|s| s.trim().replace(':',""))
+                .filter(|s| s.len()==12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        } else { None };
+        format!("l{name}-{}-{local}-{peer}",mac.as_deref().unwrap_or("nomac"))
+    }
+
+    /// Opt-in native GSO on a dedicated, explicitly selected Ethernet link.
+    /// AF_PACKET TX bypasses the IPv4 route and IP OUTPUT firewall; the caller
+    /// must own the interface, select the actual next-hop MAC, and arrange
+    /// routing and policy. The ordinary routed backend remains the default.
+    #[cfg(feature = "segmentation-offload")]
+    pub fn enable_native_link_gso(
+        &mut self, interface: &str, source: [u8;6], next_hop: [u8;6],
+    ) -> io::Result<()> {
+        if source == [0;6] || next_hop == [0;6] || source[0] & 1 != 0 || next_hop[0] & 1 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unicast Ethernet addresses required"));
+        }
+        let rx = self.rx.as_ref().ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidInput, "native link GSO requires the scoped Ethernet receive backend"))?;
+        let native = NativeGso::new(interface, source, next_hop)?;
+        let mut bound: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
+        let mut len = core::mem::size_of_val(&bound) as libc::socklen_t;
+        if unsafe { libc::getsockname(rx.as_raw_fd(), (&mut bound as *mut libc::sockaddr_ll).cast(), &mut len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if bound.sll_family != libc::AF_PACKET as _ || bound.sll_ifindex != native.destination.sll_ifindex {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "GSO link differs from scoped receive interface"));
+        }
+        self.tx.native_gso = Some(native);
+        Ok(())
+    }
+
+    /// Opt-in after verifying the egress qdisc is fq. This never edits qdisc
+    /// or host configuration; failure leaves the normal user-space path intact.
+    /// The caller must pass its current monotonic stack time and continue using
+    /// that same clock for subsequent interface polls.
+    pub fn enable_kernel_txtime(&mut self, current_stack_time: Instant) -> io::Result<()> {
+        #[repr(C)]
+        struct SockTxtime { clockid: libc::clockid_t, flags: u32 }
+        let conf = SockTxtime { clockid: libc::CLOCK_MONOTONIC, flags: 0 };
+        let offset = i128::from(monotonic_ns()) - i128::from(current_stack_time.total_micros()) * 1000;
+        let rc = unsafe { libc::setsockopt(self.fd.as_raw_fd(), libc::SOL_SOCKET,
+            libc::SO_TXTIME, (&conf as *const SockTxtime).cast(), core::mem::size_of_val(&conf) as _) };
+        if rc != 0 { return Err(io::Error::last_os_error()); }
+        self.tx.kernel_txtime_offset = Some(offset);
+        Ok(())
+    }
+
     /// Descriptor to wait on for ingress readiness.
     pub fn rx_fd(&self) -> RawFd {
         self.rx.as_ref().unwrap_or(&self.fd).as_raw_fd()
@@ -361,6 +671,14 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     /// Wait on this descriptor for POLLOUT if a train is pending and
     /// `tx_retry_delay()` is None.
     pub fn tx_fd(&self) -> RawFd { self.fd.as_raw_fd() }
+
+    /// True when ingress records have already been copied from the kernel.
+    /// A caller using single-packet polling must drain them before sleeping on
+    /// the receive fd. As with kernel readiness, this is only a hint: an
+    /// exhausted GRO cursor or rejected record may yield no packet.
+    pub fn rx_buffered(&self) -> bool {
+        self.rx_gro_cursor.is_some() || self.rx_batch.next < self.rx_batch.count
+    }
 
     pub fn tx_pending(&self) -> bool { !self.tx.pending.is_empty() }
 
@@ -375,6 +693,29 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             decoded_segments: self.rx_segments,
             rejected_records: self.rx_rejected,
         }
+    }
+
+    /// Query the actual kernel packet receive queue size and cumulative drops.
+    /// Neither these counters nor SO_RCVBUF include TCP's receive window.
+    pub fn packet_rx_queue_stats(&mut self) -> io::Result<Option<LinuxPacketRxQueueStats>> {
+        let Some(rx) = self.rx.as_ref() else { return Ok(None); };
+        let fd = rx.as_raw_fd();
+        let mut buffer = 0i32;
+        let mut buffer_len = core::mem::size_of::<i32>() as libc::socklen_t;
+        if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF,
+            (&mut buffer as *mut i32).cast(), &mut buffer_len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut stats = [0u32; 2];
+        let mut len = core::mem::size_of_val(&stats) as libc::socklen_t;
+        if unsafe { libc::getsockopt(fd, libc::SOL_PACKET, libc::PACKET_STATISTICS,
+            stats.as_mut_ptr().cast(), &mut len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.rx_queue_stats.buffer_bytes = buffer.max(0) as usize;
+        self.rx_queue_stats.packets += u64::from(stats[0]);
+        self.rx_queue_stats.dropped += u64::from(stats[1]);
+        Ok(Some(self.rx_queue_stats))
     }
 
     /// Observe the routed TX backend, including batches and kernel send failures.
@@ -426,7 +767,20 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         };
         set(libc::SOL_PACKET, libc::PACKET_IGNORE_OUTGOING, 1)?;
         set(libc::SOL_PACKET, libc::PACKET_VNET_HDR, 1)?;
-        set(libc::SOL_SOCKET, libc::SO_RCVBUF, 2 * 1024 * 1024)?;
+        // Leave queue headroom for multi-gigabit bursts and scheduling jitter.
+        // Linux charges skb overhead against this ceiling; it does not reserve
+        // the full buffer's memory at socket creation.
+        const RX_QUEUE_REQUEST: i32 = 32 * 1024 * 1024;
+        set(libc::SOL_SOCKET, libc::SO_RCVBUF, RX_QUEUE_REQUEST)?;
+        // SO_RCVBUF may silently clamp at the system limit. If the process
+        // already holds CAP_NET_ADMIN, use the per-socket override. CAP_NET_RAW
+        // alone still works, with the actual queue size visible via telemetry.
+        let mut actual = 0i32;
+        let mut len = core::mem::size_of::<i32>() as libc::socklen_t;
+        if unsafe { libc::getsockopt(raw, libc::SOL_SOCKET, libc::SO_RCVBUF,
+            (&mut actual as *mut i32).cast(), &mut len) } == 0 && actual < RX_QUEUE_REQUEST * 2 {
+            let _ = set(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, RX_QUEUE_REQUEST);
+        }
         // This filter sees Ethernet bytes before Linux prepends the virtio metadata.
         // Filter the two configured IPs and the exact direction/port in the kernel.
         let emit = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
@@ -500,12 +854,12 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         Ok(fd)
     }
 
-    fn accepts(&self, b: &[u8]) -> bool {
+    fn accepts(local: Ipv4Addr, peer: Ipv4Addr, ports: LinuxTcpPorts, b: &[u8]) -> bool {
         if b.len() < 40
             || b[0] >> 4 != 4
             || b[9] != 6
-            || b[12..16] != self.peer.octets()
-            || b[16..20] != self.local.octets()
+            || b[12..16] != peer.octets()
+            || b[16..20] != local.octets()
         {
             return false;
         }
@@ -515,7 +869,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         }
         let src = u16::from_be_bytes([b[i], b[i + 1]]);
         let dst = u16::from_be_bytes([b[i + 2], b[i + 3]]);
-        match self.ports {
+        match ports {
             LinuxTcpPorts::Dial {
                 peer_port,
                 local_first,
@@ -526,45 +880,50 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     }
 }
 #[doc(hidden)]
-pub struct Inbound(Vec<u8>);
+pub struct Inbound<'a>(&'a [u8]);
 #[doc(hidden)]
 pub struct Outbound<'a, const MTU: usize> {
     fd: RawFd,
     tx: &'a mut LinuxTcpTx,
     #[cfg(feature = "segmentation-offload")]
     mss: Option<u16>,
+    #[cfg(feature = "segmentation-offload")]
+    pace: Option<WireSchedule>,
 }
 
 impl<const MTU: usize> LinuxTcpDevice<MTU> {
-    fn outbound(&mut self) -> Outbound<'_, MTU> {
+    fn outbound_for(fd: RawFd, tx: &mut LinuxTcpTx) -> Outbound<'_, MTU> {
         Outbound {
-            fd: self.fd.as_raw_fd(),
-            tx: &mut self.tx,
+            fd,
+            tx,
             #[cfg(feature = "segmentation-offload")]
             mss: None,
+            #[cfg(feature = "segmentation-offload")]
+            pace: None,
         }
     }
 }
-impl RxToken for Inbound {
+impl RxToken for Inbound<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+        f(self.0)
     }
 }
 impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
     #[cfg(feature = "segmentation-offload")]
     fn set_meta(&mut self, meta: PacketMeta) {
         self.mss = meta.segmentation_offload_size.map(|n| n.get());
+        self.pace = meta.tx_pacing.zip(self.tx.kernel_txtime_offset).map(|(plan, offset)| WireSchedule::new(plan, offset));
     }
 
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         #[cfg(feature = "segmentation-offload")]
         if let Some(mss) = self.mss {
-            assert!(len <= MAX_TX_TRAIN_VALUE);
+            assert!(len <= if self.tx.native_gso.is_some() { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
             self.tx.work.resize(len + 14, 0);
             // The emitter is not required to initialize every byte.
             self.tx.work[14..].fill(0);
             let result = f(&mut self.tx.work[14..]);
-            self.tx.send_train(self.fd, MTU, len, mss);
+            self.tx.send_train(self.fd, MTU, len, mss, self.pace);
             return result;
         }
         let mut bytes = [0; MTU];
@@ -582,71 +941,99 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
                 }
             }
         }
-        self.tx.send_one(self.fd, &bytes[..len]);
+        #[cfg(feature = "segmentation-offload")]
+        let due = self.pace.map(|mut plan| plan.next(len));
+        #[cfg(not(feature = "segmentation-offload"))]
+        let due = None;
+        if due.is_some() {
+            self.tx.send_one_at(self.fd, &bytes[..len], due);
+        } else {
+            self.tx.send_one(self.fd, &bytes[..len]);
+        }
         result
     }
 }
 impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
-    type RxToken<'a> = Inbound;
+    type RxToken<'a> = Inbound<'a>;
     type TxToken<'a> = Outbound<'a, MTU>;
-    fn receive(&mut self, _: Instant) -> Option<(Inbound, Outbound<'_, MTU>)> {
+    fn receive(&mut self, _: Instant) -> Option<(Inbound<'_>, Outbound<'_, MTU>)> {
         if !self.tx.flush_pending(self.fd.as_raw_fd()) { return None; }
-        if let Some(packet) = self.rx_decoded.pop_front() {
-            return Some((Inbound(packet), self.outbound()));
+        if let Some((split, offset, len)) = self.rx_gro_cursor.as_mut() {
+            if let Some(end) = split.next(
+                &self.rx_batch.records[*offset..*offset + *len], &mut self.rx_segment
+            ) {
+                self.rx_segments += 1;
+                return Some((
+                    Inbound(&self.rx_segment[14..end]),
+                    Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
+                ));
+            }
+            self.rx_gro_cursor = None;
         }
-        for _ in 0..64 {
-            let n = unsafe {
-                libc::recv(
-                    self.rx_fd(),
-                    self.rx_buf.as_mut_ptr().cast(),
-                    self.rx_buf.len(),
-                    0,
-                )
-            };
-            if n < 0 {
+        let fd = self.rx_fd();
+        let mut inspected = 0;
+        let (offset, len) = loop {
+            // Preserve the compatibility backend's limited scan of unrelated
+            // packets, but never strand records already read from the kernel.
+            if inspected >= 64 && self.rx_batch.next == self.rx_batch.count {
                 return None;
             }
-            let n = n as usize;
+            inspected += 1;
+            let (start, n) = self.rx_batch.advance(fd)?;
+            let record = &mut self.rx_batch.records[start..start + n];
             if self.rx.is_none() {
-                if self.accepts(&self.rx_buf[..n]) {
-                    return Some((Inbound(self.rx_buf[..n].to_vec()), self.outbound()));
+                if Self::accepts(self.local, self.peer, self.ports, record) {
+                    break (start, n);
                 }
                 continue;
             }
-            let Some(meta) = Virtio::parse(&self.rx_buf[..n]) else {
+            let Some(meta) = Virtio::parse(record) else {
                 continue;
             };
             let l3 = VNET_LEN + 14;
-            if n < l3 || !self.accepts(&self.rx_buf[l3..n]) {
+            if n < l3 || !Self::accepts(self.local, self.peer, self.ports, &record[l3..]) {
                 continue;
             }
-            let frame = &mut self.rx_buf[VNET_LEN..n];
+            let frame = &mut record[VNET_LEN..];
             if meta.is_gso() {
                 let Some(mut split) = Split::new(meta, frame, MTU + 14) else {
                     self.rx_rejected += 1;
                     continue;
                 };
                 self.rx_gro += 1;
-                while let Some(end) = split.next(frame, &mut self.rx_segment) {
+                if let Some(end) = split.next(frame, &mut self.rx_segment) {
                     self.rx_segments += 1;
-                    self.rx_decoded.push_back(self.rx_segment[14..end].to_vec());
-                }
-                if let Some(packet) = self.rx_decoded.pop_front() {
-                    return Some((Inbound(packet), self.outbound()));
+                    // Keep the original GRO record alive until its last
+                    // segment has been consumed. No per-segment heap buffer.
+                    self.rx_gro_cursor = Some((split, start + VNET_LEN, n - VNET_LEN));
+                    return Some((
+                        Inbound(&self.rx_segment[14..end]),
+                        Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
+                    ));
                 }
             } else {
                 if n - l3 > MTU || (meta.partial && !meta.complete_tcp(frame)) {
                     self.rx_rejected += 1;
                     continue;
                 }
-                return Some((Inbound(frame[14..].to_vec()), self.outbound()));
+                break (start + l3, n - l3);
             }
-        }
-        None
+        };
+        // The RX token borrows the slot until protocol processing finishes.
+        // The TX token borrows only the disjoint transmit state.
+        Some((
+            Inbound(&self.rx_batch.records[offset..offset + len]),
+            Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
+        ))
     }
     fn transmit(&mut self, _: Instant) -> Option<Outbound<'_, MTU>> {
         if !self.tx.flush_pending(self.fd.as_raw_fd()) { return None; }
-        Some(self.outbound())
+        Some(Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx))
+    }
+    #[cfg(feature = "socket-tcp")]
+    fn brutal_history_path(&self) -> Option<(crate::wire::IpAddress, crate::wire::IpAddress, String)> {
+        Some((crate::wire::IpAddress::Ipv4(self.local), crate::wire::IpAddress::Ipv4(self.peer),
+              self.history_key.clone()))
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
@@ -654,7 +1041,13 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
         c.max_transmission_unit = MTU;
         #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp"))]
         if self.tx.stats.software_batching {
-            c.segmentation.tcpv4 = core::num::NonZeroUsize::new(MAX_TX_TRAIN_VALUE);
+            let native = self.tx.native_gso.is_some();
+            c.segmentation.tcpv4 = core::num::NonZeroUsize::new(
+                if native { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
+            if native {
+                c.segmentation.sparse_train_bytes = core::num::NonZeroUsize::new(MAX_NATIVE_TX_TRAIN_VALUE);
+            }
+            c.segmentation.kernel_txtime = self.tx.kernel_txtime_offset.is_some();
             // The device writes TCP checksums on both the ordinary path and
             // every split segment, while incoming data is still verified.
             c.checksum.tcp = Checksum::Rx;
@@ -667,6 +1060,93 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
 mod tx_tests {
     use super::*;
     use std::net::UdpSocket;
+
+    #[test]
+    fn receive_batch_preserves_datagram_order_without_waiting_to_fill() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut batch = RxBatch::new();
+        for i in 0..(RX_BATCH + 3) {
+            tx.send_to(&[i as u8], rx.local_addr().unwrap()).unwrap();
+        }
+        for i in 0..(RX_BATCH + 3) {
+            let (start,len) = batch.advance(rx.as_raw_fd()).unwrap();
+            assert_eq!(&batch.records[start..start+len], &[i as u8]);
+        }
+        assert!(batch.advance(rx.as_raw_fd()).is_none());
+        tx.send_to(b"one", rx.local_addr().unwrap()).unwrap();
+        let (start,len) = batch.advance(rx.as_raw_fd()).unwrap();
+        assert_eq!(&batch.records[start..start+len], b"one");
+    }
+
+    #[test]
+    fn lazy_gro_split_keeps_batch_order_and_payload() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = Ipv4Addr::new(192, 0, 2, 2);
+        let peer = Ipv4Addr::new(192, 0, 2, 1);
+        let payload: Vec<u8> = (0..102).collect();
+        let mut record = vec![0u8; VNET_LEN + 14 + 40 + payload.len()];
+        record[1] = 1; // TCPv4 GSO
+        record[4..6].copy_from_slice(&40u16.to_ne_bytes());
+        let frame = &mut record[VNET_LEN..];
+        frame[12..14].copy_from_slice(&[8, 0]);
+        let ip = &mut frame[14..];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(142u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&peer.octets());
+        ip[16..20].copy_from_slice(&local.octets());
+        ip[20..24].copy_from_slice(&[0x12, 0x34, 1, 0xbb]);
+        ip[24..28].copy_from_slice(&100u32.to_be_bytes());
+        ip[32] = 0x50;
+        ip[33] = 0x10;
+        ip[40..].copy_from_slice(&payload);
+        sender.send_to(&record, rx.local_addr().unwrap()).unwrap();
+        // Another record in the same batch must not overtake the remaining
+        // segments or overwrite their source record.
+        let mut next = record[..VNET_LEN+14+40].to_vec();
+        next[1] = 0;
+        let ip = &mut next[VNET_LEN+14..];
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[24..28].copy_from_slice(&202u32.to_be_bytes());
+        sender.send_to(&next, rx.local_addr().unwrap()).unwrap();
+        let mut dev = LinuxTcpDevice::<1500> {
+            fd: sender.into(), tx: LinuxTcpTx::default(),
+            rx: Some(rx.into()), rx_batch: RxBatch::new(),
+            rx_gro_cursor: None, rx_segment: vec![0; 1514],
+            rx_gro: 0, rx_segments: 0, rx_rejected: 0,
+            rx_queue_stats: LinuxPacketRxQueueStats::default(),
+            local, peer, ports: LinuxTcpPorts::Accept { local_port: 443 },
+            history_key: String::from("test"),
+        };
+        let now = Instant::from_millis(0);
+        let mut received = Vec::new();
+        for (index, seq) in [100u32, 140, 180, 202].into_iter().enumerate() {
+            if index != 0 {
+                assert!(dev.rx_buffered());
+            }
+            let (token, _) = dev.receive(now).unwrap();
+            token.consume(|ip| {
+                assert_eq!(u32::from_be_bytes(ip[24..28].try_into().unwrap()), seq);
+                received.extend_from_slice(&ip[40..]);
+            });
+        }
+        assert_eq!(received, payload);
+        assert!(dev.receive(now).is_none());
+        assert!(!dev.rx_buffered());
+        assert_eq!(dev.rx_stats().decoded_segments, 3);
+    }
+
+    #[test]
+    fn txtime_schedule_uses_absolute_stack_slots_and_wire_byte_cost() {
+        let mut schedule = WireSchedule::new((1234, 500_000_000), 10_000_000);
+        assert_eq!(schedule.next(1400), 11_234_000);
+        assert_eq!(schedule.next(1400), 11_256_400);
+        assert_eq!(schedule.next(40), 11_278_800);
+        assert_eq!(schedule.next(1400), 11_279_440);
+    }
 
     #[test]
     fn backpressured_datagrams_are_retried_in_order_without_drops() {
@@ -707,6 +1187,31 @@ mod tx_tests {
     }
 
     #[test]
+    fn native_gso_metadata_and_partial_checksum_seed() {
+        let mut frame = vec![0u8; 14 + 40 + 102];
+        let ip = &mut frame[14..];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&142u16.to_be_bytes());
+        ip[9] = 6;
+        ip[12..20].copy_from_slice(&[192,0,2,1,192,0,2,2]);
+        ip[32] = 0x50;
+        ip[33] = 0x10;
+        let ethernet = [2,0,0,0,0,1,2,0,0,0,0,2,8,0];
+        let (vnet, count) = NativeGso::prepare(&mut frame, 40, &ethernet).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(&frame[..14], &ethernet);
+        assert_eq!(&vnet[..2], &[1,1]);
+        for (i, expected) in [(2,54),(4,40),(6,34),(8,16)] {
+            assert_eq!(u16::from_ne_bytes(vnet[i..i+2].try_into().unwrap()), expected);
+        }
+        let pseudo = 0xc000u32 + 0x0201 + 0xc000 + 0x0202 + 6 + 122;
+        let folded = ((pseudo & 0xffff) + (pseudo >> 16)) as u16;
+        assert_eq!(u16::from_be_bytes(frame[50..52].try_into().unwrap()), folded);
+        assert!(NativeGso::prepare(&mut frame, 0, &ethernet).is_none());
+        assert!(NativeGso::prepare(&mut frame, 1500, &ethernet).is_none());
+    }
+
+    #[test]
     fn routed_batch_splits_lengths_sequences_flags_and_checksums() {
         // No CAP_NET_RAW needed: UDP only carries the output bytes for inspection.
         let sink = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
@@ -733,7 +1238,7 @@ mod tx_tests {
         ip[32] = 0x50;
         ip[33] = 0x99; // ACK, CWR, PSH, FIN.
         ip[40..].copy_from_slice(&payload);
-        tx.send_train(source.as_raw_fd(), 1500, len, 40);
+        tx.send_train(source.as_raw_fd(), 1500, len, 40, None);
         let mut checked = Vec::new();
         let mut bytes = [0; 100];
         for (i, flag) in [0x90, 0x10, 0x19].into_iter().enumerate() {

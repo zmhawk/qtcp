@@ -1,4 +1,4 @@
-//! Round-based automatic payload target for Brutal. The TCP socket continues
+//! Round-based automatic wire-send target for Brutal, using payload delivery evidence. The TCP socket continues
 //! to own flow control, pacing, loss detection and retransmission.
 use super::{Instant, lab_delivery::RateSample};
 
@@ -35,6 +35,7 @@ pub(super) struct Feedback {
 pub(super) struct AutoRate {
     pub config: Config,
     pub target: u64,
+    startup_floor: u64,
     phase: Phase,
     phase_at: Option<Instant>,
     phase_loss: u64,
@@ -47,6 +48,7 @@ pub(super) struct AutoRate {
     round_peak: u64,
     previous_peak: u64,
     history_peak: u64,
+    verified_round_peak: u64,
     remembered_peak: u64,
     samples: u64,
     rises: u64,
@@ -58,6 +60,7 @@ impl AutoRate {
         Self {
             config,
             target: config.initial,
+            startup_floor: config.initial,
             phase: Phase::Startup,
             phase_at: None,
             phase_loss: 0,
@@ -70,11 +73,32 @@ impl AutoRate {
             round_peak: 0,
             previous_peak: 0,
             history_peak: 0,
+            verified_round_peak: 0,
             remembered_peak: config.historical_bps,
             samples: 0,
             rises: 0,
             cuts: 0,
         }
+    }
+
+    /// Seed a fresh connection, without modifying the explicitly configured
+    /// base policy. Reusing this socket for a different path must not carry
+    /// its previous path's learned value across reset.
+    pub(super) fn seed_path(&mut self, verified_bps: u64) {
+        self.remembered_peak = self.remembered_peak.max(verified_bps);
+        let initial = Self::scaled(verified_bps, 9, 10).max(self.config.initial);
+        self.startup_floor = self.startup_floor.max(initial);
+        self.target = self.target.max(initial);
+    }
+
+    pub(super) fn remember_path_peak(&mut self, verified_bps: u64) {
+        // An active connection uses shared knowledge for its next probe, not
+        // as an instantaneous replacement for its measured current capacity.
+        self.remembered_peak = self.remembered_peak.max(verified_bps);
+    }
+
+    pub(super) fn history_state(&self) -> (usize, u64) {
+        (self.round, self.verified_round_peak)
     }
 
     fn gain(&self) -> u64 {
@@ -118,7 +142,8 @@ impl AutoRate {
                 // Close and age the previous qualified delivery round. Idle
                 // and app-limited ACKs do not retire the path's bandwidth.
                 if self.round_peak != 0 {
-                    self.history_peak = self.history_peak.max(self.round_peak.min(self.previous_peak));
+                    self.verified_round_peak = self.round_peak.min(self.previous_peak);
+                    self.history_peak = self.history_peak.max(self.verified_round_peak);
                     self.previous_peak = self.round_peak;
                     if self.phase == Phase::Startup {
                         let bw = self.bw();
@@ -172,7 +197,7 @@ impl AutoRate {
 
         let rate = Self::scaled(bw, self.gain(), GAIN_UNIT);
         let target = match self.phase {
-            Phase::Startup => rate.max(self.config.initial),
+            Phase::Startup => rate.max(self.startup_floor),
             Phase::ProbeBw(0) => rate.max(self.remembered_peak),
             _ => rate,
         }.max(self.config.floor);
