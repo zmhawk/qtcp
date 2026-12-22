@@ -101,6 +101,8 @@ mod sys;
 #[doc(hidden)]
 #[cfg(any(feature = "phy-raw_socket", feature = "phy-linux-tcp"))]
 pub mod linux_rx_offload;
+#[cfg(all(feature = "phy-linux-tcp", target_os = "linux", feature = "segmentation-offload"))]
+mod linux_link_route;
 #[cfg(all(feature = "phy-linux-tcp", target_os = "linux"))]
 mod linux_tcp_device;
 #[cfg(all(feature = "phy-linux-tcp", target_os = "linux"))]
@@ -435,6 +437,14 @@ pub trait Device {
     /// The timestamp must be a number of milliseconds, monotonically increasing since an
     /// arbitrary moment in time, such as system startup.
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>>;
+
+    /// Optional live monotonic clock for devices that receive real traffic.
+    /// Interface::poll maps elapsed clock time to the caller's timestamp
+    /// domain, so draining a busy RX queue cannot freeze TCP's ACK clock.
+    /// Simulated and embedded devices retain the caller's fixed time.
+    fn poll_clock(&self) -> Option<fn() -> Instant> {
+        None
+    }
 
     /// A stable, directed hosted path identity for default persistent Smart
     /// Brutal history. Generic devices without a stable path still get

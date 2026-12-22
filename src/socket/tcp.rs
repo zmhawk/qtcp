@@ -235,6 +235,16 @@ pub enum State {
     TimeWait,
 }
 
+impl State {
+    // Application write shutdown is not a data acknowledgement. These states
+    // can still contain queued payload or require loss recovery.
+    #[inline]
+    fn payload_tx(self) -> bool {
+        matches!(self, Self::Established | Self::CloseWait | Self::FinWait1 |
+            Self::Closing | Self::LastAck)
+    }
+}
+
 impl fmt::Display for State {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
@@ -298,6 +308,7 @@ struct RttEstimator {
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
     sample_count: u64,
+    min_sample_us: Option<u64>,
 }
 
 impl Default for RttEstimator {
@@ -313,6 +324,7 @@ impl Default for RttEstimator {
             max_seq_sent: None,
             rto_count: 0,
             sample_count: 0,
+            min_sample_us: None,
         }
     }
 }
@@ -388,7 +400,13 @@ impl RttEstimator {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
-            self.sample((timestamp - sent_timestamp).total_millis() as u32);
+            if timestamp >= sent_timestamp {
+                let elapsed = (timestamp - sent_timestamp).total_micros();
+                if elapsed > 0 {
+                    self.min_sample_us = Some(self.min_sample_us.map_or(elapsed, |old| old.min(elapsed)));
+                }
+                self.sample((elapsed / 1000) as u32);
+            }
             self.timestamp = None;
         }
     }
@@ -2724,14 +2742,14 @@ impl<'a> Socket<'a> {
 
     fn lab_pending_rto_first(&self) -> bool {
         #[cfg(feature = "alloc")]
-        if self.state == State::Established {
+        if self.state.payload_tx() {
             return self.lab_mature.as_ref().is_some_and(|m| m.rto_first_repair.is_some());
         }
         false
     }
 
     fn lab_waiting_rto_head(&self) -> bool {
-        if self.state != State::Established {
+        if !self.state.payload_tx() {
             return false;
         }
         #[cfg(feature = "alloc")]
@@ -2891,7 +2909,7 @@ impl<'a> Socket<'a> {
     // only hold *new* data; cumulative ACKs and repairs still run normally.
     fn lab_sparse_new_segment_budget(&self) -> usize {
         #[cfg(feature = "alloc")]
-        if self.state == State::Established
+        if self.state.payload_tx()
             && self.lab_sparse_tx.as_ref().is_some_and(|q| q.enabled)
             && let Some(m) = self.lab_mature.as_ref()
         {
@@ -3671,7 +3689,7 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     fn lab_brutal_head_copy(&self, now: Instant) -> Option<(usize, Instant)> {
-        if self.state != State::Established || self.pending_fast_retransmit
+        if !self.state.payload_tx() || self.pending_fast_retransmit
             || self.lab_waiting_rto_head() || !self.lab_mature_head() || self.lab_pacer.mode == LabPacing::Disabled
         {
             return None;
@@ -3744,7 +3762,7 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn lab_delivery_workload(&mut self, app_ready: bool) {
-        if self.state != State::Established || self.lab_delivery.is_none() {
+        if !self.state.payload_tx() || self.lab_delivery.is_none() {
             return;
         }
         let flight = self.flight_size();
@@ -3766,7 +3784,7 @@ impl<'a> Socket<'a> {
     fn lab_mature_head(&self) -> bool {
         #[cfg(feature = "alloc")]
         if let Some(m) = self.lab_mature.as_ref() {
-            return self.state == State::Established
+            return self.state.payload_tx()
                 && self.remote_has_sack
                 && self.lab_board_enabled
                 && self.remote_win_len > 0
@@ -3897,7 +3915,7 @@ impl<'a> Socket<'a> {
             return None;
         };
         if !t.enabled
-            || self.state != State::Established
+            || !self.state.payload_tx()
             || !self.remote_has_sack
             || self.pending_fast_retransmit
             || self.lab_pending_repair != 0
@@ -3915,7 +3933,7 @@ impl<'a> Socket<'a> {
             return None;
         }
         let (last_start, last_end) = t.tail?;
-        if last_end != self.remote_last_seq {
+        if last_end != self.remote_last_seq.min(self.local_seq_no + self.tx_queued()) {
             return None;
         }
         let in_flight = self.flight_size();
@@ -3943,7 +3961,7 @@ impl<'a> Socket<'a> {
         if self.lab_rack_enabled
             && self.lab_board_enabled
             && self.remote_has_sack
-            && self.state == State::Established
+            && self.state.payload_tx()
             && self.remote_win_len > 0
             && self.tx_queued() != 0
             && !self.pending_fast_retransmit
@@ -3994,6 +4012,7 @@ impl<'a> Socket<'a> {
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
 
+        let was_payload_tx = self.state.payload_tx();
         // Consider how much the sequence number space differs from the transmit buffer space.
         let (sent_syn, sent_fin) = match self.state {
             // In SYN-SENT or SYN-RECEIVED, we've just sent a SYN.
@@ -4458,8 +4477,8 @@ impl<'a> Socket<'a> {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
                     self.tuple = None;
-                } else if ack_len == 0 {
-                    // Duplicate ACK; our FIN has not been acknowledged.
+                } else if ack_len == 0 && self.tx_queued() == 0 {
+                    // FIN-only duplicate ACK; there is no payload left to recover.
                     // Per RFC 9293 (3.10.7.4), send a challenge ACK.
                     return self.challenge_ack_reply(cx, ip_repr, repr);
                 }
@@ -4472,6 +4491,10 @@ impl<'a> Socket<'a> {
             }
         }
 
+        // FIN consumes sequence space, not payload. Finish the journal even
+        // when this ACK changes FIN-WAIT-1 to FIN-WAIT-2 or CLOSING to TIME-WAIT.
+        let payload_tx = was_payload_tx || self.state.payload_tx();
+        let payload_end = self.remote_last_seq.min(self.local_seq_no + self.tx_queued());
         #[cfg(feature = "alloc")]
         let mut brutal_delivered = ack_len as u64;
         #[cfg(feature = "alloc")]
@@ -4495,8 +4518,7 @@ impl<'a> Socket<'a> {
             .set_remote_window(new_remote_win_len);
 
         #[cfg(feature = "alloc")]
-        if self.state == State::Established && !sent_syn && !sent_fin {
-            let auto_rtt = if self.rtte.have_measurement {u64::from(self.rtte.srtt)*1000} else {0};
+        if payload_tx && !sent_syn {
             if let (Some(obs), Some(ack)) = (self.lab_delivery.as_mut(), repr.ack_number) {
                 let reports = if self.remote_has_sack {
                     repr.sack_ranges
@@ -4504,15 +4526,15 @@ impl<'a> Socket<'a> {
                     [None; 3]
                 };
                 let (before, prior_flight, _) = obs.feedback();
-                obs.ack(ack, reports, cx.now());
+                obs.ack(ack - usize::from(ack_of_fin), reports, cx.now());
                 brutal_delivered = obs.feedback().0.saturating_sub(before);
                 if self.lab_brutal.as_ref().is_some_and(|b| b.auto.is_some()) {
                     let (delivered, flight, sample) = obs.feedback();
-                    if let Some(sample) = sample {
+                    if sample.is_some() || delivered > before || ack_len > 0 {
                         let prior_flight = self.lab_mature.as_ref()
                             .filter(|m| m.has_head(self.local_seq_no))
                             .map_or(prior_flight, |m| m.pipe() as u64);
-                        auto_feedback = Some((delivered, sample, prior_flight, flight, auto_rtt));
+                        auto_feedback = Some((delivered, sample, prior_flight, flight));
                     }
                 }
                 if let Some(b) = self.lab_bbr.as_mut() {
@@ -4568,7 +4590,7 @@ impl<'a> Socket<'a> {
 
         if let Some(ack_number) = repr.ack_number {
             if self.lab_tlp.enabled
-                && self.state == State::Established
+                && payload_tx
                 && self.lab_tlp.ack(
                     cx.now(),
                     self.local_seq_no,
@@ -4648,9 +4670,10 @@ impl<'a> Socket<'a> {
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
-            if self.lab_board_enabled && self.state == State::Established && self.remote_has_sack {
+            if self.lab_board_enabled && payload_tx && !sent_syn && self.remote_has_sack {
+                let data_ack = ack_number - usize::from(ack_of_fin);
                 self.lab_board
-                    .observe(ack_number, self.remote_last_seq, repr.sack_ranges);
+                    .observe(data_ack, payload_end, repr.sack_ranges);
                 #[cfg(feature = "alloc")]
                 if let Some(m) = self.lab_mature.as_mut() {
                     if m.head_rescue {
@@ -4659,7 +4682,7 @@ impl<'a> Socket<'a> {
                                 >= self.remote_win_len * 9 / 10;
                     }
                     m.acknowledge_shared(
-                        ack_number,
+                        data_ack,
                         self.local_seq_no,
                         cx.now(),
                         &self.lab_board,
@@ -4678,7 +4701,7 @@ impl<'a> Socket<'a> {
                 if self.lab_rack_enabled {
                     self.lab_rack.ack(
                         cx.now(),
-                        ack_number,
+                        data_ack,
                         &self.lab_board,
                         repr.sack_ranges.iter().any(Option::is_some),
                     );
@@ -4691,7 +4714,7 @@ impl<'a> Socket<'a> {
                         self.lab_recovery_end = None;
                     } else if self.lab_sack_followup
                         && !self.lab_mature_head()
-                        && self.state == State::Established
+                        && payload_tx
                         && self.remote_has_sack
                         && self.remote_win_len > 0
                     {
@@ -4702,7 +4725,7 @@ impl<'a> Socket<'a> {
             }
             #[cfg(feature = "alloc")]
             if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_ref()) {
-                if let (Some(auto), Some((delivered, sample, prior_flight, sampled_flight, auto_rtt))) =
+                if let (Some(auto), Some((delivered, sample, prior_flight, sampled_flight))) =
                     (b.auto.as_mut(), auto_feedback)
                 {
                     // The recovery journal now includes this ACK and excludes
@@ -4716,10 +4739,15 @@ impl<'a> Socket<'a> {
                         sampled_flight
                     };
                     let before = auto.history_state();
-                    auto.observe(cx.now(), lab_brutal_auto::Feedback {
-                        delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,
-                        lost: m.declared_loss_bytes,
-                    });
+                    let auto_rtt = self.rtte.min_sample_us.unwrap_or(0);
+                    if let Some(sample) = sample {
+                        auto.observe(cx.now(), lab_brutal_auto::Feedback {
+                            delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,
+                            lost: m.declared_loss_bytes,
+                        });
+                    } else {
+                        auto.drain_on_ack(cx.now(), flight, auto_rtt, m.declared_loss_bytes);
+                    }
                     let after = auto.history_state();
                     if let Some(tuple) = self.tuple {
                         if after.0 != before.0 && after.1 != 0 {
@@ -4782,7 +4810,7 @@ impl<'a> Socket<'a> {
 
         // Preserve duplicate-ACK accounting, but do not let a window change hide
         // an explicit report with sufficient data above SND.UNA.
-        if self.state == State::Established
+        if payload_tx
             && self.remote_has_sack
             && self.remote_win_len > 0
             && !self.pending_fast_retransmit
@@ -4913,7 +4941,7 @@ impl<'a> Socket<'a> {
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.lab_pending_repair > 0
-            && self.state == State::Established
+            && self.state.payload_tx()
             && self.remote_win_len > 0
             && self.tx_queued() != 0
         {
@@ -5141,11 +5169,13 @@ impl<'a> Socket<'a> {
                 net_debug!("retransmitting after rto");
                 self.lab_recovery_counts[1] += 1;
                 #[cfg(feature = "alloc")]
+                let payload_high = self.remote_last_seq.min(self.local_seq_no + self.tx_queued());
+                #[cfg(feature = "alloc")]
                 let preserve = (self.lab_bbr.is_some() || self.lab_brutal.is_some())
                     && self.lab_mature_head()
                     && self.lab_mature.as_mut().unwrap().preserve_rto(
                         self.local_seq_no,
-                        self.remote_last_seq,
+                        payload_high,
                         self.remote_win_len,
                         self.lab_bbr.is_some(),
                         cx.now(),
@@ -5216,7 +5246,7 @@ impl<'a> Socket<'a> {
                 self.pending_fast_retransmit = true;
                 self.lab_pending_repair = 0;
                 if (self.lab_sack_followup || self.lab_sack_start)
-                    && self.state == State::Established
+                    && self.state.payload_tx()
                 {
                     self.lab_recovery_end.get_or_insert(self.remote_last_seq);
                 }
@@ -5258,6 +5288,7 @@ impl<'a> Socket<'a> {
         let mut borrowed_head = false;
         #[cfg(feature = "alloc")]
         let multi = if !pace_hold && self.lab_mature_head() {
+            let data_end = self.remote_last_seq.min(self.local_seq_no + self.tx_queued());
             let m = self.lab_mature.as_mut().unwrap();
             if m.due().is_some_and(|due| due <= cx.now()) {
                 m.mark(cx.now());
@@ -5265,9 +5296,9 @@ impl<'a> Socket<'a> {
             if m.waiting_to_enter() {
                 if let Some(b) = self.lab_bbr.as_mut() {
                     b.loss(m.pipe(), self.remote_mss, false);
-                    m.enter_model_window(self.remote_last_seq);
+                    m.enter_model_window(data_end);
                 } else if self.lab_brutal.is_some() {
-                    m.enter_model_window(self.remote_last_seq);
+                    m.enter_model_window(data_end);
                 } else {
                     let flight = self.remote_last_seq - self.local_seq_no;
                     self.congestion_controller.inner_mut().on_loss(cx.now(), flight);
@@ -5577,7 +5608,7 @@ impl<'a> Socket<'a> {
                         (
                             start,
                             start - self.local_seq_no,
-                            self.remote_last_seq - start,
+                            self.remote_last_seq.min(self.local_seq_no + self.tx_queued()) - start,
                             true,
                         )
                     };
@@ -5593,7 +5624,7 @@ impl<'a> Socket<'a> {
                     }
                     offset
                 } else if self.lab_pending_repair > 0
-                    && self.state == State::Established
+                    && self.state.payload_tx()
                     && self.remote_win_len > 0
                 {
                     let size = self
@@ -5638,7 +5669,7 @@ impl<'a> Socket<'a> {
                     // metadata we provide.
 
                     #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
-                    let train = sparse_scratch.is_some() && self.state == State::Established
+                    let train = sparse_scratch.is_some() && self.state.payload_tx()
                         && !is_zero_window_probe;
                     #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
                     let offload_mss = if train {
@@ -5730,7 +5761,7 @@ impl<'a> Socket<'a> {
 
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
                 // flags, depending on whether the transmit half of the connection is open.
-                if offset + repr.payload.len() == self.tx_queued() {
+                if offset + repr.payload.len() == self.tx_queued() && repair_copy.is_none() && head_copy.is_none() {
                     match self.state {
                         State::FinWait1 | State::LastAck | State::Closing => {
                             repr.control = TcpControl::Fin
@@ -5849,7 +5880,7 @@ impl<'a> Socket<'a> {
         }
         #[cfg(feature = "alloc")]
         if !self.pending_fast_retransmit && multi.is_some_and(|(seq, _)| seq == self.local_seq_no)
-            && self.state == State::Established && repr.seq_number == self.local_seq_no
+            && self.state.payload_tx() && repr.seq_number == self.local_seq_no
             && let Some(b) = self.lab_brutal.as_mut()
         {
             let m = self.lab_mature.as_mut().unwrap(); // multi is a journal repair.
@@ -5871,7 +5902,7 @@ impl<'a> Socket<'a> {
             }
         }
         #[cfg(feature = "alloc")]
-        if self.state == State::Established
+        if self.state.payload_tx()
             && !is_keep_alive
             && !is_zero_window_probe
             && !repr.payload.is_empty()
@@ -5885,7 +5916,7 @@ impl<'a> Socket<'a> {
             }
         }
         #[cfg(feature = "alloc")]
-        if self.state == State::Established
+        if self.state.payload_tx()
             && self.remote_has_sack
             && !is_zero_window_probe
             && !is_keep_alive
@@ -5928,7 +5959,7 @@ impl<'a> Socket<'a> {
             let wire_headers = repr.buffer_len() + ip_header_len - repr.payload.len();
             #[cfg(feature = "alloc")]
             let short_flight = self.lab_pacer.short_spacing_us != 0
-                && self.state == State::Established
+                && self.state.payload_tx()
                 && matches!(repr.control, TcpControl::None | TcpControl::Psh)
                 && repr.seq_number == self.remote_last_seq
                 && repr.payload.len() <= wire_mss
@@ -6017,7 +6048,7 @@ impl<'a> Socket<'a> {
         }
         if self.lab_rack_enabled
             && self.lab_board_enabled
-            && self.state == State::Established
+            && self.state.payload_tx()
             && !is_zero_window_probe
             && !is_keep_alive
             && !repr.payload.is_empty()
@@ -6036,7 +6067,7 @@ impl<'a> Socket<'a> {
         }
 
         if self.lab_tlp.enabled
-            && self.state == State::Established
+            && self.state.payload_tx()
             && !is_zero_window_probe
             && !is_keep_alive
             && !repr.payload.is_empty()
@@ -11141,6 +11172,85 @@ mod test {
             seq_number: REMOTE_SEQ + 1, ack_number: Some(start + 8), ..SEND_TEMPL
         });
         assert_eq!(s.send_queue(), 0);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_keeps_recovery_through_application_fin() {
+        for peer_already_closed in [false, true] {
+            let mut s = socket_established();
+            let cap = s.send_capacity();
+            s.state = State::Closed;
+            assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+            s.state = State::Established;
+            s.remote_has_sack = true;
+            s.remote_mss = 8;
+            s.set_lab_tlp(false);
+            s.set_nagle_enabled(false);
+            s.rtte.sample(300);
+            assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            s.send_slice(b"12345678abcdefgh").unwrap();
+            // The writer can close before either segment has left the stack.
+            if peer_already_closed {
+                s.state = State::CloseWait;
+            }
+            s.close();
+            assert_eq!(s.state, if peer_already_closed { State::LastAck } else { State::FinWait1 });
+            recv!(s,time 100,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+            recv!(s,time 101,Ok(TcpRepr{control:TcpControl::Fin,seq_number:start+8,ack_number:Some(peer),payload:b"abcdefgh",..RECV_TEMPL}));
+            assert!(s.lab_mature_head());
+            assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().1, 16);
+
+            // Tail data was selective-ACKed while the first segment was lost.
+            send!(s,time 401,TcpRepr{seq_number:peer,ack_number:Some(start),
+                sack_ranges:[Some(((start+8).0 as u32,(start+16).0 as u32)),None,None],..SEND_TEMPL});
+            assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0, 8);
+            assert!(s.lab_mature.as_mut().unwrap().force_head() || s.lab_mature.as_ref().unwrap().has_loss());
+            recv!(s,time 402,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+            send!(s,time 702,TcpRepr{seq_number:peer,ack_number:Some(start+17),..SEND_TEMPL});
+            assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0, 16);
+            assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().1, 0);
+            assert_eq!(s.lab_mature.as_ref().unwrap().pipe(), 0);
+            assert_eq!(s.send_queue(),0);
+            assert_eq!(s.state, if peer_already_closed { State::Closed } else { State::FinWait2 });
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_fin_timeout_keeps_irrevocable_sack_journal() {
+        let mut s = socket_established();
+        let cap = s.send_capacity();
+        s.state = State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        s.remote_mss = 8;
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+        s.lab_sparse_tx.as_mut().unwrap().set_block_size(8);
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        s.send_slice(b"12345678abcdefgh").unwrap();
+        s.close();
+        recv!(s,time 1,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+        recv!(s,time 2,Ok(TcpRepr{control:TcpControl::Fin,seq_number:start+8,ack_number:Some(peer),payload:b"abcdefgh",..RECV_TEMPL}));
+        // The receiver retains the SACKed tail but not the lost head.
+        send!(s,time 302,TcpRepr{seq_number:peer,ack_number:Some(start),
+            sack_ranges:[Some(((start+8).0 as u32,(start+16).0 as u32)),None,None],..SEND_TEMPL});
+        assert!(s.lab_sparse_tx.as_ref().unwrap().has_freed_holes());
+        recv!(s,time 1_002,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+        assert_eq!(s.state(), State::FinWait1);
+        assert!(s.lab_preserved_rtos() > 0);
+        assert!(s.lab_mature_head());
+        send!(s,time 1_302,TcpRepr{seq_number:peer,ack_number:Some(start+16),..SEND_TEMPL});
+        assert_eq!(s.send_queue(), 0);
+        assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0, 16);
+        assert_eq!(s.lab_mature.as_ref().unwrap().pipe(), 0);
     }
 
     #[cfg(feature = "alloc")]

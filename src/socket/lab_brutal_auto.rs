@@ -131,9 +131,13 @@ impl AutoRate {
         // A deliberate drain is rate-limited by us, not a measurement of
         // path capacity. Do not age the filter using our own reduced rate.
         let app_limited = s.app_limited || matches!(self.phase, Phase::Drain | Phase::ProbeBw(1));
-        let rtt = if s.rtt_us == 0 { f.transport_rtt_us } else { s.rtt_us };
-        if rtt != 0 {
-            self.min_rtt_us = if self.min_rtt_us == 0 { rtt } else { self.min_rtt_us.min(rtt) };
+        // The transport minimum comes from the independent cumulative-ACK
+        // RTT clock (Karn's rule), not from SACK delivery-rate intervals.
+        // A reordered/ambiguous delivery sample must not permanently shrink BDP.
+        if f.transport_rtt_us != 0 {
+            self.min_rtt_us = f.transport_rtt_us;
+        } else if s.rtt_us != 0 {
+            self.min_rtt_us = if self.min_rtt_us == 0 { s.rtt_us } else { self.min_rtt_us.min(s.rtt_us) };
         }
 
         if self.next_round.is_none_or(|end| s.prior >= end) {
@@ -204,6 +208,21 @@ impl AutoRate {
         self.rises += u64::from(target > self.target);
         self.cuts += u64::from(target < self.target);
         self.target = target;
+    }
+
+    /// Ambiguous/retransmitted data is still valid evidence that the pipe
+    /// drained. Do not wait for a bandwidth sample that Karn's rule suppresses.
+    pub(super) fn drain_on_ack(&mut self, now: Instant, flight: u64, transport_rtt_us: u64, lost: u64) {
+        if transport_rtt_us != 0 { self.min_rtt_us = transport_rtt_us; }
+        let bw = self.bw();
+        if self.phase == Phase::Drain && bw != 0 && self.min_rtt_us != 0
+            && flight <= Self::scaled(bw, self.min_rtt_us, 8_000_000)
+        {
+            self.set_phase(Phase::ProbeBw(2), now, lost);
+            self.rises += u64::from(bw > self.target);
+            self.cuts += u64::from(bw < self.target);
+            self.target = bw.max(self.config.floor);
+        }
     }
 
     pub fn stats(&self) -> [u64; 5] {
@@ -293,6 +312,35 @@ mod tests {
         a.observe(Instant::from_millis(5100), feedback(17, 1_000_000, false, 2_000_000));
         assert_eq!(a.phase, Phase::ProbeBw(2));
         assert_eq!(a.target, 100_000_000);
+    }
+
+    #[test]
+    fn drain_exits_on_ack_even_if_retransmission_has_no_rate_sample() {
+        let mut a = auto();
+        a.observe(Instant::ZERO, feedback(0, 100_000_000, false, 4_000_000));
+        a.set_phase(Phase::Drain, Instant::ZERO, 1);
+        a.drain_on_ack(Instant::from_millis(300), 4_000_000, 300_000, 1);
+        assert_eq!(a.phase, Phase::Drain);
+        a.drain_on_ack(Instant::from_millis(600), 2_000_000, 300_000, 1);
+        assert_eq!(a.phase, Phase::ProbeBw(2));
+        assert_eq!(a.target, 100_000_000);
+    }
+
+    #[test]
+    fn reordered_delivery_rtt_cannot_pin_drain_to_a_false_bdp() {
+        let mut a = auto();
+        let mut f = feedback(0, 430_000_000, false, 13_000_000);
+        f.transport_rtt_us = 240_000;
+        f.sample.rtt_us = 240_000;
+        a.observe(Instant::ZERO, f);
+        a.set_phase(Phase::Drain, Instant::ZERO, 1);
+        let mut f = feedback(1, 149_000_000, false, 3_800_000);
+        f.transport_rtt_us = 240_000;
+        f.sample.rtt_us = 14_800;
+        a.observe(Instant::from_millis(240), f);
+        assert_eq!(a.min_rtt_us, 240_000);
+        assert_eq!(a.phase, Phase::ProbeBw(2));
+        assert_eq!(a.target, 430_000_000);
     }
 
     #[test]

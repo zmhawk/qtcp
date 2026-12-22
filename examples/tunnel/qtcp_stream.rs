@@ -285,7 +285,12 @@ pub fn start(
     };
     let mut dev = LinuxTcpDevice::<MTU>::new(interface, local, peer, ports)?;
     // Explicit lab-only link selection. Default stays on IP-routed TX.
-    if let Ok(mac) = std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP") {
+    if std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1") {
+        match dev.enable_native_link_gso_auto(interface) {
+            Ok(()) => eprintln!("qtcp auto-resolved native link GSO enabled"),
+            Err(e) => eprintln!("qtcp native GSO fallback to routed backend: {e}"),
+        }
+    } else if let Ok(mac) = std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP") {
         let parse = |text: &str| -> io::Result<[u8;6]> {
             let mut out = [0;6];
             let parts: Vec<_> = text.trim().split(':').collect();
@@ -402,7 +407,8 @@ impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
         let mut stat_at = std::time::Instant::now();
-        let native_gso_stats = std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some();
+        let native_gso_stats = std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
+            || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
         loop {
             self.notify.clear();
             let mut replies = Vec::new();
@@ -548,8 +554,9 @@ impl Reactor {
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|
                     self.iface.brutal_path_bandwidth(addr.address(), IpAddress::Ipv4(self.peer)));
-                eprintln!("NATIVE-GSO trains={} fallback={} segments={} history_bps={:?}",
-                    tx.native_gso_trains, tx.native_gso_fallbacks, tx.accepted_segments, history);
+                eprintln!("NATIVE-GSO trains={} fallback={} backpressure={} last_errno={} segments={} history_bps={:?}",
+                    tx.native_gso_trains, tx.native_gso_fallbacks, tx.native_gso_backpressure,
+                    tx.native_gso_last_errno, tx.accepted_segments, history);
                 stat_at = std::time::Instant::now();
             }
             // Deliver outside the lock: a canceled receiver can drop a stream.

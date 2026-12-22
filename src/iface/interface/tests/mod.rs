@@ -302,3 +302,46 @@ pub fn tcp_listen_drops_unspecified_src() {
     assert_eq!(reply, None);
     assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening());
 }
+
+
+// A busy real-time device may supply another ACK long after the time passed
+// to poll(). Keep the application clock domain, not the old poll entry time.
+#[test]
+#[cfg(feature = "medium-ip")]
+fn live_poll_refreshes_time_after_each_receive() {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    static CLOCK: AtomicI64 = AtomicI64::new(0);
+    struct Delayed(crate::tests::TestingDevice);
+    impl Device for Delayed {
+        type RxToken<'a> = <crate::tests::TestingDevice as Device>::RxToken<'a>;
+        type TxToken<'a> = <crate::tests::TestingDevice as Device>::TxToken<'a>;
+
+        fn receive(&mut self, time: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let result = self.0.receive(time);
+            if result.is_some() { CLOCK.fetch_add(120_000, Ordering::Relaxed); }
+            result
+        }
+        fn transmit(&mut self, time: Instant) -> Option<Self::TxToken<'_>> {
+            self.0.transmit(time)
+        }
+        fn capabilities(&self) -> DeviceCapabilities { self.0.capabilities() }
+        fn poll_clock(&self) -> Option<fn() -> Instant> {
+            Some(|| Instant::from_micros(CLOCK.load(Ordering::Relaxed)))
+        }
+    }
+
+    CLOCK.store(90_000_000, Ordering::Relaxed); // unrelated clock epoch
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+    device.rx_queue.push_back(vec![]);
+    device.rx_queue.push_back(vec![]);
+    let mut device = Delayed(device);
+    iface.poll(Instant::from_millis(15), &mut device, &mut sockets);
+    assert_eq!(iface.inner.now(), Instant::from_millis(255));
+
+    // Synthetic callers still own the clock, regardless of RX queue length.
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+    device.rx_queue.push_back(vec![]);
+    device.rx_queue.push_back(vec![]);
+    iface.poll(Instant::from_millis(15), &mut device, &mut sockets);
+    assert_eq!(iface.inner.now(), Instant::from_millis(15));
+}

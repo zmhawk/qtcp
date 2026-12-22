@@ -69,6 +69,27 @@ macro_rules! check {
 }
 use check;
 
+/// Keep the caller's timestamp domain while allowing a hosted RX pass to
+/// advance its clock. The TX epoch is sampled after ingress, then held fixed
+/// for that paced egress batch so work cannot grow merely because time passed.
+#[derive(Clone, Copy)]
+struct PollClock {
+    base: Instant,
+    live: Option<(fn() -> Instant, Instant)>,
+}
+
+impl PollClock {
+    fn new(base: Instant, clock: Option<fn() -> Instant>) -> Self {
+        Self { base, live: clock.map(|f| (f, f())) }
+    }
+    fn now(&self) -> Instant {
+        self.live.map_or(self.base, |(f, start)| {
+            let current = f();
+            self.base + if current >= start { current - start } else { Duration::ZERO }
+        })
+    }
+}
+
 /// Result returned by [`Interface::poll`].
 ///
 /// This contains information on whether socket states might have changed.
@@ -543,6 +564,7 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollResult {
+        let clock = PollClock::new(timestamp, device.poll_clock());
         self.inner.now = timestamp;
 
         let mut res = PollResult::None;
@@ -551,14 +573,15 @@ impl Interface {
 
         // Process ingress while there's packets available.
         loop {
-            match self.socket_ingress(device, sockets) {
+            match self.socket_ingress(device, sockets, clock) {
                 PollIngressSingleResult::None => break,
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
         }
 
-        // Process egress.
+        // Process egress using a fresh epoch rather than the old RX entry time.
+        let timestamp = clock.now().max(self.inner.now);
         loop {
             match self.poll_egress(timestamp, device, sockets) {
                 PollResult::None => break,
@@ -625,7 +648,8 @@ impl Interface {
         #[cfg(feature = "_proto-fragmentation")]
         self.fragments.assembler.remove_expired(timestamp);
 
-        self.socket_ingress(device, sockets)
+        let clock = PollClock::new(timestamp, device.poll_clock());
+        self.socket_ingress(device, sockets, clock)
     }
 
     /// Maintain stateful processing on the device.
@@ -704,11 +728,15 @@ impl Interface {
         &mut self,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
+        clock: PollClock,
     ) -> PollIngressSingleResult {
         let Some((rx_token, tx_token)) = device.receive(self.inner.now) else {
             return PollIngressSingleResult::None;
         };
 
+        // Read after receive: a long ACK burst or a scheduled-out thread must
+        // not make the last ACK look as early as the first one.
+        self.inner.now = clock.now().max(self.inner.now);
         let rx_meta = rx_token.meta();
         rx_token.consume(|frame| {
             if frame.is_empty() {

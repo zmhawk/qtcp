@@ -90,6 +90,8 @@ pub struct LinuxTcpTxStats {
     /// Kernel-accepted GSO aggregates (one sendmsg per aggregate).
     pub native_gso_trains: u64,
     pub native_gso_fallbacks: u64,
+    pub native_gso_last_errno: i32,
+    pub native_gso_backpressure: u64,
 }
 
 #[derive(Default)]
@@ -221,8 +223,9 @@ impl NativeGso {
 
     // Returns the number of logical segments accepted, or None if the
     // original aggregate can still be split and sent by the routed backend.
-    fn send(&self, frame: &mut [u8], mss: u16) -> Option<u64> {
-        let (mut vnet, count) = Self::prepare(frame, mss, &self.ethernet)?;
+    fn send(&self, frame: &mut [u8], mss: u16) -> io::Result<u64> {
+        let (mut vnet, count) = Self::prepare(frame, mss, &self.ethernet)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let mut iov = [
             libc::iovec { iov_base: vnet.as_mut_ptr().cast(), iov_len: vnet.len() },
             libc::iovec { iov_base: frame.as_mut_ptr().cast(), iov_len: frame.len() },
@@ -234,11 +237,11 @@ impl NativeGso {
         msg.msg_iovlen = iov.len() as _;
         loop {
             let n = unsafe { libc::sendmsg(self.fd.as_raw_fd(), &msg, libc::MSG_DONTWAIT) };
-            if n == (frame.len() + vnet.len()) as isize { return Some(count); }
-            if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return None;
+            if n == (frame.len() + vnet.len()) as isize { return Ok(count); }
+            let error = if n < 0 { io::Error::last_os_error() }
+                else { io::Error::from_raw_os_error(libc::EIO) };
+            if error.raw_os_error() == Some(libc::EINTR) { continue; }
+            return Err(error);
         }
     }
 }
@@ -334,13 +337,22 @@ impl LinuxTcpTx {
         // raw packets may not be overtaken by a newly submitted aggregate.
         if schedule.is_none() && self.pending.is_empty() {
             if let Some(native) = self.native_gso.as_ref() {
-                if let Some(count) = native.send(frame, mss) {
-                    self.stats.native_gso_trains += 1;
-                    self.stats.accepted_segments += count;
-                    self.work = work;
-                    return;
+                match native.send(frame, mss) {
+                    Ok(count) => {
+                        self.stats.native_gso_trains += 1;
+                        self.stats.accepted_segments += count;
+                        self.work = work;
+                        return;
+                    }
+                    Err(error) => {
+                        let errno = error.raw_os_error().unwrap_or(libc::EIO);
+                        self.stats.native_gso_last_errno = errno;
+                        self.stats.native_gso_fallbacks += 1;
+                        if matches!(errno, libc::EAGAIN | libc::ENOBUFS) {
+                            self.stats.native_gso_backpressure += 1;
+                        }
+                    }
                 }
-                self.stats.native_gso_fallbacks += 1;
             }
         }
         // Split reparses the same frame and computes checksums for each
@@ -619,6 +631,26 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
                 .filter(|s| s.len()==12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         } else { None };
         format!("l{name}-{}-{local}-{peer}",mac.as_deref().unwrap_or("nomac"))
+    }
+
+    /// Resolve and enable an explicitly selected native link backend, without
+    /// manually configuring Ethernet addresses. The caller must authorize
+    /// link-layer TX for this path; resolving a route does not certify IP
+    /// OUTPUT, NAT or other L3 security policy equivalence.
+    #[cfg(feature = "segmentation-offload")]
+    pub fn enable_native_link_gso_auto(&mut self, interface: &str) -> io::Result<()> {
+        let mut route_mtu = 0i32;
+        let mut size = core::mem::size_of_val(&route_mtu) as libc::socklen_t;
+        if unsafe { libc::getsockopt(self.fd.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU,
+            (&mut route_mtu as *mut i32).cast(), &mut size) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if route_mtu < MTU as i32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "route MTU below qtcp device MTU"));
+        }
+        let (source, next_hop) = super::linux_link_route::resolve(
+            self.fd.as_raw_fd(), interface, self.local, self.peer)?;
+        self.enable_native_link_gso(interface, source, next_hop)
     }
 
     /// Opt-in native GSO on a dedicated, explicitly selected Ethernet link.
@@ -1029,6 +1061,9 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
     fn transmit(&mut self, _: Instant) -> Option<Outbound<'_, MTU>> {
         if !self.tx.flush_pending(self.fd.as_raw_fd()) { return None; }
         Some(Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx))
+    }
+    fn poll_clock(&self) -> Option<fn() -> Instant> {
+        Some(|| Instant::from(std::time::Instant::now()))
     }
     #[cfg(feature = "socket-tcp")]
     fn brutal_history_path(&self) -> Option<(crate::wire::IpAddress, crate::wire::IpAddress, String)> {
