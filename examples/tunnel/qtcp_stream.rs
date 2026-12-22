@@ -1,0 +1,540 @@
+//! In-process AsyncRead/AsyncWrite adapter over qtcp sockets.
+//! The qtcp device thread drives the protocol; applications read/write the
+//! socket buffers directly. No loopback TCP relay or additional byte queue.
+use smoltcp::{
+    iface::{Config, Interface, SocketHandle, SocketSet},
+    phy::{LinuxTcpDevice, LinuxTcpPorts},
+    socket::tcp::{HostedBufferConfig, SmartBrutalConfig, Socket, State},
+    time::{Duration as QDuration, Instant},
+    wire::{HardwareAddress, IpAddress, IpCidr},
+};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    net::Ipv4Addr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    task::{Context, Poll, Waker},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::{mpsc as async_mpsc, oneshot},
+};
+
+const MTU: usize = 1400;
+const FIRST: u16 = 24000;
+const LAST: u16 = 24999;
+
+#[derive(Default)]
+struct Record {
+    read: Option<Waker>,
+    write: Option<Waker>,
+    peer_fin: bool,
+    dropped: bool,
+}
+struct Shared {
+    sockets: SocketSet<'static>,
+    active: BTreeMap<SocketHandle, Record>,
+    failed: bool,
+}
+
+struct Notify {
+    fd: OwnedFd,
+    pending: AtomicBool,
+}
+impl Notify {
+    fn new() -> io::Result<Self> {
+        // SAFETY: successful eventfd returns an exclusively owned descriptor.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            pending: AtomicBool::new(false),
+        })
+    }
+    fn wake(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let one = 1u64;
+            // SAFETY: eventfd consumes an eight-byte value from valid storage.
+            unsafe {
+                libc::write(self.fd.as_raw_fd(), (&one as *const u64).cast(), 8);
+            }
+        }
+    }
+    fn clear(&self) {
+        let mut val = 0u64;
+        // Clear before the next protocol poll, which observes any concurrent
+        // socket work even when its notification was coalesced with this one.
+        unsafe {
+            libc::read(self.fd.as_raw_fd(), (&mut val as *mut u64).cast(), 8);
+        }
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+type Reply = oneshot::Sender<io::Result<QStream>>;
+
+#[derive(Clone)]
+pub struct Dialer {
+    requests: mpsc::Sender<Reply>,
+    notify: Arc<Notify>,
+}
+impl Dialer {
+    pub async fn connect(&self) -> io::Result<QStream> {
+        let (tx, rx) = oneshot::channel();
+        self.requests.send(tx).map_err(|_| dead())?;
+        self.notify.wake();
+        rx.await.map_err(|_| dead())?
+    }
+}
+
+pub struct QStream {
+    shared: Arc<Mutex<Shared>>,
+    notify: Arc<Notify>,
+    handle: SocketHandle,
+    shutdown: bool,
+}
+impl QStream {
+    fn new(shared: &Arc<Mutex<Shared>>, notify: &Arc<Notify>, handle: SocketHandle) -> Self {
+        Self {
+            shared: shared.clone(),
+            notify: notify.clone(),
+            handle,
+            shutdown: false,
+        }
+    }
+}
+fn dead() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "qtcp device stopped")
+}
+fn reset() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionReset, "qtcp socket closed")
+}
+fn remote_fin(state: State) -> bool {
+    matches!(
+        state,
+        State::CloseWait | State::Closing | State::LastAck | State::TimeWait
+    )
+}
+fn connecting(state: State) -> bool {
+    matches!(state, State::SynSent | State::SynReceived)
+}
+
+impl AsyncRead for QStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        let mut shared = this.shared.lock().map_err(|_| dead())?;
+        let Shared {
+            sockets,
+            active,
+            failed,
+        } = &mut *shared;
+        if *failed {
+            return Poll::Ready(Err(dead()));
+        }
+        let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
+        let socket = sockets.get_mut::<Socket>(this.handle);
+        if socket.can_recv() {
+            let n = socket
+                .recv_slice(buf.initialize_unfilled())
+                .map_err(io::Error::other)?;
+            buf.advance(n);
+            drop(shared);
+            this.notify.wake();
+            Poll::Ready(Ok(()))
+        } else if rec.peer_fin || remote_fin(socket.state()) {
+            Poll::Ready(Ok(()))
+        } else if socket.state() == State::Closed {
+            Poll::Ready(Err(reset()))
+        } else {
+            rec.read = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+impl AsyncWrite for QStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        if this.shutdown {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let mut shared = this.shared.lock().map_err(|_| dead())?;
+        let Shared {
+            sockets,
+            active,
+            failed,
+        } = &mut *shared;
+        if *failed {
+            return Poll::Ready(Err(dead()));
+        }
+        let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
+        let socket = sockets.get_mut::<Socket>(this.handle);
+        if socket.can_send() && socket.send_room() != 0 {
+            let n = socket.send_slice(data).map_err(io::Error::other)?;
+            socket.lab_delivery_workload(true);
+            drop(shared);
+            this.notify.wake();
+            Poll::Ready(Ok(n))
+        } else if !connecting(socket.state()) && !socket.may_send() {
+            Poll::Ready(Err(reset()))
+        } else {
+            rec.write = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut shared = this.shared.lock().map_err(|_| dead())?;
+        if shared.failed {
+            return Poll::Ready(Err(dead()));
+        }
+        if !shared.active.contains_key(&this.handle) {
+            return Poll::Ready(Err(reset()));
+        }
+        shared
+            .sockets
+            .get_mut::<Socket>(this.handle)
+            .lab_delivery_workload(false);
+        // All successful writes are already in qtcp's send queue, like a
+        // normal socket. Wire delivery is acknowledged asynchronously.
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.shutdown {
+            let mut shared = this.shared.lock().map_err(|_| dead())?;
+            if shared.failed {
+                return Poll::Ready(Err(dead()));
+            }
+            if !shared.active.contains_key(&this.handle) {
+                return Poll::Ready(Err(reset()));
+            }
+            let state = shared.sockets.get::<Socket>(this.handle).state();
+            if connecting(state) {
+                // A local application may half-close before the handshake
+                // completes (e.g. a server-first protocol with no upload).
+                shared.active.get_mut(&this.handle).unwrap().write = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            shared.sockets.get_mut::<Socket>(this.handle).close();
+            this.shutdown = true;
+            drop(shared);
+            this.notify.wake();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+impl Drop for QStream {
+    fn drop(&mut self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            if let Some(rec) = shared.active.get_mut(&self.handle) {
+                rec.dropped = true;
+                rec.read = None;
+                rec.write = None;
+                // Preserve any queued bytes, including TLS alerts/close_notify.
+                shared.sockets.get_mut::<Socket>(self.handle).close();
+            }
+        }
+        self.notify.wake();
+    }
+}
+
+pub fn start(
+    dial: bool,
+    interface: &str,
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    port: u16,
+    limit: usize,
+) -> Result<
+    (Dialer, async_mpsc::UnboundedReceiver<QStream>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    if local == peer || port == 0 || (FIRST..=LAST).contains(&port) {
+        return Err("use distinct peer IPv4 addresses and qtcp port outside 24000–24999".into());
+    }
+    let ports = if dial {
+        LinuxTcpPorts::Dial {
+            peer_port: port,
+            local_first: FIRST,
+            local_last: LAST,
+        }
+    } else {
+        LinuxTcpPorts::Accept { local_port: port }
+    };
+    let mut dev = LinuxTcpDevice::<MTU>::new(interface, local, peer, ports)?;
+    let mut seed = [0; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let mut config = Config::new(HardwareAddress::Ip);
+    config.random_seed = u64::from_ne_bytes(seed);
+    let mut iface = Interface::new(config, &mut dev, Instant::now());
+    iface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(local), 32)).unwrap());
+    iface.routes_mut().add_default_ipv4_route(peer)?;
+    let shared = Arc::new(Mutex::new(Shared {
+        sockets: SocketSet::new(vec![]),
+        active: BTreeMap::new(),
+        failed: false,
+    }));
+    let notify = Arc::new(Notify::new()?);
+    let (requests, rx) = mpsc::channel();
+    let (accepted, accept_rx) = async_mpsc::unbounded_channel();
+    let dialer = Dialer {
+        requests,
+        notify: notify.clone(),
+    };
+    std::thread::Builder::new()
+        .name("qtcp-device".into())
+        .spawn(move || {
+            let result = Reactor {
+                dial,
+                peer,
+                port,
+                limit,
+                shared: shared.clone(),
+                notify,
+                iface,
+                dev,
+                rx,
+                accepted,
+                next_port: FIRST + u16::from_ne_bytes([seed[0], seed[1]]) % (LAST - FIRST + 1),
+            }
+            .run();
+            if let Err(e) = result {
+                eprintln!("qtcp device: {e}");
+            }
+            if let Ok(mut shared) = shared.lock() {
+                shared.failed = true;
+                for rec in shared.active.values_mut() {
+                    if let Some(w) = rec.read.take() {
+                        w.wake();
+                    }
+                    if let Some(w) = rec.write.take() {
+                        w.wake();
+                    }
+                }
+            }
+        })?;
+    Ok((dialer, accept_rx))
+}
+
+fn socket() -> Socket<'static> {
+    let mut s = Socket::new_hosted(HostedBufferConfig::default());
+    assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+    s.set_timeout(Some(QDuration::from_secs(60)));
+    s
+}
+struct Reactor {
+    dial: bool,
+    peer: Ipv4Addr,
+    port: u16,
+    limit: usize,
+    shared: Arc<Mutex<Shared>>,
+    notify: Arc<Notify>,
+    iface: Interface,
+    dev: LinuxTcpDevice<MTU>,
+    rx: mpsc::Receiver<Reply>,
+    accepted: async_mpsc::UnboundedSender<QStream>,
+    next_port: u16,
+}
+
+impl Reactor {
+    fn run(mut self) -> io::Result<()> {
+        let mut awaiting = Vec::new();
+        loop {
+            self.notify.clear();
+            let mut replies = Vec::new();
+            let mut new_inbound = Vec::new();
+            let micros = {
+                let mut shared = self.shared.lock().map_err(|_| dead())?;
+                let Shared {
+                    sockets, active, ..
+                } = &mut *shared;
+
+                // Listening pool includes in-flight handshakes; released
+                // connections retain their TCP TIME_WAIT until the stack expires it.
+                let live = active.values().filter(|r| !r.dropped).count();
+                // Example-level connection bound, not a congestion-control limit.
+                let total_limit = self.limit * 4;
+                while !self.dial
+                    && live + awaiting.len() < self.limit
+                    && active.len() + awaiting.len() < total_limit
+                {
+                    let mut s = socket();
+                    s.listen(self.port).map_err(io::Error::other)?;
+                    awaiting.push(sockets.add(s));
+                }
+
+                if self.dial {
+                    while let Ok(reply) = self.rx.try_recv() {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if active.len() >= total_limit
+                            || active.values().filter(|r| !r.dropped).count() >= self.limit
+                        {
+                            replies.push((
+                                reply,
+                                Err(io::Error::other("example connection capacity exhausted")),
+                            ));
+                            continue;
+                        }
+                        let port = (FIRST..=LAST).find_map(|_| {
+                            let p = self.next_port;
+                            self.next_port = if p == LAST { FIRST } else { p + 1 };
+                            (!active.keys().any(|&h| {
+                                sockets
+                                    .get::<Socket>(h)
+                                    .local_endpoint()
+                                    .is_some_and(|e| e.port == p)
+                            }))
+                            .then_some(p)
+                        });
+                        let Some(port) = port else {
+                            replies.push((
+                                reply,
+                                Err(io::Error::other("qtcp source ports exhausted")),
+                            ));
+                            continue;
+                        };
+                        let mut s = socket();
+                        match s.connect(self.iface.context(), (self.peer, self.port), port) {
+                            Ok(()) => {
+                                let handle = sockets.add(s);
+                                active.insert(handle, Record::default());
+                                replies.push((
+                                    reply,
+                                    Ok(QStream::new(&self.shared, &self.notify, handle)),
+                                ));
+                            }
+                            Err(e) => replies.push((reply, Err(io::Error::other(e)))),
+                        }
+                    }
+                }
+
+                self.iface.poll(Instant::now(), &mut self.dev, sockets);
+                for i in (0..awaiting.len()).rev() {
+                    let h = awaiting[i];
+                    match sockets.get::<Socket>(h).state() {
+                        State::Established | State::CloseWait => {
+                            awaiting.swap_remove(i);
+                            active.insert(h, Record::default());
+                            new_inbound.push(QStream::new(&self.shared, &self.notify, h));
+                        }
+                        State::Closed => {
+                            awaiting.swap_remove(i);
+                            sockets.remove(h);
+                        }
+                        _ => (),
+                    }
+                }
+                let mut retired = Vec::new();
+                for (&h, rec) in active.iter_mut() {
+                    let s = sockets.get_mut::<Socket>(h);
+                    let state = s.state();
+                    rec.peer_fin |= remote_fin(state);
+                    if rec.dropped {
+                        if s.can_recv() {
+                            let _ = s.recv(|data| (data.len(), ()));
+                        }
+                        if state == State::Closed {
+                            retired.push(h);
+                        }
+                        continue;
+                    }
+                    if (s.can_recv() || rec.peer_fin || state == State::Closed)
+                        && let Some(w) = rec.read.take()
+                    {
+                        w.wake();
+                    }
+                    if ((s.can_send() && s.send_room() != 0)
+                        || (!connecting(state) && !s.may_send()))
+                        && let Some(w) = rec.write.take()
+                    {
+                        w.wake();
+                    }
+                }
+                self.iface
+                    .poll_egress(Instant::now(), &mut self.dev, sockets);
+                for h in retired {
+                    sockets.remove(h);
+                    active.remove(&h);
+                }
+                if self.dev.tx_pending() {
+                    self.dev
+                        .tx_retry_delay()
+                        .map_or(10_000, |d| d.as_micros().clamp(1, 10_000) as u64)
+                } else {
+                    self.iface
+                        .poll_delay(Instant::now(), sockets)
+                        .map_or(10_000, |d| d.total_micros().clamp(25, 10_000))
+                }
+            };
+            // Deliver outside the lock: a canceled receiver can drop a stream.
+            for (reply, value) in replies {
+                let _ = reply.send(value);
+            }
+            for stream in new_inbound {
+                let _ = self.accepted.send(stream);
+            }
+
+            let mut watched = [
+                libc::pollfd {
+                    fd: self.notify.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: -1,
+                    events: 0,
+                    revents: 0,
+                },
+            ];
+            if !self.dev.tx_pending() {
+                watched[1].fd = self.dev.rx_fd();
+                watched[1].events = libc::POLLIN;
+            } else if self.dev.tx_retry_delay().is_none() {
+                watched[1].fd = self.dev.tx_fd();
+                watched[1].events = libc::POLLOUT;
+            }
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: (micros * 1000) as _,
+            };
+            let rc = unsafe {
+                libc::ppoll(
+                    watched.as_mut_ptr(),
+                    watched.len() as _,
+                    &timeout,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,147 @@
+//! HTTP/2 CONNECT framing. Transport is supplied by the unified qtcp entry point.
+use bytes::Bytes;
+use h2::{RecvStream, SendStream};
+use http::{Method, Request, Response, StatusCode, Version};
+use std::{future::poll_fn, io, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+type Error = Box<dyn std::error::Error + Send + Sync>;
+const AUTHORITY: &str = "tunnel.invalid:443";
+const WINDOW: u32 = 64 * 1024 * 1024;
+const SETUP: Duration = Duration::from_secs(10);
+
+async fn upload(mut src: impl AsyncRead + Unpin, mut dst: SendStream<Bytes>) -> Result<(), Error> {
+    let mut buf = vec![0; 32 * 1024];
+    loop {
+        let n = src.read(&mut buf).await?;
+        if n == 0 {
+            dst.send_data(Bytes::new(), true)?;
+            return Ok(());
+        }
+        let mut rest = Bytes::copy_from_slice(&buf[..n]);
+        while !rest.is_empty() {
+            dst.reserve_capacity(rest.len());
+            let granted = match poll_fn(|cx| dst.poll_capacity(cx)).await {
+                Some(Ok(0)) => continue,
+                Some(Ok(n)) => n,
+                Some(Err(e)) => return Err(e.into()),
+                None => return Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
+            };
+            let chunk = rest.split_to(granted.min(rest.len()));
+            dst.send_data(chunk, false)?;
+        }
+    }
+}
+
+async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin) -> Result<(), Error> {
+    while let Some(chunk) = src.data().await {
+        let chunk = chunk?;
+        dst.write_all(&chunk).await?;
+        src.flow_control().release_capacity(chunk.len())?;
+    }
+    dst.shutdown().await?;
+    Ok(())
+}
+
+async fn bridge(io: TcpStream, rx: RecvStream, tx: SendStream<Bytes>) -> Result<(), Error> {
+    let (read, write) = io.into_split();
+    tokio::try_join!(upload(read, tx), download(rx, write))?;
+    Ok(())
+}
+
+pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
+    local: TcpStream,
+    upstream: T,
+) -> Result<(), Error> {
+    let (client, connection) = timeout(
+        SETUP,
+        h2::client::Builder::new()
+            .initial_window_size(WINDOW)
+            .initial_connection_window_size(WINDOW)
+            .handshake(upstream),
+    )
+    .await??;
+    let request = async {
+        let mut client = timeout(SETUP, client.ready()).await??;
+        let connect = Request::builder()
+            .method(Method::CONNECT)
+            .version(Version::HTTP_2)
+            .uri(AUTHORITY)
+            .body(())?;
+        let (reply, send) = client.send_request(connect, false)?;
+        let reply = timeout(SETUP, reply).await??;
+        if !reply.status().is_success() {
+            return Err(io::Error::other(format!("CONNECT: {}", reply.status())).into());
+        }
+        bridge(local, reply.into_body(), send).await
+    };
+    tokio::pin!(connection);
+    tokio::select! {
+        // Drive H2 I/O while CONNECT and both copies run.
+        biased;
+        outcome = request => {
+            outcome?;
+            // Flush DATA/END_STREAM already queued by the last upload, even
+            // if the other direction finished before we did.
+            timeout(SETUP, &mut connection).await??;
+            Ok(())
+        },
+        outcome = &mut connection => {
+            outcome?;
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP/2 connection closed").into())
+        }
+    }
+}
+
+pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T,
+    target: SocketAddr,
+) -> Result<(), Error> {
+    let mut conn = timeout(
+        SETUP,
+        h2::server::Builder::new()
+            .initial_window_size(WINDOW)
+            .initial_connection_window_size(WINDOW)
+            .max_concurrent_streams(1)
+            .handshake(io),
+    )
+    .await??;
+    while let Some(request) = conn.accept().await {
+        let (req, mut reply) = request?;
+        if req.method() != Method::CONNECT
+            || req.uri().authority().map(|a| a.as_str()) != Some(AUTHORITY)
+        {
+            reply.send_response(
+                Response::builder()
+                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                    .body(())?,
+                true,
+            )?;
+            continue;
+        }
+        tokio::spawn(async move {
+            let result: Result<(), Error> = async {
+                let Ok(Ok(upstream)) = timeout(SETUP, TcpStream::connect(target)).await else {
+                    reply.send_response(
+                        Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(())?,
+                        true,
+                    )?;
+                    return Ok(());
+                };
+                upstream.set_nodelay(true)?;
+                let send = reply.send_response(Response::new(()), false)?;
+                bridge(upstream, req.into_body(), send).await
+            }
+            .await;
+            if let Err(e) = result {
+                eprintln!("CONNECT stream: {e}");
+            }
+        });
+    }
+    Ok(())
+}

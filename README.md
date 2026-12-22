@@ -65,6 +65,10 @@ Linux 隔离链路：300 ms RTT、100 Mbps 瓶颈，注入标称 10% 正向丢�
 
 在应用的 `Cargo.toml` 中依赖本 fork，创建 smoltcp TCP socket，并在建连前通过 Rust API 设置 Brutal、速率上限和可选的重传副本策略。见 [库接入与配置示例](CONFIGURATION.md)。
 
+## 隧道示例
+
+[运行 qtcp Tunnel](examples/TUNNELS.md)。单一程序支持透明 TCP 与 HTTP/2 CONNECT 两种固定目标转发模式，共用 qtcp 数据面；TCP 可选 TLS 1.3，H2 默认启用 TLS 1.3。
+
 ## 构建与复测（实验工具）
 
 在 Linux 上构建实验发送端：

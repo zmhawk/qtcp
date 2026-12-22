@@ -5766,7 +5766,10 @@ impl<'a> Socket<'a> {
         {
             let end = repr.seq_number + repr.payload.len();
             if repr.seq_number == self.remote_last_seq {
-                self.lab_tlp.tail = Some((repr.seq_number, end));
+                // An offloaded send can contain several wire segments.
+                // The loss probe must retransmit just the final one.
+                let last_wire_offset = (repr.payload.len() - 1) / wire_mss * wire_mss;
+                self.lab_tlp.tail = Some((repr.seq_number + last_wire_offset, end));
                 self.lab_tlp.anchor = Some(cx.now());
             }
             if let Some(retransmitted) = sent_lab_tlp {
@@ -10709,6 +10712,50 @@ mod test {
         assert_eq!(s.lab_brutal_snap().unwrap()[0], 35_000_000);
     }
 
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_second_timeout_repair_sends_a_copy_without_fresh_feedback() {
+        let mut s = socket_established();
+        let cap = s.send_capacity();
+        s.state = State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        s.remote_mss = 8;
+        s.set_lab_tlp(false); // Isolate the RTO path from a speculative tail probe.
+        s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+        let start = LOCAL_SEQ + 1;
+        s.send_slice(b"12345678").unwrap();
+
+        let expect_data = |s: &mut TestSocket, ms| {
+            recv(s, Instant::from_millis(ms), |result| {
+                let packet = result.expect("dispatch");
+                assert_eq!(packet.seq_number, start);
+                assert_eq!(packet.payload, b"12345678");
+            });
+        };
+        expect_data(&mut s, 1);       // Drop original.
+        expect_data(&mut s, 1_001);   // Drop first normal retransmission.
+        assert_eq!(s.lab_recovery_counts()[1], 1);
+        assert_eq!(s.lab_every_repair_copy_stats().unwrap()[0], 0);
+
+        expect_data(&mut s, 3_001);   // Drop second normal retransmission.
+        assert_eq!(s.lab_recovery_counts()[1], 2);
+        assert_eq!(s.lab_copy_loss_feedback(Instant::from_millis(3_001)).unwrap().0, None);
+        assert_eq!(s.lab_every_repair_copy_stats().unwrap()[0], 1);
+        assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(4_000));
+        expect_data(&mut s, 3_009);   // Deliver the copy without a third timeout.
+        assert_eq!(s.lab_brutal_head_copies()[0], 1);
+        assert_eq!(s.lab_recovery_counts()[1], 2);
+
+        send!(s, time 3_309, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(start + 8), ..SEND_TEMPL
+        });
+        assert_eq!(s.send_queue(), 0);
+    }
+
     #[test]
     fn lab_tlp_uses_one_rtt_gated_tail_probe_and_preserves_rto_fallback() {
         for enabled in [false, true] {
@@ -10744,6 +10791,36 @@ mod test {
             assert_eq!(s.lab_recovery_counts()[1], 1);
             assert_eq!(s.lab_tlp_counts()[1], u64::from(enabled));
         }
+    }
+
+    #[cfg(feature = "segmentation-offload")]
+    #[test]
+    fn tlp_probes_one_wire_segment_from_a_gso_tail() {
+        let (iface, _, _) = crate::tests::segmentation_offload::setup_segmenting(crate::phy::Medium::Ip);
+        let mut s = socket_established();
+        s.cx = iface.inner;
+        s.set_lab_tlp(true);
+        s.remote_has_sack = true;
+        s.remote_mss = 8;
+        s.rtte.sample(300);
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        s.send_slice(b"abcdefghABCDEFGH").unwrap();
+        s.cx.set_now(Instant::from_millis(100));
+        s.socket.dispatch(&mut s.cx, |_, meta, (_, pkt)| {
+            assert_eq!(pkt.seq_number, start);
+            assert_eq!(pkt.payload, b"abcdefghABCDEFGH");
+            assert_eq!(meta.segmentation_offload_size.unwrap().get(), 8);
+            Ok::<_, ()>(())
+        }).unwrap();
+
+        // Neither wire segment is ACKed; probe should send the single tail
+        // and leave the first segment to the normal recovery machinery.
+        recv!(s, time 700, Ok(TcpRepr {
+            seq_number: start + 8, ack_number: Some(peer), payload: b"ABCDEFGH", ..RECV_TEMPL
+        }));
+        assert_eq!(s.lab_tlp_counts(), [0, 1, 0]);
+        assert_eq!(s.lab_recovery_counts()[1], 0);
     }
 
     #[test]

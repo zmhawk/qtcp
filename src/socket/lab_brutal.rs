@@ -255,7 +255,7 @@ pub(super) struct RepairCopies {
     spacing: Duration,
     lifetime: Duration,
     pub(super) feedback_target: Option<u32>,
-    pub(super) feedback_budgets: [u64; 8], // trains by extras 0..=5, warmup omissions, target saturated
+    pub(super) feedback_budgets: [u64; 8], // trains by extras 0..=5, insufficient-sample fallbacks, target saturated
     pub(super) pending: VecDeque<RepairTrain>,
     flight: VecDeque<(Instant, usize)>,
     flight_bytes: usize,
@@ -278,16 +278,19 @@ impl RepairCopies {
                       attempt: u8, now: Instant, feedback_ppm: Option<u32>) {
         if attempt < 2 || len == 0 { return; }
         let extras = if let Some(target) = self.feedback_target {
-            let Some(ppm) = feedback_ppm else {
+            let n = if let Some(ppm) = feedback_ppm {
+                feedback_copy_budget(ppm, target).unwrap_or_else(|| {
+                    // A saturated budget does not guarantee the configured target.
+                    self.feedback_budgets[7] += 1;
+                    5
+                }).max(1)
+            } else {
+                // Repeated loss is already evidence to protect this range.
+                // A quiet tail can outlast the feedback window: send one copy,
+                // without inventing a link loss rate or budgeting more copies.
                 self.feedback_budgets[6] += 1;
-                return;
+                1
             };
-            let n = feedback_copy_budget(ppm,target).unwrap_or_else(|| {
-                // An estimate above the validated copy budget is not a
-                // guarantee. Report its saturation rather than clipping p.
-                self.feedback_budgets[7] += 1;
-                5
-            });
             self.feedback_budgets[usize::from(n)] += 1;
             n
         } else { self.extras };
@@ -485,8 +488,8 @@ mod tests {
         for estimate in [None,Some(0),Some(20_000),Some(100_000),Some(200_000)] {
             q.arm(TcpSeqNumber(100),100,TcpSeqNumber(50),2,Instant::from_millis(0),estimate);
         }
-        assert_eq!(q.feedback_budgets,[1,0,1,0,1,1,1,1]);
-        assert_eq!(q.stats[3],11);
+        assert_eq!(q.feedback_budgets,[0,2,1,0,1,1,1,1]);
+        assert_eq!(q.stats[3],13);
     }
 
     #[test]
