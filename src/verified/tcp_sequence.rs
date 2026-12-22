@@ -108,3 +108,23 @@ mod tests {
         assert_eq!(seq_distance(0, i32::MIN), i32::MIN);
     }
 }
+
+#[cfg(qtcp_verus)]
+verus! {
+    /// A valid cumulative ACK inside a record removes exactly the prefix,
+    /// including across either the signed or wire sequence wrap. This is
+    /// the length relation used by the cached pipe retirement contract.
+    pub proof fn cumulative_prefix_splits_distance(lo:i32,hi:i32,ack:i32)
+        requires 0 <= ack.wrapping_sub(lo) <= hi.wrapping_sub(lo),
+        ensures
+            0 <= hi.wrapping_sub(ack),
+            hi.wrapping_sub(lo) as int == ack.wrapping_sub(lo) as int + hi.wrapping_sub(ack) as int,
+    {
+        let whole=hi.wrapping_sub(lo);
+        let prefix=ack.wrapping_sub(lo);
+        let suffix=hi.wrapping_sub(ack);
+        assert(suffix == whole.wrapping_sub(prefix)) by(bit_vector)
+            requires suffix==hi.wrapping_sub(ack),whole==hi.wrapping_sub(lo),prefix==ack.wrapping_sub(lo);
+        assert(0 <= suffix == whole-prefix);
+    }
+}

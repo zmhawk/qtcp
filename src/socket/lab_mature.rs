@@ -8,6 +8,9 @@ mod rack_bitmap;
 #[path = "../verified/rack_timing.rs"]
 mod rack_timing;
 
+#[path = "../verified/pipe_accounting.rs"]
+mod pipe_accounting;
+
 #[path = "../verified/sack_delta.rs"]
 mod sack_delta;
 
@@ -37,6 +40,27 @@ pub(super) struct RecoveryTailProbe {
 impl Segment {
     fn len(&self) -> usize {
         self.hi - self.lo
+    }
+
+    #[inline]
+    fn mark_lost(&mut self, pipe: &mut usize, cached: bool) {
+        pipe_accounting::mark_lost(pipe, cached, self.len(), self.sacked, &mut self.lost);
+    }
+
+    #[inline]
+    fn mark_received(&mut self, pipe: &mut usize, cached: bool) -> usize {
+        let len = self.len();
+        pipe_accounting::receive(pipe, cached, len, &mut self.sacked, &mut self.lost)
+    }
+
+    #[inline]
+    fn retransmitted(&mut self, pipe: &mut usize, cached: bool) {
+        pipe_accounting::repair(pipe, cached, self.len(), self.sacked, &mut self.lost);
+    }
+
+    #[inline]
+    fn retire(&self, pipe: &mut usize, cached: bool, amount: usize) {
+        pipe_accounting::retire(pipe, cached, self.len(), amount, self.sacked, self.lost);
     }
 
     // Resolve each of the first two ordinary attempts at most once. Those
@@ -319,7 +343,7 @@ pub(super) struct Engine {
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
     pub(super) counts: [u64; 7],
-    pub(super) cache_pipe: bool,
+    cache_pipe: bool,
     pipe_bytes: usize,
     // RACK classified repairs beyond the old three-retry gate: head, other.
     pub(super) rack_late_retries: [u64; 2],
@@ -550,12 +574,12 @@ impl Engine {
                     if !x.lost && let Some(trace) = self.loss_trace.as_mut() {
                         trace.record(now, x, 2);
                     }
-                    x.lost = true;
+                    x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                     self.rto_first_repair = Some(x.hi);
                 } else if !x.lost {
                     if age.is_some_and(|threshold| now - x.sent >= threshold) {
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, x, 2); }
-                        x.lost = true;
+                        x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                         self.rack_rto_counts[1] += 1;
                     } else {
                         self.rack_rto_counts[2] += 1;
@@ -565,7 +589,7 @@ impl Engine {
         } else if self.rto_head_only && (!self.rto_head_bounded || self.srtt.is_some()) {
             let head = self.tx.front_mut().unwrap();
             if !head.lost && let Some(trace) = self.loss_trace.as_mut() { trace.record(now, head, 2); }
-            head.lost = true;
+            head.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
             self.rto_head_end = Some(head.hi);
         } else {
             for x in &mut self.tx {
@@ -575,10 +599,9 @@ impl Engine {
                 if !x.sacked && !x.lost && let Some(trace) = self.loss_trace.as_mut() {
                     trace.record(now, x, 2);
                 }
-                x.lost = !x.sacked;
+                x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
             }
         }
-        if self.cache_pipe { self.pipe_bytes = self.scan_pipe(); }
         self.latest = None;
         self.pending_ack_mark = None;
         self.mature_at = None;
@@ -601,7 +624,7 @@ impl Engine {
         if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
         if let Some(bits) = self.unsacked_bits.as_mut() { bits.clear(); }
         if let Some(history) = self.sack_history.as_mut() { history.ack = None; }
-        self.pipe_bytes = 0;
+        pipe_accounting::reset(&mut self.pipe_bytes);
         self.copy_stall_head = None;
         self.copy_sack_progress = None;
         self.head_rescue_probe = None;
@@ -632,7 +655,7 @@ impl Engine {
         if is_new && self.record_room() != 0 {
             self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
                 self.tx.back().map(|seg| seg.first_sent.total_micros()), now.total_micros());
-            if self.cache_pipe { self.pipe_bytes += hi - lo; }
+            pipe_accounting::append(&mut self.pipe_bytes, self.cache_pipe, hi - lo);
             if let Some(index) = self.unsacked_index.as_mut() {
                 index.ordinals.insert(index.front + self.tx.len() as u64);
             }
@@ -684,12 +707,11 @@ impl Engine {
                 tx.sample_feedback(&mut sample, tx.lost.then_some(true));
                 feedback.add(now, sample);
             }
-            if self.cache_pipe && tx.lost { self.pipe_bytes += hi - lo; }
             self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
                 Some(tx.first_sent.total_micros()), now.total_micros());
             tx.sent = now;
             tx.retries = tx.retries.saturating_add(1);
-            tx.lost = false;
+            tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             self.counts[1] += 1;
         } else {
             self.rto(ack, frontier.max(hi));
@@ -818,14 +840,14 @@ impl Engine {
                 index.ordinals.remove(&index.front);
                 index.front += 1;
             }
-            if self.cache_pipe && !x.sacked && !x.lost { self.pipe_bytes -= x.len(); }
+            x.retire(&mut self.pipe_bytes, self.cache_pipe, x.len());
             if !x.sacked {
                 bytes += x.len();
                 consider(&x);
             }
         }
         if let Some(x) = self.tx.front_mut().filter(|x| x.lo < ack) {
-            if self.cache_pipe && !x.sacked && !x.lost { self.pipe_bytes -= ack - x.lo; }
+            x.retire(&mut self.pipe_bytes, self.cache_pipe, ack - x.lo);
             if !x.sacked {
                 bytes += ack - x.lo;
             }
@@ -881,11 +903,8 @@ impl Engine {
                 );
                 if delivered {
                     if tracking_feedback { x.sample_feedback(&mut feedback_sample, Some(false)); }
-                    if self.cache_pipe && !x.lost { self.pipe_bytes -= x.len(); }
                     fresh_sack = true;
-                    x.sacked = true;
-                    x.lost = false;
-                    bytes += x.len();
+                    bytes += x.mark_received(&mut self.pipe_bytes, self.cache_pipe);
                     consider(x);
                 }
                 delivered
@@ -988,6 +1007,19 @@ impl Engine {
         }
     }
 
+    pub(super) fn cached_pipe_enabled(&self) -> bool {
+        self.cache_pipe
+    }
+
+    pub(super) fn enable_cached_pipe(&mut self) {
+        if !self.cache_pipe {
+            // Establish the invariant from the existing journal before any
+            // incremental update uses it, even if the caller has records.
+            self.pipe_bytes = self.scan_pipe();
+            self.cache_pipe = true;
+        }
+    }
+
     pub(super) fn pipe(&self) -> usize {
         if self.cache_pipe { self.pipe_bytes } else { self.scan_pipe() }
     }
@@ -1013,9 +1045,8 @@ impl Engine {
                 // Retry the head and up to three more unsacked segments.
                 // These are not new loss declarations for Brutal's rate estimator.
                 for x in self.tx.iter_mut().filter(|x| !x.sacked).take(4) {
-                    if self.cache_pipe && !x.lost { self.pipe_bytes -= x.len(); }
                     if !x.lost && let Some(trace) = self.loss_trace.as_mut() { trace.record(now, x, 3); }
-                    x.lost = true;
+                    x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                 }
             } else {
                 self.mature_at = self.rto_head_deadline;
@@ -1047,9 +1078,8 @@ impl Engine {
                     let at = head.sent + (min + min / 2).max(srtt.max(recent))
                         + (min / 8).max(Duration::from_millis(1));
                     if at <= now {
-                        if self.cache_pipe { self.pipe_bytes -= head.len(); }
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, head, 4); }
-                        head.lost = true;
+                        head.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                         self.declared_loss_bytes += head.len() as u64;
                         self.head_rescues += 1;
                         self.head_rescue_probe = Some(head.lo);
@@ -1088,9 +1118,8 @@ impl Engine {
                 {
                     let at = Instant::from_micros(deadline);
                     if due {
-                        if self.cache_pipe { self.pipe_bytes -= x.len(); }
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, x, 1); }
-                        x.lost = true;
+                        x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                         self.counts[3] += 1;
                         self.declared_loss_bytes += x.len() as u64;
                         if x.retries > 0 {
@@ -1137,8 +1166,7 @@ impl Engine {
 
     pub(super) fn force_head(&mut self) -> bool {
         if let Some(x) = self.tx.front_mut().filter(|x| !x.sacked && !x.lost && x.retries == 0) {
-            if self.cache_pipe { self.pipe_bytes -= x.len(); }
-            x.lost = true;
+            x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
             self.lost = true;
             self.repair_floor = 0;
             self.declared_loss_bytes += x.len() as u64;
@@ -1788,6 +1816,117 @@ mod tests {
             board.observe(start, end, blocks);
             e.acknowledge(start, start, ms(303), &board, blocks, 100);
             assert_eq!(e.has_loss(), expected_loss);
+        }
+    }
+
+    #[test]
+    fn enabling_pipe_cache_initializes_from_existing_records() {
+        let start=TcpSeqNumber(100);
+        let mut engine=Engine::default();
+        for i in 0..3 {
+            let lo=start+i*100;
+            engine.sent(lo,lo+100,lo,ms(i as i64),start);
+        }
+        assert!(engine.force_head());
+        assert_eq!(engine.pipe(),200);
+        engine.enable_cached_pipe();
+        assert_eq!(engine.pipe(),200);
+        engine.enable_cached_pipe();
+        assert_eq!(engine.pipe(),engine.scan_pipe());
+        engine.sent(start,start+100,start+300,ms(100),start);
+        assert_eq!(engine.pipe(),300);
+    }
+
+    #[test]
+    fn cached_pipe_matches_full_journal_through_random_recovery_lifetimes() {
+        for seed in 1..=48u64 {
+            let mut state=seed;
+            let mut draw=|| {
+                state=state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state>>32) as usize
+            };
+            let start=if seed%2==0 {TcpSeqNumber(i32::MAX-200)} else {TcpSeqNumber(-200)};
+            let make=|cache| Engine {
+                cache_pipe:cache, unsacked_bits:Some(Box::default()),sack_cursor:true,
+                sack_history:Some(Box::default()),preserve_on_rto:true,
+                rack_rto_age:seed%3==0,rto_head_only:seed%3==1,
+                rack_sack_threshold:true, ..Engine::default()
+            };
+            let mut full=make(false);
+            let mut cached=make(true);
+            let mut board=LabSackBoard::default();
+            let mut ack=start;
+            let mut high=start;
+            let mut time=0i64;
+            let check=|full:&Engine,cached:&Engine| {
+                assert_eq!(cached.pipe(),cached.scan_pipe(),"seed={seed}");
+                assert_eq!(cached.pipe(),full.pipe(),"seed={seed}");
+                assert_eq!(cached.declared_loss_bytes,full.declared_loss_bytes,"seed={seed}");
+                assert_eq!(cached.tx.len(),full.tx.len());
+                assert!(cached.tx.iter().zip(&full.tx).all(|(a,b)|
+                    a.lo==b.lo&&a.hi==b.hi&&a.sacked==b.sacked&&a.lost==b.lost));
+            };
+            for _ in 0..80 {
+                let hi=high+1+draw()%300;
+                time+=1;
+                for e in [&mut full,&mut cached] { e.sent(high,hi,high,ms(time),ack); }
+                high=hi;
+                check(&full,&cached);
+            }
+            for _ in 0..600 {
+                time+=1+(draw()%20) as i64;
+                let rem=high-ack;
+                match draw()%10 {
+                    0..=2 if rem<40_000 => {
+                        let hi=high+1+draw()%300;
+                        for e in [&mut full,&mut cached] { e.sent(high,hi,high,ms(time),ack); }
+                        high=hi;
+                    }
+                    3..=5 if rem>0 => {
+                        let old=ack;
+                        // Some cumulative ACKs stop inside a segment.
+                        if draw()%3==0 {ack=ack+draw()%(rem.min(2000)+1);}
+                        let rem=high-ack;
+                        let reports=if rem>2 {
+                            core::array::from_fn(|_| {
+                                let a=ack+1+draw()%(rem-1);
+                                let b=a+1+draw()%(high-a);
+                                Some((a.0 as u32,b.0 as u32))
+                            })
+                        } else {[None;3]};
+                        board.observe(ack,high,reports);
+                        for e in [&mut full,&mut cached] {
+                            e.acknowledge(ack,old,ms(time),&board,reports,100);
+                            e.acknowledge(ack,ack,ms(time),&board,reports,100);
+                        }
+                    }
+                    6 => {for e in [&mut full,&mut cached] { e.mark(ms(time)); }}
+                    7 => {
+                        assert_eq!(full.force_head(),cached.force_head());
+                    }
+                    8 if rem>0 => {
+                        let r=full.preserve_rto(ack,high,50_000,false,ms(time),Some(Duration::from_millis(300)));
+                        assert_eq!(r,cached.preserve_rto(ack,high,50_000,false,ms(time),Some(Duration::from_millis(300))));
+                    }
+                    _ => {
+                        let repair=full.next_with_credit(ack,50_000,50_000);
+                        assert_eq!(repair,cached.next_with_credit(ack,50_000,50_000));
+                        if let Some((lo,len))=repair {
+                            for e in [&mut full,&mut cached] {
+                                e.sent(lo,lo+len,high,ms(time),ack);
+                                // A repeated send of a still-outstanding
+                                // journal record must not double its charge.
+                                e.sent(lo,lo+len,high,ms(time+1),ack);
+                            }
+                            time+=1;
+                        }
+                    }
+                }
+                check(&full,&cached);
+            }
+            for e in [&mut full,&mut cached] { e.rto(ack,high); }
+            check(&full,&cached);
+            assert_eq!(cached.pipe(),0);
         }
     }
 

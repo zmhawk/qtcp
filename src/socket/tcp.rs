@@ -1709,7 +1709,7 @@ impl<'a> Socket<'a> {
             let (rack_sack_threshold, rack_retrans_evidence) = (m.rack_sack_threshold, m.rack_retrans_evidence);
             let (rack_rto_age, rack_rto_zero_reo) = (m.rack_rto_age, m.rack_rto_zero_reo);
             let fast_head = m.fast_head;
-            let cache_pipe = m.cache_pipe;
+            let cache_pipe = m.cached_pipe_enabled();
             let defer_ack_marks = m.defer_ack_marks;
             let indexed_rack = m.unsacked_index.is_some();
             let bitmap_rack = m.unsacked_bits.is_some();
@@ -1718,7 +1718,7 @@ impl<'a> Socket<'a> {
             let copy_loss_feedback = m.copy_loss_feedback.is_some();
             let (copy_stall_enabled, copy_stall_first_send) = (m.copy_stall_enabled, m.copy_stall_first_send);
             **m = lab_mature::Engine::default();
-            m.cache_pipe = cache_pipe;
+            if cache_pipe { m.enable_cached_pipe(); }
             m.defer_ack_marks = defer_ack_marks;
             m.unsacked_index = indexed_rack.then(alloc::boxed::Box::default);
             m.unsacked_bits = bitmap_rack.then(alloc::boxed::Box::default);
@@ -2371,7 +2371,7 @@ impl<'a> Socket<'a> {
     pub fn lab_enable_cached_rack_pipe(&mut self) -> bool {
         if self.state != State::Closed { return false; }
         if let Some(m) = self.lab_mature.as_mut() {
-            m.cache_pipe = true;
+            m.enable_cached_pipe();
             true
         } else { false }
     }
@@ -3610,7 +3610,7 @@ impl<'a> Socket<'a> {
         mature.unsacked_bits = Some(alloc::boxed::Box::default());
         mature.sack_cursor = true;
         mature.sack_history = Some(alloc::boxed::Box::default());
-        mature.cache_pipe = true;
+        mature.enable_cached_pipe();
         mature.defer_ack_marks = true;
     }
 
@@ -3656,7 +3656,7 @@ impl<'a> Socket<'a> {
         self.lab_brutal.is_some()
             && self.lab_mature.as_ref().is_some_and(|m| {
                 m.unsacked_bits.is_some() && m.sack_cursor && m.sack_history.is_some()
-                    && m.cache_pipe && m.defer_ack_marks
+                    && m.cached_pipe_enabled() && m.defer_ack_marks
             })
     }
 
