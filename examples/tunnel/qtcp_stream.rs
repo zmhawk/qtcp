@@ -836,7 +836,7 @@ pub(super) fn start_with_shared_listener_limit(
     // Explicit lab-only link selection. Default stays on IP-routed TX.
     if std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1") {
         match dev.enable_native_link_gso_auto(interface) {
-            Ok(()) => eprintln!("qtcp auto-resolved native link GSO enabled"),
+            Ok(()) => eprintln!("qtcp native link GSO route monitor started"),
             Err(e) => eprintln!("qtcp native GSO fallback to routed backend: {e}"),
         }
     } else if let Ok(mac) = std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP") {
