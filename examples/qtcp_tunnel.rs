@@ -148,8 +148,9 @@ mod linux {
             is_dial, &config.interface, config.local_ip, config.peer_ip,
             config.wire_port, config.max_connections, config.fixed_bps,
         )?;
-        eprintln!("qtcp_tunnel {:?} {:?}: {} -> {}:{}, interface={}, TLS={}, dynamic={}",
-            config.protocol, config.mode, config.local_ip, config.peer_ip, config.wire_port,
+        eprintln!("qtcp_tunnel {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, dynamic={}",
+            config.protocol, config.mode, config.local_ip,
+            config.peer_ip.map(|peer| peer.to_string()).unwrap_or_else(|| "any IPv4".into()), config.wire_port,
             config.interface, config.tls.enabled(), config.dynamic);
         if let Some(listener) = listener {
             eprintln!("listening on {}", listener.local_addr()?);

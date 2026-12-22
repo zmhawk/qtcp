@@ -24,8 +24,11 @@ impl Firewall {
         // Abstract Unix socket ownership is scoped by Linux network namespace
         // and automatically released even on SIGKILL. Refuse duplicate owners
         // of this tuple rather than letting two packet sockets race.
-        let lock_name = format!("qtcp-tunnel-{:?}-{}-{}-{}",
-            config.mode, config.local_ip, config.peer_ip, config.wire_port);
+        let lock_name = match config.mode {
+            Mode::Accept => format!("qtcp-tunnel-accept-{}-{}", config.local_ip, config.wire_port),
+            Mode::Dial => format!("qtcp-tunnel-dial-{}-{}-{}", config.local_ip,
+                config.peer_ip.ok_or_else(|| io::Error::other("dial requires peer"))?, config.wire_port),
+        };
         let lock = UnixListener::bind_addr(&SocketAddr::from_abstract_name(lock_name.as_bytes())?)
             .map_err(|e| io::Error::other(format!("qtcp tuple is already in use or cannot be reserved: {e}")))?;
         // Never suppress a regular TCP listener occupying the accept port.
@@ -36,10 +39,12 @@ impl Firewall {
         }
         let mut rule = vec![
             "-i".into(), config.interface.clone(),
-            "-s".into(), format!("{}/32", config.peer_ip),
             "-d".into(), format!("{}/32", config.local_ip),
             "-p".into(), "tcp".into(),
         ];
+        if let Some(peer) = config.peer_ip {
+            rule.extend(["-s".into(), format!("{peer}/32")]);
+        }
         if config.mode == Mode::Dial {
             rule.extend(["--sport".into(), config.wire_port.to_string(),
                 "--dport".into(), format!("{}:{}", qtcp_stream::FIRST, qtcp_stream::LAST)]);

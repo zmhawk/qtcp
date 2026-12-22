@@ -388,6 +388,112 @@ impl PersistentPeaks {
 }
 
 
+/// One hosted listener can learn many directed IPv4 paths. Restore existing
+/// per-peer peaks once at startup, and use a single writer for all peers
+/// rather than one worker thread per client. Fixed-peer key format is reused.
+#[cfg(feature = "proto-ipv4")]
+pub(crate) struct PersistentMultiPeaks {
+    dir: PathBuf,
+    prefix: String,
+    peaks: std::collections::BTreeMap<std::net::Ipv4Addr, [u64; PEAK_SLOTS]>,
+    sender: Option<std::sync::mpsc::Sender<(std::net::Ipv4Addr, usize, u64)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "proto-ipv4")]
+impl PersistentMultiPeaks {
+    pub(crate) fn open_default(prefix: &str) -> io::Result<Option<Self>> {
+        let Some(dir) = default_state_dir() else { return Ok(None); };
+        Self::open(dir, prefix).map(Some)
+    }
+
+    fn open(dir: PathBuf, prefix: &str) -> io::Result<Self> {
+        if !path_key(&format!("{prefix}255.255.255.255")) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid qtcp path namespace"));
+        }
+        let mut peaks = std::collections::BTreeMap::new();
+        match fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(peer) = name.to_str().and_then(|n| n.strip_prefix(prefix))
+                        .and_then(|n| n.strip_suffix(".peaks"))
+                        .and_then(|n| n.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
+                    // A corrupt unrelated or peer-specific file cannot
+                    // erase a different peer's history.
+                    if let Ok(rates) = read_peaks(&entry.path()) {
+                        peaks.insert(peer, rates);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e),
+        }
+        Ok(Self {
+            dir, prefix: prefix.to_owned(), peaks, sender: None, thread: None,
+            healthy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        })
+    }
+
+    pub(crate) fn peaks(&self) -> &std::collections::BTreeMap<std::net::Ipv4Addr, [u64; PEAK_SLOTS]> {
+        &self.peaks
+    }
+    pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Relaxed) }
+
+    pub(crate) fn record(&mut self, peer: std::net::Ipv4Addr, slot: usize, bps: u64) {
+        if bps <= self.peaks.get(&peer).map_or(0, |r| r[slot]) { return; }
+        if self.sender.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel::<(std::net::Ipv4Addr, usize, u64)>();
+            let (dir, prefix, healthy) = (self.dir.clone(), self.prefix.clone(), self.healthy.clone());
+            let thread = std::thread::Builder::new().name("qtcp-listener-history".into()).spawn(move || {
+                let mut pending = std::collections::BTreeMap::<std::net::Ipv4Addr, [u64; PEAK_SLOTS]>::new();
+                loop {
+                    let disconnected = match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
+                        Ok((peer, slot, rate)) => {
+                            let p = pending.entry(peer).or_default();
+                            p[slot] = p[slot].max(rate);
+                            false
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
+                    };
+                    for (peer, slot, rate) in receiver.try_iter() {
+                        let p = pending.entry(peer).or_default();
+                        p[slot] = p[slot].max(rate);
+                    }
+                    if !pending.is_empty() {
+                        pending.retain(|peer, rates| write_peaks(&dir, &format!("{prefix}{peer}"), rates).is_err());
+                        healthy.store(pending.is_empty(), Ordering::Relaxed);
+                    }
+                    if disconnected { break; }
+                }
+            });
+            let Ok(thread) = thread else {
+                self.healthy.store(false, Ordering::Relaxed);
+                return;
+            };
+            self.sender = Some(sender);
+            self.thread = Some(thread);
+        }
+        if self.sender.as_ref().unwrap().send((peer, slot, bps)).is_ok() {
+            self.peaks.entry(peer).or_default()[slot] = bps;
+        } else {
+            self.healthy.store(false, Ordering::Relaxed);
+            self.sender.take();
+        }
+    }
+}
+
+#[cfg(feature = "proto-ipv4")]
+impl Drop for PersistentMultiPeaks {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +512,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(feature = "proto-ipv4")]
+    #[test]
+    fn listener_history_restores_existing_paths_and_keeps_peers_separate() -> io::Result<()> {
+        let dir = Directory::unique()?;
+        let a: std::net::Ipv4Addr = "192.0.2.1".parse().unwrap();
+        let b: std::net::Ipv4Addr = "192.0.2.2".parse().unwrap();
+        write_peaks(&dir.0, "interface-192.0.2.1", &[250,0,0,0,0,0])?;
+        write_peaks(&dir.0, "other-192.0.2.2", &[999,0,0,0,0,0])?;
+        {
+            let mut listener = PersistentMultiPeaks::open(dir.0.clone(), "interface-")?;
+            assert_eq!(listener.peaks().get(&a).unwrap()[0], 250);
+            assert!(!listener.peaks().contains_key(&b));
+            listener.record(a, 0, 200);
+            listener.record(a, 1, 350);
+            listener.record(b, 0, 100);
+        }
+        let listener = PersistentMultiPeaks::open(dir.0.clone(), "interface-")?;
+        assert_eq!(listener.peaks()[&a], [250,350,0,0,0,0]);
+        assert_eq!(listener.peaks()[&b], [100,0,0,0,0,0]);
+        Ok(())
     }
 
     #[test]

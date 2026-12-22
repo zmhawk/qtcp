@@ -15,7 +15,7 @@
 cargo build --release --example qtcp_tunnel --features phy-linux-tcp
 ```
 
-复制对应的 [TOML 示例配置](tunnel/configs/)，填入两端的实际 IPv4 地址及所需证书。把二进制和本端配置放到各自机器上；**每端只需一条启动命令**：
+复制对应的 [TOML 示例配置](tunnel/configs/)，客户端填写服务端 IPv4 地址，按需配置证书；服务端无需提前获知客户端地址。把二进制和本端配置放到各自机器上；**每端只需一条启动命令**：
 
 ```sh
 sudo ./qtcp_tunnel -c accept.toml
@@ -25,9 +25,9 @@ sudo ./qtcp_tunnel -c accept.toml
 sudo ./qtcp_tunnel -c dial.toml
 ```
 
-也能用 `--config`；无参数时读取当前目录下的 `qtcp.toml`。默认根据对端 IPv4 的系统路由识别网卡和本端源地址，自动安装仅隔离指定 qtcp 对端及端口的 INPUT 规则，防止系统 TCP 争抢这些报文。无需手工配置命名空间、iptables 或网卡卸载。需要 Linux、iproute2、iptables 及 CAP_NET_RAW / CAP_NET_ADMIN（通常直接 sudo）。正常退出，包括 SIGTERM/SIGINT，自动删除自己的规则。若强制 SIGKILL，可能留下带 `qtcp-tunnel-<pid>` 注释的精确规则，管理员可按该注释检查清理。不会修改全局防火墙策略、路由、qdisc 或 sysctl。
+也能用 `--config`；无参数时读取当前目录下的 `qtcp.toml`。默认根据对端 IPv4 的系统路由识别网卡和本端源地址，自动安装仅隔离本端 qtcp 专用端口（客户端匹配服务器及源端口池；服务端如配置 peer 则限定来源）的 INPUT 规则，防止系统 TCP 争抢这些报文。无需手工配置命名空间、iptables 或网卡卸载。需要 Linux、iproute2、iptables 及 CAP_NET_RAW / CAP_NET_ADMIN（通常直接 sudo）。正常退出，包括 SIGTERM/SIGINT，自动删除自己的规则。若强制 SIGKILL，可能留下带 `qtcp-tunnel-<pid>` 注释的精确规则，管理员可按该注释检查清理。不会修改全局防火墙策略、路由、qdisc 或 sysctl。
 
-对端地址是**此端看到的另一端 IPv4**（经 NAT 时服务端填客户端实际公网源地址）。两端统一 `port`，默认 41000；该专用 TCP 端口不可与系统 TCP 服务重叠。
+客户端必须填写服务端 IPv4；服务端默认接受不同来源的 IPv4 连接，客户端公网地址变化后可直接建立新连接。仅当确实需要限制固定来源时，服务端才设置 peer（NAT 时为实际看到的公网源地址）。两端统一 `port`，默认 41000；该专用 TCP 端口不可与系统 TCP 服务重叠。
 
 ## 固定端口映射
 
@@ -43,7 +43,7 @@ sudo ./qtcp_tunnel -c dial.toml
 - 服务端：[h2-accept.toml](tunnel/configs/h2-accept.toml)，`dynamic = true`，不需要 `target`。
 - 客户端：[h2-dial.toml](tunnel/configs/h2-dial.toml)，`dynamic = true`，默认示例在回环 1080 提供 SOCKS5 CONNECT。
 
-客户端在标准 SOCKS5 请求中指定域名、IPv4 或 IPv6 和端口；程序将其作为 HTTP/2 CONNECT 的 authority 发送，服务端解析和连接目的地址。只有远端确认成功后才返回 SOCKS5 成功；连接失败则返回错误，支持两个方向的半关闭。此模式仍使用 qtcp 而非操作系统 TCP 作为两端间的传输层。当前支持 TCP CONNECT，不支持 SOCKS5 UDP ASSOCIATE 或 BIND，每条本地 TCP 连接独立建连，不复用 H2 会话。
+客户端在标准 SOCKS5 请求中指定域名、IPv4 或 IPv6 和端口；程序将其作为 HTTP/2 CONNECT 的 authority 发送，服务端解析和连接目的地址。只有远端确认成功后才返回 SOCKS5 成功；连接失败则返回错误，支持两个方向的半关闭。此模式仍使用 qtcp 而非操作系统 TCP 作为两端间的传输层。当前支持 TCP CONNECT，不支持 SOCKS5 UDP ASSOCIATE 或 BIND，每条本地 TCP 连接独立建连，不复用 H2 会话。一个 accept 可同时接收不同 IPv4 来源的连接，各来源沿各自的系统路由发送并独立学习带宽历史。
 
 任意出站必须使用双向 TLS 1.3：服务端信任的客户端证书可访问服务端能连接的 TCP 目标，请使用专用客户端 CA、只签发给受信客户端。默认示例 SOCKS5 仅监听回环；需要在局域网提供入口时，显式修改 `listen` 并配置 `[socks5]` 用户名、密码，按网络环境限制访问。SOCKS5 本地认证不是加密协议；两端间数据由 TLS 保护。不得把证书私钥、认证密码提交仓库；本地含密码的 TOML 配置建议设置为仅所有者可读取（0600）。
 
@@ -53,7 +53,7 @@ sudo ./qtcp_tunnel -c dial.toml
 | --- | --- |
 | `protocol` | 必填，`tcp` 或 `h2` |
 | `mode` | 必填，`dial` 或 `accept` |
-| `peer` | 必填，另一端 IPv4 |
+| `peer` | dial 必填服务器 IPv4；accept 默认任意来源，可选固定来源 |
 | `port` | 41000，qtcp 专用端口 |
 | `listen` | dial 本地 TCP 监听地址 |
 | `target` | 固定 accept 后端地址，任意目标模式不填 |

@@ -178,6 +178,8 @@ pub struct InterfaceInner {
     brutal_path_history: alloc::collections::BTreeMap<(IpAddress, IpAddress), [u64; 6]>,
     #[cfg(all(feature = "std", feature = "socket-tcp"))]
     brutal_path_persistence: Option<(IpAddress, IpAddress, crate::socket::brutal_history::PersistentPeaks)>,
+    #[cfg(all(feature = "std", feature = "socket-tcp", feature = "proto-ipv4"))]
+    brutal_multi_persistence: Option<(crate::wire::Ipv4Address, crate::socket::brutal_history::PersistentMultiPeaks)>,
     #[cfg(feature = "multicast")]
     multicast: multicast::State,
 }
@@ -293,6 +295,11 @@ impl Interface {
             crate::socket::brutal_history::PersistentPeaks::open_default(&key)
                 .ok().flatten().map(|store| (local, remote, store))
         });
+        #[cfg(all(feature = "std", feature = "socket-tcp", feature = "proto-ipv4"))]
+        let brutal_multi_persistence = device.brutal_history_namespace().and_then(|(local, prefix)| {
+            crate::socket::brutal_history::PersistentMultiPeaks::open_default(&prefix)
+                .ok().flatten().map(|store| (local, store))
+        });
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         let brutal_path_history = {
             #[allow(unused_mut)]
@@ -300,6 +307,12 @@ impl Interface {
             #[cfg(feature = "std")]
             if let Some((local, remote, store)) = &brutal_path_persistence {
                 history.insert((*local, *remote), store.peaks());
+            }
+            #[cfg(all(feature = "std", feature = "proto-ipv4"))]
+            if let Some((local, store)) = &brutal_multi_persistence {
+                for (&remote, &peaks) in store.peaks() {
+                    history.insert((IpAddress::Ipv4(*local), IpAddress::Ipv4(remote)), peaks);
+                }
             }
             history
         };
@@ -326,6 +339,8 @@ impl Interface {
                 brutal_path_history,
                 #[cfg(all(feature = "std", feature = "socket-tcp"))]
                 brutal_path_persistence,
+                #[cfg(all(feature = "std", feature = "socket-tcp", feature = "proto-ipv4"))]
+                brutal_multi_persistence,
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
                 #[cfg(feature = "multicast")]
@@ -371,6 +386,10 @@ impl Interface {
     /// storage error never disables the in-memory history or the connection.
     #[cfg(all(feature = "std", feature = "socket-tcp"))]
     pub fn brutal_path_persistence_active(&self) -> bool {
+        #[cfg(feature = "proto-ipv4")]
+        if self.inner.brutal_multi_persistence.as_ref().is_some_and(|(_, p)| p.healthy()) {
+            return true;
+        }
         self.inner.brutal_path_persistence.as_ref().is_some_and(|(_, _, p)| p.healthy())
     }
 
@@ -983,6 +1002,16 @@ impl InterfaceInner {
             if let Some((src, dst, store)) = self.brutal_path_persistence.as_mut() {
                 if *src == local && *dst == remote {
                     store.record(slot, bps);
+                }
+            }
+            #[cfg(all(feature = "std", feature = "proto-ipv4"))]
+            if let Some((src, store)) = self.brutal_multi_persistence.as_mut() {
+                if IpAddress::Ipv4(*src) == local {
+                    match remote {
+                        IpAddress::Ipv4(peer) => store.record(peer, slot, bps),
+                        #[cfg(feature = "proto-ipv6")]
+                        IpAddress::Ipv6(_) => {}
+                    }
                 }
             }
         }

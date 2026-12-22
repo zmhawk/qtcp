@@ -22,7 +22,7 @@ pub struct Settings {
     pub mode: Mode,
     pub interface: String,
     pub local_ip: Ipv4Addr,
-    pub peer_ip: Ipv4Addr,
+    pub peer_ip: Option<Ipv4Addr>,
     pub wire_port: u16,
     pub listen: Option<SocketAddr>,
     pub target: Option<SocketAddr>,
@@ -39,7 +39,7 @@ pub struct Settings {
 struct FileConfig {
     protocol: Protocol,
     mode: Mode,
-    peer: Ipv4Addr,
+    peer: Option<Ipv4Addr>,
     #[serde(default = "default_port")]
     port: u16,
     interface: Option<String>,
@@ -119,21 +119,47 @@ impl TlsSpec {
 
 /// Use the OS's actual route lookup; overrides are useful for multihomed hosts.
 /// No route, address, or interface is changed.
-fn route(peer: Ipv4Addr, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
+fn route(peer: Option<Ipv4Addr>, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
     if let (Some(device), Some(source)) = (interface, local) {
         return Ok((device.to_owned(), source));
     }
+    // A listener without a peer uses the default outbound interface. This
+    // is a local route-table query, not a packet sent to the query address.
+    let query = peer.unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
     let mut command = Command::new("ip");
-    command.args(["-4", "route", "get", &peer.to_string()]);
+    command.args(["-4", "route", "get", &query.to_string()]);
     if let Some(source) = local { command.args(["from", &source.to_string()]); }
     if let Some(device) = interface { command.args(["oif", device]); }
     // Linux route policy may distinguish TCP and UDP.
     command.args(["ipproto", "tcp"]);
     let output = command.output().map_err(|e| io::Error::other(format!("route lookup requires iproute2: {e}")))?;
-    if !output.status.success() {
-        return Err(format!("IPv4 route to {peer}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+    if output.status.success() {
+        return parse_route(&String::from_utf8(output.stdout)?, interface, local);
     }
-    parse_route(&String::from_utf8(output.stdout)?, interface, local)
+    if peer.is_some() {
+        return Err(format!("IPv4 route to {query}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+    }
+    // An isolated or directly connected listener may have no default route.
+    // In that case a unique matching non-loopback IPv4 address is sufficient.
+    let result = Command::new("ip").args(["-o", "-4", "addr", "show", "scope", "global"]).output()?;
+    if !result.status.success() { return Err("cannot enumerate local IPv4 addresses".into()); }
+    unique_local_address(&String::from_utf8(result.stdout)?, interface, local)
+}
+
+fn unique_local_address(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
+    let mut candidates = Vec::new();
+    for line in out.lines() {
+        let words: Vec<_> = line.split_whitespace().collect();
+        if words.len() < 4 || words[2] != "inet" { continue; }
+        let name = words[1].split('@').next().unwrap_or(words[1]);
+        let Some(ip) = words[3].split('/').next().and_then(|s| s.parse::<Ipv4Addr>().ok()) else { continue; };
+        if interface.is_some_and(|dev| dev != name) || local.is_some_and(|src| src != ip) { continue; }
+        candidates.push((name.to_owned(), ip));
+    }
+    match candidates.len() {
+        1 => Ok(candidates.pop().unwrap()),
+        _ => Err("ambiguous listener interface/source; set interface and local_ip".into()),
+    }
 }
 fn parse_route(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
     let words: Vec<_> = out.split_whitespace().collect();
@@ -159,6 +185,7 @@ impl FileConfig {
         if self.dynamic && self.protocol != Protocol::H2 { return Err("dynamic=true requires h2".into()); }
         match self.mode {
             Mode::Dial => {
+                if self.peer.is_none() { return Err("dial requires peer (server IPv4)".into()); }
                 let listen = self.listen.ok_or("dial requires listen")?;
                 if listen.port() == 0 || self.target.is_some() { return Err("dial requires a nonzero listen port, not target".into()); }
                 if self.dynamic && !listen.ip().is_loopback() && self.socks5.is_none() {
@@ -190,7 +217,7 @@ impl Settings {
         let tls = config.tls.unwrap_or_default().build(
             path.parent().unwrap_or(Path::new(".")), config.mode, config.protocol, config.dynamic)?;
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
-        if local_ip == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
+        if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
         let fixed_bps = config.rate_mbps.map(|r| r.checked_mul(1_000_000)
             .ok_or("rate_mbps overflows bit/s")).transpose()?;
         Ok(Self {
@@ -213,7 +240,7 @@ impl Settings {
         let fixed_bps = std::env::var("QTCP_BRUTAL_BPS").ok().map(|s| s.parse::<u64>()).transpose()?;
         Ok(Self {
             protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?,
-            peer_ip: peer_ip.parse()?, wire_port: wire_port.parse()?,
+            peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
             dynamic: false, socks_auth: None, tls, manage_firewall: false,
             max_connections: default_connections(), fixed_bps,
@@ -229,6 +256,29 @@ mod tests {
     fn route_lookup_parses_gateway_and_direct_route() {
         assert_eq!(parse_route("192.0.2.1 via 192.0.2.254 dev eth0 src 192.0.2.2 uid 0\n cache", None, None).unwrap(), ("eth0".into(), "192.0.2.2".parse().unwrap()));
         assert_eq!(parse_route("192.0.2.1 from 192.0.2.2 dev eth0 uid 0", None, Some("192.0.2.2".parse().unwrap())).unwrap().0, "eth0");
+    }
+
+    #[test]
+    fn wildcard_accept_does_not_require_a_peer_and_handles_isolated_route() {
+        let server: FileConfig = toml::from_str(r#"
+protocol = "tcp"
+mode = "accept"
+target = "127.0.0.1:8080"
+"#).unwrap();
+        assert!(server.validate().is_ok());
+        assert!(server.peer.is_none());
+        let client: FileConfig = toml::from_str(r#"
+protocol = "tcp"
+mode = "dial"
+listen = "127.0.0.1:8080"
+"#).unwrap();
+        assert!(client.validate().is_err());
+        let one = "2: veth0@if3 inet 192.0.2.1/30 scope global veth0";
+        assert_eq!(unique_local_address(one, None, None).unwrap(),
+            ("veth0".into(), "192.0.2.1".parse().unwrap()));
+        let two = format!("{one}\n4: eth1 inet 198.51.100.2/24 scope global eth1");
+        assert!(unique_local_address(&two, None, None).is_err());
+        assert_eq!(unique_local_address(&two, Some("eth1"), None).unwrap().0, "eth1");
     }
 
     #[test]

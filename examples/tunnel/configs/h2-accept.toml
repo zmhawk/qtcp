@@ -7,8 +7,9 @@ protocol = "h2"
 # accept 等待客户端主动建立 qtcp 连接。
 mode = "accept"
 
-# 客户端实际源 IPv4；若经过 NAT，填服务端看到的公网地址。
-peer = "192.0.2.2"
+# 接收端默认不限制客户端来源 IPv4；NAT 公网地址变化后重新连接即可。
+# 如确实需要限制为一个固定来源，可选填下方 peer（服务端实际看到的地址）。
+# peer = "192.0.2.2"
 
 # true：由客户端每个 CONNECT 请求指定任意目标，支持 IPv4、IPv6 和域名；
 #       DNS 在本端解析。任意出站必须使用双向 TLS。
@@ -30,7 +31,7 @@ dynamic = true
 # interface = "eth0"
 # local_ip = "192.0.2.1"
 
-# 默认 true：自动安装并退出清理该对端及专用端口的内核 TCP 隔离规则。
+# 默认 true：自动安装并退出清理本端专用端口（若配置 peer 则限定来源）的内核 TCP 隔离规则。
 # false 表示管理员已自行完成防火墙隔离。
 # manage_firewall = true
 

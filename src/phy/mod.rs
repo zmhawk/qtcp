@@ -472,6 +472,13 @@ pub trait Device {
         None
     }
 
+    /// Stable local-path prefix for a hosted listener with changing IPv4
+    /// peers. Peer addresses form distinct persistent history keys.
+    #[cfg(all(feature = "std", feature = "socket-tcp", feature = "proto-ipv4"))]
+    fn brutal_history_namespace(&self) -> Option<(crate::wire::Ipv4Address, std::string::String)> {
+        None
+    }
+
     /// Get a description of device capabilities.
     fn capabilities(&self) -> DeviceCapabilities;
 }
