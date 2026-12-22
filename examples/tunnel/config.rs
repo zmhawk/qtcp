@@ -243,9 +243,6 @@ impl Forward {
         if self.dynamic && (mode != Mode::Dial || protocol != Protocol::H2) {
             return Err("dynamic forward requires dial H2".into());
         }
-        if self.dynamic && !self.listen.ip().is_loopback() && self.socks5.is_none() {
-            return Err("non-loopback SOCKS5 listener requires username and password".into());
-        }
         if self.socks5.is_some() && !self.dynamic { return Err("socks5 requires dynamic H2 forward".into()); }
         if let Some(auth) = &self.socks5 { auth.validate()?; }
         Ok(())
@@ -788,7 +785,7 @@ dynamic=true
     }
 
     #[test]
-    fn dynamic_mode_requires_explicit_authenticated_listener_and_no_fixed_target() {
+    fn dynamic_mode_allows_local_no_auth_but_requires_tunnel_authentication() {
         let client = endpoint(r#"
 [peers.main]
 protocol="h2"
@@ -800,7 +797,8 @@ service="proxy"
 listen="0.0.0.0:1080"
 dynamic=true
 "#, "peers.main");
-        assert!(client.validate().is_err());
+        assert!(client.validate().is_ok());
+        assert!(TlsSpec::default().build(Path::new("."), Mode::Dial, Protocol::H2, true).is_err());
         let peer = endpoint(r#"
 [listen]
 protocol="h2"

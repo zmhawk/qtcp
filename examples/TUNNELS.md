@@ -127,7 +127,7 @@ dynamic = true
 listen = "127.0.0.1:1080"
 ```
 
-本地通过 SOCKS5 CONNECT 指定 DNS 名或 IPv4/IPv6 地址；远端解析和连接真实目标。非回环监听必须配置 `[forwards.remote_proxy.socks5]` 的用户名/密码。本地 SOCKS5 认证不加密局域网链路；跨端连接由 mTLS 保护。任意出站服务仅授权可信客户端。
+本地通过 SOCKS5 CONNECT 指定 DNS 名或 IPv4/IPv6 地址；远端解析和连接真实目标。可选配置 `[forwards.remote_proxy.socks5]` 的用户名/密码；省略则不进行本地 SOCKS5 认证。无认证的非回环监听仅适用于可信网络，不应将其直接暴露到公网。本地 SOCKS5 认证不加密局域网链路；跨端连接由 mTLS 保护。任意出站服务仅授权可信客户端。
 
 ## 调优
 

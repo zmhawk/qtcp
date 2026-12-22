@@ -94,6 +94,6 @@ listen = "127.0.0.1:28080"
 # service = "proxy"
 # dynamic = true
 # listen = "127.0.0.1:1080"
-# [forwards.proxy.socks5]       # 非回环监听时必须配置本地认证
+# [forwards.proxy.socks5]       # 可选本地认证；省略则无需密码，仅限可信网络
 # username = "local-user"
 # password = "replace-me"
