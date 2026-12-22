@@ -6801,10 +6801,7 @@ fn lab_sack_offsets(
     high: TcpSeqNumber,
     (a, b): (u32, u32),
 ) -> Option<(u32, u32)> {
-    let max = high.0.wrapping_sub(ack.0);
-    let a = (a as i32).wrapping_sub(ack.0);
-    let b = (b as i32).wrapping_sub(ack.0);
-    (a > 0 && b > a && b <= max).then_some((a as u32, b as u32))
+    ack.sack_offsets(high, a, b)
 }
 
 // A narrow RFC 6675-inspired check, not a full scoreboard. Ignore DSACK,

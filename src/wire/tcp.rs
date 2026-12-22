@@ -1,6 +1,9 @@
 use byteorder::{ByteOrder, NetworkEndian};
 use core::{cmp, fmt, ops};
 
+#[path = "../verified/tcp_sequence.rs"]
+mod tcp_sequence;
+
 use super::{Error, Result};
 use crate::phy::ChecksumCapabilities;
 use crate::wire::ip::checksum;
@@ -20,6 +23,12 @@ impl SeqNumber {
 
     pub fn min(self, rhs: Self) -> Self {
         if self < rhs { self } else { rhs }
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn sack_offsets(self, high: Self, a: u32, b: u32) -> Option<(u32, u32)> {
+        tcp_sequence::sack_offsets(self.0, high.0, a as i32, b as i32)
     }
 }
 
@@ -43,7 +52,7 @@ impl ops::Add<usize> for SeqNumber {
         if rhs > i32::MAX as usize {
             panic!("attempt to add to sequence number with unsigned overflow")
         }
-        SeqNumber(self.0.wrapping_add(rhs as i32))
+        SeqNumber(tcp_sequence::seq_add(self.0, rhs))
     }
 }
 
@@ -54,7 +63,7 @@ impl ops::Sub<usize> for SeqNumber {
         if rhs > i32::MAX as usize {
             panic!("attempt to subtract to sequence number with unsigned overflow")
         }
-        SeqNumber(self.0.wrapping_sub(rhs as i32))
+        SeqNumber(tcp_sequence::seq_sub(self.0, rhs))
     }
 }
 
@@ -68,7 +77,7 @@ impl ops::Sub for SeqNumber {
     type Output = usize;
 
     fn sub(self, rhs: SeqNumber) -> usize {
-        let result = self.0.wrapping_sub(rhs.0);
+        let result = tcp_sequence::seq_distance(self.0, rhs.0);
         if result < 0 {
             panic!("attempt to subtract sequence numbers with underflow")
         }
@@ -78,7 +87,7 @@ impl ops::Sub for SeqNumber {
 
 impl cmp::PartialOrd for SeqNumber {
     fn partial_cmp(&self, other: &SeqNumber) -> Option<cmp::Ordering> {
-        self.0.wrapping_sub(other.0).partial_cmp(&0)
+        tcp_sequence::seq_distance(self.0, other.0).partial_cmp(&0)
     }
 }
 
