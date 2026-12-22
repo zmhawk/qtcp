@@ -704,14 +704,15 @@ impl Reactor {
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|
                     self.iface.brutal_path_bandwidth(addr.address(), IpAddress::Ipv4(self.peer)));
-                eprintln!("TX-STATS sndbuf={:?} tx={:?} rx={:?} history_bps={:?}",
-                    self.dev.tx_socket_buffer_bytes(), tx, self.dev.rx_stats(), history);
+                let rx_queue = self.dev.packet_rx_queue_stats();
+                eprintln!("TX-STATS sndbuf={:?} tx={:?} rx={:?} rx_queue={:?} history_bps={:?}",
+                    self.dev.tx_socket_buffer_bytes(), tx, self.dev.rx_stats(), rx_queue, history);
                 if let Ok(shared) = self.shared.lock() {
                     for &h in shared.active.keys() {
                         let s = shared.sockets.get::<Socket>(h);
-                        eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} brutal={:?}",
+                        eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} rto_idle_us={} rtos={} brutal={:?}",
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
-                            s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_brutal_snap());
+                            s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                     }
                 }
                 stat_at = std::time::Instant::now();

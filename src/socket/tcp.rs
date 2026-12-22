@@ -766,6 +766,8 @@ struct LabPacer {
     lab_clock_ledger: [u64; 3],
     idle_reason: usize,
     idle_discard_us: [u64; 6],
+    idle_rto_head: bool,
+    idle_rto_head_us: u64,
 }
 
 impl LabPacer {
@@ -984,6 +986,9 @@ impl LabPacer {
             self.lab_clock_ledger[2] = self.lab_clock_ledger[2].saturating_add(u64::from(skipped != 0));
             if self.elapsed_credit && self.credit_idle {
                 self.idle_discard_us[self.idle_reason] = self.idle_discard_us[self.idle_reason].saturating_add(skipped);
+                if self.idle_rto_head {
+                    self.idle_rto_head_us = self.idle_rto_head_us.saturating_add(skipped);
+                }
             }
         }
         self.next = Some(Instant::from_micros(base.saturating_add(delay)));
@@ -2610,6 +2615,12 @@ impl<'a> Socket<'a> {
     /// window, journal full, other. Enabled only with pacing tracing.
     pub fn lab_pacing_idle_reasons(&self) -> [u64; 6] {
         self.lab_pacer.idle_discard_us
+    }
+
+    /// Subset of discarded pacing time that started while RTO recovery
+    /// awaited the cumulative ACK of the head segment.
+    pub fn lab_pacing_rto_idle_us(&self) -> u64 {
+        self.lab_pacer.idle_rto_head_us
     }
 
     fn pacing_idle_reason(&self) -> usize {
@@ -5556,6 +5567,7 @@ impl<'a> Socket<'a> {
         if !data_ready && !pace_hold {
             if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
                 self.lab_pacer.idle_reason = self.pacing_idle_reason();
+                self.lab_pacer.idle_rto_head = self.lab_waiting_rto_head();
             }
             self.lab_pacer.mark_credit_idle();
         }
@@ -6327,6 +6339,7 @@ impl<'a> Socket<'a> {
             if !repair_pending {
                 if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
                     self.lab_pacer.idle_reason = self.pacing_idle_reason();
+                    self.lab_pacer.idle_rto_head = self.lab_waiting_rto_head();
                 }
                 self.lab_pacer.mark_credit_idle();
             }
@@ -11864,10 +11877,12 @@ mod test {
         assert_eq!(p.deadline(false), Some(us(5100)));
         assert_eq!(p.lab_clock_ledger[1], 0);
         p.idle_reason = 2;
+        p.idle_rto_head = true;
         p.mark_credit_idle();
         p.sent(us(100_000), 1000, 0, 0, false);
         assert_eq!(p.next, Some(us(100_100)));
         assert_eq!(p.idle_discard_us, [0, 0, 94_900, 0, 0, 0]);
+        assert_eq!(p.idle_rto_head_us, 94_900);
         assert_eq!(p.lab_clock_ledger[1], p.idle_discard_us.iter().sum());
     }
 
