@@ -1,0 +1,41 @@
+# qtcp 固定目标 TCP 隧道 · 接收端
+# 启动：sudo ./qtcp_tunnel -c tcp-accept.toml
+
+# 隧道协议：tcp = 透明字节流；h2 = HTTP/2 CONNECT。
+protocol = "tcp"
+
+# 角色：accept 等待对端建连，dial 主动建连。
+mode = "accept"
+
+# 对端 IPv4：填此端实际看到的客户端地址。若客户端经过 NAT，填其公网源地址。
+peer = "192.0.2.2"
+
+# 固定后端服务地址。支持 IPv4 或带方括号的 IPv6 字面量。
+target = "127.0.0.1:8080"
+
+# qtcp 专用网络端口，两端一致。默认 41000，不得与系统 TCP 监听重叠，
+# 也不能占用 qtcp 客户端源端口池 24000–24999。
+# port = 41000
+
+# 固定发包预算，单位 Mbps（十进制 bit/s）。含 TCP/IP 协议头、重传和副本。
+# 不设置时默认使用 Smart Brutal 自动探速及历史带宽记忆。
+# rate_mbps = 250
+
+# 每个进程可同时处理的 qtcp 连接数，默认 8；按并发需求和内存调整。
+# max_connections = 8
+
+# 默认根据系统路由自动识别网卡及本地源 IPv4；多网卡环境可显式覆盖。
+# interface = "eth0"
+# local_ip = "192.0.2.1"
+
+# 默认 true：自动安装/清理仅匹配该对端及端口的内核 TCP 隔离规则。
+# 已由管理员或容器网络自行隔离时可设置 false。
+# manage_firewall = true
+
+# TCP 固定映射默认不启用 TLS；需要加密时取消以下注释。
+# 证书路径相对于本配置文件所在目录，或使用绝对路径。
+# [tls]
+# enabled = true
+# cert = "server.pem"          # 服务端证书链
+# key = "server.key"           # 服务端私钥
+# client_ca = "client-ca.pem"  # 可选；设置后启用客户端证书认证（mTLS）

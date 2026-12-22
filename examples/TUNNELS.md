@@ -1,103 +1,98 @@
 # qtcp Tunnel 示例
 
-一个程序 `qtcp_tunnel`，两种固定目标转发模式：
+一个程序，两种协议模式，均使用 qtcp 数据面：
 
-| 模式 | 网络数据面 | 默认 TLS |
+| 模式 | 作用 | 默认 TLS |
 | --- | --- | --- |
-| `tcp` | 透明字节流直接走 qtcp | 关闭，可用 `--tls` 启用 |
-| `h2` | [HTTP/2 CONNECT](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5) → TLS → qtcp | TLS 1.3，ALPN 必须为 `h2`；仅显式 `--h2c` 时关闭 |
+| `tcp` | 固定目标透明字节流 | 关闭，可启用 TLS 1.3 |
+| `h2` | HTTP/2 CONNECT；固定映射或由客户端逐连接指定 TCP 目标 | TLS 1.3；任意目标模式必须使用双向 TLS |
 
-两种模式共用同一份 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。Smart Brutal 的同接口同向地址路径历史由 qtcp 库默认共享和分时持久化，重启自动恢复，无须示例单独配置或维护。H2 的 256 MiB 接收窗口（与 qtcp 默认接收缓存同步）属于 HTTP/2 流量控制，不是 qtcp 的窗口。两端之间不经过系统内核 TCP 转发，也不需要额外的中转程序。H2 示例为每条本地连接新建一条 H2 连接，不演示连接复用。H2 本地编码队列为 4 MiB，允许 64 KiB DATA 帧并使用 256 KiB 读取批量，以减少高吞吐下的调度开销。Tokio 适配层支持向量写入并直接使用库的 `send_slices()`；使用 `unsent_bytes()` 和 `receive_window_update_due()` 合并不必要的唤醒，不改变实际 pacing 或窗口策略；设备线程在应用等待同一 socket 锁时使用 `Interface::poll_cooperative()` 主动让出锁，而非固定降低协议处理频率。无 TLS 的透明 TCP 模式直接将 qtcp 接收缓存中已交付的字节写入本地 TCP socket，避免中间复制；本地发送数据仍使用可复用的连续读取缓存，避免在持有协议锁期间执行读取。两种方向均保留背压和半关闭语义。
+## 快速开始
 
-**仅用于可信隔离实验。** 示例的本地应用端与固定后端使用回环地址；不提供任意目标代理。未启用 TLS 时不加密，仅启用服务端证书时不认证客户端；不适合直接暴露在不可信网络。涉及身份认证的场景应使用双向 TLS 并按需限制访问。核心库不依赖 TLS 或 HTTP/2。
-
-## 构建
-
-两个模式都是同一可执行文件，数据面需要 Linux 和 CAP_NET_RAW：
+在 Linux 构建一次：
 
 ```sh
 cargo build --release --example qtcp_tunnel --features phy-linux-tcp
 ```
 
-通用语法：
+复制对应的 [TOML 示例配置](tunnel/configs/)，填入两端的实际 IPv4 地址及所需证书。把二进制和本端配置放到各自机器上；**每端只需一条启动命令**：
+
+```sh
+sudo ./qtcp_tunnel -c accept.toml
+```
+
+```sh
+sudo ./qtcp_tunnel -c dial.toml
+```
+
+也能用 `--config`；无参数时读取当前目录下的 `qtcp.toml`。默认根据对端 IPv4 的系统路由识别网卡和本端源地址，自动安装仅隔离指定 qtcp 对端及端口的 INPUT 规则，防止系统 TCP 争抢这些报文。无需手工配置命名空间、iptables 或网卡卸载。需要 Linux、iproute2、iptables 及 CAP_NET_RAW / CAP_NET_ADMIN（通常直接 sudo）。正常退出，包括 SIGTERM/SIGINT，自动删除自己的规则。若强制 SIGKILL，可能留下带 `qtcp-tunnel-<pid>` 注释的精确规则，管理员可按该注释检查清理。不会修改全局防火墙策略、路由、qdisc 或 sysctl。
+
+对端地址是**此端看到的另一端 IPv4**（经 NAT 时服务端填客户端实际公网源地址）。两端统一 `port`，默认 41000；该专用 TCP 端口不可与系统 TCP 服务重叠。
+
+## 固定端口映射
+
+- 服务端：[tcp-accept.toml](tunnel/configs/tcp-accept.toml)，`target` 是后端地址。
+- 客户端：[tcp-dial.toml](tunnel/configs/tcp-dial.toml)，`listen` 是应用连接的本地地址。
+
+使用示例地址时，本地应用访问 `127.0.0.1:18080`，通过 qtcp 到达服务端的 `127.0.0.1:8080`。可以显式指定其他本地监听地址和固定后端 IPv4/IPv6 地址。
+
+要启用 H2 固定映射，将两端 `protocol` 改为 `"h2"`，保留固定地址、`dynamic = false`（默认），添加下述 TLS 配置。可信隔离测试可显式启用 `[tls] enabled = false` 使用 h2c。TCP 固定模式的 TLS 可选；启用时同样只用 TLS 1.3，不跳过验证。
+
+## H2 任意 TCP 目标
+
+- 服务端：[h2-accept.toml](tunnel/configs/h2-accept.toml)，`dynamic = true`，不需要 `target`。
+- 客户端：[h2-dial.toml](tunnel/configs/h2-dial.toml)，`dynamic = true`，默认示例在回环 1080 提供 SOCKS5 CONNECT。
+
+客户端在标准 SOCKS5 请求中指定域名、IPv4 或 IPv6 和端口；程序将其作为 HTTP/2 CONNECT 的 authority 发送，服务端解析和连接目的地址。只有远端确认成功后才返回 SOCKS5 成功；连接失败则返回错误，支持两个方向的半关闭。此模式仍使用 qtcp 而非操作系统 TCP 作为两端间的传输层。当前支持 TCP CONNECT，不支持 SOCKS5 UDP ASSOCIATE 或 BIND，每条本地 TCP 连接独立建连，不复用 H2 会话。
+
+任意出站必须使用双向 TLS 1.3：服务端信任的客户端证书可访问服务端能连接的 TCP 目标，请使用专用客户端 CA、只签发给受信客户端。默认示例 SOCKS5 仅监听回环；需要在局域网提供入口时，显式修改 `listen` 并配置 `[socks5]` 用户名、密码，按网络环境限制访问。SOCKS5 本地认证不是加密协议；两端间数据由 TLS 保护。不得把证书私钥、认证密码提交仓库；本地含密码的 TOML 配置建议设置为仅所有者可读取（0600）。
+
+## 配置参考
+
+| 字段 | 默认 / 用途 |
+| --- | --- |
+| `protocol` | 必填，`tcp` 或 `h2` |
+| `mode` | 必填，`dial` 或 `accept` |
+| `peer` | 必填，另一端 IPv4 |
+| `port` | 41000，qtcp 专用端口 |
+| `listen` | dial 本地 TCP 监听地址 |
+| `target` | 固定 accept 后端地址，任意目标模式不填 |
+| `dynamic` | false，true 为 H2 CONNECT 任意目标 |
+| `rate_mbps` | 不填使用 Smart Brutal；填写即为固定 IP 层总发包预算，包括重传及副本 |
+| `max_connections` | 8，可根据内存及并发需要修改 |
+| `interface` / `local_ip` | 可选，多网卡环境覆盖系统路由自动识别 |
+| `manage_firewall` | true；false 表示调用方已自行隔离所选 TCP 流，程序不修改防火墙 |
+| `[socks5]` | 可选本地认证，仅 H2 任意目标 dial 支持 |
+
+TLS 参数放入 `[tls]`。H2 默认启用、有 TLS 的 TCP 必须实际提供对应凭据。路径相对当前配置文件所在目录。
+
+| 角色 | 必填 TLS 字段 | 双向认证追加 |
+| --- | --- | --- |
+| accept | `cert`、`key` | `client_ca` |
+| dial | `ca`、`server_name` | `cert`、`key` |
+
+`[tls] enabled = false` 只允许固定映射的明确明文模式。任意目标不接受 h2c 或仅服务端认证。
+
+## 实验与兼容
+
+旧的显式命令继续支持，用于已有自动化或隔离测试，旧命令模式不自动管理防火墙，调用方继续负责内核 TCP 的隔离：
 
 ```text
 qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback-app:port [TLS_ARGS]
 ```
 
-`dial` 的最后一个地址是本地应用监听端口；`accept` 中则是固定后端地址。两端选择相同协议与 TLS 模式。默认使用 Smart Brutal；可在各端显式设置环境变量 `QTCP_BRUTAL_BPS`（bit/s）指定该端的固定 IP 层发包预算，其他协议优化保持不变。
+[独立网络命名空间实验步骤](TUNNELS-LAB.md)、模拟丢包、限速、延迟等只属于实验拓扑，不是实际部署的前置步骤。可在实验命名空间里以 TOML 启动，自动隔离该命名空间中的内核 TCP。旧命令的 `QTCP_BRUTAL_BPS` 环境变量仍支持；TOML 使用 `rate_mbps`。
 
-## 公共测试环境
-
-以下命令需要 `iproute2`、`iptables`、Python 和 curl。先在上一步构建完成，再在仓库根目录运行。仅在临时命名空间里屏蔽该连接对应的内核 RST，不改宿主的防火墙。示例数据端口为 41000；客户端 qtcp 源端口是 24000–24999，别让内核应用占这段端口。
-
-```sh
-sudo ip netns add qtcp-left
-sudo ip netns add qtcp-right
-sudo ip link add qtcp-vl type veth peer name qtcp-vr
-sudo ip link set qtcp-vl netns qtcp-left
-sudo ip link set qtcp-vr netns qtcp-right
-sudo ip -n qtcp-left addr add 192.0.2.1/30 dev qtcp-vl
-sudo ip -n qtcp-right addr add 192.0.2.2/30 dev qtcp-vr
-sudo ip -n qtcp-left link set qtcp-vl up
-sudo ip -n qtcp-right link set qtcp-vr up
-sudo ip -n qtcp-left link set lo up
-sudo ip -n qtcp-right link set lo up
-sudo ip netns exec qtcp-left iptables -A OUTPUT -p tcp -s 192.0.2.1 -d 192.0.2.2 \
-  --sport 24000:24999 --dport 41000 --tcp-flags RST RST -j DROP
-sudo ip netns exec qtcp-right iptables -A OUTPUT -p tcp -s 192.0.2.2 -d 192.0.2.1 \
-  --sport 41000 --dport 24000:24999 --tcp-flags RST RST -j DROP
-```
-
-## TCP 透明转发
-
-在右侧启动本地后端（后续各模式共用）：
-
-```sh
-sudo ip netns exec qtcp-right python3 -m http.server 8080 --bind 127.0.0.1 --directory examples
-```
-
-分别在两个终端启动：
-
-```sh
-sudo ip netns exec qtcp-right target/release/examples/qtcp_tunnel tcp accept qtcp-vr 192.0.2.2 192.0.2.1 41000 127.0.0.1:8080
-sudo ip netns exec qtcp-left target/release/examples/qtcp_tunnel tcp dial qtcp-vl 192.0.2.1 192.0.2.2 41000 127.0.0.1:18080
-```
-
-```sh
-sudo ip netns exec qtcp-left curl --fail --max-time 10 http://127.0.0.1:18080/TUNNELS.md
-```
-
-如需 TCP 模式的 TLS，停止原来两个进程，在各自的命令末尾附上：
-
-- 服务端：`--tls server-chain.pem server-key.pem`
-- 客户端：`--tls ca.pem demo.test`
-
-使用自己的 PEM 证书文件；服务端证书须包含对应的 DNS SAN。TLS 1.3，不跳过证书验证，不自动降级明文。
-
-## HTTP/2 CONNECT
-
-停止 TCP 模式两个进程，保留右侧后端。只改变协议模式与 TLS 参数：
-
-```sh
-sudo ip netns exec qtcp-right target/release/examples/qtcp_tunnel h2 accept qtcp-vr 192.0.2.2 192.0.2.1 41000 127.0.0.1:8080 server-chain.pem server-key.pem
-sudo ip netns exec qtcp-left target/release/examples/qtcp_tunnel h2 dial qtcp-vl 192.0.2.1 192.0.2.2 41000 127.0.0.1:18080 ca.pem demo.test
-```
-
-使用前面的 curl 命令验证。H2 默认 TLS 1.3，强制 ALPN `h2`；缺少证书参数直接退出。可信隔离测试可将两端的证书参数全部替换为 `--h2c`。无论是否启用 TLS，H2 数据面始终是 qtcp。
-
-## 双向 TLS（两种模式通用）
-
-服务端证书参数后追加 `client-ca.pem`，客户端参数尾部追加 `client-chain.pem client-key.pem`。客户端证书须由该 CA 签发并允许客户端认证。证书或私钥不得提交至仓库。
+两种模式共用 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。历史带宽由库自动共享和持久化，H2 接收窗口为 256 MiB，与 qtcp 默认接收缓存同步。H2 本地编码队列 4 MiB、DATA 帧最大 64 KiB、读取批量 256 KiB。Tokio 适配层直接使用库的 `send_slices()`、`unsent_bytes()`、`receive_window_update_due()`，设备线程在应用等待时使用 `Interface::poll_cooperative()`。明文 TCP 直接将 qtcp 接收缓存写入应用 TCP socket，保留背压和半关闭语义。核心库不依赖 TLS、SOCKS5 或 H2。
 
 ## 代码结构
 
-- `qtcp_tunnel.rs`：唯一入口，统一管理两端、TLS、固定后端和协议模式。
-- `tunnel/qtcp_stream.rs`：唯一数据面，直接适配 qtcp socket 为 Tokio 的 `AsyncRead` / `AsyncWrite`。
-- `tunnel/tls_config.rs`：共用 TLS 配置。
-- `tunnel/http2.rs`：仅负责 HTTP/2 CONNECT 与流量控制。
-
-退出两个隧道进程及本地后端后清理命名空间：`sudo ip netns del qtcp-left`、`sudo ip netns del qtcp-right`。
+- `qtcp_tunnel.rs`：唯一入口与两端连接管理。
+- `tunnel/config.rs`：TOML 配置、系统路由识别和旧命令兼容。
+- `tunnel/firewall.rs`：精确连接的内核 TCP 隔离与清理。
+- `tunnel/qtcp_stream.rs`：统一的 qtcp 异步数据面。
+- `tunnel/tls_config.rs`：TLS 1.3 配置。
+- `tunnel/http2.rs`、`tunnel/socks5.rs`：CONNECT、流量控制和本地请求适配。
 
 ### Experimental Linux kernel pacing
 

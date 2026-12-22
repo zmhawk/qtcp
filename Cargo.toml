@@ -44,7 +44,9 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 rustls-pemfile = "2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 http = "1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 
 [features]
 std = ["managed/std", "alloc"]

@@ -1,0 +1,53 @@
+# qtcp HTTP/2 CONNECT 隧道 · 发起端（SOCKS5 任意 TCP 目标）
+# 启动：sudo ./qtcp_tunnel -c h2-dial.toml
+
+# h2：HTTP/2 CONNECT 运行于 qtcp 上，默认 TLS 1.3。
+protocol = "h2"
+
+# dial 主动建立 qtcp 连接。
+mode = "dial"
+
+# 接收端 IPv4。
+peer = "192.0.2.1"
+
+# true：本地监听 SOCKS5 CONNECT，由应用选择目标；域名交给远端解析。
+# false：本地监听透明 TCP，接收端配置固定 target。
+# 两端 dynamic 必须一致。
+dynamic = true
+
+# SOCKS5 本地监听。建议回环；局域网入口可设为明确的局域网 IP，
+# 非回环动态监听必须配置下面的 [socks5] 用户名和密码。
+listen = "127.0.0.1:1080"
+
+# qtcp 专用网络端口，两端一致，默认 41000。
+# port = 41000
+
+# 固定 IP 层总发包预算，单位 Mbps，含协议头、重传、副本。
+# 不设置则使用 Smart Brutal 自动探速及历史带宽记忆。
+# rate_mbps = 250
+
+# 最大并发 qtcp 连接数，默认 8；按内存和业务需要调整。
+# max_connections = 8
+
+# 多网卡环境才需要覆盖；默认根据系统路由自动识别。
+# interface = "eth0"
+# local_ip = "192.0.2.2"
+
+# 默认 true：自动安装/清理精确的内核 TCP 隔离规则。
+# 已手工隔离时可关闭。
+# manage_firewall = true
+
+# TLS 默认启用，任意目标模式必须使用双向 TLS。
+# 证书路径相对于配置文件，或使用绝对路径。
+[tls]
+# enabled = true
+ca = "server-ca.pem"           # 验证服务端证书的 CA
+server_name = "tunnel.example" # 与服务端证书 DNS/IP SAN 匹配
+cert = "client.pem"            # 客户端证书链，须由服务端信任的 client_ca 签发
+key = "client.key"             # 客户端私钥
+
+# 本地 SOCKS5 用户名/密码认证（回环可选，非回环动态监听必填）。
+# 本地认证不加密局域网流量；两端间通过 TLS 1.3 加密认证。
+# [socks5]
+# username = "local-user"
+# password = "replace-me"

@@ -27,8 +27,8 @@ use tokio::{
 };
 
 const MTU: usize = 1400;
-const FIRST: u16 = 24000;
-const LAST: u16 = 24999;
+pub const FIRST: u16 = 24000;
+pub const LAST: u16 = 24999;
 
 #[derive(Default)]
 struct Record {
@@ -395,6 +395,7 @@ pub fn start(
     peer: Ipv4Addr,
     port: u16,
     limit: usize,
+    fixed_bps: Option<u64>,
 ) -> Result<
     (Dialer, async_mpsc::UnboundedReceiver<QStream>),
     Box<dyn std::error::Error + Send + Sync>,
@@ -411,15 +412,7 @@ pub fn start(
     } else {
         LinuxTcpPorts::Accept { local_port: port }
     };
-    let fixed_bps = match std::env::var("QTCP_BRUTAL_BPS") {
-        Ok(value) => {
-            let rate: u64 = value.parse()?;
-            if rate == 0 { return Err("QTCP_BRUTAL_BPS must be positive".into()); }
-            Some(rate)
-        }
-        Err(std::env::VarError::NotPresent) => None,
-        Err(err) => return Err(err.into()),
-    };
+    if fixed_bps == Some(0) { return Err("fixed rate must be positive".into()); }
     let mut dev = LinuxTcpDevice::<MTU>::new(interface, local, peer, ports)?;
     // Explicit lab-only link selection. Default stays on IP-routed TX.
     if std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1") {

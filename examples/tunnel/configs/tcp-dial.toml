@@ -1,0 +1,40 @@
+# qtcp 固定目标 TCP 隧道 · 发起端
+# 启动：sudo ./qtcp_tunnel -c tcp-dial.toml
+
+# 隧道协议须与接收端一致：tcp 或 h2。
+protocol = "tcp"
+
+# dial 主动连接 accept；本地应用连接 listen。
+mode = "dial"
+
+# 接收端的 IPv4 地址。
+peer = "192.0.2.1"
+
+# 本地应用入口。默认示例只绑定回环；按需设为局域网 IP。
+listen = "127.0.0.1:18080"
+
+# qtcp 专用网络端口，两端一致。默认 41000。
+# port = 41000
+
+# 固定发包预算，单位 Mbps（十进制 bit/s）；包含 TCP/IP 头、重传和副本。
+# 省略则使用 Smart Brutal 自动探速及历史带宽记忆。
+# rate_mbps = 250
+
+# 最大同时连接数，默认 8；按并发需求和内存调整。
+# max_connections = 8
+
+# 默认根据系统路由自动识别；多网卡环境可直接指定。
+# interface = "eth0"
+# local_ip = "192.0.2.2"
+
+# 默认 true：自动管理该 qtcp 流的精确内核 TCP 隔离规则。
+# manage_firewall = true
+
+# TCP 默认明文。若接收端启用 TLS，两端必须同时启用。
+# 路径可相对本配置文件或为绝对路径。
+# [tls]
+# enabled = true
+# ca = "server-ca.pem"        # 受信任的服务端 CA
+# server_name = "tunnel.example" # 必须匹配服务端证书 DNS/IP SAN
+# cert = "client.pem"         # 服务端要求 mTLS 时提供客户端证书链
+# key = "client.key"          # 客户端私钥

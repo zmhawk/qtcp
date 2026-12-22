@@ -1,0 +1,254 @@
+//! Configuration belongs to the example, not the TCP protocol core.
+use super::{socks5::SocksAuth, tls_config::TlsConfig};
+use serde::Deserialize;
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol { Tcp, H2 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode { Dial, Accept }
+
+pub struct Settings {
+    pub protocol: Protocol,
+    pub mode: Mode,
+    pub interface: String,
+    pub local_ip: Ipv4Addr,
+    pub peer_ip: Ipv4Addr,
+    pub wire_port: u16,
+    pub listen: Option<SocketAddr>,
+    pub target: Option<SocketAddr>,
+    pub dynamic: bool,
+    pub socks_auth: Option<SocksAuth>,
+    pub tls: TlsConfig,
+    pub manage_firewall: bool,
+    pub max_connections: usize,
+    pub fixed_bps: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    protocol: Protocol,
+    mode: Mode,
+    peer: Ipv4Addr,
+    #[serde(default = "default_port")]
+    port: u16,
+    interface: Option<String>,
+    local_ip: Option<Ipv4Addr>,
+    listen: Option<SocketAddr>,
+    target: Option<SocketAddr>,
+    #[serde(default)]
+    dynamic: bool,
+    socks5: Option<SocksAuth>,
+    tls: Option<TlsSpec>,
+    #[serde(default = "yes")]
+    manage_firewall: bool,
+    #[serde(default = "default_connections")]
+    max_connections: usize,
+    rate_mbps: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsSpec {
+    enabled: Option<bool>,
+    ca: Option<PathBuf>,
+    server_name: Option<String>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    client_ca: Option<PathBuf>,
+}
+fn default_port() -> u16 { 41000 }
+fn default_connections() -> usize { 8 }
+fn yes() -> bool { true }
+
+fn certificate_path(base: &Path, value: Option<&PathBuf>, field: &str) -> Result<String, Error> {
+    let file = value.ok_or_else(|| format!("tls.{field} is required"))?;
+    let path = if file.is_absolute() { file.clone() } else { base.join(file) };
+    Ok(path.into_os_string().into_string().map_err(|_| "certificate path is not UTF-8")?)
+}
+
+impl TlsSpec {
+    fn build(&self, base: &Path, mode: Mode, protocol: Protocol, dynamic: bool) -> Result<TlsConfig, Error> {
+        let enabled = self.enabled.unwrap_or(protocol == Protocol::H2 ||
+            self.cert.is_some() || self.key.is_some() || self.ca.is_some());
+        if !enabled {
+            if dynamic { return Err("dynamic CONNECT requires mutually authenticated TLS 1.3".into()); }
+            if self.ca.is_some() || self.server_name.is_some() || self.cert.is_some()
+                || self.key.is_some() || self.client_ca.is_some() {
+                return Err("TLS credentials supplied with tls.enabled=false".into());
+            }
+            return TlsConfig::parse(mode == Mode::Dial,
+                &if protocol == Protocol::H2 { vec!["--h2c".to_owned()] } else { vec![] },
+                protocol == Protocol::H2);
+        }
+        let mut args = vec!["--tls".to_owned()];
+        match mode {
+            Mode::Dial => {
+                if self.client_ca.is_some() { return Err("tls.client_ca is accept-only".into()); }
+                args.push(certificate_path(base, self.ca.as_ref(), "ca")?);
+                args.push(self.server_name.clone().ok_or("tls.server_name is required")?);
+                if self.cert.is_some() || self.key.is_some() || dynamic {
+                    args.push(certificate_path(base, self.cert.as_ref(), "cert")?);
+                    args.push(certificate_path(base, self.key.as_ref(), "key")?);
+                }
+            }
+            Mode::Accept => {
+                if self.ca.is_some() || self.server_name.is_some() {
+                    return Err("tls.ca and tls.server_name are dial-only; use tls.client_ca for client authentication".into());
+                }
+                args.push(certificate_path(base, self.cert.as_ref(), "cert")?);
+                args.push(certificate_path(base, self.key.as_ref(), "key")?);
+                if self.client_ca.is_some() || dynamic {
+                    args.push(certificate_path(base, self.client_ca.as_ref(), "client_ca")?);
+                }
+            }
+        }
+        TlsConfig::parse(mode == Mode::Dial, &args, protocol == Protocol::H2)
+    }
+}
+
+/// Use the OS's actual route lookup; overrides are useful for multihomed hosts.
+/// No route, address, or interface is changed.
+fn route(peer: Ipv4Addr, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
+    if let (Some(device), Some(source)) = (interface, local) {
+        return Ok((device.to_owned(), source));
+    }
+    let mut command = Command::new("ip");
+    command.args(["-4", "route", "get", &peer.to_string()]);
+    if let Some(source) = local { command.args(["from", &source.to_string()]); }
+    if let Some(device) = interface { command.args(["oif", device]); }
+    // Linux route policy may distinguish TCP and UDP.
+    command.args(["ipproto", "tcp"]);
+    let output = command.output().map_err(|e| io::Error::other(format!("route lookup requires iproute2: {e}")))?;
+    if !output.status.success() {
+        return Err(format!("IPv4 route to {peer}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+    }
+    parse_route(&String::from_utf8(output.stdout)?, interface, local)
+}
+fn parse_route(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> Result<(String, Ipv4Addr), Error> {
+    let words: Vec<_> = out.split_whitespace().collect();
+    let field = |name| words.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1]);
+    let device = match interface.or_else(|| field("dev")) {
+        Some(device) if !device.is_empty() => device.to_owned(),
+        _ => return Err("route lookup did not return an interface; set interface and local_ip".into()),
+    };
+    let source = match local {
+        Some(source) => source,
+        None => field("src").ok_or("route lookup did not return a source IPv4 address")?.parse()?,
+    };
+    Ok((device, source))
+}
+
+impl FileConfig {
+    fn validate(&self) -> Result<(), Error> {
+        if self.port == 0 || (super::qtcp_stream::FIRST..=super::qtcp_stream::LAST).contains(&self.port) {
+            return Err("port must be nonzero and outside the qtcp local source-port pool".into());
+        }
+        if self.max_connections == 0 { return Err("max_connections must be positive".into()); }
+        if self.rate_mbps == Some(0) { return Err("rate_mbps must be positive (omit it for Smart Brutal)".into()); }
+        if self.dynamic && self.protocol != Protocol::H2 { return Err("dynamic=true requires h2".into()); }
+        match self.mode {
+            Mode::Dial => {
+                let listen = self.listen.ok_or("dial requires listen")?;
+                if listen.port() == 0 || self.target.is_some() { return Err("dial requires a nonzero listen port, not target".into()); }
+                if self.dynamic && !listen.ip().is_loopback() && self.socks5.is_none() {
+                    return Err("non-loopback SOCKS5 listener requires [socks5] username and password".into());
+                }
+                if self.socks5.is_some() && !self.dynamic { return Err("[socks5] only applies to dynamic H2 dial".into()); }
+            }
+            Mode::Accept => {
+                if self.listen.is_some() || self.socks5.is_some() {
+                    return Err("accept does not take listen or [socks5]".into());
+                }
+                match (self.dynamic, self.target) {
+                    (true, None) => {},
+                    (false, Some(target)) if target.port() != 0 => {},
+                    _ => return Err("accept requires either dynamic=true or a nonzero fixed target, not both".into()),
+                }
+            }
+        }
+        if let Some(auth) = &self.socks5 { auth.validate()?; }
+        Ok(())
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        let text = std::fs::read_to_string(path)?;
+        let config: FileConfig = toml::from_str(&text)?;
+        config.validate()?;
+        let tls = config.tls.unwrap_or_default().build(
+            path.parent().unwrap_or(Path::new(".")), config.mode, config.protocol, config.dynamic)?;
+        let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
+        if local_ip == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
+        let fixed_bps = config.rate_mbps.map(|r| r.checked_mul(1_000_000)
+            .ok_or("rate_mbps overflows bit/s")).transpose()?;
+        Ok(Self {
+            protocol: config.protocol, mode: config.mode, interface, local_ip, peer_ip: config.peer,
+            wire_port: config.port, listen: config.listen, target: config.target, dynamic: config.dynamic,
+            socks_auth: config.socks5, tls, manage_firewall: config.manage_firewall,
+            max_connections: config.max_connections, fixed_bps,
+        })
+    }
+    /// Preserve the original explicit invocation for existing deployments.
+    pub fn legacy(args: &[String]) -> Result<Self, Error> {
+        let [protocol, mode, interface, local_ip, peer_ip, wire_port, app, extra @ ..] = args else {
+            return Err("use qtcp_tunnel -c config.toml; see examples/TUNNELS.md".into());
+        };
+        let protocol = match protocol.as_str() { "tcp" => Protocol::Tcp, "h2" => Protocol::H2, _ => return Err("expected tcp or h2".into()) };
+        let mode = match mode.as_str() { "dial" => Mode::Dial, "accept" => Mode::Accept, _ => return Err("expected dial or accept".into()) };
+        let tls = TlsConfig::parse(mode == Mode::Dial, extra, protocol == Protocol::H2)?;
+        let app: SocketAddr = app.parse()?;
+        if !app.ip().is_loopback() || app.port() == 0 { return Err("legacy invocation requires loopback app endpoint; use TOML for other endpoints".into()); }
+        let fixed_bps = std::env::var("QTCP_BRUTAL_BPS").ok().map(|s| s.parse::<u64>()).transpose()?;
+        Ok(Self {
+            protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?,
+            peer_ip: peer_ip.parse()?, wire_port: wire_port.parse()?,
+            listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
+            dynamic: false, socks_auth: None, tls, manage_firewall: false,
+            max_connections: default_connections(), fixed_bps,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_lookup_parses_gateway_and_direct_route() {
+        assert_eq!(parse_route("192.0.2.1 via 192.0.2.254 dev eth0 src 192.0.2.2 uid 0\n cache", None, None).unwrap(), ("eth0".into(), "192.0.2.2".parse().unwrap()));
+        assert_eq!(parse_route("192.0.2.1 from 192.0.2.2 dev eth0 uid 0", None, Some("192.0.2.2".parse().unwrap())).unwrap().0, "eth0");
+    }
+
+    #[test]
+    fn dynamic_mode_requires_explicit_authenticated_listener_and_no_fixed_target() {
+        let client: FileConfig = toml::from_str(r#"
+protocol = "h2"
+mode = "dial"
+peer = "192.0.2.1"
+listen = "0.0.0.0:1080"
+dynamic = true
+"#).unwrap();
+        assert!(client.validate().is_err());
+        let peer: FileConfig = toml::from_str(r#"
+protocol = "h2"
+mode = "accept"
+peer = "192.0.2.1"
+dynamic = true
+target = "127.0.0.1:8080"
+"#).unwrap();
+        assert!(peer.validate().is_err());
+        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::H2, true).is_err());
+    }
+}

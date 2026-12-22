@@ -1,7 +1,8 @@
 //! HTTP/2 CONNECT framing. Transport is supplied by the unified qtcp entry point.
 use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
-use http::{Method, Request, Response, StatusCode, Version};
+use http::{Method, Request, Response, StatusCode, Version, uri::Authority};
+use super::socks5;
 use std::{future::poll_fn, io, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -53,15 +54,17 @@ async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin) -> Resu
     Ok(())
 }
 
-async fn bridge(io: TcpStream, rx: RecvStream, tx: SendStream<Bytes>) -> Result<(), Error> {
-    let (read, write) = io.into_split();
+async fn bridge(io: &mut TcpStream, rx: RecvStream, tx: SendStream<Bytes>) -> Result<(), Error> {
+    let (read, write) = io.split();
     tokio::try_join!(upload(read, tx), download(rx, write))?;
     Ok(())
 }
 
 pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
-    local: TcpStream,
+    local: &mut TcpStream,
     upstream: T,
+    destination: Option<&Authority>,
+    socks_connected: &mut bool,
 ) -> Result<(), Error> {
     let (client, connection) = timeout(
         SETUP,
@@ -78,12 +81,16 @@ pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
         let connect = Request::builder()
             .method(Method::CONNECT)
             .version(Version::HTTP_2)
-            .uri(AUTHORITY)
+            .uri(destination.map_or(AUTHORITY, Authority::as_str))
             .body(())?;
         let (reply, send) = client.send_request(connect, false)?;
         let reply = timeout(SETUP, reply).await??;
         if !reply.status().is_success() {
             return Err(io::Error::other(format!("CONNECT: {}", reply.status())).into());
+        }
+        if destination.is_some() {
+            socks5::reply(local, 0).await?;
+            *socks_connected = true;
         }
         bridge(local, reply.into_body(), send).await
     };
@@ -105,9 +112,25 @@ pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Egress {
+    Fixed(SocketAddr),
+    Dynamic,
+}
+
+fn requested_target(authority: &Authority) -> Option<(String, u16)> {
+    // CONNECT must be an authority, not a URL or user-info. DNS resolution
+    // belongs to the acceptor; bracketed IPv6 literals work as well.
+    if authority.as_str().contains('@') { return None; }
+    let port = authority.port_u16().filter(|port| *port != 0)?;
+    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() { return None; }
+    Some((host.to_owned(), port))
+}
+
 pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     io: T,
-    target: SocketAddr,
+    egress: Egress,
 ) -> Result<(), Error> {
     let mut conn = timeout(
         SETUP,
@@ -122,37 +145,55 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     .await??;
     while let Some(request) = conn.accept().await {
         let (req, mut reply) = request?;
-        if req.method() != Method::CONNECT
-            || req.uri().authority().map(|a| a.as_str()) != Some(AUTHORITY)
-        {
+        if req.method() != Method::CONNECT {
             reply.send_response(
-                Response::builder()
-                    .status(StatusCode::METHOD_NOT_ALLOWED)
-                    .body(())?,
-                true,
+                Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(())?, true,
             )?;
             continue;
         }
+        let target = match (egress, req.uri().authority()) {
+            (Egress::Fixed(addr), Some(authority)) if authority.as_str() == AUTHORITY =>
+                Some((addr.ip().to_string(), addr.port())),
+            (Egress::Dynamic, Some(authority)) if req.uri().scheme().is_none()
+                && req.uri().path_and_query().is_none() => requested_target(authority),
+            _ => None,
+        };
+        let Some((host, port)) = target else {
+            reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+            continue;
+        };
         tokio::spawn(async move {
             let result: Result<(), Error> = async {
-                let Ok(Ok(upstream)) = timeout(SETUP, TcpStream::connect(target)).await else {
+                let Ok(Ok(mut upstream)) = timeout(SETUP, TcpStream::connect((host.as_str(), port))).await else {
                     reply.send_response(
-                        Response::builder()
-                            .status(StatusCode::BAD_GATEWAY)
-                            .body(())?,
-                        true,
+                        Response::builder().status(StatusCode::BAD_GATEWAY).body(())?, true,
                     )?;
                     return Ok(());
                 };
                 upstream.set_nodelay(true)?;
                 let send = reply.send_response(Response::new(()), false)?;
-                bridge(upstream, req.into_body(), send).await
+                bridge(&mut upstream, req.into_body(), send).await
             }
             .await;
-            if let Err(e) = result {
-                eprintln!("CONNECT stream: {e}");
-            }
+            if let Err(e) = result { eprintln!("CONNECT stream: {e}"); }
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn authorities_support_dns_and_both_address_families() {
+        for (authority, host, port) in [
+            ("example.test:443", "example.test", 443),
+            ("127.0.0.1:80", "127.0.0.1", 80),
+            ("[::1]:8080", "::1", 8080),
+        ] {
+            assert_eq!(requested_target(&authority.parse().unwrap()), Some((host.to_owned(), port)));
+        }
+        assert!(requested_target(&"example.test:0".parse().unwrap()).is_none());
+        assert!(requested_target(&"example.test".parse().unwrap()).is_none());
+    }
 }
