@@ -2,6 +2,10 @@
 use super::{Duration, Instant, TcpSeqNumber};
 use alloc::{boxed::Box, collections::VecDeque};
 
+#[path = "../verified/repair_budget.rs"]
+pub(super) mod repair_budget;
+use repair_budget::feedback_copy_budget;
+
 const SLOTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -11,6 +15,7 @@ struct Bin {
     lost: u64,
 }
 
+#[cfg(test)]
 const ONE_MILLION: u128 = 1_000_000;
 
 /// IID planning model for this lab's 0 through 10% range. Integer arithmetic
@@ -21,21 +26,6 @@ fn second_copy_budget(loss_ppm: u32, target_ppm: u32) -> Option<u8> {
     feedback_copy_budget(loss_ppm, target_ppm)
 }
 
-fn feedback_copy_budget(loss_ppm: u32, target_ppm: u32) -> Option<u8> {
-    if loss_ppm > 1_000_000 || !(1..=1_000_000).contains(&target_ppm) {
-        return None;
-    }
-    let mut loss_power = 1u128;
-    let mut unit_power = 1u128;
-    for sends in 1u8..=6 {
-        loss_power *= u128::from(loss_ppm);
-        unit_power *= ONE_MILLION;
-        if loss_power <= (unit_power / ONE_MILLION) * u128::from(target_ppm) {
-            return Some(sends - 1);
-        }
-    }
-    None
-}
 
 #[derive(Clone, Copy, Debug)]
 struct SecondCopyPlan {
@@ -278,12 +268,13 @@ impl RepairCopies {
 
     pub(super) fn arm(&mut self, seq: TcpSeqNumber, len: usize, ack: TcpSeqNumber,
                       attempt: u8, now: Instant, feedback_ppm: Option<u32>) {
-        if attempt < 2 || len == 0 { return; }
+        if !repair_budget::should_arm(attempt, len) { return; }
         let extras = if let Some(target) = self.feedback_target {
             let n = if let Some(ppm) = feedback_ppm {
                 let budget = feedback_copy_budget(ppm, target);
-                if budget.is_none_or(|n| n > self.feedback_cap) { self.feedback_budgets[7] += 1; }
-                budget.unwrap_or(5).max(1).min(self.feedback_cap)
+                let (n, saturated) = repair_budget::clamp_budget(budget, self.feedback_cap);
+                if saturated { self.feedback_budgets[7] += 1; }
+                n
             } else {
                 // Repeated loss is already evidence to protect this range.
                 // A quiet tail can outlast the feedback window: send one copy,

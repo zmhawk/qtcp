@@ -5574,8 +5574,9 @@ impl<'a> Socket<'a> {
             q.prune(cx.now(), |t| t.seq >= ack && m.next_exact_retransmit_number(t.seq, t.len).is_some());
         }
         #[cfg(feature = "alloc")]
-        let repair_copy = (!data_gated && multi.is_none() && rack_repair.is_none() && !tlp_due
-            && self.lab_pending_repair == 0)
+        let repair_copy = lab_brutal::repair_budget::may_select_copy(
+            data_gated, multi.is_some(), rack_repair.is_some(), tlp_due, self.lab_pending_repair,
+        )
             .then(|| self.lab_pending_repair_copy(cx.now(), self.remote_mss)).flatten()
             .filter(|t| t.due <= cx.now()).map(|t| (t.seq, t.len));
         #[cfg(not(feature = "alloc"))]
