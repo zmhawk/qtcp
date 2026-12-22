@@ -111,6 +111,9 @@ pub struct LinuxTcpTxStats {
     pub native_gso_route_ready: bool,
     pub native_gso_cached_routes: usize,
     pub native_gso_ready_routes: usize,
+    pub native_gso_timed_trains: u64,
+    pub native_gso_timed_segments: u64,
+    pub native_gso_timing_fallbacks: u64,
 }
 
 #[derive(Default)]
@@ -153,6 +156,31 @@ fn monotonic_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+fn enable_socket_txtime(fd: RawFd) -> io::Result<()> {
+    #[repr(C)]
+    struct SockTxtime {
+        clockid: libc::clockid_t,
+        flags: u32,
+    }
+    let conf = SockTxtime {
+        clockid: libc::CLOCK_MONOTONIC,
+        flags: 0,
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TXTIME,
+            (&conf as *const SockTxtime).cast(),
+            core::mem::size_of_val(&conf) as _,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // One aligned control message per packet, including per-segment sendmmsg.
 fn attach_txtime(msg: &mut libc::msghdr, ctrl: &mut TxtimeControl, due: u64) {
     unsafe {
@@ -167,17 +195,40 @@ fn attach_txtime(msg: &mut libc::msghdr, ctrl: &mut TxtimeControl, due: u64) {
 }
 
 #[derive(Clone, Copy)]
-struct WireSchedule { origin: u64, rate: u64, bytes: u64 }
+struct WireSchedule {
+    origin: u64,
+    rate: u64,
+    bytes: u64,
+}
 impl WireSchedule {
-    fn new(plan: (i64,u64), offset: i128) -> Self {
-        let origin = (offset + i128::from(plan.0) * 1000).clamp(0,i128::from(u64::MAX)) as u64;
-        Self { origin, rate: plan.1.max(1), bytes: 0 }
+    fn new(plan: (i64, u64), offset: i128) -> Self {
+        let origin = (offset + i128::from(plan.0) * 1000).clamp(0, i128::from(u64::MAX)) as u64;
+        Self {
+            origin,
+            rate: plan.1.max(1),
+            bytes: 0,
+        }
     }
+    fn deadline(&self, bytes: u64) -> u64 {
+        (u128::from(self.origin) + u128::from(bytes) * 8_000_000_000 / u128::from(self.rate))
+            .min(u128::from(u64::MAX)) as u64
+    }
+
     fn next(&mut self, len: usize) -> u64 {
-        let due = (u128::from(self.origin) + u128::from(self.bytes) * 8_000_000_000 / u128::from(self.rate))
-            .min(u128::from(u64::MAX)) as u64;
+        let due = self.deadline(self.bytes);
         self.bytes = self.bytes.saturating_add(len as u64);
         due
+    }
+
+    #[cfg(feature = "segmentation-offload")]
+    fn gso_due(&self, segments: usize, full_segment_len: usize) -> Option<u64> {
+        if segments < 2 || segments > super::timed_gso_segment_limit(self.rate, full_segment_len) {
+            return None;
+        }
+        // A single SCM_TXTIME applies to the entire aggregate. Launch at
+        // the last segment's slot, so no segment is scheduled prematurely.
+        let preceding = (segments - 1).saturating_mul(full_segment_len) as u64;
+        Some(self.deadline(self.bytes.saturating_add(preceding)))
     }
 }
 
@@ -191,21 +242,38 @@ struct NativeGso {
     ethernet: [u8; 14],
     // Separate explicit opt-in; exact IPv4 pair only.
     plain_pair: Option<([u8;4],[u8;4])>,
+    txtime_enabled: bool,
 }
 #[cfg(feature = "segmentation-offload")]
 impl NativeGso {
-    fn new(interface: &str, source: [u8;6], next_hop: [u8;6]) -> io::Result<Self> {
+    fn new(interface: &str, source: [u8; 6], next_hop: [u8; 6]) -> io::Result<Self> {
         let name = std::ffi::CString::new(interface)?;
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if index == 0 { return Err(io::Error::last_os_error()); }
+        if index == 0 {
+            return Err(io::Error::last_os_error());
+        }
         let fd = unsafe {
-            libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)
+            libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
         };
-        if fd < 0 { return Err(io::Error::last_os_error()); }
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let on = 1i32;
-        if unsafe { libc::setsockopt(fd.as_raw_fd(), libc::SOL_PACKET, libc::PACKET_VNET_HDR,
-            (&on as *const i32).cast(), core::mem::size_of_val(&on) as _) } != 0 {
+        if unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_PACKET,
+                libc::PACKET_VNET_HDR,
+                (&on as *const i32).cast(),
+                core::mem::size_of_val(&on) as _,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         let mut destination: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
@@ -214,11 +282,11 @@ impl NativeGso {
         destination.sll_ifindex = index as _;
         destination.sll_halen = 6;
         destination.sll_addr[..6].copy_from_slice(&next_hop);
-        let mut ethernet = [0;14];
+        let mut ethernet = [0; 14];
         ethernet[..6].copy_from_slice(&next_hop);
         ethernet[6..12].copy_from_slice(&source);
         ethernet[12..14].copy_from_slice(&[8,0]);
-        Ok(Self { fd, destination, ethernet, plain_pair:None })
+        Ok(Self { fd, destination, ethernet, plain_pair:None, txtime_enabled:false })
     }
 
     fn plain_eligible(bytes:&[u8], pair:([u8;4],[u8;4])) -> bool {
@@ -296,29 +364,56 @@ impl NativeGso {
         Some((vnet, count as u64))
     }
 
-    // Returns the number of logical segments accepted, or None if the
-    // original aggregate can still be split and sent by the routed backend.
-    fn send(&self, frame: &mut [u8], mss: u16) -> io::Result<u64> {
+    fn enable_txtime(&mut self) {
+        self.txtime_enabled = enable_socket_txtime(self.fd.as_raw_fd()).is_ok();
+    }
+
+    // On error the original aggregate can still be split and sent by the routed backend.
+    fn send(&self, frame: &mut [u8], mss: u16, due: Option<u64>) -> io::Result<u64> {
         let (mut vnet, count) = Self::prepare(frame, mss, &self.ethernet)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let mut iov = [
-            libc::iovec { iov_base: vnet.as_mut_ptr().cast(), iov_len: vnet.len() },
-            libc::iovec { iov_base: frame.as_mut_ptr().cast(), iov_len: frame.len() },
+            libc::iovec {
+                iov_base: vnet.as_mut_ptr().cast(),
+                iov_len: vnet.len(),
+            },
+            libc::iovec {
+                iov_base: frame.as_mut_ptr().cast(),
+                iov_len: frame.len(),
+            },
         ];
         let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
-        msg.msg_name = (&self.destination as *const libc::sockaddr_ll).cast_mut().cast();
+        msg.msg_name = (&self.destination as *const libc::sockaddr_ll)
+            .cast_mut()
+            .cast();
         msg.msg_namelen = core::mem::size_of_val(&self.destination) as _;
         msg.msg_iov = iov.as_mut_ptr();
         msg.msg_iovlen = iov.len() as _;
+        let mut control = TxtimeControl([0; 32]);
+        if let Some(due) = due {
+            if !self.txtime_enabled {
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
+            attach_txtime(&mut msg, &mut control, due);
+        }
         loop {
             let n = unsafe { libc::sendmsg(self.fd.as_raw_fd(), &msg, libc::MSG_DONTWAIT) };
-            if n == (frame.len() + vnet.len()) as isize { return Ok(count); }
-            let error = if n < 0 { io::Error::last_os_error() }
-                else { io::Error::from_raw_os_error(libc::EIO) };
-            if error.raw_os_error() == Some(libc::EINTR) { continue; }
+            if n == (frame.len() + vnet.len()) as isize {
+                return Ok(count);
+            }
+            let error = if n < 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::from_raw_os_error(libc::EIO)
+            };
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
             return Err(error);
         }
     }
+
+
 }
 
 // A generated pure TCP ACK carrying no application data and no control
@@ -736,41 +831,54 @@ impl LinuxTcpTx {
             };
             Some(destination)
         } else { None };
-        // A kernel-timed schedule requires per-segment deadlines, and pending
-        // raw packets may not be overtaken by a newly submitted aggregate.
-        if schedule.is_none() && self.pending.is_empty() {
+        // Pending raw packets may not be overtaken by a newly submitted
+        // aggregate. Timed GSO is allowed only for a bounded batch.
+        if self.pending.is_empty() {
             if let Some(native) = self.native_gso.as_mut().filter(|_| !v6) {
-                let route_ready = match &self.route_service {
-                    Some(service) => match service.current(super::linux_link_route::RouteKey {
-                        local: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[26..30]).unwrap()),
-                        peer: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[30..34]).unwrap()),
-                    }) {
-                        Some(route) => {
-                            native.ethernet[..6].copy_from_slice(&route.next_hop);
-                            native.ethernet[6..12].copy_from_slice(&route.source);
-                            native.destination.sll_addr[..6].copy_from_slice(&route.next_hop);
-                            true
-                        }
-                        None => false,
-                    },
-                    None => true,
-                };
-                if !route_ready {
-                    self.stats.native_gso_route_fallbacks += 1;
+                let due = schedule.as_ref().and_then(|plan| {
+                    if !native.txtime_enabled { return None; }
+                    plan.gso_due(split.segment_count(), split.full_ip_segment_len())
+                });
+                if schedule.is_some() && due.is_none() {
+                    self.stats.native_gso_timing_fallbacks += 1;
                 } else {
-                    match native.send(frame, mss) {
-                        Ok(count) => {
-                            self.stats.native_gso_trains += 1;
-                            self.stats.accepted_segments += count;
-                            self.work = work;
-                            return;
-                        }
-                        Err(error) => {
-                            let errno = error.raw_os_error().unwrap_or(libc::EIO);
-                            self.stats.native_gso_last_errno = errno;
-                            self.stats.native_gso_fallbacks += 1;
-                            if matches!(errno, libc::EAGAIN | libc::ENOBUFS) {
-                                self.stats.native_gso_backpressure += 1;
+                    let route_ready = match &self.route_service {
+                        Some(service) => match service.current(super::linux_link_route::RouteKey {
+                            local: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[26..30]).unwrap()),
+                            peer: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[30..34]).unwrap()),
+                        }) {
+                            Some(route) => {
+                                native.ethernet[..6].copy_from_slice(&route.next_hop);
+                                native.ethernet[6..12].copy_from_slice(&route.source);
+                                native.destination.sll_addr[..6].copy_from_slice(&route.next_hop);
+                                true
+                            }
+                            None => false,
+                        },
+                        None => true,
+                    };
+                    if !route_ready {
+                        self.stats.native_gso_route_fallbacks += 1;
+                    } else {
+                        match native.send(frame, mss, due) {
+                            Ok(count) => {
+                                self.stats.native_gso_trains += 1;
+                                if due.is_some() {
+                                    self.stats.native_gso_timed_trains += 1;
+                                    self.stats.native_gso_timed_segments += count;
+                                    self.stats.timed_segments += count;
+                                }
+                                self.stats.accepted_segments += count;
+                                self.work = work;
+                                return;
+                            }
+                            Err(error) => {
+                                let errno = error.raw_os_error().unwrap_or(libc::EIO);
+                                self.stats.native_gso_last_errno = errno;
+                                self.stats.native_gso_fallbacks += 1;
+                                if matches!(errno, libc::EAGAIN | libc::ENOBUFS) {
+                                    self.stats.native_gso_backpressure += 1;
+                                }
                             }
                         }
                     }
@@ -1330,8 +1438,11 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         }
         // The link socket is installed only after the monitor starts. Its
         // placeholder addresses are never used without a resolved route.
-        let native = NativeGso::new(interface, [0; 6], [0; 6])?;
+        let mut native = NativeGso::new(interface, [0; 6], [0; 6])?;
         self.check_native_rx(&native)?;
+        if self.tx.kernel_txtime_offset.is_some() {
+            native.enable_txtime();
+        }
         let service = super::linux_link_route::RouteService::start(
             self.fd.try_clone()?,
             interface.to_owned(),
@@ -1374,6 +1485,9 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             native.plain_pair=Some((local.octets(),peer.octets()));
         }
         self.check_native_rx(&native)?;
+        if self.tx.kernel_txtime_offset.is_some() {
+            native.enable_txtime();
+        }
         self.tx.route_service = None;
         self.tx.native_gso = Some(native);
         Ok(())
@@ -1415,14 +1529,14 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     /// The caller must pass its current monotonic stack time and continue using
     /// that same clock for subsequent interface polls.
     pub fn enable_kernel_txtime(&mut self, current_stack_time: Instant) -> io::Result<()> {
-        #[repr(C)]
-        struct SockTxtime { clockid: libc::clockid_t, flags: u32 }
-        let conf = SockTxtime { clockid: libc::CLOCK_MONOTONIC, flags: 0 };
-        let offset = i128::from(monotonic_ns()) - i128::from(current_stack_time.total_micros()) * 1000;
-        let rc = unsafe { libc::setsockopt(self.fd.as_raw_fd(), libc::SOL_SOCKET,
-            libc::SO_TXTIME, (&conf as *const SockTxtime).cast(), core::mem::size_of_val(&conf) as _) };
-        if rc != 0 { return Err(io::Error::last_os_error()); }
+        enable_socket_txtime(self.fd.as_raw_fd())?;
+        let offset =
+            i128::from(monotonic_ns()) - i128::from(current_stack_time.total_micros()) * 1000;
         self.tx.kernel_txtime_offset = Some(offset);
+        #[cfg(feature = "segmentation-offload")]
+        if let Some(native) = self.tx.native_gso.as_mut() {
+            native.enable_txtime();
+        }
         Ok(())
     }
 
@@ -1960,6 +2074,8 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
             c.segmentation.sparse_train_bytes = core::num::NonZeroUsize::new(
                 if native { MAX_NATIVE_TX_TRAIN_VALUE } else { MAX_TX_TRAIN_VALUE });
             c.segmentation.kernel_txtime = self.tx.kernel_txtime_offset.is_some();
+            c.segmentation.native_gso_txtime = self.tx.native_gso.as_ref()
+                .is_some_and(|native| native.txtime_enabled);
             // The device writes TCP checksums on both the ordinary path and
             // every split segment, while incoming data is still verified.
             c.checksum.tcp = Checksum::Rx;
@@ -2395,6 +2511,22 @@ mod tx_tests {
     }
 
     #[test]
+    fn timed_gso_uses_last_slot_and_bounds_span_and_count() {
+        let mut schedule = WireSchedule::new((1234, 100_000_000), 10_000_000);
+        // 1,200 byte wire segments are separated by 96 microseconds.
+        assert_eq!(schedule.gso_due(3, 1200), Some(11_426_000));
+        assert_eq!(schedule.gso_due(4, 1200), None);
+        assert_eq!(schedule.gso_due(1, 1200), None);
+        // Planning a GSO attempt must not consume the original slots on failure.
+        assert_eq!(schedule.next(1200), 11_234_000);
+        assert_eq!(schedule.next(1200), 11_330_000);
+        assert_eq!(schedule.next(1200), 11_426_000);
+        let fast = WireSchedule::new((0, 10_000_000_000), 0);
+        assert!(fast.gso_due(16, 1200).is_some());
+        assert!(fast.gso_due(17, 1200).is_none());
+    }
+
+    #[test]
     fn txtime_schedule_uses_absolute_stack_slots_and_wire_byte_cost() {
         let mut schedule = WireSchedule::new((1234, 500_000_000), 10_000_000);
         assert_eq!(schedule.next(1400), 11_234_000);
@@ -2783,6 +2915,270 @@ mod tx_tests {
             &device.tx.native_gso.as_ref().unwrap().ethernet[..6],
             &second_mac
         );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Linux network namespace, fq and CAP_NET_ADMIN"]
+    fn timed_native_gso_waits_for_last_slot_on_wire() {
+        use std::process::Command;
+
+        assert_ne!(
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+            std::fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        let command = |program: &str, args: &[&str]| {
+            let output = Command::new(program).args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        command(
+            "ip",
+            &[
+                "link",
+                "add",
+                "qtcp-test",
+                "type",
+                "veth",
+                "peer",
+                "name",
+                "qtcp-peer",
+            ],
+        );
+        command(
+            "ip",
+            &[
+                "link",
+                "set",
+                "qtcp-test",
+                "address",
+                "02:00:00:00:00:01",
+                "up",
+            ],
+        );
+        command(
+            "ip",
+            &[
+                "link",
+                "set",
+                "qtcp-peer",
+                "address",
+                "02:00:00:00:00:02",
+                "up",
+            ],
+        );
+        command("ip", &["addr", "add", "192.0.2.1/24", "dev", "qtcp-test"]);
+        command(
+            "ip",
+            &[
+                "neigh",
+                "replace",
+                "192.0.2.2",
+                "lladdr",
+                "02:00:00:00:00:02",
+                "nud",
+                "permanent",
+                "dev",
+                "qtcp-test",
+            ],
+        );
+        command(
+            "tc",
+            &["qdisc", "replace", "dev", "qtcp-test", "root", "fq"],
+        );
+        let mut device = LinuxTcpDevice::<1200>::new(
+            "qtcp-test",
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, 2),
+            LinuxTcpPorts::Accept { local_port: 12345 },
+        )
+        .unwrap();
+        device
+            .enable_native_link_gso("qtcp-test", [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2])
+            .unwrap();
+        device
+            .enable_kernel_txtime(crate::time::Instant::from_micros(0))
+            .unwrap();
+        assert!(device.capabilities().segmentation.native_gso_txtime);
+        let protocol = (libc::ETH_P_IP as u16).to_be();
+        let rx = unsafe {
+            libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                i32::from(protocol),
+            )
+        };
+        assert!(rx >= 0, "{}", io::Error::last_os_error());
+        let rx = unsafe { OwnedFd::from_raw_fd(rx) };
+        let mut address: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
+        address.sll_family = libc::AF_PACKET as _;
+        address.sll_protocol = protocol;
+        address.sll_ifindex = unsafe { libc::if_nametoindex(c"qtcp-peer".as_ptr()) } as i32;
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    rx.as_raw_fd(),
+                    (&address as *const libc::sockaddr_ll).cast(),
+                    core::mem::size_of_val(&address) as _,
+                )
+            },
+            0
+        );
+        let send_train = |device: &mut LinuxTcpDevice<1200>,
+                          peer: Ipv4Addr,
+                          seq: u32,
+                          rate: u64,
+                          origin: u64| {
+            let len = 40 + 1200;
+            device.tx.work = vec![0; len + 14];
+            let ip = &mut device.tx.work[14..];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            ip[8] = 64;
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&[192, 0, 2, 1]);
+            ip[16..20].copy_from_slice(&peer.octets());
+            ip[20..24].copy_from_slice(&[0x30, 0x39, 0x30, 0x3a]);
+            ip[24..28].copy_from_slice(&seq.to_be_bytes());
+            ip[32] = 0x50;
+            ip[33] = 0x18;
+            ip[40..].fill(42);
+            device.tx.send_train(
+                device.fd.as_raw_fd(),
+                1200,
+                len,
+                400,
+                Some(WireSchedule {
+                    origin,
+                    rate,
+                    bytes: 0,
+                }),
+            );
+        };
+        let receive = |peer: Ipv4Addr, seq: u32, deadlines: [u64; 3]| {
+            let mut index = 0;
+            while index < deadlines.len() {
+                let mut poll = libc::pollfd {
+                    fd: rx.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
+                let mut frame = [0u8; 1600];
+                let n = unsafe {
+                    libc::recv(rx.as_raw_fd(), frame.as_mut_ptr().cast(), frame.len(), 0)
+                };
+                let arrival = monotonic_ns();
+                // veth may deliver the GSO aggregate as one record or emit
+                // individually segmented frames, depending on offload state.
+                assert!(matches!(n, 454 | 854 | 1254), "unexpected frame size {n}");
+                let segments = (n as usize - 54) / 400;
+                assert!(index + segments <= deadlines.len());
+                let deadline = deadlines[index + segments - 1];
+                assert!(
+                    arrival >= deadline,
+                    "packet {index} arrived {} ns early",
+                    deadline.saturating_sub(arrival)
+                );
+                assert!(
+                    arrival - deadline < 200_000_000,
+                    "packet {index} excessively late"
+                );
+                assert_eq!(&frame[30..34], &peer.octets());
+                assert_eq!(
+                    u32::from_be_bytes(frame[38..42].try_into().unwrap()),
+                    seq + 400 * index as u32
+                );
+                assert!(frame[54..n as usize].iter().all(|&byte| byte == 42));
+                index += segments;
+            }
+        };
+        let peer = Ipv4Addr::new(192, 0, 2, 2);
+        let origin = monotonic_ns() + 80_000_000;
+        let last = origin + 70_400; // two 440-byte slots at 100 Mbps
+        send_train(&mut device, peer, 1000, 100_000_000, origin);
+        assert_eq!(
+            device.tx_stats().native_gso_timed_trains,
+            1,
+            "{:?}",
+            device.tx_stats()
+        );
+        receive(peer, 1000, [last; 3]);
+        // Low-rate batch exceeds the time-span budget, so the routed path
+        // must preserve all three independent original deadlines.
+        let origin = monotonic_ns() + 80_000_000;
+        send_train(&mut device, peer, 2200, 1_000_000, origin);
+        assert_eq!(device.tx_stats().native_gso_timing_fallbacks, 1);
+        receive(peer, 2200, [origin, origin + 3_520_000, origin + 7_040_000]);
+        assert_eq!(device.tx_stats().timed_segments, 6);
+        assert_eq!(device.tx_stats().native_gso_timed_segments, 3);
+        // If AF_PACKET timing is unavailable, keep the existing timed IP path.
+        device.tx.native_gso.as_mut().unwrap().txtime_enabled = false;
+        let origin = monotonic_ns() + 80_000_000;
+        send_train(&mut device, peer, 3400, 100_000_000, origin);
+        assert_eq!(device.tx_stats().native_gso_timing_fallbacks, 2);
+        receive(peer, 3400, [origin, origin + 35_200, origin + 70_400]);
+        assert_eq!(device.tx_stats().timed_segments, 9);
+        assert_eq!(device.tx_stats().native_gso_timed_trains, 1);
+        // Reinstalling the link backend after kernel pacing is already enabled
+        // must configure timing on its new socket as well.
+        device
+            .enable_native_link_gso("qtcp-test", [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2])
+            .unwrap();
+        assert!(device.capabilities().segmentation.native_gso_txtime);
+        // Multiple peers share one packet socket. Their deadlines may arrive
+        // out of order, so verify that fq releases the earlier batch first.
+        drop(device);
+        let other = Ipv4Addr::new(192, 0, 2, 3);
+        command(
+            "ip",
+            &[
+                "neigh",
+                "replace",
+                "192.0.2.3",
+                "lladdr",
+                "02:00:00:00:00:03",
+                "nud",
+                "permanent",
+                "dev",
+                "qtcp-test",
+            ],
+        );
+        let local = Ipv4Addr::new(192, 0, 2, 1);
+        let mut device = LinuxTcpDevice::<1200>::listen("qtcp-test", local, 12345).unwrap();
+        device
+            .enable_kernel_txtime(crate::time::Instant::from_micros(0))
+            .unwrap();
+        device.enable_native_link_gso_auto("qtcp-test").unwrap();
+        let service = device.tx.route_service.as_ref().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let first = service.current(super::super::linux_link_route::RouteKey { local, peer });
+            let second =
+                service.current(super::super::linux_link_route::RouteKey { local, peer: other });
+            if first.is_some() && second.is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "multi-peer routes not resolved"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let early = monotonic_ns() + 80_000_000;
+        let late = early + 80_000_000;
+        send_train(&mut device, peer, 4600, 100_000_000, late);
+        send_train(&mut device, other, 5800, 100_000_000, early);
+        assert_eq!(
+            device.tx_stats().native_gso_timed_trains,
+            2,
+            "{:?}",
+            device.tx_stats()
+        );
+        receive(other, 5800, [early + 70_400; 3]);
+        receive(peer, 4600, [late + 70_400; 3]);
     }
 
     #[test]

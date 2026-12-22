@@ -279,6 +279,8 @@ impl ChecksumCapabilities {
 pub struct SegmentationCapabilities {
     /// Device can submit timed IPv4 packets to a verified kernel scheduler.
     pub kernel_txtime: bool,
+    /// Device can submit bounded, timed IPv4 GSO aggregates.
+    pub native_gso_txtime: bool,
     /// Preferred maximum sparse TCP aggregate payload; absent keeps the
     /// portable software-train size. This is a device buffer size, not a rate.
     pub sparse_train_bytes: Option<NonZeroUsize>,
@@ -286,6 +288,17 @@ pub struct SegmentationCapabilities {
     pub tcpv4: Option<NonZeroUsize>,
     #[cfg(all(feature = "socket-tcp", feature = "proto-ipv6"))]
     pub tcpv6: Option<NonZeroUsize>,
+}
+
+/// One timed GSO aggregate has a single earliest transmit time. Keep the
+/// first-to-last virtual slot span and the maximum burst bounded even at
+/// high pacing rates. A limit of one retains ordinary per-segment timing.
+#[cfg(feature = "segmentation-offload")]
+pub(crate) fn timed_gso_segment_limit(rate: u64, wire_segment_bytes: usize) -> usize {
+    const MAX_SPAN_NS: u128 = 200_000;
+    const MAX_SEGMENTS: u128 = 16;
+    let segment_cost = wire_segment_bytes.max(1) as u128 * 8_000_000_000;
+    (1 + u128::from(rate) * MAX_SPAN_NS / segment_cost).min(MAX_SEGMENTS) as usize
 }
 
 /// A description of device capabilities.

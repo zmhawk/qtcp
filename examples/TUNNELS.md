@@ -194,5 +194,7 @@ timed trains; the ordinary congestion and receive-window constraints
 remain. Short RTTs that cannot accommodate one train within the recovery
 timing budget fall back to user-space pacing.
 
+同时启用 `QTCP_NATIVE_LINK_GSO=1` 和 `QTCP_KERNEL_TXTIME=1` 时，IPv4 链路 GSO 在 AF_PACKET 套接字上采用 `SCM_TXTIME`。单批最多 16 个分段，首尾原定发送时刻相距不超过 200 微秒，聚合包以最后一个分段的原定时刻作为最早发送时刻。每个分段仍按原来的 IP/TCP 线字节预算计费。低速或过大的批次、路由不可用、套接字定时不受支持或聚合提交失败时，保留逐段定时的软件批量发送。`native_gso_timed_trains`、`native_gso_timed_segments`、`native_gso_timing_fallbacks` 分别统计有定时的原生聚合、其逻辑分段数和定时条件不满足的回退批次数。实际突发间隔和吞吐取决于 qdisc 与网卡。
+
 This is an experimental backend, not the default; throughput and CPU
 benefits depend on the workload and kernel.

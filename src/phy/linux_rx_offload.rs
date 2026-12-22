@@ -181,6 +181,11 @@ impl Split {
         segment_geometry::segment_count(self.tcp.end - self.tcp.header, self.mss)
     }
 
+    #[cfg(all(feature = "phy-linux-tcp", target_os = "linux", feature = "segmentation-offload"))]
+    pub(super) fn full_ip_segment_len(&self) -> usize {
+        self.tcp.header - 14 + self.mss
+    }
+
     /// Prepare just the segment header and borrow its payload range from the
     /// aggregate. TCP/IP header lengths are multiples of four, so one's
     /// complement sums of the header and payload can be combined directly.

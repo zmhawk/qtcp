@@ -7144,6 +7144,25 @@ impl<'a> Socket<'a> {
                                 offload_mss + ip_repr.header_len() + TCP_HEADER_LEN + options_len, startup))
                         };
                         let segmentation_caps = cx.segmentation_caps();
+                        #[cfg(feature = "proto-ipv4")]
+                        let aggr = if segmentation_caps.native_gso_txtime
+                            && matches!(ip_repr.version(), crate::wire::IpVersion::Ipv4)
+                            && self.kernel_pacing_lookahead() != Duration::ZERO
+                            && let LabPacing::Fixed(rate) = self.lab_pacer.mode
+                        {
+                            let wire_segment = offload_mss + ip_repr.header_len() + TCP_HEADER_LEN + options_len;
+                            let segments = crate::phy::timed_gso_segment_limit(rate, wire_segment);
+                            // At low rates a GSO aggregate would span too
+                            // much virtual wire time. Keep the existing
+                            // multi-packet software batch in that case.
+                            if segments > 1 {
+                                aggr.min(offload_mss.saturating_mul(segments))
+                            } else {
+                                aggr
+                            }
+                        } else {
+                            aggr
+                        };
                         match ip_repr.version() {
                             #[cfg(feature = "proto-ipv4")]
                             crate::wire::IpVersion::Ipv4 => segmentation_caps.tcpv4,
@@ -15980,6 +15999,50 @@ mod test {
         assert_eq!(s.lab_tlp_counts(), [1, 0, 0]);
         assert_eq!(s.lab_pacing_counts(), [2, 86]);
         recv_nothing!(s,time 789);
+    }
+
+    #[cfg(all(feature = "segmentation-offload", feature = "proto-ipv4"))]
+    #[test]
+    fn timed_native_gso_caps_dispatch_but_preserves_wire_charge() {
+        for rate in [100_000_000, 10_000_000] {
+            let (iface, _, _) =
+                crate::tests::segmentation_offload::setup_timed_segmenting(crate::phy::Medium::Ip);
+            let mut s = socket_established_with_buffer_sizes(32_000, 64);
+            s.cx = iface.inner;
+            s.remote_mss = 500;
+            s.remote_win_len = 65535;
+            s.lab_pacer.kernel_timing = true;
+            s.lab_pacer.elapsed_credit = true;
+            s.lab_pacer.mode = LabPacing::Fixed(rate);
+            s.lab_pacer.next = Some(Instant::from_millis(99));
+            s.lab_pacer.credit_idle = false;
+            s.rtte.srtt = 200;
+            s.send_slice(&[0; 20_000]).unwrap();
+            s.cx.set_now(Instant::from_millis(100));
+            let mut expected_charge = [0; 2];
+            s.socket
+                .dispatch(&mut s.cx, |_, meta, (_, packet)| {
+                    assert_eq!(meta.tx_pacing.map(|(_, rate)| rate), Some(rate));
+                    let mss = usize::from(meta.segmentation_offload_size.unwrap().get());
+                    assert_eq!(mss, 500);
+                    if rate == 100_000_000 {
+                        assert_eq!(packet.payload.len(), 2500);
+                    } else {
+                        assert!(
+                            packet.payload.len() > 2500,
+                            "low-rate software batch was needlessly limited"
+                        );
+                    }
+                    let segments = packet.payload.len().div_ceil(mss);
+                    expected_charge = [
+                        segments as u64,
+                        (packet.payload.len() + 40 * segments) as u64,
+                    ];
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(s.lab_pacing_counts(), expected_charge);
+        }
     }
 
     #[cfg(feature = "segmentation-offload")]
