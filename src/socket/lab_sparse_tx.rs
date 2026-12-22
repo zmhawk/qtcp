@@ -5,6 +5,9 @@ use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard};
 #[path = "../verified/sparse_ranges.rs"]
 mod sparse_ranges;
 
+#[path = "../verified/sparse_memory.rs"]
+mod sparse_memory;
+
 pub(super) const BLOCK_BYTES: usize = 1400;
 #[cfg(feature = "segmentation-offload")]
 pub(super) const TRAIN_BYTES: usize = 8 * BLOCK_BYTES;
@@ -74,7 +77,8 @@ impl Queue {
     }
 
     pub(super) fn budgets(&self) -> [usize; 2] {
-        [self.budget - self.resident, self.span_limit.saturating_sub(self.len())]
+        let (bytes,span) = sparse_memory::free_budgets(self.budget,self.resident,self.span_limit,self.len());
+        [bytes,span]
     }
 
     pub(super) fn room(&self) -> usize {
@@ -94,42 +98,27 @@ impl Queue {
     }
 
     fn trim_recycled(&mut self, reserve: usize) {
-        let allowed = self.recycle_budget.min(self.budget.saturating_sub(self.resident).saturating_sub(reserve));
-        self.recycled.truncate(allowed / self.block_size);
+        sparse_memory::trim(&mut self.recycled,self.resident,self.block_size,self.budget,self.recycle_budget,reserve);
     }
 
     fn set_recycle_budget(&mut self, accepted: usize) {
-        if accepted != 0 {
-            self.recycle_budget = accepted.min(self.budget);
-            self.trim_recycled(0);
-        }
+        self.recycle_budget = sparse_memory::resize_pool(&mut self.recycled,self.resident,self.block_size,
+            self.budget,self.recycle_budget,accepted);
     }
 
+    // Both reuse and a fresh allocation charge resident here, so callers
+    // cannot accidentally credit a block twice.
     fn copy_block(&mut self, bytes: &[u8]) -> Box<[u8]> {
-        if bytes.len() == self.block_size
-            && let Some(mut block) = self.recycled.pop()
+        if let Some(block) = sparse_memory::try_reuse(&mut self.recycled,&mut self.resident,
+            self.block_size,self.budget,self.recycle_budget,bytes)
         {
-            block.copy_from_slice(bytes);
             return block;
         }
         self.trim_recycled(bytes.len());
-        bytes.into()
-    }
-
-    fn reclaim(
-        resident: &mut usize, recycled: &mut Vec<Box<[u8]>>,
-        recycle_budget: usize, block_size: usize, block: Box<[u8]>,
-    ) {
-        *resident -= block.len();
-        if block.len() == block_size
-            && recycled.len() < recycle_budget / block_size
-            && *resident != 0
-        {
-            recycled.push(block);
-        }
-        if *resident == 0 {
-            recycled.clear();
-        }
+        let block: Box<[u8]> = bytes.into();
+        sparse_memory::admit(&self.recycled,&mut self.resident,self.block_size,self.budget,
+            self.recycle_budget,bytes.len(),block.len());
+        block
     }
 
     pub(super) fn append(&mut self, data: &[u8]) -> usize {
@@ -140,7 +129,6 @@ impl Queue {
         for chunk in data[..n].chunks(self.block_size) {
             slots.push(Some(self.copy_block(chunk)));
             self.end += chunk.len() as u64;
-            self.resident += chunk.len();
         }
         if !slots.is_empty() {
             self.runs.insert(start, Run::new(self.end, slots));
@@ -173,17 +161,18 @@ impl Queue {
                         let Some(next) = it.next() else { break; };
                         current = next;
                     }
-                    let n = current.len().min(limit - block.len());
-                    block.extend_from_slice(&current[..n]);
+                    let n = sparse_memory::gather_piece(&mut block,current,limit);
                     current = &current[n..];
                 }
-                block.into_boxed_slice()
+                let block = block.into_boxed_slice();
+                sparse_memory::admit(&self.recycled,&mut self.resident,self.block_size,self.budget,
+                    self.recycle_budget,limit,block.len());
+                block
             };
             let n = block.len();
             slots.push(Some(block));
             self.end += n as u64;
             written += n;
-            self.resident += n;
             remaining -= n;
             if current.is_empty() { current = it.next().unwrap_or(&[]); }
         }
@@ -207,7 +196,7 @@ impl Queue {
             );
             let first = run.first_live;
             sparse_ranges::release_slots(&mut run.slots, &mut run.live, first, count, |_, block| {
-                Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
+                sparse_memory::reclaim(&mut self.recycled,&mut self.resident,size,self.budget,self.recycle_budget,block);
             });
             run.first_live = sparse_ranges::advance_cumulative(&run.slots, run.first_live, count);
             if run.live == 0 {
@@ -246,7 +235,7 @@ impl Queue {
                 );
                 sparse_ranges::release_slots(&mut run.slots, &mut run.live, first, count, |i, block| {
                     self.freed_end = self.freed_end.max(start + (i * size + block.len()) as u64);
-                    Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
+                    sparse_memory::reclaim(&mut self.recycled,&mut self.resident,size,self.budget,self.recycle_budget,block);
                 });
                 if count >= first && count < run.slots.len() {
                     resume_at = sparse_ranges::update_resume(
