@@ -28,6 +28,25 @@ peer = "192.0.2.1"
 # 已手工隔离时可关闭。
 # manage_firewall = true
 
+# 调优覆盖（省略则继承 [defaults]，否则使用 qtcp 默认值）。
+# rate_mbps 与上方旧版 rate_mbps 二选一。
+# [tuning]
+# rate_mbps = "auto"           # 固定时填数字（Mbps，IP 层总发包目标）
+# cold_start_mbps = 40         # 冷启动速率，不是上限
+# window_gain = 2.0            # BDP 倍率
+# receive_mib = 256            # TCP 单连接接收缓存
+# send_mib = 128               # TCP 单连接发送缓存
+# h2_receive_mib = 256         # H2 接收窗口，省略时跟随 TCP 接收缓存
+# controlled_sack = true       # 协商不可撤销 SACK
+# controlled_span_mib = 256    # 逻辑发送跨度；省略为自动计算
+# phase_pacing = true          # 相位 pacing
+# repair_copies = true         # 二次及以上重传附加副本
+# repair_target_ppm = 10       # 整组丢失概率目标，10 ppm = 十万分之一
+# repair_spacing_ms = 8        # 副本间隔（ms）
+# repair_max_extra = 5         # 额外副本上限（不含正常重传）
+# nagle = false                # 小包不等待
+# timeout_secs = 60            # TCP 超时（秒）；0 关闭
+
 # TLS 默认启用，任意目标模式必须使用双向 TLS。
 # 证书路径相对于配置文件，或使用绝对路径。
 [tls]
@@ -56,3 +75,9 @@ listen = "127.0.0.1:1080"
 # [services.proxy.socks5]
 # username = "local-user"
 # password = "replace-me"
+
+# 发起端可在每个命名服务下覆盖同一组调优字段，例如：
+# [services.ssh.tuning]
+# rate_mbps = "auto"
+# receive_mib = 16
+# send_mib = 16

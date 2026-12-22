@@ -103,8 +103,9 @@ fn new_sender(fixed_bps: Option<u64>) -> Socket<'static> {
 | `set_lab_brutal(target_bps, gain_tenths)` | 低层实验入口，不自动配置完整 qtcp 档。IP 层总数据发包目标（新数据、重传、副本及 TCP/IP 头），单位 bit/s，必须大于 0；窗口倍率以十分之一为单位，`5–100` 对应 0.5×–10×。不保证实收速率。 |
 | `set_lab_bbr(true)` | 实验 BBRv1，对照用。与 Brutal、独立 pacing 三选一，不要叠用。 |
 | `set_lab_second_copy_target(loss_ppm, target_ppm, spacing_ms, lifetime_ms)` | 先启用 Brutal，再配置副本预算。固定估计范围 0–100000 ppm，目标 1–1000000 ppm，间隔 1–100 ms；`None` 表示自动计算有效期。返回 `false` 表示预算参数未被接受。应用读入外部配置时，应先验证范围，因为部分非法值会触发断言。 |
+| `set_brutal_repair_copy_policy(target_ppm, spacing_ms, max_extra)` | 正式 Brutal 在线副本配置，在 connect/listen 前调用。目标 ppm、间隔 ms、额外副本上限 1–5；不指定原始丢包率，根据反馈估计，第二次及以后正常重传至少一份额外副本。 |
 | `set_lab_every_repair_copy()` | 配好预算后调用，使用固定丢包估计。可先用 `set_lab_second_copy_cap(1..=5)` 限制额外份数。 |
-| `set_lab_every_repair_feedback()` | 配好预算后调用，代替上一项。在线模式用 ACK/SACK 和常规重传记录估计原包丢失，固定丢包参数填 0；若显式配置有效期，必须严格大于间隔的 5 倍。在线模式至多 5 份额外副本。 |
+| `set_lab_every_repair_feedback()` | 配好预算后调用，代替上一项。在线模式用 ACK/SACK 和常规重传记录估计原包丢失，固定丢包参数填 0；若显式配置有效期，必须严格大于间隔的 5 倍。在线模式默认至多 5 份额外副本；正式 API 可下调上限。 |
 
 ### Hosted TCP 收发缓冲区
 

@@ -26,6 +26,9 @@ mod services;
 #[path = "tunnel/socks5.rs"]
 mod socks5;
 #[cfg(target_os = "linux")]
+#[path = "tunnel/tuning.rs"]
+mod tuning;
+#[cfg(target_os = "linux")]
 #[path = "tunnel/tls_config.rs"]
 mod tls_config;
 
@@ -37,7 +40,7 @@ mod linux {
     use super::{
         config::{Mode, Protocol, Settings},
         firewall::Firewall, http2, permissions::{self, ClientPermissions}, qtcp_stream::{self, Dialer, QStream},
-        services::{self, Egress, Routing}, socks5::{self, SocksAuth}, tls_config::TlsConfig,
+        services::{self, Egress, Routing}, socks5::{self, SocksAuth}, tls_config::TlsConfig, tuning::Tuning,
     };
     use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
     use tokio::{
@@ -75,12 +78,13 @@ mod linux {
         dynamic: bool,
         auth: Option<&SocksAuth>,
         service_name: Option<&str>,
+        tuning: Tuning,
     ) -> Result<(), Error> {
         let destination = if dynamic {
             Some(timeout(SETUP, socks5::destination(&mut local, auth)).await??)
         } else { None };
         if protocol == Protocol::Tcp {
-            let mut upstream = timeout(SETUP, dialer.connect()).await??;
+            let mut upstream = timeout(SETUP, dialer.connect(tuning)).await??;
             return match config {
                 TlsConfig::Plain => {
                     if let Some(name) = service_name { timeout(SETUP, services::write_name(&mut upstream, name)).await??; }
@@ -96,13 +100,13 @@ mod linux {
         }
         let mut socks_connected = false;
         let result: Result<(), Error> = async {
-            let upstream = timeout(SETUP, dialer.connect()).await??;
+            let upstream = timeout(SETUP, dialer.connect(tuning)).await??;
             match config {
-                TlsConfig::Plain => http2::dial(&mut local, upstream, destination.as_ref(), service_name, &mut socks_connected).await,
+                TlsConfig::Plain => http2::dial(&mut local, upstream, destination.as_ref(), service_name, &mut socks_connected, tuning.h2_window()).await,
                 TlsConfig::Dial(config, name) => {
                     let tls = timeout(SETUP, TlsConnector::from(config).connect(name, upstream)).await??;
                     verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
-                    http2::dial(&mut local, tls, destination.as_ref(), service_name, &mut socks_connected).await
+                    http2::dial(&mut local, tls, destination.as_ref(), service_name, &mut socks_connected, tuning.h2_window()).await
                 }
                 _ => Err("wrong TLS role".into()),
             }
@@ -129,6 +133,7 @@ mod linux {
         mut io: QStream,
         routing: Routing,
         permissions: Option<ClientPermissions>,
+        group_tuning: Tuning,
         config: TlsConfig,
         protocol: Protocol,
     ) -> Result<(), Error> {
@@ -155,12 +160,12 @@ mod linux {
             };
         }
         match config {
-            TlsConfig::Plain => http2::accept(io, routing).await,
+            TlsConfig::Plain => http2::accept(io, routing, group_tuning.h2_window()).await,
             TlsConfig::Accept(config) => {
                 let tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                 verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
                 let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
-                http2::accept(tls, routing).await
+                http2::accept(tls, routing, group_tuning.h2_window()).await
             }
             _ => Err("wrong TLS role".into()),
         }
@@ -175,6 +180,7 @@ mod linux {
         tls: TlsConfig,
         protocol: Protocol,
         slots: Arc<Semaphore>,
+        tuning: Tuning,
     ) -> Result<(), Error> {
         let name = name.map(Arc::new);
         loop {
@@ -191,7 +197,7 @@ mod linux {
                 let result = async {
                     io.set_nodelay(true)?;
                     dial(io, dialer, tls, protocol, dynamic, auth.as_ref(),
-                        name.as_deref().map(String::as_str)).await
+                        name.as_deref().map(String::as_str), tuning).await
                 }.await;
                 if let Err(e) = result {
                     eprintln!("qtcp tunnel connection [{}]: {e}", name.as_deref().map_or("default", String::as_str));
@@ -207,12 +213,12 @@ mod linux {
         if config.mode == Mode::Dial {
             if config.services.is_empty() {
                 let addr = config.listen.ok_or("missing local listener")?;
-                listeners.push((None, TcpListener::bind(addr).await?, config.dynamic, config.socks_auth.clone()));
+                listeners.push((None, TcpListener::bind(addr).await?, config.dynamic, config.socks_auth.clone(), config.tuning));
             } else {
                 for (name, service) in &config.services {
                     let addr = service.listen.ok_or("missing named listener")?;
                     listeners.push((Some(name.clone()), TcpListener::bind(addr).await?,
-                        service.dynamic, service.socks5.clone()));
+                        service.dynamic, service.socks5.clone(), config.service_tuning[name]));
                 }
             }
         }
@@ -220,7 +226,7 @@ mod linux {
         let is_dial = config.mode == Mode::Dial;
         let (dialer, mut inbound) = qtcp_stream::start(
             is_dial, &config.interface, config.local_ip, config.peer_ip,
-            config.wire_port, config.max_connections, config.fixed_bps,
+            config.wire_port, config.max_connections, config.tuning,
         )?;
         eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, named_services={}",
             config.protocol, config.mode, config.local_ip,
@@ -229,10 +235,10 @@ mod linux {
         if is_dial {
             let slots = Arc::new(Semaphore::new(config.max_connections));
             let mut tasks = tokio::task::JoinSet::new();
-            for (name, listener, dynamic, auth) in listeners {
+            for (name, listener, dynamic, auth, tuning) in listeners {
                 eprintln!("service [{group}/{}] listening on {}", name.as_deref().unwrap_or("default"), listener.local_addr()?);
                 tasks.spawn(listen_service(listener, name, dynamic, auth, dialer.clone(),
-                    config.tls.clone(), config.protocol, slots.clone()));
+                    config.tls.clone(), config.protocol, slots.clone(), tuning));
             }
             if let Some(result) = tasks.join_next().await { result??; }
             Err("qtcp local listener stopped".into())
@@ -247,13 +253,14 @@ mod linux {
                 }).collect();
                 Routing::Named(Arc::new(routes))
             };
+            let group_tuning = config.tuning;
             while let Some(io) = inbound.recv().await {
                 let tls = config.tls.clone();
                 let protocol = config.protocol;
                 let routing = routing.clone();
                 let permissions = config.client_permissions.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = accept(io, routing, permissions, tls, protocol).await {
+                    if let Err(e) = accept(io, routing, permissions, group_tuning, tls, protocol).await {
                         eprintln!("qtcp tunnel connection: {e}");
                     }
                 });

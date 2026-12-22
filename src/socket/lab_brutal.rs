@@ -255,6 +255,7 @@ pub(super) struct RepairCopies {
     spacing: Duration,
     lifetime: Duration,
     pub(super) feedback_target: Option<u32>,
+    feedback_cap: u8,
     pub(super) feedback_budgets: [u64; 8], // trains by extras 0..=5, insufficient-sample fallbacks, target saturated
     pub(super) pending: VecDeque<RepairTrain>,
     flight: VecDeque<(Instant, usize)>,
@@ -264,14 +265,15 @@ pub(super) struct RepairCopies {
 
 impl RepairCopies {
     pub(super) fn new(extras: u8, spacing: Duration, lifetime: Duration) -> Self {
-        Self { extras, spacing, lifetime, feedback_target: None, feedback_budgets: [0;8], pending: VecDeque::new(),
+        Self { extras, spacing, lifetime, feedback_target: None, feedback_cap: 5, feedback_budgets: [0;8], pending: VecDeque::new(),
             flight: VecDeque::new(), flight_bytes: 0, stats: [0; 7] }
     }
 
     pub(super) fn reset(&mut self) {
-        let feedback = self.feedback_target;
+        let (feedback, cap) = (self.feedback_target, self.feedback_cap);
         *self = Self::new(self.extras, self.spacing, self.lifetime);
         self.feedback_target = feedback;
+        self.feedback_cap = cap;
     }
 
     pub(super) fn arm(&mut self, seq: TcpSeqNumber, len: usize, ack: TcpSeqNumber,
@@ -279,11 +281,9 @@ impl RepairCopies {
         if attempt < 2 || len == 0 { return; }
         let extras = if let Some(target) = self.feedback_target {
             let n = if let Some(ppm) = feedback_ppm {
-                feedback_copy_budget(ppm, target).unwrap_or_else(|| {
-                    // A saturated budget does not guarantee the configured target.
-                    self.feedback_budgets[7] += 1;
-                    5
-                }).max(1)
+                let budget = feedback_copy_budget(ppm, target);
+                if budget.is_none_or(|n| n > self.feedback_cap) { self.feedback_budgets[7] += 1; }
+                budget.unwrap_or(5).max(1).min(self.feedback_cap)
             } else {
                 // Repeated loss is already evidence to protect this range.
                 // A quiet tail can outlast the feedback window: send one copy,
@@ -301,6 +301,13 @@ impl RepairCopies {
         self.stats[1] += u64::from(seq != ack);
         self.stats[2] += u64::from(attempt >= 3);
         self.stats[3] += u64::from(extras);
+    }
+
+    pub(super) fn configure_feedback(&mut self, target: u32, cap: u8, spacing: Duration) {
+        self.feedback_target = Some(target);
+        self.feedback_cap = cap;
+        self.spacing = spacing;
+        self.lifetime = spacing * 7;
     }
 
     pub(super) fn prune(&mut self, now: Instant, mut useful: impl FnMut(RepairTrain) -> bool) {
@@ -383,14 +390,15 @@ impl Brutal {
     }
 
     pub(super) fn reset(&mut self) {
-        let every = self.repair_copies.is_some();
+        let mut every = self.repair_copies.take();
+        if let Some(q) = every.as_mut() { q.reset(); }
         let mut copy = core::mem::take(&mut self.head_copy);
         copy.reset();
         let auto = self.auto.as_ref().map(|a|a.config);
         *self = Self::new(self.target_bps, self.gain_tenths);
         self.auto = auto.map(|c|Box::new(super::lab_brutal_auto::AutoRate::new(c)));
         self.head_copy = copy;
-        if every { self.enable_every_repair_copy(); }
+        self.repair_copies = every;
     }
 
     pub(super) fn observe(
@@ -460,6 +468,26 @@ impl Brutal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_copy_policy_cap_and_spacing_survive_reset() {
+        let mut b = Brutal::new(40_000_000, 20);
+        assert!(b.head_copy.enable_second_plan(100_000, 10, Duration::from_millis(8), None));
+        b.enable_online_repair_loss();
+        b.repair_copies.as_mut().unwrap().configure_feedback(1, 2, Duration::from_millis(17));
+        b.reset();
+        let q = b.repair_copies.as_mut().unwrap();
+        let seq = TcpSeqNumber(100);
+        let now = Instant::from_millis(1000);
+        q.arm(seq, 100, seq, 1, now, Some(500_000));
+        assert!(q.pending.is_empty());
+        q.arm(seq, 100, seq, 2, now, Some(500_000));
+        assert_eq!(q.pending[0].remaining, 2);
+        assert_eq!(q.pending[0].due, now+Duration::from_millis(17));
+        q.arm(TcpSeqNumber(200), 100, seq, 2, now, Some(0));
+        assert_eq!(q.pending[1].remaining, 1);
+        assert_eq!(q.feedback_budgets[7], 1);
+    }
 
     #[test]
     fn second_copy_budget_obeys_inclusive_probability_target() {

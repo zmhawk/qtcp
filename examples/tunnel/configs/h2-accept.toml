@@ -29,6 +29,25 @@ mode = "accept"
 # false 表示管理员已自行完成防火墙隔离。
 # manage_firewall = true
 
+# 调优覆盖（省略则继承 [defaults]，否则使用 qtcp 默认值）。
+# rate_mbps 与上方旧版 rate_mbps 二选一。
+# [tuning]
+# rate_mbps = "auto"           # 固定时填数字（Mbps，IP 层总发包目标）
+# cold_start_mbps = 40         # 冷启动速率，不是上限
+# window_gain = 2.0            # BDP 倍率
+# receive_mib = 256            # TCP 单连接接收缓存
+# send_mib = 128               # TCP 单连接发送缓存
+# h2_receive_mib = 256         # H2 接收窗口，省略时跟随 TCP 接收缓存
+# controlled_sack = true       # 协商不可撤销 SACK
+# controlled_span_mib = 256    # 逻辑发送跨度；省略为自动计算
+# phase_pacing = true          # 相位 pacing
+# repair_copies = true         # 二次及以上重传附加副本
+# repair_target_ppm = 10       # 整组丢失概率目标，10 ppm = 十万分之一
+# repair_spacing_ms = 8        # 副本间隔（ms）
+# repair_max_extra = 5         # 额外副本上限（不含正常重传）
+# nagle = false                # 小包不等待
+# timeout_secs = 60            # TCP 超时（秒）；0 关闭
+
 # H2 默认 TLS 1.3。任意出站必须认证客户端；仅允许受信客户端证书访问。
 # 请使用专用客户端 CA，只签发给有权选择此服务器出站目标的客户端。
 # 所有证书路径相对配置文件所在目录（也可用绝对路径）。

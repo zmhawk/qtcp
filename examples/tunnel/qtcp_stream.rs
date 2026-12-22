@@ -4,10 +4,11 @@
 use smoltcp::{
     iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     phy::{LinuxTcpDevice, LinuxTcpPorts},
-    socket::tcp::{HostedBufferConfig, SmartBrutalConfig, Socket, State},
-    time::{Duration as QDuration, Instant},
+    socket::tcp::{Socket, State},
+    time::{Instant},
     wire::{HardwareAddress, IpAddress, IpCidr},
 };
+use super::tuning::Tuning;
 use std::{
     collections::BTreeMap,
     io::{self, Read},
@@ -85,13 +86,13 @@ type Reply = oneshot::Sender<io::Result<QStream>>;
 
 #[derive(Clone)]
 pub struct Dialer {
-    requests: mpsc::Sender<Reply>,
+    requests: mpsc::Sender<(Tuning, Reply)>,
     notify: Arc<Notify>,
 }
 impl Dialer {
-    pub async fn connect(&self) -> io::Result<QStream> {
+    pub async fn connect(&self, tuning: Tuning) -> io::Result<QStream> {
         let (tx, rx) = oneshot::channel();
-        self.requests.send(tx).map_err(|_| dead())?;
+        self.requests.send((tuning, tx)).map_err(|_| dead())?;
         self.notify.wake();
         rx.await.map_err(|_| dead())?
     }
@@ -395,7 +396,7 @@ pub fn start(
     peer: Option<Ipv4Addr>,
     port: u16,
     limit: usize,
-    fixed_bps: Option<u64>,
+    tuning: Tuning,
 ) -> Result<
     (Dialer, async_mpsc::UnboundedReceiver<QStream>),
     Box<dyn std::error::Error + Send + Sync>,
@@ -412,7 +413,7 @@ pub fn start(
     } else {
         LinuxTcpPorts::Accept { local_port: port }
     };
-    if fixed_bps == Some(0) { return Err("fixed rate must be positive".into()); }
+    tuning.validate()?;
     let mut dev = match peer {
         Some(peer) => LinuxTcpDevice::<MTU>::new(interface, local, peer, ports)?,
         None => LinuxTcpDevice::<MTU>::listen(interface, local, port)?,
@@ -489,7 +490,7 @@ pub fn start(
                 dial,
                 peer,
                 port,
-                fixed_bps,
+                tuning,
                 limit,
                 shared: shared.clone(),
                 notify,
@@ -519,21 +520,9 @@ pub fn start(
 }
 
 fn qtcp_now() -> Instant { Instant::from(std::time::Instant::now()) }
-fn socket(fixed_bps: Option<u64>) -> Socket<'static> {
-    let mut s = Socket::new_hosted(HostedBufferConfig::default());
-    assert!(match fixed_bps {
-        Some(rate) => s.set_fixed_brutal(rate, SmartBrutalConfig::default()),
-        None => s.set_smart_brutal(SmartBrutalConfig::default()),
-    });
-    if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
-        s.set_lab_pacing_clock(true, true, false);
-    }
-    s.set_timeout(Some(QDuration::from_secs(60)));
-    s
-}
 struct Reactor {
     dial: bool,
-    fixed_bps: Option<u64>,
+    tuning: Tuning,
     peer: Option<Ipv4Addr>,
     port: u16,
     limit: usize,
@@ -541,7 +530,7 @@ struct Reactor {
     notify: Arc<Notify>,
     iface: Interface,
     dev: LinuxTcpDevice<MTU>,
-    rx: mpsc::Receiver<Reply>,
+    rx: mpsc::Receiver<(Tuning, Reply)>,
     accepted: async_mpsc::UnboundedSender<QStream>,
     next_port: u16,
 }
@@ -572,13 +561,13 @@ impl Reactor {
                     && live + awaiting.len() < self.limit
                     && active.len() + awaiting.len() < total_limit
                 {
-                    let mut s = socket(self.fixed_bps);
+                    let mut s = self.tuning.socket();
                     s.listen(self.port).map_err(io::Error::other)?;
                     awaiting.push(sockets.add(s));
                 }
 
                 if self.dial {
-                    while let Ok(reply) = self.rx.try_recv() {
+                    while let Ok((tuning, reply)) = self.rx.try_recv() {
                         if reply.is_closed() {
                             continue;
                         }
@@ -609,7 +598,7 @@ impl Reactor {
                             ));
                             continue;
                         };
-                        let mut s = socket(self.fixed_bps);
+                        let mut s = tuning.socket();
                         match s.connect(self.iface.context(), (self.peer.expect("dial peer validated"), self.port), port) {
                             Ok(()) => {
                                 let handle = sockets.add(s);

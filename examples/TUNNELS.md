@@ -117,7 +117,7 @@ peer = "198.51.100.1"
 listen = "127.0.0.1:28080"
 ```
 
-这里两个 `web` 分别匹配各自服务端的 `[services.web]`，不发生冲突；本地监听地址应不同。不同连接组可以使用不同协议、端口、TLS 证书、固定发包预算；每组只有一个 qtcp 数据面和自己的路径历史，并且在该组内共享传输配置。也可配置多个 `mode = "accept"` 的独立入口。单组时仍可使用原来的顶层配置，不必写 `connections`。普通服务连接失败不会使其他端点的服务停止；不合法的整体配置或入口启动错误会明确报错，避免部分监听造成误判。
+这里两个 `web` 分别匹配各自服务端的 `[services.web]`，不发生冲突；本地监听地址应不同。不同连接组可以使用不同协议、端口、TLS 证书、固定发包预算；每组只有一个 qtcp 数据面和自己的路径历史，并且在该组内共享端点与 TLS 配置，客户端服务可单独覆盖调优参数。也可配置多个 `mode = "accept"` 的独立入口。单组时仍可使用原来的顶层配置，不必写 `connections`。普通服务连接失败不会使其他端点的服务停止；不合法的整体配置或入口启动错误会明确报错，避免部分监听造成误判。
 
 服务端同一个入口可接受多个客户端程序，客户端可配置服务端所声明服务的任意子集。所有客户端使用同一名称映射表；服务名本身不是权限凭据。可通过下面的客户端授权表限定每个身份可访问的服务。
 
@@ -140,6 +140,55 @@ services = ["web"]
 启用 `clients` 后，未列出的证书（即使同 CA 签发）也会被拒绝；只有列出的服务名被授权。H2 对越权服务返回 403，TCP 关闭连接，均不会连接后端。空服务列表不授予任何权限；显式空的 `[clients]` 表拒绝所有客户端。完全省略 `clients` 则保持此前的 CA 认证行为（适用于管理独立专用 CA 的部署）。任意目标服务具有访问服务端网络的能力，仅应授权给可信客户端。
 
 
+## 调优参数继承
+
+以下是发起端的多连接组示例。库默认值 → 全局 `[defaults]` → 连接组 `[connections.NAME.tuning]` → 发起端服务 `[connections.NAME.services.NAME.tuning]`，后一级只覆盖明确填写的字段。单连接组配置使用 `[tuning]` 和 `[services.NAME.tuning]`。接收端仅配置全局与入口级调优，不能配置服务级调优，因为它在 TCP 握手前尚不知道请求的服务。两端调优独立，各自发送方向由自己的速率配置控制。
+
+```toml
+[defaults]
+rate_mbps = "auto"
+receive_mib = 256
+send_mib = 128
+
+[connections.site_a]
+protocol = "tcp"
+mode = "dial"
+peer = "192.0.2.1"
+
+[connections.site_a.tuning]
+rate_mbps = 250
+
+[connections.site_a.services.web]
+listen = "127.0.0.1:18080"
+
+[connections.site_a.services.ssh]
+listen = "127.0.0.1:10022"
+
+[connections.site_a.services.ssh.tuning]
+rate_mbps = "auto"       # 仅 SSH 恢复自动调速
+receive_mib = 16
+send_mib = 16
+```
+
+| 调优字段 | 默认值与含义 |
+| --- | --- |
+| `rate_mbps` | `"auto"` 为 Smart Brutal；正整数为固定 IP 层总发包目标，包含正常重传、副本与协议头，不是实收速率 |
+| `cold_start_mbps` | 40，无已知路径历史时起步速率，不限制上探 |
+| `window_gain` | 2.0，拥塞窗口相对 BDP 倍率（0.5–10.0，精度 0.1） |
+| `receive_mib` / `send_mib` | 256 / 128，每连接 TCP 收发缓存，MiB |
+| `h2_receive_mib` | 自动跟随 TCP 接收缓存；显式设置可覆盖 H2 流与连接窗口，MiB |
+| `controlled_sack` | true，双方协商通过才使用不可撤销 SACK |
+| `controlled_span_mib` | 自动，根据收发缓存计算；逻辑发送跨度，不额外分配等额载荷内存 |
+| `phase_pacing` | true，相位发包调度 |
+| `repair_copies` | true，第二次及以后普通重传附加副本 |
+| `repair_target_ppm` | 10（十万分之一），基于反馈丢包估计的整组失败概率目标 |
+| `repair_spacing_ms` | 8，副本间隔（1–100 ms） |
+| `repair_max_extra` | 5，额外副本最多 1–5 份，不包含正常重传 |
+| `nagle` | false，小包默认不等待 |
+| `timeout_secs` | 60，TCP 超时，0 关闭超时 |
+
+副本目标采用独立丢包近似；当上限不足以满足目标时优先遵守配置的副本上限，不保证达到该概率。所有设置均应用于正式 qtcp socket，不是测试脚本参数。客户端每次本地业务连接均在 TCP 建连前应用其服务的最终配置。若不提供任何调优字段，完整使用默认档。历史带宽仍由库自动维护。原顶层 `rate_mbps` 保留兼容，与同组 `tuning.rate_mbps` 不能同时填写。
+
 ## 配置参考
 
 | 字段 | 默认 / 用途 |
@@ -157,7 +206,7 @@ services = ["web"]
 | `manage_firewall` | true；false 表示调用方已自行隔离所选 TCP 流，程序不修改防火墙 |
 | `[services.NAME.socks5]` | 可选本地认证，仅 H2 任意目标 dial 支持 |
 
-每条服务的 `listen` / `target` / `dynamic` 放在自己的命名表，传输参数、TLS 和最大并发数放在顶层，共用同一个入口。旧单服务配置可以省略 `services` 表、直接在顶层填写这些映射字段。TLS 参数放入 `[tls]`。H2 默认启用、有 TLS 的 TCP 必须实际提供对应凭据。路径相对当前配置文件所在目录。
+每条服务的 `listen` / `target` / `dynamic` 放在自己的命名表，TLS 和最大并发数放在对应入口，共用同一个 qtcp 网络端口。旧单服务配置可以省略 `services` 表、直接在顶层填写这些映射字段。TLS 参数放入 `[tls]`。H2 默认启用、有 TLS 的 TCP 必须实际提供对应凭据。路径相对当前配置文件所在目录。
 
 | 角色 | 必填 TLS 字段 | 双向认证追加 |
 | --- | --- | --- |
@@ -176,7 +225,7 @@ qtcp_tunnel tcp|h2 dial|accept interface local-ipv4 peer-ipv4 qtcp-port loopback
 
 [独立网络命名空间实验步骤](TUNNELS-LAB.md)、模拟丢包、限速、延迟等只属于实验拓扑，不是实际部署的前置步骤。可在实验命名空间里以 TOML 启动，自动隔离该命名空间中的内核 TCP。旧命令的 `QTCP_BRUTAL_BPS` 环境变量仍支持；TOML 使用 `rate_mbps`。
 
-两种模式共用 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。历史带宽由库自动共享和持久化，H2 接收窗口为 256 MiB，与 qtcp 默认接收缓存同步。H2 本地编码队列 4 MiB、DATA 帧最大 64 KiB、读取批量 256 KiB。Tokio 适配层直接使用库的 `send_slices()`、`unsent_bytes()`、`receive_window_update_due()`，设备线程在应用等待时使用 `Interface::poll_cooperative()`。明文 TCP 直接将 qtcp 接收缓存写入应用 TCP socket，保留背压和半关闭语义。核心库不依赖 TLS、SOCKS5 或 H2。
+两种模式共用 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。历史带宽由库自动共享和持久化，H2 默认接收窗口跟随实际配置的 TCP 接收缓存（默认 256 MiB），也可显式覆盖。H2 本地编码队列 4 MiB、DATA 帧最大 64 KiB、读取批量 256 KiB。Tokio 适配层直接使用库的 `send_slices()`、`unsent_bytes()`、`receive_window_update_due()`，设备线程在应用等待时使用 `Interface::poll_cooperative()`。明文 TCP 直接将 qtcp 接收缓存写入应用 TCP socket，保留背压和半关闭语义。核心库不依赖 TLS、SOCKS5 或 H2。
 
 ## 代码结构
 

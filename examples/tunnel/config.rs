@@ -1,5 +1,5 @@
 //! Configuration belongs to the example, not the TCP protocol core.
-use super::{permissions::{ClientPermissions, ClientSpec}, services, socks5::SocksAuth, tls_config::TlsConfig};
+use super::{permissions::{ClientPermissions, ClientSpec}, services, socks5::SocksAuth, tls_config::TlsConfig, tuning::{Rate, Tuning, TuningSpec}};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -34,7 +34,8 @@ pub struct Settings {
     pub client_permissions: Option<ClientPermissions>,
     pub manage_firewall: bool,
     pub max_connections: usize,
-    pub fixed_bps: Option<u64>,
+    pub tuning: Tuning,
+    pub service_tuning: BTreeMap<String, Tuning>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +62,7 @@ struct FileConfig {
     #[serde(default = "default_connections")]
     max_connections: usize,
     rate_mbps: Option<u64>,
+    tuning: Option<TuningSpec>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +79,7 @@ pub struct Service {
     #[serde(default)]
     pub dynamic: bool,
     pub socks5: Option<SocksAuth>,
+    pub tuning: Option<TuningSpec>,
 }
 
 #[derive(Default, Deserialize)]
@@ -236,7 +239,7 @@ impl FileConfig {
         if self.rate_mbps == Some(0) { return Err("rate_mbps must be positive (omit it for Smart Brutal)".into()); }
         if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IPv4)".into()); }
         if self.services.is_empty() {
-            Service { listen: self.listen, target: self.target, dynamic: self.dynamic, socks5: self.socks5.clone() }
+            Service { listen: self.listen, target: self.target, dynamic: self.dynamic, socks5: self.socks5.clone(), tuning: None }
                 .validate(self.mode, self.protocol)?;
         } else {
             if self.listen.is_some() || self.target.is_some() || self.dynamic || self.socks5.is_some() {
@@ -274,19 +277,22 @@ impl Settings {
     /// table can hold independent endpoints, each with its own services.
     pub fn load_all(path: &Path) -> Result<Vec<(String, Self)>, Error> {
         let text = std::fs::read_to_string(path)?;
-        let value: toml::Value = toml::from_str(&text)?;
+        let mut value: toml::Value = toml::from_str(&text)?;
+        let defaults: TuningSpec = value.as_table_mut().ok_or("expected TOML table")?
+            .remove("defaults").map(|v| v.try_into()).transpose()?.unwrap_or_default();
+        let defaults = defaults.resolve(Tuning::default())?;
         let base = path.parent().unwrap_or(Path::new("."));
         let groups = if value.get("connections").is_some() {
             let multi: MultiFileConfig = value.try_into()?;
             if multi.connections.is_empty() { return Err("connections must define at least one group".into()); }
             multi.connections.into_iter().map(|(name, config)| {
                 services::validate_name(&name)?;
-                let settings = Self::from_config(config, base)
+                let settings = Self::from_config(config, base, defaults)
                     .map_err(|e| format!("connections.{name}: {e}"))?;
                 Ok((name, settings))
             }).collect::<Result<Vec<_>, Error>>()?
         } else {
-            vec![("default".to_owned(), Self::from_config(value.try_into()?, base)?)]
+            vec![("default".to_owned(), Self::from_config(value.try_into()?, base, defaults)?)]
         };
         for (index, (name, a)) in groups.iter().enumerate() {
             for (other, b) in &groups[..index] {
@@ -299,20 +305,33 @@ impl Settings {
         Ok(groups)
     }
 
-    fn from_config(config: FileConfig, base: &Path) -> Result<Self, Error> {
+    fn from_config(config: FileConfig, base: &Path, defaults: Tuning) -> Result<Self, Error> {
         config.validate()?;
         let requires_mtls = config.has_dynamic() || config.clients.is_some();
         let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, requires_mtls)?;
         let client_permissions = config.clients.map(|clients| ClientPermissions::load(base, clients)).transpose()?;
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
         if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
-        let fixed_bps = config.rate_mbps.map(|r| r.checked_mul(1_000_000)
-            .ok_or("rate_mbps overflows bit/s")).transpose()?;
+        let mut spec = config.tuning.unwrap_or_default();
+        if let Some(rate) = config.rate_mbps {
+            if spec.rate_mbps.is_some() { return Err("use either rate_mbps or tuning.rate_mbps".into()); }
+            spec.rate_mbps = Some(Rate::Fixed(rate));
+        }
+        let tuning = spec.resolve(defaults)?;
+        let mut service_tuning = BTreeMap::new();
+        for (name, service) in &config.services {
+            let effective = service.tuning.unwrap_or_default().resolve(tuning)
+                .map_err(|e| format!("services.{name}.tuning: {e}"))?;
+            if config.mode == Mode::Accept && service.tuning.is_some() {
+                return Err(format!("services.{name}.tuning: accept tuning belongs to the shared listener, not an individual service").into());
+            }
+            service_tuning.insert(name.clone(), effective);
+        }
         Ok(Self {
             protocol: config.protocol, mode: config.mode, interface, local_ip, peer_ip: config.peer,
             wire_port: config.port, listen: config.listen, target: config.target, dynamic: config.dynamic,
             socks_auth: config.socks5, services: config.services, tls, client_permissions, manage_firewall: config.manage_firewall,
-            max_connections: config.max_connections, fixed_bps,
+            max_connections: config.max_connections, tuning, service_tuning,
         })
     }
     /// Preserve the original explicit invocation for existing deployments.
@@ -331,7 +350,7 @@ impl Settings {
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
             dynamic: false, socks_auth: None, services: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
-            max_connections: default_connections(), fixed_bps,
+            max_connections: default_connections(), tuning: Tuning { fixed_bps, ..Tuning::default() }, service_tuning: BTreeMap::new(),
         })
     }
 }
@@ -381,6 +400,46 @@ target = "127.0.0.1:8081"
 target = "127.0.0.1:8080"
 "#).unwrap();
         assert!(mixed.validate().is_err());
+    }
+
+    #[test]
+    fn config_tuning_inherits_and_accept_rejects_service_scope() {
+        let defaults: TuningSpec = toml::from_str("rate_mbps=250\nreceive_mib=32").unwrap();
+        let defaults = defaults.resolve(Tuning::default()).unwrap();
+        let file: FileConfig = toml::from_str(r#"
+protocol="tcp"
+mode="dial"
+peer="192.0.2.1"
+interface="test"
+local_ip="192.0.2.2"
+[tuning]
+window_gain=3.0
+[services.web]
+listen="127.0.0.1:8080"
+[services.web.tuning]
+rate_mbps="auto"
+send_mib=16
+[services.ssh]
+listen="127.0.0.1:8081"
+"#).unwrap();
+        let config = Settings::from_config(file, Path::new("."), defaults).unwrap();
+        assert_eq!(config.tuning.fixed_bps, Some(250_000_000));
+        assert_eq!(config.service_tuning["web"].fixed_bps, None);
+        assert_eq!(config.service_tuning["web"].buffers.tx_bytes(), 16*1024*1024);
+        assert_eq!(config.service_tuning["web"].buffers.rx_bytes(), 32*1024*1024);
+        assert_eq!(config.service_tuning["web"].brutal.window_gain_tenths, 30);
+        assert_eq!(config.service_tuning["ssh"], config.tuning);
+        let server: FileConfig = toml::from_str(r#"
+protocol="tcp"
+mode="accept"
+interface="test"
+local_ip="192.0.2.1"
+[services.web]
+target="127.0.0.1:8080"
+[services.web.tuning]
+rate_mbps=40
+"#).unwrap();
+        assert!(Settings::from_config(server, Path::new("."), defaults).is_err());
     }
 
     #[test]

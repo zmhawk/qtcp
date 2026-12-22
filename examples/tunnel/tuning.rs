@@ -1,0 +1,159 @@
+//! Library defaults remain the single source of truth. TOML fields are only
+//! explicit overrides and are resolved before opening a device.
+use serde::Deserialize;
+use smoltcp::socket::tcp::{HostedBufferConfig, SmartBrutalConfig, Socket};
+use smoltcp::time::Duration;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase", untagged)]
+pub enum Rate {
+    Fixed(u64),
+    Mode(RateMode),
+}
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RateMode { Auto }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuningSpec {
+    pub rate_mbps: Option<Rate>,
+    pub cold_start_mbps: Option<u64>,
+    pub window_gain: Option<f64>,
+    pub receive_mib: Option<usize>,
+    pub send_mib: Option<usize>,
+    pub h2_receive_mib: Option<usize>,
+    pub controlled_span_mib: Option<usize>,
+    pub controlled_sack: Option<bool>,
+    pub phase_pacing: Option<bool>,
+    pub repair_copies: Option<bool>,
+    pub repair_target_ppm: Option<u32>,
+    pub repair_spacing_ms: Option<u64>,
+    pub repair_max_extra: Option<u8>,
+    pub nagle: Option<bool>,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    pub fixed_bps: Option<u64>,
+    pub buffers: HostedBufferConfig,
+    pub h2_receive_bytes: Option<u32>,
+    pub brutal: SmartBrutalConfig,
+    pub repair_target_ppm: u32,
+    pub repair_spacing_ms: u64,
+    pub repair_max_extra: u8,
+    pub nagle: Option<bool>,
+    pub timeout_secs: u64,
+}
+impl Default for Tuning {
+    fn default() -> Self {
+        Self { fixed_bps: None, buffers: HostedBufferConfig::default(), h2_receive_bytes: None, brutal: SmartBrutalConfig::default(),
+            repair_target_ppm: SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM,
+            repair_spacing_ms: SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS,
+            repair_max_extra: SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA, nagle: None, timeout_secs: 60 }
+    }
+}
+fn mbps(value: u64) -> Result<u64, Error> {
+    value.checked_mul(1_000_000).filter(|&v| v != 0).ok_or("rate in Mbps must be positive and fit bit/s".into())
+}
+fn mib(value: usize) -> Result<usize, Error> {
+    value.checked_mul(1024 * 1024).ok_or("buffer MiB overflows usize".into())
+}
+
+impl TuningSpec {
+    pub fn resolve(self, mut base: Tuning) -> Result<Tuning, Error> {
+        if let Some(rate) = self.rate_mbps {
+            base.fixed_bps = match rate { Rate::Fixed(n) => Some(mbps(n)?), Rate::Mode(RateMode::Auto) => None };
+        }
+        if let Some(n) = self.cold_start_mbps { base.brutal.fallback_bps = mbps(n)?; }
+        if let Some(gain) = self.window_gain {
+            let scaled = gain * 10.;
+            if !scaled.is_finite() || !(5. ..=100.).contains(&scaled)
+                || (scaled - scaled.round()).abs() > 1e-8 {
+                return Err("window_gain must be 0.5–10.0 in steps of 0.1".into());
+            }
+            base.brutal.window_gain_tenths = scaled.round() as u16;
+        }
+        base.buffers = HostedBufferConfig::new(
+            self.receive_mib.map(mib).transpose()?.unwrap_or(base.buffers.rx_bytes()),
+            self.send_mib.map(mib).transpose()?.unwrap_or(base.buffers.tx_bytes()))?;
+        if let Some(n) = self.h2_receive_mib {
+            let bytes = mib(n)?;
+            if bytes == 0 || bytes > i32::MAX as usize { return Err("H2 receive window must be positive and fit 31 bits".into()); }
+            base.h2_receive_bytes = Some(bytes as u32);
+        }
+        if let Some(n) = self.controlled_span_mib { base.brutal.controlled_send_span = Some(mib(n)?); }
+        if let Some(v) = self.controlled_sack { base.brutal.controlled_sack = v; }
+        if let Some(v) = self.phase_pacing { base.brutal.phase_pacing = v; }
+        if let Some(v) = self.repair_copies { base.brutal.repair_copies = v; }
+        if let Some(v) = self.repair_target_ppm { base.repair_target_ppm = v; }
+        if let Some(v) = self.repair_spacing_ms { base.repair_spacing_ms = v; }
+        if let Some(v) = self.repair_max_extra { base.repair_max_extra = v; }
+        if self.nagle.is_some() { base.nagle = self.nagle; }
+        if let Some(v) = self.timeout_secs { base.timeout_secs = v; }
+        base.validate()?;
+        Ok(base)
+    }
+}
+impl Tuning {
+    pub fn validate(self) -> Result<(), Error> {
+        if self.fixed_bps == Some(0) || self.brutal.controlled_send_span.is_some_and(|span|
+            span < self.buffers.tx_bytes() || span > HostedBufferConfig::MAX_CONTROLLED_SEND_SPAN) {
+            return Err("invalid fixed rate or controlled span (must cover send buffer and fit TCP sequence space)".into());
+        }
+        if !(1..=1_000_000).contains(&self.repair_target_ppm)
+            || !(1..=100).contains(&self.repair_spacing_ms)
+            || !(1..=5).contains(&self.repair_max_extra) {
+            return Err("repair_target_ppm must be 1–1000000, repair_spacing_ms 1–100, repair_max_extra 1–5".into());
+        }
+        if self.timeout_secs > i64::MAX as u64 / 1_000_000 {
+            return Err("timeout_secs too large".into());
+        }
+        Ok(())
+    }
+
+    pub fn h2_window(self) -> u32 { self.h2_receive_bytes.unwrap_or(self.buffers.rx_bytes() as u32) }
+
+    pub fn socket(self) -> Socket<'static> {
+        let mut s = Socket::new_hosted(self.buffers);
+        assert!(match self.fixed_bps {
+            Some(rate) => s.set_fixed_brutal(rate, self.brutal),
+            None => s.set_smart_brutal(self.brutal),
+        });
+        // Leave the standard path unchanged when defaults are used.
+        if self.brutal.repair_copies && (self.repair_target_ppm != SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM
+            || self.repair_spacing_ms != SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS
+            || self.repair_max_extra != SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA) {
+            assert!(s.set_brutal_repair_copy_policy(self.repair_target_ppm,
+                self.repair_spacing_ms, self.repair_max_extra));
+        }
+        if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
+            s.set_lab_pacing_clock(self.brutal.phase_pacing, true, false);
+        }
+        if let Some(nagle) = self.nagle { s.set_nagle_enabled(nagle); }
+        s.set_timeout((self.timeout_secs != 0).then(|| Duration::from_secs(self.timeout_secs)));
+        s
+    }
+
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overrides_and_auto_restore_are_inherited() {
+        let defaults = TuningSpec { rate_mbps: Some(Rate::Fixed(250)), receive_mib: Some(32), ..Default::default() }
+            .resolve(Tuning::default()).unwrap();
+        let service: TuningSpec = toml::from_str("rate_mbps = \"auto\"\nwindow_gain = 3.5\nrepair_max_extra = 2").unwrap();
+        let effective = service.resolve(defaults).unwrap();
+        assert_eq!(effective.fixed_bps, None);
+        assert_eq!(effective.buffers.rx_bytes(), 32*1024*1024);
+        assert_eq!(effective.brutal.window_gain_tenths, 35);
+        assert_eq!(effective.repair_max_extra, 2);
+        assert_eq!(effective.h2_window(), 32*1024*1024);
+    }
+}

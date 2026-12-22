@@ -11,8 +11,6 @@ use tokio::{
 };
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const AUTHORITY: &str = "tunnel.invalid:443";
-// Do not impose a smaller application flow-control window than qtcp.
-const WINDOW: u32 = smoltcp::socket::tcp::HostedBufferConfig::DEFAULT_RX_BYTES as u32;
 // The HTTP/2 encoder's local queue is separate from the network flow window.
 // Larger frames and source reads reduce wakeups and frame bookkeeping.
 const SEND_BUFFER: usize = 4 * 1024 * 1024;
@@ -66,14 +64,15 @@ pub async fn dial<T: AsyncRead + AsyncWrite + Unpin>(
     destination: Option<&Authority>,
     service_name: Option<&str>,
     socks_connected: &mut bool,
+    window: u32,
 ) -> Result<(), Error> {
     let (client, connection) = timeout(
         SETUP,
         h2::client::Builder::new()
             .max_send_buffer_size(SEND_BUFFER)
             .max_frame_size(FRAME_SIZE)
-            .initial_window_size(WINDOW)
-            .initial_connection_window_size(WINDOW)
+            .initial_window_size(window)
+            .initial_connection_window_size(window)
             .handshake(upstream),
     )
     .await??;
@@ -129,14 +128,15 @@ fn requested_target(authority: &Authority) -> Option<(String, u16)> {
 pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     io: T,
     routing: Routing,
+    window: u32,
 ) -> Result<(), Error> {
     let mut conn = timeout(
         SETUP,
         h2::server::Builder::new()
             .max_send_buffer_size(SEND_BUFFER)
             .max_frame_size(FRAME_SIZE)
-            .initial_window_size(WINDOW)
-            .initial_connection_window_size(WINDOW)
+            .initial_window_size(window)
+            .initial_connection_window_size(window)
             .max_concurrent_streams(1)
             .handshake(io),
     )

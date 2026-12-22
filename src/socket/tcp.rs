@@ -119,6 +119,13 @@ pub struct SmartBrutalConfig {
 }
 
 #[cfg(feature = "alloc")]
+impl SmartBrutalConfig {
+    pub const DEFAULT_REPAIR_TARGET_PPM: u32 = 10;
+    pub const DEFAULT_REPAIR_SPACING_MS: u64 = 8;
+    pub const DEFAULT_REPAIR_MAX_EXTRA: u8 = 5;
+}
+
+#[cfg(feature = "alloc")]
 impl Default for SmartBrutalConfig {
     fn default() -> Self {
         Self {
@@ -3550,10 +3557,28 @@ impl<'a> Socket<'a> {
         if config.repair_copies {
             // Bootstrap the plan, then derive the number of extras from ACK/SACK
             // feedback. The online budget already has a five-extra maximum.
-            assert!(self.set_lab_second_copy_target(100_000, 10, 8, None));
-            self.set_lab_every_repair_feedback();
+            assert!(self.set_brutal_repair_copy_policy(SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM,
+                SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS, SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA));
         }
         assert!(self.set_controlled_peer_sack(span));
+        true
+    }
+
+    /// Configure online second-and-later retransmission copies before opening
+    /// a Brutal socket. The maximum counts extras beyond the ordinary retry.
+    /// Feedback is measured from ACK/SACK, never from a configured loss rate.
+    #[cfg(feature = "alloc")]
+    pub fn set_brutal_repair_copy_policy(&mut self, target_ppm: u32,
+        spacing_ms: u64, max_extra: u8) -> bool {
+        if self.state != State::Closed || !(1..=1_000_000).contains(&target_ppm)
+            || !(1..=100).contains(&spacing_ms) || !(1..=5).contains(&max_extra) {
+            return false;
+        }
+        if self.lab_brutal.is_none() || self.lab_mature.is_none() { return false; }
+        if !self.set_lab_second_copy_target(100_000, target_ppm, spacing_ms, None) { return false; }
+        self.set_lab_every_repair_feedback();
+        self.lab_brutal.as_mut().unwrap().repair_copies.as_mut().unwrap()
+            .configure_feedback(target_ppm, max_extra, Duration::from_millis(spacing_ms));
         true
     }
 
