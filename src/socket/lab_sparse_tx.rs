@@ -1,4 +1,4 @@
-// Test-only payload backing for an explicitly negotiated irrevocable receipt.
+// Payload backing for an explicitly negotiated irrevocable receipt.
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard};
 
@@ -30,14 +30,12 @@ struct Run {
 
 impl Run {
     fn new(end: u64, slots: Vec<Option<Box<[u8]>>>) -> Self {
-        let live = slots.len();
+        let live = sparse_ranges::initial_live(&slots);
         Self { end, slots, first_live: 0, live }
     }
 
     fn advance(&mut self) {
-        while self.first_live < self.slots.len() && self.slots[self.first_live].is_none() {
-            self.first_live += 1;
-        }
+        self.first_live = sparse_ranges::advance_first_live(&self.slots, self.first_live);
     }
 }
 
@@ -204,16 +202,14 @@ impl Queue {
         while let Some((&start, _)) = self.runs.first_key_value() {
             if start >= self.base { break; }
             let run = self.runs.get_mut(&start).unwrap();
-            let count = if self.base >= run.end { run.slots.len() }
-                else { ((self.base - start) as usize / size).min(run.slots.len()) };
+            let count = sparse_ranges::cumulative_count(
+                (run.end - start) as usize, run.slots.len(), size, self.base - start,
+            );
             let first = run.first_live;
-            for i in first..count {
-                if let Some(block) = sparse_ranges::take_slot(&mut run.slots[i], &mut run.live) {
-                    Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
-                }
-            }
-            run.first_live = run.first_live.max(count);
-            run.advance();
+            sparse_ranges::release_slots(&mut run.slots, &mut run.live, first, count, |_, block| {
+                Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
+            });
+            run.first_live = sparse_ranges::advance_cumulative(&run.slots, run.first_live, count);
             if run.live == 0 {
                 self.runs.remove(&start);
             } else {
@@ -232,11 +228,8 @@ impl Queue {
             let lo = self.base + u64::from(lo);
             let hi = (self.base + u64::from(hi)).min(self.end);
             if lo >= hi { continue; }
-            let next = if cursor.start == lo {
-                if hi <= cursor.end { continue; }
-                // A stale cursor must never widen the confirmed interval.
-                cursor.resume_at.max(lo)
-            } else { lo };
+            let Some(next) = sparse_ranges::resume_after(cursor.start, cursor.end, cursor.resume_at, lo, hi)
+                else { continue; };
             let mut resume_at = hi;
             // Include a run containing the left edge, but never free a
             // partially covered MSS allocation. Iterate subsequent runs
@@ -247,22 +240,19 @@ impl Queue {
             while let Some(start) = key {
                 if start >= hi { break; }
                 let run = self.runs.get_mut(&start).unwrap();
-                let run_len = (run.end - start) as usize;
-                let lo = next.saturating_sub(start).min(run_len as u64) as usize;
-                let hi_relative = (hi - start).min(run_len as u64) as usize;
+                let (run_len,lo,hi_relative) = sparse_ranges::clipped_offsets(start,run.end,next,hi);
                 let (first, count) = sparse_ranges::whole_blocks(
                     run_len, run.slots.len(), size, lo, hi_relative, run.first_live,
                 );
-                for i in first..count {
-                    if let Some(block) = sparse_ranges::take_slot(&mut run.slots[i], &mut run.live) {
-                        self.freed_end = self.freed_end.max(start + (i * size + block.len()) as u64);
-                        Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
-                    }
-                }
-                if count >= first && count < run.slots.len()
-                    && start + ((count * size) as u64) < hi && run.slots[count].is_some()
-                {
-                    resume_at = start + ((count * size) as u64);
+                sparse_ranges::release_slots(&mut run.slots, &mut run.live, first, count, |i, block| {
+                    self.freed_end = self.freed_end.max(start + (i * size + block.len()) as u64);
+                    Self::reclaim(&mut self.resident, &mut self.recycled, self.recycle_budget, size, block);
+                });
+                if count >= first && count < run.slots.len() {
+                    resume_at = sparse_ranges::update_resume(
+                        next, hi, start, run_len, size, run.slots.len(), first, count,
+                        run.slots[count].is_some(), resume_at,
+                    );
                 }
                 run.advance();
                 let end = run.end;
@@ -388,6 +378,80 @@ mod tests {
         assert_eq!(q.copy_train(2800, TRAIN_BYTES, BLOCK_BYTES, &mut out), 2800);
         assert_eq!(q.bytes(2800, BLOCK_BYTES), &[3; BLOCK_BYTES]);
         assert_eq!(q.room(), 20_000 - 4 * BLOCK_BYTES - 119);
+    }
+
+    #[test]
+    fn sparse_runs_and_cursors_match_independent_multi_range_lifetimes() {
+        for seed in 1..=48u64 {
+            let mut state=seed;
+            let mut draw=|| {
+                state=state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state>>32) as usize
+            };
+            let size=1+draw()%97;
+            let mut q=Queue::new(size*80+size/2,size*180);
+            q.set_block_size(size);
+            // Exercise the 32-bit wire wrap while the logical queue offsets
+            // continue forward as u64.
+            q.base=u32::MAX as u64-300;
+            q.end=q.base;
+            q.enabled=true;
+            let mut reference=BTreeMap::<u64,Vec<u8>>::new();
+            let mut board=LabSackBoard::default();
+            for step in 0..600 {
+                let data:Vec<u8>=(0..(1+draw()%(size*40))).map(|i|(i as u64^step^seed) as u8).collect();
+                let start=q.end;
+                let accepted=if step%2==0 {q.append(&data)} else {q.append_slices(data.chunks(1+draw()%size))};
+                let mut pos=start;
+                for chunk in data[..accepted].chunks(size) {
+                    reference.insert(pos,chunk.to_vec());
+                    pos+=chunk.len() as u64;
+                }
+                // Frequent zero/partial cumulative ACKs, multiple disjoint
+                // and overlapping SACKs, and repeated reports.
+                let advance=if step%3==0 {0} else {draw()%(q.len().min(size*35)+1)};
+                q.release(advance);
+                reference.retain(|a,b|*a+b.len() as u64>q.base);
+                let ack=TcpSeqNumber(q.base as u32 as i32);
+                let high=TcpSeqNumber(q.end as u32 as i32);
+                let reports=if q.len()>2 && step%7!=0 {
+                    core::array::from_fn(|_|{
+                        let a=1+draw()%(q.len()-1);
+                        let b=a+1+draw()%(q.len()-a);
+                        Some(((q.base+a as u64)as u32,(q.base+b as u64)as u32))
+                    })
+                } else {[None;3]};
+                board.observe(ack,high,reports);
+                // Only the board's actually retained intervals can free
+                // storage; independently evaluate each original block.
+                reference.retain(|a,b|!board.spans[..board.len].iter().any(|&(lo,hi)| {
+                    q.base+u64::from(lo)<=*a &&
+                        *a+b.len() as u64<=q.base+u64::from(hi)
+                }));
+                q.selective_release(&board);
+                assert!(!q.selective_release(&board),"duplicate receipt changed occupancy");
+                assert!(q.blocks().map(|(a,b)|(a,b.as_ref()))
+                    .eq(reference.iter().map(|(a,b)|(*a,b.as_slice()))),"seed {seed} step {step}");
+                assert_eq!(q.resident,reference.values().map(Vec::len).sum());
+                assert!(q.resident+q.recycled.len()*size<=q.budget);
+                for run in q.runs.values() {
+                    assert_eq!(run.live,run.slots.iter().filter(|s|s.is_some()).count());
+                    assert_eq!(run.first_live,run.slots.iter().position(Option::is_some).unwrap_or(run.slots.len()));
+                    assert!(run.live>0);
+                }
+                assert!(q.release_cursors.iter().all(|c|c.start<=c.resume_at&&c.resume_at<=c.end));
+                for _ in 0..4 {
+                    if q.len()==0 {break;}
+                    let offset=draw()%q.len();
+                    let pos=q.base+offset as u64;
+                    let expected=reference.range(..=pos).next_back().and_then(|(a,b)|b.get((pos-a)as usize..)).unwrap_or(&[]);
+                    assert_eq!(q.bytes(offset,usize::MAX),expected);
+                }
+            }
+            q.release(q.len());
+            assert_eq!(q.resident,0);
+            assert!(q.runs.is_empty()&&q.recycled.is_empty());
+        }
     }
 
     #[test]
