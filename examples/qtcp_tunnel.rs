@@ -43,7 +43,7 @@ mod linux {
     use super::{
         config::{Mode, Protocol, Settings},
         firewall::Firewall, http2, reverse::Broker, permissions::{self, ClientPermissions}, qtcp_stream::{self, Dialer, QStream},
-        services::{self, Egress, Routing}, socks5::{self, SocksAuth}, tls_config::TlsConfig, tuning::Tuning,
+        services::{self, Egress, NamedRoutes, Routing}, socks5::{self, SocksAuth}, tls_config::TlsConfig, tuning::Tuning,
     };
     use std::{collections::BTreeMap, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
     use tokio::{
@@ -157,10 +157,10 @@ mod linux {
             let (name, reverse) = timeout(SETUP, services::read_route(wire)).await??;
             (Some(name), reverse)
         } else { (None, false) };
-        match routing.select(name.as_deref()) {
+        match routing.select(name.as_deref(), reverse) {
             Some(route @ Egress::Fixed(_)) if !reverse => Ok(route),
             Some(route @ Egress::Reverse(_)) if reverse => Ok(route),
-            _ if routing.is_forbidden(name.as_deref()) =>
+            _ if routing.is_forbidden(name.as_deref(), reverse) =>
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "TCP service forbidden for authenticated client").into()),
             _ => Err(io::Error::new(io::ErrorKind::NotFound, "unknown TCP service or direction").into()),
         }
@@ -318,23 +318,19 @@ mod linux {
         let mut listeners = Vec::new();
         let mut reverse_listeners = BTreeMap::new();
         if config.mode == Mode::Dial {
-            if config.services.is_empty() {
+            if config.services.is_empty() && config.forwards.is_empty() {
                 let addr = config.listen.ok_or("missing local listener")?;
-                listeners.push((None, TcpListener::bind(addr).await?, config.dynamic, config.socks_auth.clone(), config.tuning));
+                listeners.push((None, None, TcpListener::bind(addr).await?, config.dynamic, config.socks_auth.clone(), config.tuning));
             } else {
-                for (name, service) in &config.services {
-                    if service.reverse { continue; }
-                    let addr = service.listen.ok_or("missing named listener")?;
-                    listeners.push((Some(name.clone()), TcpListener::bind(addr).await?,
-                        service.dynamic, service.socks5.clone(), config.service_tuning[name]));
+                for (name, forward) in &config.forwards {
+                    listeners.push((Some(name.clone()), Some(forward.service.clone()), TcpListener::bind(forward.listen).await?,
+                        forward.dynamic, forward.socks5.clone(), config.forward_tuning[name]));
                 }
             }
         }
         if config.mode == Mode::Accept {
-            for (name, service) in &config.services {
-                if service.reverse {
-                    reverse_listeners.insert(name.clone(), TcpListener::bind(service.listen.ok_or("missing reverse listener")?).await?);
-                }
+            for (name, forward) in &config.forwards {
+                reverse_listeners.insert(name.clone(), TcpListener::bind(forward.listen).await?);
             }
         }
         let _firewall = Firewall::install(&config)?;
@@ -343,10 +339,10 @@ mod linux {
             is_dial, &config.interface, config.local_ip, config.peer_ip,
             config.wire_port, config.max_connections, config.tuning,
         )?;
-        eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, named_services={}",
+        eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, services={}, forwards={}",
             config.protocol, config.mode, config.local_ip,
             config.peer_ip.map(|peer| peer.to_string()).unwrap_or_else(|| "any IPv4".into()), config.wire_port,
-            config.interface, config.tls.enabled(), config.services.len());
+            config.interface, config.tls.enabled(), config.services.len(), config.forwards.len());
         if is_dial {
             let slots = Arc::new(Semaphore::new(config.max_connections));
             let mut tasks = tokio::task::JoinSet::new();
@@ -363,13 +359,12 @@ mod linux {
                 sessions.push((tuning, session.clone()));
                 Some(session)
             };
-            for (name, listener, dynamic, auth, tuning) in listeners {
-                eprintln!("service [{group}/{}] listening on {}", name.as_deref().unwrap_or("default"), listener.local_addr()?);
-                tasks.spawn(listen_service(listener, name, dynamic, auth, dialer.clone(),
+            for (name, service, listener, dynamic, auth, tuning) in listeners {
+                eprintln!("forward [{group}/{}] listening on {}", name.as_deref().unwrap_or("default"), listener.local_addr()?);
+                tasks.spawn(listen_service(listener, service, dynamic, auth, dialer.clone(),
                     config.tls.clone(), config.protocol, slots.clone(), tuning, get_session(tuning)));
             }
             for (name, service) in &config.services {
-                if !service.reverse { continue; }
                 let target = service.target.ok_or("missing reverse target")?;
                 let tuning = config.service_tuning[name];
                 let session = get_session(tuning);
@@ -382,20 +377,25 @@ mod linux {
             Err("qtcp local listener stopped".into())
         } else {
             let mut reverse_tasks = tokio::task::JoinSet::new();
-            let routing = if config.services.is_empty() {
+            let routing = if config.services.is_empty() && config.forwards.is_empty() {
                 Routing::Single(config.target.map_or(Egress::Dynamic, Egress::Fixed))
             } else {
-                let routes = config.services.iter().map(|(name, service)| {
-                    let route = if let Some(listener) = reverse_listeners.remove(name) {
-                        let broker = Arc::new(Broker::default());
-                        eprintln!("reverse service [{group}/{name}] listening on {}", listener.local_addr().expect("bound listener"));
-                        reverse_tasks.spawn(broker.clone().listen(listener));
-                        Egress::Reverse(broker)
-                    } else { service.target.map_or(Egress::Dynamic, Egress::Fixed) };
+                let services = config.services.iter().map(|(name, service)| {
+                    let route = service.target.map_or(Egress::Dynamic, Egress::Fixed);
                     eprintln!("service [{group}/{name}]: {route:?}");
                     (name.clone(), route)
                 }).collect();
-                Routing::Named(Arc::new(routes))
+                let mut forwards: BTreeMap<String, BTreeMap<String, Egress>> = BTreeMap::new();
+                for (name, listener) in reverse_listeners {
+                    let forward = &config.forwards[&name];
+                    let client = forward.client.as_ref().ok_or("missing forward client identity")?;
+                    let route = forwards.entry(client.clone()).or_default().entry(forward.service.clone())
+                        .or_insert_with(|| Egress::Reverse(Arc::new(Broker::default())));
+                    let Egress::Reverse(broker) = route else { return Err("invalid reverse route".into()); };
+                    eprintln!("forward [{group}/{name}] listening on {} for client {client}/{}", listener.local_addr()?, forward.service);
+                    reverse_tasks.spawn(broker.clone().listen(listener));
+                }
+                Routing::Named(Arc::new(NamedRoutes { services, forwards }))
             };
             let group_tuning = config.tuning;
             loop {

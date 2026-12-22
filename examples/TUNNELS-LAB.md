@@ -63,7 +63,7 @@ sudo ip netns exec qtcp-left target/release/examples/qtcp_tunnel h2 dial qtcp-vl
 
 ## 双向 TLS（两种模式通用）
 
-服务端证书参数后追加 `client-ca.pem`，客户端参数尾部追加 `client-chain.pem client-key.pem`。客户端证书须由该 CA 签发并允许客户端认证。证书或私钥不得提交至仓库。
+mTLS 使用 [TOML 配置](TUNNELS.md#客户端证书身份与逐服务权限)：服务端配置 `[listen.tls]` 和命名客户端 `[clients.NAME]`，客户端配置 `[peers.NAME.tls]`。仅信任客户端 CA 不自动授予任何服务权限。旧的显式命令不提供命名授权，不能用于 mTLS 服务端。证书私钥不得提交至仓库。
 
 
 退出实验程序及本地后端后清理命名空间：

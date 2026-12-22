@@ -1,0 +1,99 @@
+# qtcp 客户端示例（以服务端配置中的 nas 身份为例）
+# sudo ./qtcp_tunnel -c client.toml
+
+# 全局 qtcp 调优默认值；省略某项直接使用库统一默认值。
+[defaults]
+# rate_mbps = "auto"          # "auto" = Smart Brutal；数字 = IP 层总发包目标 Mbps
+# cold_start_mbps = 40        # 无历史带宽时起点，不是上限
+# window_gain = 2.0           # 拥塞窗口 BDP 倍率
+# receive_mib = 256           # 每条 qtcp 连接的 TCP 接收缓存 MiB
+# send_mib = 128              # 每条 qtcp 连接的 TCP 发送缓存 MiB
+# h2_receive_mib = 256        # H2 流和连接窗口，省略时跟随 TCP 接收缓存
+# controlled_sack = true      # 两端协商不可撤销 SACK，普通对端用标准 SACK
+# controlled_span_mib = 256   # 逻辑发送跨度；省略时由库计算
+# phase_pacing = true         # 相位 pacing
+# repair_copies = true        # 第二次及以后重传附加副本
+# repair_target_ppm = 10      # 整组失败概率目标，十万分之一
+# repair_spacing_ms = 8       # 副本发送间隔（毫秒）
+# repair_max_extra = 5        # 额外副本数上限，不包含正常重传
+# nagle = false               # Nagle 小包等待默认关闭
+# timeout_secs = 60           # TCP 超时（秒），0 关闭
+
+# 需要主动连接的远端。aws、gcp 都是本机配置中的别名，可以自定义。
+[peers.aws]
+protocol = "h2"    # tcp 或 h2，与远端一致
+peer = "192.0.2.1" # 必填远端 IPv4
+port = 41000       # 必填远端 qtcp 端口
+# max_connections = 8        # 底层 qtcp 连接数，不是 H2 CONNECT 流数
+# interface = "eth0"         # 默认根据路由识别
+# local_ip = "192.0.2.2"     # 默认根据路由识别，客户端公网 IP 变化无需固定配置
+# manage_firewall = true     # 自动管理 qtcp 专用端口隔离规则
+
+[peers.aws.tls]
+ca = "server-ca.pem"           # 验证服务端证书的 CA
+server_name = "tunnel.example" # 验证服务端证书的 DNS/IP SAN
+cert = "client-nas.pem"        # 对应远端 [clients.nas] 的公开叶证书
+key = "client-nas.key"         # nas 的客户端私钥
+# enabled = true              # H2 默认开启 TLS；TCP 按需开启
+
+# 远端级调优，例如指定固定的 IP 层总发包目标。
+# [peers.aws.tuning]
+# rate_mbps = 250
+
+# 第二个远端。亦可使用相同客户端身份，但远端须信任并授权该证书。
+[peers.gcp]
+protocol = "h2"
+peer = "198.51.100.1" # 示例 IPv4，实际使用时替换
+port = 41000
+
+[peers.gcp.tls]
+ca = "gcp-server-ca.pem"    # 用于验证 GCP 服务端证书的 CA
+server_name = "gcp.example"
+cert = "client-nas.pem"     # 此示例在两个远端复用 nas 身份
+key = "client-nas.key"
+
+# 在本机发布一个服务，并显式指定要主动发布到的 peers。
+[services.web]
+target = "127.0.0.1:8080"
+peers = ["aws", "gcp"]    # 同时向两个远端发布本机 web 服务
+# reverse_pool = 1            # 每个远端预备连接（TCP）或预备流（H2）的数量
+
+# 发布备份服务；此处以 SSH/SFTP 备份为例，按实际后端地址修改。
+[services.backup]
+target = "127.0.0.1:22"
+peers = ["aws", "gcp"]
+
+# 本机访问入口；peer 是远端别名，service 是远端公布的服务名。
+[forwards.web]
+peer = "aws"
+service = "web"
+listen = "127.0.0.1:18080"
+
+# 另一台远端的同名服务，使用不同本地访问入口。
+[forwards.gcp_web]
+peer = "gcp"
+service = "web"
+listen = "127.0.0.1:28080"
+
+# 服务端仅授权 mac 身份访问 SSH；nas 无此权限。
+# 若改用获授权的身份，才启用以下访问入口。
+# [forwards.ssh]
+# peer = "aws"
+# service = "ssh"
+# listen = "127.0.0.1:20022"
+
+# 逐访问入口覆盖调优，不同有效配置使用独立 H2 会话。
+# [forwards.web.tuning]
+# rate_mbps = "auto"
+# receive_mib = 16
+# send_mib = 16
+
+# 可选任意 TCP 目标服务（远端须发布同名 dynamic 服务并授权）。
+# [forwards.proxy]
+# peer = "aws"
+# service = "proxy"
+# dynamic = true
+# listen = "127.0.0.1:1080"
+# [forwards.proxy.socks5]       # 非回环监听时必须配置本地认证
+# username = "local-user"
+# password = "replace-me"

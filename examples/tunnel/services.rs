@@ -17,34 +17,56 @@ pub enum Egress {
     Reverse(Arc<super::reverse::Broker>),
 }
 
+#[derive(Default)]
+pub struct NamedRoutes {
+    pub services: BTreeMap<String, Egress>,
+    // Reverse registrations are scoped by the authenticated client identity
+    // first, then the remote service name, never by service name alone.
+    pub forwards: BTreeMap<String, BTreeMap<String, Egress>>,
+}
+
 #[derive(Clone)]
 pub enum Routing {
     Single(Egress),
-    Named(Arc<BTreeMap<String, Egress>>),
-    Restricted(Arc<BTreeMap<String, Egress>>, Arc<BTreeSet<String>>),
+    Named(Arc<NamedRoutes>),
+    Restricted(Arc<NamedRoutes>, Arc<BTreeSet<String>>, Arc<str>),
 }
 impl Routing {
-    pub fn select(&self, name: Option<&str>) -> Option<Egress> {
+    pub fn select(&self, name: Option<&str>, reverse: bool) -> Option<Egress> {
         match (self, name) {
-            (Self::Single(route), None) => Some(route.clone()),
-            (Self::Named(routes), Some(name)) => routes.get(name).cloned(),
-            (Self::Restricted(routes, allowed), Some(name)) if allowed.contains(name) => routes.get(name).cloned(),
+            (Self::Single(route), None) if !reverse => Some(route.clone()),
+            (Self::Named(routes), Some(name)) if !reverse => routes.services.get(name).cloned(),
+            (Self::Restricted(routes, allowed, client), Some(name)) => {
+                if reverse {
+                    routes.forwards.get(client.as_ref())?.get(name).cloned()
+                } else {
+                    allowed.contains(name).then(|| routes.services.get(name).cloned()).flatten()
+                }
+            }
             _ => None,
         }
     }
 
     pub fn is_named(&self) -> bool { !matches!(self, Self::Single(_)) }
 
-    pub fn restrict(self, allowed: Arc<BTreeSet<String>>) -> io::Result<Self> {
+    pub fn restrict(self, allowed: Arc<BTreeSet<String>>, client: Arc<str>) -> io::Result<Self> {
         match self {
-            Self::Named(routes) => Ok(Self::Restricted(routes, allowed)),
+            Self::Named(routes) => Ok(Self::Restricted(routes, allowed, client)),
             _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, "client permissions require named routes")),
         }
     }
 
-    pub fn is_forbidden(&self, name: Option<&str>) -> bool {
-        matches!((self, name), (Self::Restricted(routes, allowed), Some(name))
-            if routes.contains_key(name) && !allowed.contains(name))
+    pub fn is_forbidden(&self, name: Option<&str>, reverse: bool) -> bool {
+        let Some(name) = name else { return false; };
+        match self {
+            Self::Restricted(routes, _, client) if reverse =>
+                routes.forwards.values().any(|r| r.contains_key(name))
+                    && !routes.forwards.get(client.as_ref()).is_some_and(|r| r.contains_key(name)),
+            Self::Restricted(routes, allowed, _) =>
+                routes.services.contains_key(name) && !allowed.contains(name),
+            Self::Named(routes) if reverse => routes.forwards.values().any(|r| r.contains_key(name)),
+            _ => false,
+        }
     }
 }
 
@@ -101,11 +123,11 @@ mod tests {
     #[test]
     fn names_have_no_implicit_fallback() {
         let fixed = Egress::Fixed("127.0.0.1:80".parse().unwrap());
-        let routes = Routing::Named(Arc::new(BTreeMap::from([("web".into(), fixed.clone())])));
-        assert!(routes.select(Some("web")).is_some());
-        assert!(routes.select(Some("unknown")).is_none());
-        assert!(routes.select(None).is_none());
-        assert!(Routing::Single(fixed).select(Some("web")).is_none());
+        let routes = Routing::Named(Arc::new(NamedRoutes { services: BTreeMap::from([("web".into(), fixed.clone())]), ..Default::default() }));
+        assert!(routes.select(Some("web"), false).is_some());
+        assert!(routes.select(Some("unknown"), false).is_none());
+        assert!(routes.select(None, false).is_none());
+        assert!(Routing::Single(fixed).select(Some("web"), false).is_none());
         validate_name("网页服务").unwrap();
         assert!(validate_name("bad\nname").is_err());
     }

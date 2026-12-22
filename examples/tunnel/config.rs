@@ -2,7 +2,7 @@
 use super::{permissions::{ClientPermissions, ClientSpec}, services, socks5::SocksAuth, tls_config::TlsConfig, tuning::{Tuning, TuningSpec}};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -14,9 +14,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol { Tcp, H2 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode { Dial, Accept }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode { #[default] Dial, Accept }
 
 pub struct Settings {
     pub protocol: Protocol,
@@ -30,32 +29,32 @@ pub struct Settings {
     pub dynamic: bool,
     pub socks_auth: Option<SocksAuth>,
     pub services: BTreeMap<String, Service>,
+    pub forwards: BTreeMap<String, Forward>,
     pub tls: TlsConfig,
     pub client_permissions: Option<ClientPermissions>,
     pub manage_firewall: bool,
     pub max_connections: usize,
     pub tuning: Tuning,
     pub service_tuning: BTreeMap<String, Tuning>,
+    pub forward_tuning: BTreeMap<String, Tuning>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     protocol: Protocol,
+    #[serde(skip)]
     mode: Mode,
     peer: Option<Ipv4Addr>,
-    #[serde(default = "default_port")]
     port: u16,
     interface: Option<String>,
     local_ip: Option<Ipv4Addr>,
-    listen: Option<SocketAddr>,
-    target: Option<SocketAddr>,
-    #[serde(default)]
-    dynamic: bool,
-    socks5: Option<SocksAuth>,
-    #[serde(default)]
+    #[serde(skip)]
     services: BTreeMap<String, Service>,
+    #[serde(skip)]
+    forwards: BTreeMap<String, Forward>,
     tls: Option<TlsSpec>,
+    #[serde(skip)]
     clients: Option<BTreeMap<String, ClientSpec>>,
     #[serde(default = "yes")]
     manage_firewall: bool,
@@ -66,22 +65,45 @@ struct FileConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MultiFileConfig {
-    connections: BTreeMap<String, FileConfig>,
+struct RootConfig {
+    #[serde(default)]
+    defaults: TuningSpec,
+    #[serde(default)]
+    peers: BTreeMap<String, FileConfig>,
+    listen: Option<FileConfig>,
+    #[serde(default)]
+    services: BTreeMap<String, Service>,
+    #[serde(default)]
+    forwards: BTreeMap<String, Forward>,
+    clients: Option<BTreeMap<String, ClientSpec>>,
 }
 
+/// A service publishes a real local backend. The dialing role registers
+/// it over the already outbound transport; the accepting role serves it.
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
-    pub listen: Option<SocketAddr>,
     pub target: Option<SocketAddr>,
+    #[serde(default)]
+    pub dynamic: bool,
+    #[serde(default)]
+    pub peers: BTreeSet<String>,
+    pub tuning: Option<TuningSpec>,
+    pub reverse_pool: Option<usize>,
+}
+
+/// A forward is a local listener through which callers use a remote service.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    pub listen: SocketAddr,
+    pub peer: Option<String>,
+    pub client: Option<String>,
+    pub service: String,
     #[serde(default)]
     pub dynamic: bool,
     pub socks5: Option<SocksAuth>,
     pub tuning: Option<TuningSpec>,
-    #[serde(default)]
-    pub reverse: bool,
-    pub reverse_pool: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -94,7 +116,6 @@ struct TlsSpec {
     key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
 }
-fn default_port() -> u16 { 41000 }
 fn default_connections() -> usize { 8 }
 fn yes() -> bool { true }
 
@@ -204,42 +225,28 @@ fn parse_route(out: &str, interface: Option<&str>, local: Option<Ipv4Addr>) -> R
 
 impl Service {
     fn validate(&self, mode: Mode, protocol: Protocol) -> Result<(), Error> {
-        if self.reverse {
-            if self.dynamic || self.socks5.is_some() { return Err("reverse service requires fixed mapping, not dynamic or socks5".into()); }
-            if self.reverse_pool == Some(0) || (mode == Mode::Accept && self.reverse_pool.is_some()) {
-                return Err("reverse_pool must be positive and is dial-only".into());
-            }
-            match mode {
-                Mode::Dial if self.listen.is_none() && self.target.is_some_and(|addr| addr.port() != 0) => return Ok(()),
-                Mode::Accept if self.target.is_none() && self.listen.is_some_and(|addr| addr.port() != 0) => return Ok(()),
-                Mode::Dial => return Err("reverse dial service needs target, not listen".into()),
-                Mode::Accept => return Err("reverse accept service needs listen, not target".into()),
-            }
+        if self.reverse_pool == Some(0) || (mode == Mode::Accept && self.reverse_pool.is_some()) {
+            return Err("reverse_pool must be positive and applies only to published dial services".into());
         }
-        if self.reverse_pool.is_some() { return Err("reverse_pool requires reverse=true".into()); }
-        if self.dynamic && protocol != Protocol::H2 { return Err("dynamic=true requires h2".into()); }
-        match mode {
-            Mode::Dial => {
-                let listen = self.listen.ok_or("dial service requires listen")?;
-                if listen.port() == 0 || self.target.is_some() {
-                    return Err("dial service requires a nonzero listen port, not target".into());
-                }
-                if self.dynamic && !listen.ip().is_loopback() && self.socks5.is_none() {
-                    return Err("non-loopback SOCKS5 listener requires username and password".into());
-                }
-                if self.socks5.is_some() && !self.dynamic { return Err("socks5 only applies to dynamic H2 dial".into()); }
-            }
-            Mode::Accept => {
-                if self.listen.is_some() || self.socks5.is_some() {
-                    return Err("accept service does not take listen or socks5".into());
-                }
-                match (self.dynamic, self.target) {
-                    (true, None) => {},
-                    (false, Some(target)) if target.port() != 0 => {},
-                    _ => return Err("accept service requires either dynamic=true or a nonzero fixed target, not both".into()),
-                }
-            }
+        match (self.dynamic, self.target) {
+            (false, Some(target)) if target.port() != 0 => Ok(()),
+            (true, None) if mode == Mode::Accept && protocol == Protocol::H2 => Ok(()),
+            (true, _) if mode == Mode::Dial => Err("published dial service requires a fixed target".into()),
+            _ => Err("service requires a nonzero fixed target, or dynamic=true for an accept H2 service".into()),
         }
+    }
+}
+
+impl Forward {
+    fn validate(&self, mode: Mode, protocol: Protocol) -> Result<(), Error> {
+        if self.listen.port() == 0 { return Err("forward listen port must be nonzero".into()); }
+        if self.dynamic && (mode != Mode::Dial || protocol != Protocol::H2) {
+            return Err("dynamic forward requires dial H2".into());
+        }
+        if self.dynamic && !self.listen.ip().is_loopback() && self.socks5.is_none() {
+            return Err("non-loopback SOCKS5 listener requires username and password".into());
+        }
+        if self.socks5.is_some() && !self.dynamic { return Err("socks5 requires dynamic H2 forward".into()); }
         if let Some(auth) = &self.socks5 { auth.validate()?; }
         Ok(())
     }
@@ -252,87 +259,142 @@ impl FileConfig {
         }
         if self.max_connections == 0 { return Err("max_connections must be positive".into()); }
         if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IPv4)".into()); }
-        if self.services.is_empty() {
-            Service { listen: self.listen, target: self.target, dynamic: self.dynamic, socks5: self.socks5.clone(), tuning: None, ..Service::default() }
-                .validate(self.mode, self.protocol)?;
-        } else {
-            if self.listen.is_some() || self.target.is_some() || self.dynamic || self.socks5.is_some() {
-                return Err("use either top-level single-service options or [services.NAME], not both".into());
-            }
-            for (name, service) in &self.services {
-                services::validate_name(name)?;
-                service.validate(self.mode, self.protocol)
-                    .map_err(|e| format!("services.{name}: {e}"))?;
-            }
+        if self.services.is_empty() && self.forwards.is_empty() {
+            return Err("define at least one [services.NAME] or [forwards.NAME]".into());
         }
-        if self.services.values().any(|service| service.reverse) {
-            if self.mode == Mode::Accept && self.clients.is_none() {
-                return Err("reverse accept requires explicit [clients] certificate permissions".into());
-            }
-            if self.mode == Mode::Dial && self.protocol == Protocol::Tcp {
-                let standby = self.services.values().filter(|s| s.reverse)
-                    .try_fold(0usize, |sum, s| sum.checked_add(s.reverse_pool.unwrap_or(1)))
-                    .ok_or("reverse_pool sum overflow")?;
-                if standby > self.max_connections || (standby == self.max_connections && self.services.values().any(|s| !s.reverse)) {
-                    return Err("TCP reverse_pool must fit max_connections, leaving capacity for configured forward services".into());
-                }
+        for (name, service) in &self.services {
+            services::validate_name(name)?;
+            service.validate(self.mode, self.protocol).map_err(|e| format!("services.{name}: {e}"))?;
+        }
+        for (name, forward) in &self.forwards {
+            services::validate_name(name)?;
+            forward.validate(self.mode, self.protocol).map_err(|e| format!("forwards.{name}: {e}"))?;
+        }
+        if self.mode == Mode::Accept && self.clients.is_none()
+            && (self.tls.as_ref().is_some_and(|tls| tls.client_ca.is_some())
+                || self.has_dynamic() || !self.forwards.is_empty()) {
+            return Err("client certificate authentication requires explicit [clients.NAME] permissions; use [clients] to deny all".into());
+        }
+        if self.mode == Mode::Dial && self.protocol == Protocol::Tcp {
+            let standby = self.services.values()
+                .try_fold(0usize, |sum, s| sum.checked_add(s.reverse_pool.unwrap_or(1)))
+                .ok_or("reverse_pool sum overflow")?;
+            if standby > self.max_connections || (standby == self.max_connections && !self.forwards.is_empty()) {
+                return Err("TCP reverse_pool must fit max_connections, leaving capacity for configured forwards".into());
             }
         }
         if let Some(clients) = &self.clients {
-            if self.mode != Mode::Accept || self.services.is_empty() {
-                return Err("clients requires accept mode with named services".into());
-            }
+            if self.mode != Mode::Accept { return Err("clients is accept-only".into()); }
             for (identity, client) in clients {
                 services::validate_name(identity)?;
-                for (list, names, reverse) in [
-                    ("services", &client.services, false),
-                    ("reverse_services", &client.reverse_services, true),
-                ] {
-                    for service in names {
-                        match self.services.get(service) {
-                            Some(config) if config.reverse == reverse => {},
-                            Some(_) => return Err(format!("clients.{identity}.{list} has wrong direction for {service}").into()),
-                            None => return Err(format!("clients.{identity}.{list} references unknown service {service}").into()),
-                        }
+                for service in &client.services {
+                    if !self.services.contains_key(service) {
+                        return Err(format!("clients.{identity}.services references unknown published service {service}").into());
                     }
                 }
+
             }
         }
         Ok(())
     }
 
     fn has_dynamic(&self) -> bool {
-        self.dynamic || self.services.values().any(|service| service.dynamic)
+        self.services.values().any(|service| service.dynamic) || self.forwards.values().any(|forward| forward.dynamic)
+    }
+}
+
+impl RootConfig {
+    fn partition(self) -> Result<(Tuning, Vec<(String, FileConfig)>), Error> {
+        let Self { defaults, mut peers, mut listen, services, forwards, clients } = self;
+        let defaults = defaults.resolve(Tuning::default())?;
+        if listen.is_none() && peers.is_empty() {
+            return Err("define [listen] or at least one [peers.NAME]".into());
+        }
+        if listen.is_none() && clients.is_some() {
+            return Err("clients requires [listen]".into());
+        }
+        for name in peers.keys() { services::validate_name(name)?; }
+        for (name, service) in &services {
+            services::validate_name(name)?;
+            if service.peers.is_empty() && listen.is_none() {
+                return Err(format!("services.{name}: specify peers to publish to when there is no listener").into());
+            }
+            if service.peers.is_empty() && (service.reverse_pool.is_some() || service.tuning.is_some()) {
+                return Err(format!("services.{name}: tuning and reverse_pool apply only to outbound peers").into());
+            }
+            // A named client can access only services explicitly authorized
+            // by its ACL. On an unauthenticated fixed listener, do not silently
+            // expose services that were declared only for outbound peers.
+            if let Some(endpoint) = listen.as_mut() {
+                if clients.is_some() || service.peers.is_empty() {
+                    let mut local = service.clone();
+                    local.tuning = None;
+                    local.reverse_pool = None;
+                    endpoint.services.insert(name.clone(), local);
+                }
+            }
+            for peer in &service.peers {
+                let endpoint = peers.get_mut(peer)
+                    .ok_or_else(|| format!("services.{name}: unknown peer {peer}"))?;
+                endpoint.services.insert(name.clone(), service.clone());
+            }
+        }
+        for (name, forward) in forwards {
+            services::validate_name(&name)?;
+            services::validate_name(&forward.service)?;
+            match (&forward.peer, &forward.client) {
+                (Some(peer), None) => {
+                    let endpoint = peers.get_mut(peer)
+                        .ok_or_else(|| format!("forwards.{name}: unknown peer {peer}"))?;
+                    endpoint.forwards.insert(name, forward);
+                }
+                (None, Some(client)) => {
+                    if !clients.as_ref().is_some_and(|clients| clients.contains_key(client)) {
+                        return Err(format!("forwards.{name}: unknown client {client}").into());
+                    }
+                    let endpoint = listen.as_mut().ok_or("client forward requires [listen]")?;
+                    endpoint.forwards.insert(name, forward);
+                }
+                _ => return Err(format!("forwards.{name}: specify exactly one peer or client").into()),
+            }
+        }
+        let mut endpoints = Vec::new();
+        if let Some(mut listen) = listen {
+            listen.mode = Mode::Accept;
+            listen.clients = clients;
+            endpoints.push(("listen".into(), listen));
+        }
+        for (name, mut peer) in peers {
+            peer.mode = Mode::Dial;
+            endpoints.push((format!("peers.{name}"), peer));
+        }
+        Ok((defaults, endpoints))
     }
 }
 
 impl Settings {
-    /// A flat file selects one connection group. A [connections.NAME]
-    /// table can hold independent endpoints, each with its own services.
+    /// Peers initiate qtcp connections. The optional local listener accepts
+    /// them. Both roles can coexist in the same process without a mode flag.
     pub fn load_all(path: &Path) -> Result<Vec<(String, Self)>, Error> {
         let text = std::fs::read_to_string(path)?;
-        let mut value: toml::Value = toml::from_str(&text)?;
-        let defaults: TuningSpec = value.as_table_mut().ok_or("expected TOML table")?
-            .remove("defaults").map(|v| v.try_into()).transpose()?.unwrap_or_default();
-        let defaults = defaults.resolve(Tuning::default())?;
+        let root: RootConfig = toml::from_str(&text)?;
         let base = path.parent().unwrap_or(Path::new("."));
-        let groups = if value.get("connections").is_some() {
-            let multi: MultiFileConfig = value.try_into()?;
-            if multi.connections.is_empty() { return Err("connections must define at least one group".into()); }
-            multi.connections.into_iter().map(|(name, config)| {
-                services::validate_name(&name)?;
-                let settings = Self::from_config(config, base, defaults)
-                    .map_err(|e| format!("connections.{name}: {e}"))?;
-                Ok((name, settings))
-            }).collect::<Result<Vec<_>, Error>>()?
-        } else {
-            vec![("default".to_owned(), Self::from_config(value.try_into()?, base, defaults)?)]
-        };
+        Self::from_root(root, base)
+    }
+
+    fn from_root(root: RootConfig, base: &Path) -> Result<Vec<(String, Self)>, Error> {
+        let (defaults, endpoints) = root.partition()?;
+        let mut groups = Vec::new();
+        for (group, config) in endpoints {
+            let settings = Self::from_config(config, base, defaults)
+                .map_err(|e| format!("{group}: {e}"))?;
+            groups.push((group, settings));
+        }
         for (index, (name, a)) in groups.iter().enumerate() {
             for (other, b) in &groups[..index] {
                 if a.mode == b.mode && a.local_ip == b.local_ip && a.interface == b.interface
                     && a.wire_port == b.wire_port && (a.mode == Mode::Accept || a.peer_ip == b.peer_ip) {
-                    return Err(format!("connections.{name} conflicts with connections.{other}; combine their named services in one connection group").into());
+                    return Err(format!("{name} conflicts with {other}; combine their named services in one peer configuration").into());
                 }
             }
         }
@@ -341,24 +403,27 @@ impl Settings {
 
     fn from_config(config: FileConfig, base: &Path, defaults: Tuning) -> Result<Self, Error> {
         config.validate()?;
-        let requires_mtls = config.has_dynamic() || config.clients.is_some() || config.services.values().any(|s| s.reverse);
+        let requires_mtls = config.has_dynamic() || config.clients.is_some() || match config.mode { Mode::Dial => !config.services.is_empty(), Mode::Accept => !config.forwards.is_empty() };
         let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, requires_mtls)?;
         let client_permissions = config.clients.map(|clients| ClientPermissions::load(base, clients)).transpose()?;
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
         if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IPv4 addresses".into()); }
         let tuning = config.tuning.unwrap_or_default().resolve(defaults)?;
-        let mut service_tuning = BTreeMap::new();
-        for (name, service) in &config.services {
-            let effective = service.tuning.unwrap_or_default().resolve(tuning)
-                .map_err(|e| format!("services.{name}.tuning: {e}"))?;
-            if config.mode == Mode::Accept && service.tuning.is_some() {
-                return Err(format!("services.{name}.tuning: accept tuning belongs to the shared listener, not an individual service").into());
+        let resolve = |path: &str, spec: Option<TuningSpec>| -> Result<Tuning, Error> {
+            if config.mode == Mode::Accept && spec.is_some() {
+                return Err(format!("{path}.tuning: accept tuning belongs to the shared listener").into());
             }
-            service_tuning.insert(name.clone(), effective);
-        }
+            spec.unwrap_or_default().resolve(tuning).map_err(|e| format!("{path}.tuning: {e}").into())
+        };
+        let service_tuning = config.services.iter().map(|(name, service)| {
+            Ok((name.clone(), resolve(&format!("services.{name}"), service.tuning)?))
+        }).collect::<Result<BTreeMap<_, _>, Error>>()?;
+        let forward_tuning = config.forwards.iter().map(|(name, forward)| {
+            Ok((name.clone(), resolve(&format!("forwards.{name}"), forward.tuning)?))
+        }).collect::<Result<BTreeMap<_, _>, Error>>()?;
         if config.mode == Mode::Dial && config.protocol == Protocol::H2 {
             let mut profiles = Vec::new();
-            for effective in service_tuning.values() {
+            for effective in service_tuning.values().chain(forward_tuning.values()) {
                 if !profiles.contains(effective) { profiles.push(*effective); }
             }
             if profiles.len() > config.max_connections {
@@ -367,9 +432,9 @@ impl Settings {
         }
         Ok(Self {
             protocol: config.protocol, mode: config.mode, interface, local_ip, peer_ip: config.peer,
-            wire_port: config.port, listen: config.listen, target: config.target, dynamic: config.dynamic,
-            socks_auth: config.socks5, services: config.services, tls, client_permissions, manage_firewall: config.manage_firewall,
-            max_connections: config.max_connections, tuning, service_tuning,
+            wire_port: config.port, listen: None, target: None, dynamic: false,
+            socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
+            max_connections: config.max_connections, tuning, service_tuning, forward_tuning,
         })
     }
     /// Preserve the original explicit invocation for existing deployments.
@@ -379,6 +444,12 @@ impl Settings {
         };
         let protocol = match protocol.as_str() { "tcp" => Protocol::Tcp, "h2" => Protocol::H2, _ => return Err("expected tcp or h2".into()) };
         let mode = match mode.as_str() { "dial" => Mode::Dial, "accept" => Mode::Accept, _ => return Err("expected dial or accept".into()) };
+        // Positional mode has no identity/permission table. Do not let it
+        // bypass the named-client requirement by trusting an entire CA.
+        let cert_args = if extra.first().is_some_and(|arg| arg == "--tls") { &extra[1..] } else { extra };
+        if mode == Mode::Accept && cert_args.len() == 3 {
+            return Err("mTLS accept requires TOML [clients.NAME] permissions".into());
+        }
         let tls = TlsConfig::parse(mode == Mode::Dial, extra, protocol == Protocol::H2)?;
         let app: SocketAddr = app.parse()?;
         if !app.ip().is_loopback() || app.port() == 0 { return Err("legacy invocation requires loopback app endpoint; use TOML for other endpoints".into()); }
@@ -387,8 +458,8 @@ impl Settings {
             protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
-            dynamic: false, socks_auth: None, services: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
-            max_connections: default_connections(), tuning: Tuning { fixed_bps, ..Tuning::default() }, service_tuning: BTreeMap::new(),
+            dynamic: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
+            max_connections: default_connections(), tuning: Tuning { fixed_bps, ..Tuning::default() }, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
         })
     }
 }
@@ -397,155 +468,303 @@ impl Settings {
 mod tests {
     use super::*;
 
+    fn root(text: &str) -> RootConfig { toml::from_str(text).unwrap() }
+    fn endpoint(text: &str, name: &str) -> FileConfig {
+        root(text).partition().unwrap().1.into_iter().find(|(group, _)| group == name).unwrap().1
+    }
+
     #[test]
-    fn multiple_connection_groups_have_independent_services() {
-        let parsed: MultiFileConfig = toml::from_str(r#"
-[connections.one]
-protocol = "tcp"
-mode = "dial"
-peer = "192.0.2.1"
-[connections.one.services.web]
-listen = "127.0.0.1:8080"
-[connections.two]
-protocol = "tcp"
-mode = "dial"
-peer = "198.51.100.1"
-[connections.two.services.web]
-listen = "127.0.0.1:8081"
-"#).unwrap();
-        assert_eq!(parsed.connections.len(), 2);
-        assert_ne!(parsed.connections["one"].peer, parsed.connections["two"].peer);
-        assert!(parsed.connections.values().all(|c| c.validate().is_ok()));
+    fn shipped_examples_use_the_same_flat_schema() {
+        let server = root(include_str!("configs/server.toml"));
+        let client = root(include_str!("configs/client.toml"));
+        // The shipped client uses the NAS identity from the server template.
+        // It may connect to another server configured with that same template.
+        let nas = &server.clients.as_ref().unwrap()["nas"];
+        for peer in client.peers.values() {
+            assert_eq!(peer.tls.as_ref().unwrap().cert.as_ref(), Some(&nas.cert));
+        }
+        for forward in client.forwards.values() {
+            assert!(nas.services.contains(&forward.service));
+            assert!(server.services.contains_key(&forward.service));
+        }
+        for forward in server.forwards.values() {
+            assert_eq!(forward.client.as_deref(), Some("nas"));
+            for peer in client.peers.keys() {
+                assert!(client.services[&forward.service].peers.contains(peer));
+            }
+        }
+        for (example, expected_endpoints) in [(server, 1), (client, 2)] {
+            let (_, endpoints) = example.partition().unwrap();
+            assert_eq!(endpoints.len(), expected_endpoints);
+            for (_, endpoint) in endpoints { assert!(endpoint.validate().is_ok()); }
+        }
+    }
+
+    #[test]
+    fn outbound_publication_does_not_open_an_unauthenticated_listener() {
+        let config = r#"
+[listen]
+protocol="tcp"
+port=41000
+[peers.remote]
+protocol="tcp"
+port=42000
+peer="192.0.2.1"
+[services.public]
+target="127.0.0.1:80"
+[services.private]
+target="127.0.0.1:22"
+peers=["remote"]
+"#;
+        let (_, endpoints) = root(config).partition().unwrap();
+        assert!(endpoints[0].1.services.contains_key("public"));
+        assert!(!endpoints[0].1.services.contains_key("private"));
+        assert!(endpoints[1].1.services.contains_key("private"));
+        assert!(!endpoints[1].1.services.contains_key("public"));
+    }
+
+    #[test]
+    fn flat_registry_and_multiple_peer_roles_are_independent() {
+        let parsed = root(r#"
+[listen]
+protocol="tcp"
+port=41000
+interface="test"
+local_ip="192.0.2.2"
+
+[peers.one]
+protocol="tcp"
+port=41000
+peer="192.0.2.1"
+interface="test"
+local_ip="192.0.2.2"
+
+[peers.two]
+protocol="tcp"
+port=42000
+peer="198.51.100.1"
+interface="test"
+local_ip="192.0.2.2"
+
+[services.web]
+target="127.0.0.1:80"
+
+[forwards.web_a]
+peer="one"
+service="web"
+listen="127.0.0.1:8080"
+
+[forwards.web_b]
+peer="two"
+service="web"
+listen="127.0.0.1:8081"
+"#);
+        let configs = Settings::from_root(parsed, Path::new(".")).unwrap();
+        assert_eq!(configs.len(), 3);
+        assert_eq!(configs[0].0, "listen");
+        assert_eq!(configs[0].1.mode, Mode::Accept);
+        assert_eq!(configs[1].0, "peers.one");
+        assert_eq!(configs[1].1.mode, Mode::Dial);
+        assert_eq!(configs[2].1.wire_port, 42000);
+        assert_ne!(configs[1].1.peer_ip, configs[2].1.peer_ip);
+        assert_eq!(configs[1].1.forwards["web_a"].service, "web");
+        assert_eq!(configs[2].1.forwards["web_b"].service, "web");
+        assert!(Settings::from_root(root(""), Path::new(".")).is_err());
+        // There is only one public schema, no nesting or implicit mode.
+        assert!(toml::from_str::<RootConfig>("[peers.one]\nmode='dial'\nprotocol='tcp'\nport=1").is_err());
+        assert!(toml::from_str::<RootConfig>("[listen]\nprotocol='tcp'\nport=1\n[listen.services.web]\ntarget='127.0.0.1:80'").is_err());
+        assert!(toml::from_str::<RootConfig>("[connections.one]\nprotocol='tcp'").is_err());
     }
 
     #[test]
     fn named_services_share_transport_and_can_mix_fixed_and_dynamic_h2() {
-        let parsed: FileConfig = toml::from_str(r#"
-protocol = "h2"
-mode = "accept"
+        let parsed = endpoint(r#"
+[listen]
+protocol="h2"
+port=41000
 [services.web]
-target = "127.0.0.1:8080"
+target="127.0.0.1:8080"
 [services."出站"]
-dynamic = true
-"#).unwrap();
+dynamic=true
+[clients.demo]
+cert="client.pem"
+services=["web","出站"]
+"#, "listen");
         assert!(parsed.validate().is_ok());
         assert!(parsed.has_dynamic());
-        let mixed: FileConfig = toml::from_str(r#"
-protocol = "tcp"
-mode = "accept"
-target = "127.0.0.1:8081"
-[services.web]
-target = "127.0.0.1:8080"
-"#).unwrap();
-        assert!(mixed.validate().is_err());
+        assert!(toml::from_str::<RootConfig>("[services.web]\nlisten='127.0.0.1:80'").is_err());
     }
 
     #[test]
-    fn config_tuning_inherits_and_accept_rejects_service_scope() {
-        let defaults: TuningSpec = toml::from_str("rate_mbps=250\nreceive_mib=32").unwrap();
-        let defaults = defaults.resolve(Tuning::default()).unwrap();
-        let file: FileConfig = toml::from_str(r#"
+    fn tuning_inherits_and_accept_rejects_scope() {
+        let parsed = root(r#"
+[defaults]
+rate_mbps=250
+receive_mib=32
+[peers.main]
 protocol="tcp"
-mode="dial"
+port=41000
 peer="192.0.2.1"
 interface="test"
 local_ip="192.0.2.2"
-[tuning]
+[peers.main.tuning]
 window_gain=3.0
-[services.web]
+[forwards.web]
+peer="main"
+service="web"
 listen="127.0.0.1:8080"
-[services.web.tuning]
+[forwards.web.tuning]
 rate_mbps="auto"
 send_mib=16
-[services.ssh]
+[forwards.ssh]
+peer="main"
+service="ssh"
 listen="127.0.0.1:8081"
-"#).unwrap();
-        let config = Settings::from_config(file, Path::new("."), defaults).unwrap();
+"#);
+        let configs = Settings::from_root(parsed, Path::new(".")).unwrap();
+        let config = &configs[0].1;
         assert_eq!(config.tuning.fixed_bps, Some(250_000_000));
-        assert_eq!(config.service_tuning["web"].fixed_bps, None);
-        assert_eq!(config.service_tuning["web"].buffers.tx_bytes(), 16*1024*1024);
-        assert_eq!(config.service_tuning["web"].buffers.rx_bytes(), 32*1024*1024);
-        assert_eq!(config.service_tuning["web"].brutal.window_gain_tenths, 30);
-        assert_eq!(config.service_tuning["ssh"], config.tuning);
-        let server: FileConfig = toml::from_str(r#"
+        assert_eq!(config.forward_tuning["web"].fixed_bps, None);
+        assert_eq!(config.forward_tuning["web"].buffers.tx_bytes(), 16*1024*1024);
+        assert_eq!(config.forward_tuning["web"].buffers.rx_bytes(), 32*1024*1024);
+        assert_eq!(config.forward_tuning["web"].brutal.window_gain_tenths, 30);
+        assert_eq!(config.forward_tuning["ssh"], config.tuning);
+        assert!(root(r#"
+[listen]
 protocol="tcp"
-mode="accept"
-interface="test"
-local_ip="192.0.2.1"
+port=41000
 [services.web]
 target="127.0.0.1:8080"
 [services.web.tuning]
 rate_mbps=40
-"#).unwrap();
-        assert!(Settings::from_config(server, Path::new("."), defaults).is_err());
+"#).partition().is_err());
     }
 
     #[test]
-    fn reverse_direction_requires_authorized_accept_and_correct_endpoint() {
-        let server = r#"
+    fn explicit_client_forward_and_peer_publication() {
+        let spec = r#"
+[listen]
 protocol="tcp"
-mode="accept"
-[services.home]
-reverse=true
+port=41000
+[forwards.home]
+client="a"
+service="ssh"
 listen="127.0.0.1:10022"
 "#;
-        let no_acl: FileConfig = toml::from_str(server).unwrap();
-        assert!(no_acl.validate().is_err());
-        let with_acl: FileConfig = toml::from_str(&format!("{server}\n[clients.a]\ncert='client.pem'\nreverse_services=['home']")).unwrap();
+        assert!(root(spec).partition().is_err());
+        let with_acl = endpoint(&format!("{spec}\n[clients.a]\ncert='client.pem'"), "listen");
         assert!(with_acl.validate().is_ok());
-        let wrong: FileConfig = toml::from_str(&format!("{server}\n[clients.a]\ncert='client.pem'\nservices=['home']")).unwrap();
-        assert!(wrong.validate().is_err());
-        let dial: FileConfig = toml::from_str(r#"
+        let wrong = format!("{spec}\n[clients.a]\ncert='client.pem'\nservices=['home']");
+        assert!(endpoint(&wrong, "listen").validate().is_err());
+        let dial = endpoint(r#"
+[peers.primary]
 protocol="tcp"
-mode="dial"
+port=41000
 peer="192.0.2.1"
 max_connections=2
 [services.home]
-reverse=true
 target="127.0.0.1:22"
-[services.web]
+peers=["primary"]
+[forwards.web]
+peer="primary"
+service="web"
 listen="127.0.0.1:8080"
-"#).unwrap();
+"#, "peers.primary");
         assert!(dial.validate().is_ok());
-        let bad: FileConfig = toml::from_str(r#"
+        assert!(dial.services.contains_key("home"));
+        assert!(root(r#"
+[peers.primary]
 protocol="tcp"
-mode="dial"
+port=41000
 peer="192.0.2.1"
 [services.home]
-reverse=true
-listen="127.0.0.1:22"
-"#).unwrap();
-        assert!(bad.validate().is_err());
-        let old_rate = toml::from_str::<FileConfig>(r#"
+target="127.0.0.1:22"
+"#).partition().is_err()); // implicit publication prohibited
+        assert!(root(r#"
+[peers.primary]
 protocol="tcp"
-mode="accept"
-target="127.0.0.1:8080"
-rate_mbps=100
-"#);
-        assert!(old_rate.is_err());
+port=41000
+peer="192.0.2.1"
+[forwards.web]
+peer="missing"
+service="web"
+listen="127.0.0.1:8080"
+"#).partition().is_err());
+        assert!(root(r#"
+[listen]
+protocol="tcp"
+port=41000
+[clients.a]
+cert="client.pem"
+[forwards.home]
+client="a"
+peer="primary"
+service="web"
+listen="127.0.0.1:8080"
+"#).partition().is_err());
+        assert!(toml::from_str::<RootConfig>("[services.home]\nreverse=true\ntarget='127.0.0.1:22'").is_err());
     }
 
     #[test]
     fn client_permissions_require_named_accept_services_and_tls() {
         let server = r#"
-protocol = "tcp"
-mode = "accept"
+[listen]
+protocol="tcp"
+port=41000
 [services.web]
-target = "127.0.0.1:8080"
+target="127.0.0.1:8080"
 [clients.workstation]
-cert = "workstation.pem"
-services = ["web"]
+cert="workstation.pem"
+services=["web"]
 "#;
-        let config: FileConfig = toml::from_str(server).unwrap();
+        let config = endpoint(server, "listen");
         assert!(config.validate().is_ok());
         assert!(config.clients.is_some());
-        // Even fixed TCP must authenticate clients when permissions exist.
         assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::Tcp, true).is_err());
-        let unknown: FileConfig = toml::from_str(&server.replace(r#"["web"]"#, r#"["unknown"]"#)).unwrap();
+        let unknown = endpoint(&server.replace(r#"["web"]"#, r#"["unknown"]"#), "listen");
         assert!(unknown.validate().is_err());
-        let dial: FileConfig = toml::from_str(&server.replace("accept", "dial")
-            .replace("target", "listen").replace(r#"mode = "dial""#, "mode = \"dial\"\npeer = \"192.0.2.1\"")).unwrap();
-        assert!(dial.validate().is_err());
+        assert!(root("[clients.a]\ncert='client.pem'").partition().is_err());
+    }
+
+    #[test]
+    fn certificate_authentication_never_grants_ca_wide_access() {
+        let ca_only = r#"
+[listen]
+protocol="tcp"
+port=41000
+[listen.tls]
+cert="server.pem"
+key="server.key"
+client_ca="ca.pem"
+[services.web]
+target="127.0.0.1:8080"
+"#;
+        assert!(endpoint(ca_only, "listen").validate().is_err());
+        let named = endpoint(&format!("{ca_only}\n[clients.workstation]\ncert='client.pem'"), "listen");
+        assert!(named.validate().is_ok());
+        assert!(named.clients.as_ref().unwrap()["workstation"].services.is_empty());
+        assert!(endpoint(&format!("{ca_only}\n[clients]"), "listen").validate().is_ok());
+        let dynamic = r#"
+[listen]
+protocol="h2"
+port=41000
+[services.proxy]
+dynamic=true
+"#;
+        assert!(endpoint(dynamic, "listen").validate().is_err());
+        let old_cli = ["tcp", "accept", "test", "192.0.2.1", "192.0.2.2", "41000",
+            "127.0.0.1:8080", "--tls", "server.pem", "server.key", "ca.pem"].map(str::to_owned);
+        assert!(Settings::legacy(&old_cli).is_err());
+    }
+
+    #[test]
+    fn port_is_explicit() {
+        let config = "[listen]\nprotocol='tcp'\n[services.web]\ntarget='127.0.0.1:80'";
+        assert!(toml::from_str::<RootConfig>(config).is_err());
+        let explicit = config.replace("protocol='tcp'", "protocol='tcp'\nport=23456");
+        let explicit = endpoint(&explicit, "listen");
+        assert_eq!(explicit.port, 23456);
+        assert!(explicit.validate().is_ok());
     }
 
     #[test]
@@ -556,22 +775,13 @@ services = ["web"]
 
     #[test]
     fn wildcard_accept_does_not_require_a_peer_and_handles_isolated_route() {
-        let server: FileConfig = toml::from_str(r#"
-protocol = "tcp"
-mode = "accept"
-target = "127.0.0.1:8080"
-"#).unwrap();
+        let server = endpoint("[listen]\nprotocol='tcp'\nport=41000\n[services.web]\ntarget='127.0.0.1:80'", "listen");
         assert!(server.validate().is_ok());
         assert!(server.peer.is_none());
-        let client: FileConfig = toml::from_str(r#"
-protocol = "tcp"
-mode = "dial"
-listen = "127.0.0.1:8080"
-"#).unwrap();
+        let client = endpoint("[peers.main]\nprotocol='tcp'\nport=41000\n[forwards.web]\npeer='main'\nservice='web'\nlisten='127.0.0.1:80'", "peers.main");
         assert!(client.validate().is_err());
         let one = "2: veth0@if3 inet 192.0.2.1/30 scope global veth0";
-        assert_eq!(unique_local_address(one, None, None).unwrap(),
-            ("veth0".into(), "192.0.2.1".parse().unwrap()));
+        assert_eq!(unique_local_address(one, None, None).unwrap(), ("veth0".into(), "192.0.2.1".parse().unwrap()));
         let two = format!("{one}\n4: eth1 inet 198.51.100.2/24 scope global eth1");
         assert!(unique_local_address(&two, None, None).is_err());
         assert_eq!(unique_local_address(&two, Some("eth1"), None).unwrap().0, "eth1");
@@ -579,21 +789,26 @@ listen = "127.0.0.1:8080"
 
     #[test]
     fn dynamic_mode_requires_explicit_authenticated_listener_and_no_fixed_target() {
-        let client: FileConfig = toml::from_str(r#"
-protocol = "h2"
-mode = "dial"
-peer = "192.0.2.1"
-listen = "0.0.0.0:1080"
-dynamic = true
-"#).unwrap();
+        let client = endpoint(r#"
+[peers.main]
+protocol="h2"
+port=41000
+peer="192.0.2.1"
+[forwards.proxy]
+peer="main"
+service="proxy"
+listen="0.0.0.0:1080"
+dynamic=true
+"#, "peers.main");
         assert!(client.validate().is_err());
-        let peer: FileConfig = toml::from_str(r#"
-protocol = "h2"
-mode = "accept"
-peer = "192.0.2.1"
-dynamic = true
-target = "127.0.0.1:8080"
-"#).unwrap();
+        let peer = endpoint(r#"
+[listen]
+protocol="h2"
+port=41000
+[services.proxy]
+dynamic=true
+target="127.0.0.1:8080"
+"#, "listen");
         assert!(peer.validate().is_err());
         assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::H2, true).is_err());
     }

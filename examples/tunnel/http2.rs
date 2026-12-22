@@ -190,11 +190,6 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             }
             None => None,
         };
-        let Some(egress) = routing.select(name) else {
-            let status = if routing.is_forbidden(name) { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
-            reply.send_response(Response::builder().status(status).body(())?, true)?;
-            continue;
-        };
         let mut direction = req.headers().get_all(services::DIRECTION_HEADER).iter();
         let reverse = match (direction.next(), direction.next()) {
             (None, None) => false,
@@ -203,6 +198,11 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
                 reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
                 continue;
             }
+        };
+        let Some(egress) = routing.select(name, reverse) else {
+            let status = if routing.is_forbidden(name, reverse) { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
+            reply.send_response(Response::builder().status(status).body(())?, true)?;
+            continue;
         };
         let egress = match egress {
             Egress::Reverse(broker) if reverse && req.uri().authority().is_some_and(|a| a.as_str() == AUTHORITY) => {

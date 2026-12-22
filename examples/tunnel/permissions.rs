@@ -14,12 +14,10 @@ pub struct ClientSpec {
     pub cert: PathBuf,
     #[serde(default)]
     pub services: BTreeSet<String>,
-    #[serde(default)]
-    pub reverse_services: BTreeSet<String>,
 }
 
 struct Client {
-    name: String,
+    name: Arc<str>,
     services: Arc<BTreeSet<String>>,
 }
 
@@ -34,7 +32,7 @@ impl ClientPermissions {
             let path = path.to_str().ok_or("client certificate path is not UTF-8")?;
             let cert = tls_config::certs(path).map_err(|e| format!("clients.{name}.cert: {e}"))?;
             let leaf = cert[0].as_ref().to_vec();
-            if clients.insert(leaf, Client { name: name.clone(), services: Arc::new(spec.services.into_iter().chain(spec.reverse_services).collect()) }).is_some() {
+            if clients.insert(leaf, Client { name: Arc::from(name.as_str()), services: Arc::new(spec.services) }).is_some() {
                 return Err(format!("clients.{name}: duplicate leaf certificate; assign it to only one identity").into());
             }
         }
@@ -55,7 +53,7 @@ pub fn authorize(permissions: Option<&ClientPermissions>, certificates: Option<&
         Some(permissions) => {
             let client = permissions.identify(certificates)?;
             eprintln!("authenticated qtcp client [{}]", client.name);
-            routing.restrict(client.services.clone())
+            routing.restrict(client.services.clone(), client.name.clone())
         }
     }
 }
@@ -63,12 +61,12 @@ pub fn authorize(permissions: Option<&ClientPermissions>, certificates: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::Egress;
+    use crate::{services::{Egress, NamedRoutes}, reverse::Broker};
     #[test]
     fn exact_leaf_identity_and_deny_by_default() {
         let web = Egress::Fixed("127.0.0.1:80".parse().unwrap());
         let ssh = Egress::Fixed("127.0.0.1:22".parse().unwrap());
-        let routing = Routing::Named(Arc::new(BTreeMap::from([("web".into(), web), ("ssh".into(), ssh)])));
+        let routing = Routing::Named(Arc::new(NamedRoutes { services: BTreeMap::from([("web".into(), web), ("ssh".into(), ssh)]), forwards: BTreeMap::from([("b".into(), BTreeMap::from([("web".into(), Egress::Reverse(Arc::new(Broker::default())))]))]) }));
         let acl = ClientPermissions(Arc::new(BTreeMap::from([
             (vec![1], Client { name: "a".into(), services: Arc::new(BTreeSet::from(["web".into()])) }),
             (vec![2], Client { name: "b".into(), services: Arc::new(BTreeSet::from(["ssh".into()])) }),
@@ -77,16 +75,20 @@ mod tests {
         let b = [CertificateDer::from(vec![2])];
         let other = [CertificateDer::from(vec![3]), CertificateDer::from(vec![1])];
         let ar = authorize(Some(&acl), Some(&a), routing.clone()).unwrap();
-        assert!(ar.select(Some("web")).is_some());
-        assert!(ar.select(Some("ssh")).is_none());
-        assert!(ar.is_forbidden(Some("ssh")));
-        assert!(!ar.is_forbidden(Some("unknown")));
+        assert!(ar.select(Some("web"), false).is_some());
+        assert!(ar.select(Some("ssh"), false).is_none());
+        assert!(ar.is_forbidden(Some("ssh"), false));
+        assert!(!ar.is_forbidden(Some("unknown"), false));
         let br = authorize(Some(&acl), Some(&b), routing.clone()).unwrap();
-        assert!(br.select(Some("ssh")).is_some());
-        assert!(br.select(Some("web")).is_none());
+        assert!(br.select(Some("ssh"), false).is_some());
+        assert!(br.select(Some("web"), false).is_none());
+        assert!(ar.is_forbidden(Some("web"), true));
+        assert!(ar.select(Some("web"), true).is_none());
+        assert!(matches!(br.select(Some("web"), true), Some(Egress::Reverse(_))));
+        assert!(br.is_forbidden(Some("web"), false));
         assert!(authorize(Some(&acl), Some(&other), routing.clone()).is_err());
         assert!(authorize(Some(&acl), None, routing.clone()).is_err());
         assert!(authorize(Some(&ClientPermissions(Arc::new(BTreeMap::new()))), Some(&a), routing.clone()).is_err());
-        assert!(authorize(None, None, routing).unwrap().select(Some("ssh")).is_some());
+        assert!(authorize(None, None, routing).unwrap().select(Some("ssh"), false).is_some());
     }
 }
