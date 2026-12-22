@@ -1105,23 +1105,9 @@ impl Engine {
                 mark_one(i, &mut self.tx[i], len - 1 - i - later_unsacked);
             }
         } else if let Some(bits) = self.unsacked_bits.as_ref() {
-            let limit = bits.front + scan_end;
-            let mut later_unsacked = 0;
-            for (word_i, &word) in bits.words.iter().enumerate().rev() {
-                let base = word_i * 64;
-                let mask = rack_bitmap::low_mask(limit.saturating_sub(base));
-                // Newer SACKed records still count towards the segment
-                // threshold, even though we needn't load their journal slots.
-                later_unsacked += (word & !mask).count_ones() as usize;
-                let mut remaining = word & mask;
-                while remaining != 0 {
-                    let (bit, rest) = rack_bitmap::pop_highest(remaining);
-                    remaining = rest;
-                    let i = word_i * 64 + bit as usize - bits.front;
-                    mark_one(i, &mut self.tx[i], len - 1 - i - later_unsacked);
-                    later_unsacked += 1;
-                }
-            }
+            rack_bitmap::scan_reverse(&bits.words, bits.front, len, scan_end, |i, later_sacked| {
+                mark_one(i, &mut self.tx[i], later_sacked);
+            });
         } else {
             let mut later_sacked = 0;
             for (i, x) in self.tx.iter_mut().enumerate().rev() {
