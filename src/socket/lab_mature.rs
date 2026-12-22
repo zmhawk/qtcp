@@ -183,31 +183,19 @@ pub(super) struct UnsackedBits {
 
 impl UnsackedBits {
     fn push(&mut self, deque_offset: usize) {
-        let pos = self.front + deque_offset;
-        let word = pos / 64;
-        if self.words.len() <= word {
-            debug_assert_eq!(word, self.words.len());
-            self.words.push_back(0);
-        }
-        self.words[word] = rack_bitmap::set_bit(self.words[word], pos % 64);
+        rack_bitmap::push_record(&mut self.words, self.front, deque_offset);
     }
 
-    fn pop(&mut self) {
-        self.words[0] = rack_bitmap::clear_bit(self.words[0], self.front);
-        let (front, rollover) = rack_bitmap::advance_front(self.front);
-        if rollover { self.words.pop_front(); }
-        self.front = front;
+    fn pop(&mut self, len_before: usize) {
+        self.front = rack_bitmap::pop_record(&mut self.words, self.front, len_before);
     }
 
-    fn remove(&mut self, deque_offset: usize) {
-        let pos = self.front + deque_offset;
-        let word = &mut self.words[pos / 64];
-        *word = rack_bitmap::clear_bit(*word, pos % 64);
+    fn remove(&mut self, len: usize, deque_offset: usize) {
+        rack_bitmap::remove_record(&mut self.words, self.front, len, deque_offset);
     }
 
     fn clear(&mut self) {
-        self.words.clear();
-        self.front = 0;
+        self.front = rack_bitmap::clear_records(&mut self.words);
     }
 }
 
@@ -818,7 +806,7 @@ impl Engine {
             if tracking_feedback && !x.sacked {
                 x.sample_feedback(&mut feedback_sample, Some(false));
             }
-            if let Some(bits) = self.unsacked_bits.as_mut() { bits.pop(); }
+            if let Some(bits) = self.unsacked_bits.as_mut() { bits.pop(self.tx.len() + 1); }
             if let Some(index) = self.unsacked_index.as_mut() {
                 index.ordinals.remove(&index.front);
                 index.front += 1;
@@ -908,7 +896,7 @@ impl Engine {
                     let begin = self.tx.partition_point(|x| x.hi <= left).max(end);
                     end = self.tx.partition_point(|x| x.lo < right).max(begin);
                     for i in begin..end {
-                        if observe(&mut self.tx[i]) { bits.remove(i); }
+                        if observe(&mut self.tx[i]) { bits.remove(self.tx.len(), i); }
                     }
                 }
             } else if let Some(index) = self.unsacked_index.as_mut() {
@@ -1390,7 +1378,7 @@ mod tests {
                 for k in [70, 90, 132] {
                     e.tx[k].sacked = true;
                     e.pipe_bytes -= e.tx[k].len();
-                    if let Some(bits) = e.unsacked_bits.as_mut() { bits.remove(k); }
+                    if let Some(bits) = e.unsacked_bits.as_mut() { bits.remove(e.tx.len(), k); }
                 }
                 e.latest = Some((ms(64), seq + 6500, Duration::from_millis(100)));
                 e.min_rtt = Some(Duration::from_millis(100));
