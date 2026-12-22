@@ -109,6 +109,8 @@ pub struct LinuxTcpTxStats {
     /// Aggregates routed in software while automatic link resolution is unavailable.
     pub native_gso_route_fallbacks: u64,
     pub native_gso_route_ready: bool,
+    pub native_gso_cached_routes: usize,
+    pub native_gso_ready_routes: usize,
 }
 
 #[derive(Default)]
@@ -739,7 +741,10 @@ impl LinuxTcpTx {
         if schedule.is_none() && self.pending.is_empty() {
             if let Some(native) = self.native_gso.as_mut().filter(|_| !v6) {
                 let route_ready = match &self.route_service {
-                    Some(service) => match service.current() {
+                    Some(service) => match service.current(super::linux_link_route::RouteKey {
+                        local: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[26..30]).unwrap()),
+                        peer: Ipv4Addr::from(<[u8; 4]>::try_from(&frame[30..34]).unwrap()),
+                    }) {
                         Some(route) => {
                             native.ethernet[..6].copy_from_slice(&route.next_hop);
                             native.ethernet[6..12].copy_from_slice(&route.source);
@@ -1301,14 +1306,28 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     /// OUTPUT, NAT or other L3 security policy equivalence.
     #[cfg(feature = "segmentation-offload")]
     pub fn enable_native_link_gso_auto(&mut self, interface: &str) -> io::Result<()> {
-        let peer = self.peer.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
-            "native link GSO requires one explicitly configured peer; wildcard listener uses the routed backend"))?;
-        let (IpAddr::V4(local), IpAddr::V4(peer)) = (self.local, peer) else {
+        let IpAddr::V4(local) = self.local else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "native link GSO is IPv4-only; routed IPv6 batching remains available",
             ));
         };
+        let initial = match self.peer {
+            Some(IpAddr::V4(peer)) => Some(super::linux_link_route::RouteKey { local, peer }),
+            None => None,
+            Some(IpAddr::V6(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "native link GSO is IPv4-only",
+                ));
+            }
+        };
+        if interface.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native link GSO requires an explicitly scoped Ethernet interface",
+            ));
+        }
         // The link socket is installed only after the monitor starts. Its
         // placeholder addresses are never used without a resolved route.
         let native = NativeGso::new(interface, [0; 6], [0; 6])?;
@@ -1317,8 +1336,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             self.fd.try_clone()?,
             interface.to_owned(),
             native.destination.sll_ifindex as u32,
-            local,
-            peer,
+            initial,
             MTU,
         )?;
         self.tx.native_gso = Some(native);
@@ -1507,12 +1525,14 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         let mut stats = self.tx.stats;
         #[cfg(feature = "segmentation-offload")]
         {
-            stats.native_gso_route_ready = self.tx.native_gso.is_some()
-                && self
-                    .tx
-                    .route_service
-                    .as_ref()
-                    .is_none_or(|service| service.current().is_some());
+            if let Some(service) = &self.tx.route_service {
+                let (cached, ready) = service.counts();
+                stats.native_gso_cached_routes = cached;
+                stats.native_gso_ready_routes = ready;
+                stats.native_gso_route_ready = ready > 0;
+            } else {
+                stats.native_gso_route_ready = self.tx.native_gso.is_some();
+            }
         }
         stats
     }
@@ -2608,6 +2628,160 @@ mod tx_tests {
             2,
             "{:?}",
             device.tx_stats()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated network namespace and CAP_NET_ADMIN"]
+    fn wildcard_native_gso_selects_each_peers_route() {
+        use super::super::linux_link_route::RouteKey;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        assert_ne!(
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+            std::fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        let ip = |args: &[&str]| {
+            let output = Command::new("ip").args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "ip {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        ip(&[
+            "link",
+            "add",
+            "qtcp-test",
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "qtcp-peer",
+        ]);
+        ip(&["addr", "add", "192.0.2.1/24", "dev", "qtcp-test"]);
+        ip(&["addr", "add", "192.0.2.4/24", "dev", "qtcp-test"]);
+        ip(&["link", "set", "qtcp-test", "up"]);
+        ip(&["link", "set", "qtcp-peer", "up"]);
+        let mut device =
+            LinuxTcpDevice::<1200>::listen("qtcp-test", Ipv4Addr::UNSPECIFIED, 12345).unwrap();
+        device.enable_native_link_gso_auto("qtcp-test").unwrap();
+        let first = RouteKey {
+            local: Ipv4Addr::new(192, 0, 2, 1),
+            peer: Ipv4Addr::new(192, 0, 2, 2),
+        };
+        let second = RouteKey {
+            local: Ipv4Addr::new(192, 0, 2, 4),
+            peer: Ipv4Addr::new(192, 0, 2, 3),
+        };
+        let first_mac = [2, 0, 0, 0, 0, 2];
+        let second_mac = [2, 0, 0, 0, 0, 3];
+        ip(&[
+            "neigh",
+            "replace",
+            "192.0.2.2",
+            "lladdr",
+            "02:00:00:00:00:02",
+            "nud",
+            "permanent",
+            "dev",
+            "qtcp-test",
+        ]);
+        ip(&[
+            "neigh",
+            "replace",
+            "192.0.2.3",
+            "lladdr",
+            "02:00:00:00:00:03",
+            "nud",
+            "permanent",
+            "dev",
+            "qtcp-test",
+        ]);
+        let wait_route = |device: &LinuxTcpDevice<1200>, key, expected| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut matching_since = None;
+            loop {
+                let route = device
+                    .tx
+                    .route_service
+                    .as_ref()
+                    .unwrap()
+                    .current(key)
+                    .map(|route| route.next_hop);
+                if route == expected {
+                    let since = matching_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(200) {
+                        break;
+                    }
+                } else {
+                    matching_since = None;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{key:?}: {route:?} did not reach {expected:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let send_train = |device: &mut LinuxTcpDevice<1200>, key: RouteKey| {
+            let len = 40 + 102;
+            device.tx.work = vec![0; len + 14];
+            let ip = &mut device.tx.work[14..];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            ip[8] = 64;
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&key.local.octets());
+            ip[16..20].copy_from_slice(&key.peer.octets());
+            ip[20..24].copy_from_slice(&[0x30, 0x39, 0x30, 0x3a]);
+            ip[32] = 0x50;
+            ip[33] = 0x10;
+            device
+                .tx
+                .send_train(device.fd.as_raw_fd(), 1200, len, 40, None);
+        };
+        send_train(&mut device, first);
+        send_train(&mut device, second);
+        assert_eq!(device.tx_stats().native_gso_route_fallbacks, 2);
+        wait_route(&device, first, Some(first_mac));
+        wait_route(&device, second, Some(second_mac));
+        for (key, mac) in [(first, first_mac), (second, second_mac), (first, first_mac)] {
+            send_train(&mut device, key);
+            assert_eq!(&device.tx.native_gso.as_ref().unwrap().ethernet[..6], &mac);
+        }
+        assert_eq!(
+            device.tx_stats().native_gso_trains,
+            3,
+            "{:?}",
+            device.tx_stats()
+        );
+        assert_eq!(device.tx_stats().native_gso_ready_routes, 2);
+        // A route MTU smaller than the configured train's segment size must
+        // disable GSO only for that address pair.
+        ip(&[
+            "route",
+            "replace",
+            "192.0.2.3/32",
+            "dev",
+            "qtcp-test",
+            "mtu",
+            "1000",
+        ]);
+        wait_route(&device, second, None);
+        wait_route(&device, first, Some(first_mac));
+        send_train(&mut device, second);
+        send_train(&mut device, first);
+        assert_eq!(device.tx_stats().native_gso_route_fallbacks, 3);
+        assert_eq!(device.tx_stats().native_gso_trains, 4);
+        ip(&["route", "del", "192.0.2.3/32", "dev", "qtcp-test"]);
+        wait_route(&device, second, Some(second_mac));
+        send_train(&mut device, second);
+        assert_eq!(device.tx_stats().native_gso_trains, 5);
+        assert_eq!(
+            &device.tx.native_gso.as_ref().unwrap().ethernet[..6],
+            &second_mac
         );
     }
 
