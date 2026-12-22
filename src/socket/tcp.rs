@@ -721,6 +721,10 @@ struct LabPacer {
     bypass_lab_gate: bool,
     lab_credit_train: bool,
     lab_debt_cap_us: u16,
+    // Production Smart Brutal: preserve elapsed wire credit while runnable,
+    // but do not bank credit during application/window stalls.
+    elapsed_credit: bool,
+    credit_idle: bool,
     // Optional small-flight pacing credit. Never changes BBR's rate estimate or window.
     short_spacing_us: u32,
     short_window_until: Option<Instant>,
@@ -756,6 +760,30 @@ impl LabPacer {
         payload_bps.saturating_mul(mss.saturating_add(headers)).div_ceil(mss)
     }
 
+    fn mark_credit_idle(&mut self) {
+        if self.elapsed_credit {
+            self.credit_idle = true;
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    fn update_wire_rate(&mut self, now: Instant, wire_rate: u64) {
+        if self.elapsed_credit
+            && let (LabPacing::Fixed(old), Some(next)) = (self.mode, self.next)
+            && old != wire_rate && old != 0 && wire_rate != 0
+        {
+            // A rate change must not revalue already earned/spent wire bytes.
+            let delta = i128::from(next.total_micros()) - i128::from(now.total_micros());
+            let scaled = delta.saturating_mul(i128::from(old));
+            let rate = i128::from(wire_rate);
+            let revised = if scaled > 0 { scaled.saturating_add(rate - 1) / rate } else { scaled / rate };
+            self.next = Some(Instant::from_micros(
+                (i128::from(now.total_micros()) + revised).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            ));
+        }
+        self.mode = LabPacing::Fixed(wire_rate);
+    }
+
     fn quantum(&self, startup: bool) -> i64 {
         if startup { 0 } else { i64::from(self.quantum_us) }
     }
@@ -786,6 +814,15 @@ impl LabPacer {
     #[cfg(feature = "segmentation-offload")]
     fn segment_credit(&self, now: Instant, wire_bytes: usize, startup: bool) -> usize {
         if self.bypass_lab_gate && !startup { return 44; }
+        if self.elapsed_credit {
+            if self.credit_idle { return 1; }
+            let (LabPacing::Fixed(bps), Some(next)) = (self.mode, self.next) else { return 1; };
+            // Charge exactly the same virtual wire time as sent(). Do not
+            // discard overdue slots when the OS wakes the sender late.
+            let elapsed = now.total_micros().saturating_sub(next.total_micros()).max(0) as u128;
+            let cost = (wire_bytes as u128 * 8_000_000).max(1);
+            return (elapsed.saturating_mul(u128::from(bps)) / cost + 1).min(44) as usize;
+        }
         if let Some(period) = self.credit_train_period(startup) {
             let LabPacing::Fixed(bps) = self.mode else { return 1; };
             let Some(next) = self.next else { return 1; };
@@ -881,6 +918,11 @@ impl LabPacer {
         let q = self.quantum(startup);
         let train_period = self.credit_train_period(startup);
         let base = match (prev, late) {
+            (Some(prev), _) if self.elapsed_credit => {
+                // Keep elapsed credit while runnable; after a real idle or
+                // window stall discard historical credit, not future debt.
+                if self.credit_idle { prev.max(now) } else { prev }
+            }
             (Some(prev), Some(late)) if train_period.is_some() => {
                 let limit = train_period.unwrap().saturating_mul(4);
                 if late >= 0 { prev.max(now.saturating_sub(limit)) } else { now }
@@ -908,6 +950,7 @@ impl LabPacer {
             self.lab_clock_ledger[2] = self.lab_clock_ledger[2].saturating_add(u64::from(skipped != 0));
         }
         self.next = Some(Instant::from_micros(base.saturating_add(delay)));
+        self.credit_idle = false;
         self.packets += 1;
         self.wire_bytes += bytes as u64;
     }
@@ -1648,6 +1691,7 @@ impl<'a> Socket<'a> {
             phase_after_startup: self.lab_pacer.phase_after_startup,
             quantum_us: self.lab_pacer.quantum_us,
             lab_debt_cap_us: self.lab_pacer.lab_debt_cap_us,
+            elapsed_credit: self.lab_pacer.elapsed_credit,
             short_spacing_us: self.lab_pacer.short_spacing_us,
             trace: self.lab_pacer.trace,
             ..LabPacer::default()
@@ -2105,7 +2149,9 @@ impl<'a> Socket<'a> {
                 };
                 if capable && self.set_lab_sparse_gso_train(true) {
                     self.set_lab_pacing_quantum(1600);
-                    self.set_lab_pacing_debt_cap(3200);
+                    if !self.lab_pacer.elapsed_credit {
+                        self.set_lab_pacing_debt_cap(3200);
+                    }
                 }
             }
         }
@@ -2441,6 +2487,10 @@ impl<'a> Socket<'a> {
     pub fn set_lab_pacing_clock(&mut self, phase: bool, trace: bool, after_startup: bool) {
         self.lab_pacer.phase_after_startup = after_startup;
         self.lab_pacer.phase = phase;
+        if !phase {
+            self.lab_pacer.elapsed_credit = false;
+            self.lab_pacer.credit_idle = false;
+        }
         self.lab_pacer.trace = trace;
     }
 
@@ -2798,7 +2848,10 @@ impl<'a> Socket<'a> {
             if self.lab_mature_head() {
                 let m = self.lab_mature.as_ref().unwrap();
                 if m.in_recovery() || m.waiting_to_enter() {
-                    return if m.has_loss() { 0 } else { window.saturating_sub(m.pipe()) };
+                    // Dispatch selects eligible repairs before new data. The
+                    // same in-flight budget applies to both; pending loss alone
+                    // does not make remaining window credit unavailable.
+                    return window.saturating_sub(m.pipe());
                 }
             }
             let flight = self.lab_delivery.as_ref().map_or(self.flight_size(), |s| {
@@ -3290,6 +3343,7 @@ impl<'a> Socket<'a> {
         self.set_lab_rack_loss_options(true, false);
         self.set_lab_brutal_rack_rto(false);
         self.set_lab_pacing_clock(config.phase_pacing, false, false);
+        self.lab_pacer.elapsed_credit = config.phase_pacing;
         if config.repair_copies {
             // Bootstrap the plan, then derive the number of extras from ACK/SACK
             // feedback. The online budget already has a five-extra maximum.
@@ -5148,13 +5202,16 @@ impl<'a> Socket<'a> {
             .filter(|t| t.due <= cx.now()).map(|t| (t.seq, t.len));
         #[cfg(not(feature = "alloc"))]
         let repair_copy: Option<(TcpSeqNumber, usize)> = None;
-        if multi.is_some()
+        let data_ready = multi.is_some()
             || head_copy.is_some()
             || repair_copy.is_some()
             || rack_repair.is_some()
             || tlp_due
-            || (!data_gated && self.seq_to_transmit(cx))
-        {
+            || (!data_gated && self.seq_to_transmit(cx));
+        if !data_ready && !pace_hold {
+            self.lab_pacer.mark_credit_idle();
+        }
+        if data_ready {
             // If we have data to transmit and it fits into partner's window, do it.
             tcp_trace!("outgoing segment will send data or flags");
         } else if self.ack_to_transmit() && self.delayed_ack_expired(cx.now()) {
@@ -5707,7 +5764,7 @@ impl<'a> Socket<'a> {
                 // using full-size data segments; tiny packets still pay their headers.
                 let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(wire_headers)).max(1) as u64;
                 let wire_rate = b.rate().saturating_mul(mss + wire_headers as u64).div_ceil(mss);
-                self.lab_pacer.mode = LabPacing::Fixed(wire_rate);
+                self.lab_pacer.update_wire_rate(cx.now(), wire_rate);
             }
             #[cfg(feature = "alloc")]
             let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
@@ -5823,6 +5880,19 @@ impl<'a> Socket<'a> {
         self.remote_last_seq = self
             .remote_last_seq
             .max(repr.seq_number + repr.segment_len());
+        if repr.segment_len() > 0 && self.lab_pacer.elapsed_credit
+            && (self.tx_queued() <= self.flight_size()
+                || self.remote_win_len <= self.flight_size()
+                || self.cwnd_remaining() == 0)
+        {
+            #[cfg(feature = "alloc")]
+            let repair_pending = self.lab_mature.as_ref().is_some_and(|m| m.has_loss());
+            #[cfg(not(feature = "alloc"))]
+            let repair_pending = false;
+            if !repair_pending {
+                self.lab_pacer.mark_credit_idle();
+            }
+        }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
 
@@ -8232,6 +8302,59 @@ mod test {
         q.release(2);
         assert!(q.bytes(0, 1).is_empty());
         assert!(q.ranges.is_empty());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn model_recovery_retains_window_credit_and_prioritizes_repair() {
+        for bbr in [false, true] {
+            let mut s = socket_established();
+            s.state = State::Closed;
+            if bbr {
+                s.set_lab_bbr_next();
+            } else {
+                assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+            }
+            s.set_lab_pacing(LabPacing::Disabled);
+            s.set_lab_tlp(false);
+            s.state = State::Established;
+            s.remote_has_sack = true;
+            s.remote_win_len = 64;
+            s.remote_mss = 8;
+            s.set_nagle_enabled(false);
+            let base = s.local_seq_no;
+            assert_eq!(s.send_slice(b"01234567abcdefgh").unwrap(), 16);
+            recv!(s, time 0, Ok(TcpRepr {
+                seq_number: base,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"01234567",
+                ..RECV_TEMPL
+            }));
+            let m = s.lab_mature.as_mut().unwrap();
+            assert!(m.force_head());
+            assert!(m.waiting_to_enter());
+            assert!(s.cwnd_remaining() > 0);
+            let high = s.remote_last_seq;
+            s.lab_mature.as_mut().unwrap().enter_model_window(high);
+            let m = s.lab_mature.as_ref().unwrap();
+            assert!(m.in_recovery() && m.has_loss());
+            assert_eq!(s.cwnd_remaining(), s.lab_recovery_window().unwrap().saturating_sub(m.pipe()));
+            // Even with positive new-data credit, the known lost head is sent first.
+            recv!(s, time 1, Ok(TcpRepr {
+                seq_number: base,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"01234567",
+                ..RECV_TEMPL
+            }));
+            assert!(s.lab_mature.as_ref().unwrap().in_recovery());
+            // No cumulative ACK of the retransmission is necessary to send new bytes.
+            recv!(s, time 2, Ok(TcpRepr {
+                seq_number: base + 8,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"abcdefgh",
+                ..RECV_TEMPL
+            }));
+        }
     }
 
     #[cfg(feature = "alloc")]
@@ -10688,7 +10811,7 @@ mod test {
             1_000_000 // 40 Mbps × 100 ms / 8 × 2
         );
         assert_eq!(s.qtcp_sack_span, Some(6144));
-        assert!(s.lab_pacer.phase);
+        assert!(s.lab_pacer.phase && s.lab_pacer.elapsed_credit);
         assert_eq!(s.lab_second_copy_probability_inputs(), Some([100_000, 10]));
         let m = s.lab_mature.as_ref().unwrap();
         assert!(m.copy_loss_feedback.is_some());
@@ -10705,7 +10828,7 @@ mod test {
             phase_pacing: false, repair_copies: false, controlled_sack: false,
             fallback_bps: 35_000_000, ..SmartBrutalConfig::default()
         }));
-        assert!(!s.lab_pacer.phase);
+        assert!(!s.lab_pacer.phase && !s.lab_pacer.elapsed_credit);
         assert!(s.qtcp_sack_span.is_none());
         assert!(s.lab_second_copy_probability_inputs().is_none());
         assert!(s.lab_mature.as_ref().unwrap().copy_loss_feedback.is_none());
@@ -10945,6 +11068,96 @@ mod test {
         assert_eq!(s.lab_tlp_counts(), [1, 0, 0]);
         assert_eq!(s.lab_pacing_counts(), [2, 86]);
         recv_nothing!(s,time 789);
+    }
+
+    #[test]
+    fn elapsed_pacing_keeps_late_credit_drains_it_and_resets_only_on_idle() {
+        let mut p = LabPacer {
+            elapsed_credit: true,
+            trace: true,
+            mode: LabPacing::Fixed(80_000_000),
+            ..LabPacer::default()
+        };
+        let us = Instant::from_micros;
+        p.sent(us(0), 1000, 0, 0, false);
+        // OS woke 5 ms late; subsequent sends consume old wire slots.
+        for i in 1..=50 {
+            assert_eq!(p.next, Some(us(i * 100)));
+            p.sent(us(5000), 1000, 0, 0, false);
+        }
+        assert_eq!(p.deadline(false), Some(us(5100)));
+        assert_eq!(p.lab_clock_ledger[1], 0);
+        p.mark_credit_idle();
+        p.sent(us(100_000), 1000, 0, 0, false);
+        assert_eq!(p.next, Some(us(100_100)));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_empty_send_queue_does_not_bank_pacing_credit() {
+        let mut s = socket_established();
+        s.state = State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        s.remote_mss = 8;
+        s.set_nagle_enabled(false);
+        s.set_lab_tlp(false);
+        let start = s.local_seq_no;
+        s.send_slice(b"01234567").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: start, ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"01234567", ..RECV_TEMPL
+        }));
+        assert!(s.lab_pacer.credit_idle);
+        send!(s, time 1, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(start + 8),
+            window_len: 64, ..SEND_TEMPL
+        });
+        s.send_slice(b"abcdefghABCDEFGH").unwrap();
+        recv!(s, time 100, Ok(TcpRepr {
+            seq_number: start + 8, ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"abcdefgh", ..RECV_TEMPL
+        }));
+        assert!(s.lab_pacer.next.unwrap() > Instant::from_millis(100));
+        recv_nothing!(s, time 100);
+    }
+
+    #[cfg(feature = "segmentation-offload")]
+    #[test]
+    fn elapsed_pacing_batches_only_earned_slots_across_late_wakes() {
+        let mut p = LabPacer {
+            elapsed_credit: true,
+            quantum_us: 1600,
+            mode: LabPacing::Fixed(80_000_000),
+            ..LabPacer::default()
+        };
+        let us = Instant::from_micros;
+        p.sent(us(0), 1000, 0, 0, false);
+        assert_eq!(p.segment_credit(us(4000), 1000, false), 40);
+        p.sent(us(4000), 40_000, 0, 0, false);
+        assert_eq!(p.next, Some(us(4100)));
+        p.mark_credit_idle();
+        assert_eq!(p.segment_credit(us(100_000), 1000, false), 1);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn elapsed_pacing_rate_change_preserves_earned_bytes() {
+        let mut p = LabPacer {
+            elapsed_credit: true,
+            mode: LabPacing::Fixed(80_000_000),
+            next: Some(Instant::from_micros(100)),
+            ..LabPacer::default()
+        };
+        let us = Instant::from_micros;
+        p.update_wire_rate(us(1100), 160_000_000);
+        assert_eq!(p.next, Some(us(600)));
+        p.update_wire_rate(us(1100), 80_000_000);
+        assert_eq!(p.next, Some(us(100)));
+        p.next = Some(us(2100));
+        p.update_wire_rate(us(1100), 160_000_000);
+        assert_eq!(p.next, Some(us(1600)));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! The qtcp device thread drives the protocol; applications read/write the
 //! socket buffers directly. No loopback TCP relay or additional byte queue.
 use smoltcp::{
-    iface::{Config, Interface, SocketHandle, SocketSet},
+    iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     phy::{LinuxTcpDevice, LinuxTcpPorts},
     socket::tcp::{HostedBufferConfig, SmartBrutalConfig, Socket, State},
     time::{Duration as QDuration, Instant},
@@ -432,7 +432,10 @@ impl Reactor {
                     }
                 }
 
-                self.iface.poll(Instant::now(), &mut self.dev, sockets);
+                let progressed = matches!(
+                    self.iface.poll(Instant::now(), &mut self.dev, sockets),
+                    PollResult::SocketStateChanged
+                );
                 for i in (0..awaiting.len()).rev() {
                     let h = awaiting[i];
                     match sockets.get::<Socket>(h).state() {
@@ -474,8 +477,11 @@ impl Reactor {
                         w.wake();
                     }
                 }
-                self.iface
-                    .poll_egress(Instant::now(), &mut self.dev, sockets);
+                let flushed = matches!(
+                    self.iface
+                        .poll_egress(Instant::now(), &mut self.dev, sockets),
+                    PollResult::SocketStateChanged
+                );
                 for h in retired {
                     sockets.remove(h);
                     active.remove(&h);
@@ -485,9 +491,15 @@ impl Reactor {
                         .tx_retry_delay()
                         .map_or(10_000, |d| d.as_micros().clamp(1, 10_000) as u64)
                 } else {
-                    self.iface
+                    let delay = self
+                        .iface
                         .poll_delay(Instant::now(), sockets)
-                        .map_or(10_000, |d| d.total_micros().clamp(25, 10_000))
+                        .map_or(10_000, |d| d.total_micros());
+                    if delay == 0 && (progressed || flushed) {
+                        0
+                    } else {
+                        delay.clamp(25, 10_000)
+                    }
                 }
             };
             // Deliver outside the lock: a canceled receiver can drop a stream.
@@ -498,6 +510,12 @@ impl Reactor {
                 let _ = self.accepted.send(stream);
             }
 
+            // Do not sleep through an already-due send after a pass
+            // that made progress; yield the socket lock to the app instead.
+            if micros == 0 {
+                std::thread::yield_now();
+                continue;
+            }
             let mut watched = [
                 libc::pollfd {
                     fd: self.notify.fd.as_raw_fd(),
