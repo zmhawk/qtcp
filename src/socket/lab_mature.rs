@@ -2,6 +2,9 @@
 use super::{Duration, Instant, LabSackBoard, TcpSeqNumber};
 use alloc::{boxed::Box, collections::{BTreeSet, VecDeque}, vec::Vec};
 
+#[path = "../verified/rack_bitmap.rs"]
+mod rack_bitmap;
+
 const TRACKED: usize = 8192;
 
 #[derive(Debug)]
@@ -183,21 +186,20 @@ impl UnsackedBits {
             debug_assert_eq!(word, self.words.len());
             self.words.push_back(0);
         }
-        self.words[word] |= 1 << (pos % 64);
+        self.words[word] = rack_bitmap::set_bit(self.words[word], pos % 64);
     }
 
     fn pop(&mut self) {
-        self.words[0] &= !(1 << self.front);
-        self.front += 1;
-        if self.front == 64 {
-            self.words.pop_front();
-            self.front = 0;
-        }
+        self.words[0] = rack_bitmap::clear_bit(self.words[0], self.front);
+        let (front, rollover) = rack_bitmap::advance_front(self.front);
+        if rollover { self.words.pop_front(); }
+        self.front = front;
     }
 
     fn remove(&mut self, deque_offset: usize) {
         let pos = self.front + deque_offset;
-        self.words[pos / 64] &= !(1 << (pos % 64));
+        let word = &mut self.words[pos / 64];
+        *word = rack_bitmap::clear_bit(*word, pos % 64);
     }
 
     fn clear(&mut self) {
@@ -940,10 +942,11 @@ impl Engine {
                 for (word_i, word) in bits.words.iter_mut().enumerate() {
                     let mut remaining = *word;
                     while remaining != 0 {
-                        let bit = remaining.trailing_zeros() as usize;
-                        remaining &= remaining - 1;
+                        let (bit, rest) = rack_bitmap::pop_lowest(remaining);
+                        remaining = rest;
+                        let bit = bit as usize;
                         let i = word_i * 64 + bit - bits.front;
-                        if observe(&mut self.tx[i]) { *word &= !(1 << bit); }
+                        if observe(&mut self.tx[i]) { *word = rack_bitmap::clear_bit(*word, bit); }
                     }
                 }
             } else {
@@ -1142,19 +1145,15 @@ impl Engine {
             let mut later_unsacked = 0;
             for (word_i, &word) in bits.words.iter().enumerate().rev() {
                 let base = word_i * 64;
-                let mask = match limit.saturating_sub(base) {
-                    0 => 0,
-                    n if n < 64 => (1u64 << n) - 1,
-                    _ => u64::MAX,
-                };
+                let mask = rack_bitmap::low_mask(limit.saturating_sub(base));
                 // Newer SACKed records still count towards the segment
                 // threshold, even though we needn't load their journal slots.
                 later_unsacked += (word & !mask).count_ones() as usize;
                 let mut remaining = word & mask;
                 while remaining != 0 {
-                    let bit = 63 - remaining.leading_zeros() as usize;
-                    remaining &= !(1 << bit);
-                    let i = word_i * 64 + bit - bits.front;
+                    let (bit, rest) = rack_bitmap::pop_highest(remaining);
+                    remaining = rest;
+                    let i = word_i * 64 + bit as usize - bits.front;
                     mark_one(i, &mut self.tx[i], len - 1 - i - later_unsacked);
                     later_unsacked += 1;
                 }
