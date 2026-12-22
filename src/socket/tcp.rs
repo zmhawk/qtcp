@@ -741,6 +741,9 @@ pub enum LabPacing {
     Fixed(u64),
 }
 
+#[path = "../verified/pacing.rs"]
+mod verified_pacing;
+
 #[derive(Debug, Default)]
 struct LabPacer {
     mode: LabPacing,
@@ -862,9 +865,8 @@ impl LabPacer {
             let (LabPacing::Fixed(bps), Some(next)) = (self.mode, self.next) else { return 1; };
             // Charge exactly the same virtual wire time as sent(). Do not
             // discard overdue slots when the OS wakes the sender late.
-            let elapsed = now.total_micros().saturating_sub(next.total_micros()).max(0) as u128;
-            let cost = (wire_bytes as u128 * 8_000_000).max(1);
-            return (elapsed.saturating_mul(u128::from(bps)) / cost + 1).min(44) as usize;
+            let elapsed = now.total_micros().saturating_sub(next.total_micros()).max(0) as u64;
+            return verified_pacing::elapsed_segments(elapsed, wire_bytes, bps);
         }
         if let Some(period) = self.credit_train_period(startup) {
             let LabPacing::Fixed(bps) = self.mode else { return 1; };
@@ -920,9 +922,7 @@ impl LabPacer {
         // Use 10 ms until the first RTT observation, then a 1 ms model floor.
         let delay_us = match self.mode {
             LabPacing::Disabled => return,
-            LabPacing::Fixed(bits) => (bytes as u64)
-                .saturating_mul(8_000_000)
-                .div_ceil(bits.max(1)),
+            LabPacing::Fixed(bits) => verified_pacing::fixed_delay(bytes as u64, bits),
             LabPacing::Model => {
                 let rtt = if srtt_ms == 0 {
                     10_000
@@ -964,7 +964,7 @@ impl LabPacer {
             (Some(prev), _) if self.elapsed_credit => {
                 // Keep elapsed credit while runnable; after a real idle or
                 // window stall discard historical credit, not future debt.
-                if self.credit_idle { prev.max(now) } else { prev }
+                verified_pacing::elapsed_base(prev, now, self.credit_idle)
             }
             (Some(prev), Some(late)) if train_period.is_some() => {
                 let limit = train_period.unwrap().saturating_mul(4);
@@ -6047,8 +6047,8 @@ impl<'a> Socket<'a> {
         {
             let now = cx.now();
             let first = self.lab_pacer.next.unwrap_or(now);
-            let first = if self.lab_pacer.credit_idle { first.max(now) } else { first };
-            packet_meta.tx_pacing = Some((first.total_micros(), rate));
+            let first = verified_pacing::elapsed_base(first.total_micros(), now.total_micros(), self.lab_pacer.credit_idle);
+            packet_meta.tx_pacing = Some((first, rate));
         }
         emit(cx, packet_meta, (ip_repr, repr))?;
         #[cfg(feature = "alloc")]
@@ -6213,7 +6213,7 @@ impl<'a> Socket<'a> {
             let startup = self.lab_bbr.as_ref().is_some_and(|b| b.startup());
             #[cfg(not(feature = "alloc"))]
             let startup = false;
-            let segments = repr.payload.len().div_ceil(wire_mss);
+            let (segments, wire_bytes) = verified_pacing::wire_charge(repr.payload.len(), wire_headers, wire_mss);
             #[cfg(feature = "segmentation-offload")]
             let next_mode = {
                 let mode = self.lab_pacer.mode;
@@ -6223,7 +6223,7 @@ impl<'a> Socket<'a> {
                 mode
             };
             self.lab_pacer.sent(
-                cx.now(), wire_headers * segments + repr.payload.len(),
+                cx.now(), wire_bytes,
                 self.congestion_controller.inner().window(), self.rtte.srtt, startup,
             );
             #[cfg(feature = "segmentation-offload")]

@@ -71,6 +71,10 @@ Linux 隔离链路：300 ms RTT、100 Mbps 瓶颈，注入标称 10% 正向丢�
 
 [运行 qtcp Tunnel](examples/TUNNELS.md)。单一程序支持透明 TCP 与 HTTP/2 CONNECT 两种固定目标转发模式，共用 qtcp 数据面；TCP 可选 TLS 1.3，H2 默认启用 TLS 1.3。
 
+## 形式化验证
+
+关键数据面算法逐步接入 Verus，验证的是正常 Rust 构建直接使用的执行代码，而非独立简化模型。当前覆盖分段边界、序列号和 SACK 范围、发送缓存块选择、RACK 位图、重传副本概率与 pacing 记账中的指定性质。证明注解不参与普通运行时；完整协议状态与真实性能仍由回归和实测验证。见 [验证范围与复现方式](verification/README.md)。
+
 ## 构建与复测（实验工具）
 
 在 Linux 上构建实验发送端：
