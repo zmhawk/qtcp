@@ -238,6 +238,37 @@ pub fn loss_timing(already_lost:bool, latest:i64,sent:i64,later_sequence:bool,
     }
 }
 
+/// The time-sorted RTO index may stop at a later-than-evidence key or
+/// an unrepresentable deadline. An equal-time key still requires the
+/// existing serial comparison, which the caller performs independently.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match result {
+        Some((at,due)) => sent<=latest && at as int==sent as int+rtt as int+reo as int
+            && (due <==> now>=at),
+        None => sent>latest || sent as int+rtt as int+reo as int>i64::MAX,
+    },
+))]
+pub fn indexed_time_candidate(sent:i64,latest:i64,rtt:u64,reo:u64,now:i64)->Option<(i64,bool)> {
+    if sent>latest { return None; }
+    match deadline(sent,rtt,reo) {Some(at)=>Some((at,now>=at)),None=>None}
+}
+
+#[cfg(qtcp_verus)]
+verus! {
+/// All later keys have at least this deadline. If the current key cannot
+/// supply newer-evidence loss timing, neither can any strictly later
+/// time in the cutoff case; if its deadline is future, the suffix is
+/// also not due (whether or not its serial tie-break would be eligible).
+pub proof fn time_index_cutoff_monotone(first:i64,later:i64,latest:i64,rtt:u64,reo:u64,now:i64)
+    requires first<=later,
+    ensures
+        first>latest ==> later>latest,
+        first as int+rtt as int+reo as int>i64::MAX ==> later as int+rtt as int+reo as int>i64::MAX,
+        first as int+rtt as int+reo as int>now ==> later as int+rtt as int+reo as int>now,
+        first as int+rtt as int+reo as int<=later as int+rtt as int+reo as int,
+{}
+}
 /// Exact binary search of a monotonically true-then-false prefix in a
 /// contiguous journal slice. The wrapper below retains the head.
 #[inline]

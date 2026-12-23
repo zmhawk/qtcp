@@ -40,6 +40,31 @@ struct Segment {
     tail_probed: bool,
 }
 
+/// An exact index used only during the exceptional preserved-RTO lifetime.
+/// Record identity is monotonically allocated on initial send and never reused.
+/// Time ordering does not rely on wrap-prone TCP sequence ordering.
+#[derive(Debug, Default)]
+struct RtoTimeIndex {
+    pending: BTreeSet<(i64,u64)>,
+    lost: BTreeSet<u64>,
+    due: Vec<((i64,u64),usize)>,
+}
+
+impl RtoTimeIndex {
+    fn insert(&mut self, x: &Segment) {
+        if !x.sacked {
+            if x.lost { self.lost.insert(x.record_id); }
+            else { self.pending.insert((x.sent.total_micros(),x.record_id)); }
+        }
+    }
+    fn remove(&mut self, x: &Segment) {
+        if !x.sacked {
+            if x.lost { self.lost.remove(&x.record_id); }
+            else { self.pending.remove(&(x.sent.total_micros(),x.record_id)); }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RecoveryTailProbe {
     pub(super) seq: TcpSeqNumber,
@@ -310,6 +335,7 @@ pub(super) struct Engine {
     // use their old conservative paths. The lifetime telemetry counter
     // must not permanently disable them after the prefix is gone.
     rto_scan_until: Option<TcpSeqNumber>,
+    rto_time_index: Option<Box<RtoTimeIndex>>,
     pub(super) preserved_rtos: u64,
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
@@ -538,6 +564,16 @@ impl Engine {
         self.rto_head_end.is_some()
     }
 
+    fn rebuild_rto_time_index(&mut self) {
+        self.rto_time_index = None;
+        if self.rto_scan_until.is_none() || !self.defer_ack_marks || self.unsacked_bits.is_none()
+            || self.rack_sack_threshold || self.head_rescue || self.loss_trace.is_some()
+            || self.tx.iter().any(|x| x.record_id==0) { return; }
+        let mut index = Box::<RtoTimeIndex>::default();
+        for x in &self.tx { index.insert(x); }
+        self.rto_time_index=Some(index);
+    }
+
     pub(super) fn preserve_rto(
         &mut self,
         ack: TcpSeqNumber,
@@ -618,6 +654,7 @@ impl Engine {
         self.repair_floor = 0;
         self.lost = true;
         self.rto_scan_until = Some(high);
+        self.rebuild_rto_time_index();
         self.preserved_rtos += 1;
         self.enter_model_window(high);
         true
@@ -630,6 +667,7 @@ impl Engine {
         self.rto_first_repair = None;
         self.repair_floor = 0;
         self.rto_scan_until = None;
+        self.rto_time_index = None;
         self.tx.clear();
         self.scan_time_invalid = false;
         if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
@@ -729,6 +767,8 @@ impl Engine {
                 lost: false,
                 sacked: false,
             });
+            if identity==0 { self.rto_time_index=None; }
+            if let Some(index) = self.rto_time_index.as_mut() { index.insert(self.tx.back().unwrap()); }
         } else if let Some(i) = (!is_new)
             .then(|| {
                 self.tx
@@ -771,10 +811,12 @@ impl Engine {
             }
             self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
                 Some(tx.first_sent.total_micros()), now.total_micros());
+            if let Some(index)=self.rto_time_index.as_mut() { index.remove(tx); }
             tx.sent = now;
             tx.attempt_id=rack_record::allocate_identity(&mut self.identity_counter);
             tx.retries = rack_record::next_retry(tx.retries);
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
+            if let Some(index)=self.rto_time_index.as_mut() { index.insert(tx); }
             self.counts[1] += 1;
         } else {
             self.note_fallback(if is_new {1} else {4},lo,hi,frontier,ack,now);
@@ -825,6 +867,7 @@ impl Engine {
         }
         if self.rto_scan_until.is_some_and(|end| ack.rack_endpoint_reached(end)) {
             self.rto_scan_until = None;
+            self.rto_time_index = None;
         }
         if self.rto_head_end.is_some_and(|end| ack.rack_endpoint_reached(end)) {
             self.rto_head_end = None;
@@ -897,6 +940,7 @@ impl Engine {
         let mut feedback_sample = [0; 4];
         while self.tx.front().is_some_and(|x| x.lo.rack_whole_ack(x.hi,ack)) {
             let mut x = self.tx.pop_front().unwrap();
+            if let Some(index)=self.rto_time_index.as_mut() { index.remove(&x); }
             self.repair_floor = self.repair_floor.saturating_sub(1);
             if tracking_feedback && !x.sacked {
                 x.sample_feedback(&mut feedback_sample, Some(false));
@@ -972,6 +1016,7 @@ impl Engine {
                 if delivered {
                     if tracking_feedback { x.sample_feedback(&mut feedback_sample, Some(false)); }
                     fresh_sack = true;
+                    if let Some(index)=self.rto_time_index.as_mut() { index.remove(x); }
                     bytes += x.mark_received(&mut self.pipe_bytes, self.cache_pipe);
                     consider(x);
                 }
@@ -1093,6 +1138,9 @@ impl Engine {
     }
 
     pub(super) fn mark(&mut self, now: Instant) -> bool {
+        if self.rack_sack_threshold || self.head_rescue || self.loss_trace.is_some() {
+            self.rto_time_index=None;
+        }
         let mut newly_declared=false;
         if self.pending_ack_mark.take().is_some() { self.ack_mark_counts[1] += 1; }
         self.mature_at = None;
@@ -1117,6 +1165,7 @@ impl Engine {
                     if !x.lost && let Some(trace) = self.loss_trace.as_mut() { trace.record(now, x, 3); }
                     x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                 }
+                if self.rto_time_index.is_some() { self.rebuild_rto_time_index(); }
             } else {
                 self.mature_at = self.rto_head_deadline;
                 self.lost = head_lost;
@@ -1213,6 +1262,56 @@ impl Engine {
                 earliest = earliest.min(i);
             }
         };
+        if let Some(index) = self.rto_time_index.as_mut() {
+            // Uniform REO in the time-only mode: among ordered pending keys,
+            // deadlines are monotone. A future or unreachable deadline
+            // precludes every later time; equal-time evidence still uses
+            // the original serial comparison for each record.
+            let mut future=None;
+            let mut valid=true;
+            let known_floor=index.lost.first().map(|id|
+                self.tx.binary_search_by_key(id,|x|x.record_id).ok().filter(|&i| {
+                    self.tx[i].lost && !self.tx[i].sacked
+                }));
+            if known_floor==Some(None) { valid=false; }
+            index.due.clear();
+            if valid && let Some((latest,end,rtt,reo))=evidence {
+                for &key in &index.pending {
+                    let (sent,id)=key;
+                    let Some((at,due))=rack_timing::indexed_time_candidate(sent,latest.total_micros(),rtt.total_micros(),reo.total_micros(),now.total_micros()) else { break; };
+                    let Ok(i)=self.tx.binary_search_by_key(&id,|x|x.record_id) else {valid=false;break;};
+                    let x=&self.tx[i];
+                    if x.sacked || x.lost || x.sent.total_micros()!=sent {valid=false;break;}
+                    // A later transmission cannot be evidence for itself. At
+                    // an equal clock tick, retain the TCP serial tie-break.
+                    if sent==latest.total_micros() && !(end>x.hi) { continue; }
+                    if !due {
+                        future=Some(Instant::from_micros(at));
+                        break;
+                    }
+                    index.due.push((key,i));
+                }
+            }
+            if valid {
+                let mut floor=known_floor.flatten();
+                for (key,i) in index.due.drain(..) {
+                    mark_one(i,&mut self.tx[i],0);
+                    index.pending.remove(&key);
+                    index.lost.insert(key.1);
+                    floor=Some(floor.map_or(i,|old|old.min(i)));
+                }
+                // mark_one only runs genuinely due records. The first pending
+                // future deadline is exact; already lost records require no visit.
+                drop(mark_one);
+                if let Some(at)=future { self.mature_at=Some(self.mature_at.map_or(at,|old|old.min(at))); }
+                self.lost=floor.is_some();
+                self.repair_floor=floor.unwrap_or(0);
+                return newly_declared;
+            }
+            // Fail closed to the original full scan if an indexed record
+            // cannot be resolved. No classification was applied yet.
+            self.rto_time_index=None;
+        }
         if let Some(index) = self.unsacked_index.as_ref() {
             let len = self.tx.len();
             for (later_unsacked, ordinal) in index.ordinals.iter().rev().enumerate() {
@@ -1242,7 +1341,9 @@ impl Engine {
 
     pub(super) fn force_head(&mut self) -> bool {
         if let Some(x) = self.tx.front_mut().filter(|x| !x.sacked && !x.lost && x.retries == 0) {
+            if let Some(index)=self.rto_time_index.as_mut() { index.remove(x); }
             x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
+            if let Some(index)=self.rto_time_index.as_mut() { index.insert(x); }
             self.lost = true;
             self.repair_floor = 0;
             self.declared_loss_bytes=prr_accounting::charge_loss(self.declared_loss_bytes,x.len()).0;
@@ -2326,6 +2427,187 @@ mod tests {
                                 // journal record must not double its charge.
                                 e.sent(lo,lo+len,high,ms(time+1),ack);
                             }
+                            time+=1;
+                        }
+                    }
+                }
+                check(&full,&cached,ack,high);
+            }
+            for e in [&mut full,&mut cached] { e.rto(ack,high); }
+            check(&full,&cached,ack,high);
+            assert_eq!(cached.pipe(),0);
+        }
+    }
+
+    #[test]
+    fn rto_time_index_equal_clock_and_unreachable_deadline_match_full_scan() {
+        for start in [TcpSeqNumber(i32::MAX-180),TcpSeqNumber(-180)] {
+            for sent in [0, i64::MAX-1000] {
+                let build=|| {
+                    let mut e=Engine {cache_pipe:true,defer_ack_marks:true,unsacked_bits:Some(Box::default()),
+                        preserve_on_rto:true,..Engine::default()};
+                    let clock=Instant::from_micros(sent);
+                    for i in 0..5 {
+                        let lo=start+i*100;
+                        e.sent(lo,lo+100,lo,clock,start);
+                    }
+                    e.rto_scan_until=Some(start+500);
+                    e.min_rtt=Some(Duration::from_micros(1000));
+                    e.srtt=e.min_rtt;
+                    e.latest=Some((clock,start+300,Duration::from_micros(1000)));
+                    e.rebuild_rto_time_index();
+                    e
+                };
+                let mut indexed=build();
+                let mut full=build();
+                full.rto_time_index=None;
+                for now in [sent, sent.saturating_add(1500),i64::MAX] {
+                    assert_eq!(indexed.mark(Instant::from_micros(now)),full.mark(Instant::from_micros(now)));
+                    assert_eq!(indexed.mature_at,full.mature_at);
+                    assert_eq!(indexed.repair_floor,full.repair_floor);
+                    assert_eq!(indexed.counts,full.counts);
+                    assert_eq!(indexed.pipe(),full.pipe());
+                    assert!(indexed.tx.iter().zip(&full.tx).all(|(a,b)|a.lost==b.lost));
+                }
+                if sent==0 { assert_eq!(indexed.tx.iter().filter(|x| x.lost).count(),2); }
+                else { assert!(!indexed.lost); }
+            }
+        }
+    }
+
+    #[test]
+    fn rto_time_index_identity_exhaustion_falls_back_without_disabling_repairs() {
+        let mut e=Engine {identity_counter:u64::MAX-1,cache_pipe:true,defer_ack_marks:true,
+            unsacked_bits:Some(Box::default()),preserve_on_rto:true,..Engine::default()};
+        let start=TcpSeqNumber(100);
+        e.sent(start,start+100,start,ms(0),start);
+        assert!(e.preserve_rto(start,start+100,1000,false,ms(300),None));
+        assert!(e.rto_time_index.is_some());
+        e.sent(start+100,start+200,start+100,ms(301),start);
+        assert!(e.rto_time_index.is_none());
+        assert_eq!(e.next_with_credit(start,1000,1000),Some((start,100)));
+    }
+
+    #[test]
+    fn preserved_rto_time_index_matches_forced_full_mark_through_random_lifetimes() {
+        for seed in 1..=48u64 {
+            let mut state=seed;
+            let mut draw=|| {
+                state=state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state>>32) as usize
+            };
+            let start=if seed%2==0 {TcpSeqNumber(i32::MAX-200)} else {TcpSeqNumber(-200)};
+            let make=|| Engine {
+                cache_pipe:true, defer_ack_marks:true, unsacked_bits:Some(Box::default()),sack_cursor:true,
+                sack_history:Some(Box::default()),preserve_on_rto:true,
+                rack_rto_age:seed%3==0,rto_head_only:seed%3==1,
+                rack_sack_threshold:false,rack_retrans_evidence:true, ..Engine::default()
+            };
+            let mut full=make();
+            let mut cached=make();
+            let mut board=LabSackBoard::default();
+            let mut ack=start;
+            let mut high=start;
+            let mut time=0i64;
+            let check=|full:&Engine,cached:&Engine,ack:TcpSeqNumber,high:TcpSeqNumber| {
+                assert_eq!(cached.pipe(),cached.scan_pipe(),"seed={seed}");
+                assert_eq!(cached.pipe(),full.pipe(),"seed={seed}");
+                assert_eq!(cached.declared_loss_bytes,full.declared_loss_bytes,"seed={seed}");
+                assert_eq!(cached.lost,full.lost,"seed={seed}");
+                assert_eq!(cached.repair_floor,full.repair_floor,"seed={seed}");
+                assert_eq!(cached.mature_at,full.mature_at,"seed={seed}");
+                assert_eq!(cached.counts,full.counts,"seed={seed}");
+                assert_eq!(cached.tx.len(),full.tx.len());
+                assert!(full.rto_time_index.is_none());
+                if let Some(index)=cached.rto_time_index.as_ref() {
+                    let mut expected=RtoTimeIndex::default();
+                    for x in &cached.tx { expected.insert(x); }
+                    assert_eq!(index.pending,expected.pending,"seed={seed}");
+                    assert_eq!(index.lost,expected.lost,"seed={seed}");
+                }
+                assert!(cached.tx.iter().zip(&full.tx).all(|(a,b)|
+                    a.lo==b.lo&&a.hi==b.hi&&a.sacked==b.sacked&&a.lost==b.lost));
+                for e in [full,cached] {
+                    let mut cursor=e.until.unwrap_or(ack);
+                    let mut id=0;
+                    for x in &e.tx {
+                        assert_eq!(x.lo,cursor,"seed={seed}");
+                        assert!(x.len()>0 && x.record_id>id && x.attempt_id>=x.record_id);
+                        cursor=x.hi;
+                        id=x.record_id;
+                    }
+                    assert_eq!(cursor,high,"seed={seed}");
+                    let bits=e.unsacked_bits.as_ref().unwrap();
+                    let size=bits.front+e.tx.len();
+                    assert_eq!(bits.words.len(),size.div_ceil(64));
+                    for p in 0..bits.words.len()*64 {
+                        let set=bits.words[p/64]&(1<<(p%64))!=0;
+                        assert_eq!(set,p>=bits.front&&p<size&&!e.tx[p-bits.front].sacked,"seed={seed}");
+                    }
+                    assert_eq!(e.pipe(),e.tx.iter().filter(|x|!x.sacked&&!x.lost).map(Segment::len).sum::<usize>());
+                    assert!(e.repair_floor<=e.tx.len());
+                    assert!(e.tx.iter().take(e.repair_floor).all(|x|!x.lost||x.sacked));
+                }
+            };
+            for _ in 0..80 {
+                let hi=high+1+draw()%300;
+                time+=1;
+                for e in [&mut full,&mut cached] { e.sent(high,hi,high,ms(time),ack); }
+                high=hi;
+                check(&full,&cached,ack,high);
+            }
+            assert!(full.preserve_rto(ack,high,50_000,false,ms(time+300),Some(Duration::from_millis(300))));
+            assert!(cached.preserve_rto(ack,high,50_000,false,ms(time+300),Some(Duration::from_millis(300))));
+            assert!(cached.rto_time_index.is_some());
+            full.rto_time_index=None;
+            time+=300;
+            for _ in 0..600 {
+                time+=1+(draw()%20) as i64;
+                let rem=high-ack;
+                match draw()%10 {
+                    0..=2 if rem<40_000 => {
+                        let hi=high+1+draw()%300;
+                        for e in [&mut full,&mut cached] { e.sent(high,hi,high,ms(time),ack); }
+                        high=hi;
+                    }
+                    3..=5 if rem>0 => {
+                        let old=ack;
+                        // Some cumulative ACKs stop inside a segment.
+                        if draw()%3==0 {ack=ack+draw()%(rem.min(2000)+1);}
+                        let rem=high-ack;
+                        let reports=if rem>2 {
+                            core::array::from_fn(|_| {
+                                let a=ack+1+draw()%(rem-1);
+                                let b=a+1+draw()%(high-a);
+                                Some((a.0 as u32,b.0 as u32))
+                            })
+                        } else {[None;3]};
+                        board.observe(ack,high,reports);
+                        for e in [&mut full,&mut cached] {
+                            e.acknowledge(ack,old,ms(time),&board,reports,100);
+                            e.acknowledge(ack,ack,ms(time),&board,reports,100);
+                        }
+                    }
+                    6 => {for e in [&mut full,&mut cached] { e.mark(ms(time)); }}
+                    7 => {
+                        assert_eq!(full.force_head(),cached.force_head());
+                    }
+                    8 if rem>0 => {
+                        let r=full.preserve_rto(ack,high,50_000,false,ms(time),Some(Duration::from_millis(300)));
+                        assert_eq!(r,cached.preserve_rto(ack,high,50_000,false,ms(time),Some(Duration::from_millis(300))));
+                        full.rto_time_index=None;
+                    }
+                    _ => {
+                        let repair=full.next_with_credit(ack,50_000,50_000);
+                        assert_eq!(repair,cached.next_with_credit(ack,50_000,50_000));
+                        if let Some((lo,len))=repair {
+                            full.sent(lo,lo+len,high,ms(time),ack);
+                            cached.sent(lo,lo+len,high,ms(time),ack);
+                            check(&full,&cached,ack,high);
+                            // Sometimes a test clock moves backwards.
+                            let second=if seed%2==0 {time-1} else {time+1};
+                            full.sent(lo,lo+len,high,ms(second),ack);
+                            cached.sent(lo,lo+len,high,ms(second),ack);
                             time+=1;
                         }
                     }
