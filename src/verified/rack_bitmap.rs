@@ -817,3 +817,180 @@ mod scan_tests {
         }
     }
 }
+
+// Visit each originally unsacked record in increasing order; a successful
+// receipt decision clears just its bit. This is the actual ACK bitmap walk,
+// with the record mutation in its caller-supplied callback.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(
+    requires layout(old(words)@,front,len as int),
+        forall |i:usize| i<len ==> observe.requires((i,)),
+    ensures layout(final(words)@,front,len as int),
+        final(words)@.len()==old(words)@.len(),
+        forall |p:int| 0<=p<final(words)@.len()*64 && #[trigger] bit_at(final(words)@,p)
+            ==> bit_at(old(words)@,p),
+))]
+#[cfg_attr(qtcp_verus,verifier::rlimit(150))]
+pub fn scan_forward_receipts<F:FnMut(usize)->bool>(words:&mut VecDeque<u64>,front:usize,len:usize,mut observe:F) {
+    let mut wi=0usize;
+    #[cfg(qtcp_verus)] proof_decl! {
+        let ghost before=words@;
+        let ghost mut visited:ISet<int>=ISet::empty();
+        let ghost mut cleared:ISet<int>=ISet::empty();
+    }
+    #[cfg_attr(qtcp_verus,verus_spec(
+        invariant layout(words@,front,len as int),layout(before,front,len as int),
+            words.len()==before.len(),wi<=words.len(),
+            forall |i:usize| i<len ==> observe.requires((i,)),
+            forall |p:int| 0<=p<before.len()*64 ==>
+                (#[trigger] visited.contains(p) <==> (p<wi as int*64 && bit_at(before,p))),
+            forall |p:int| 0<=p<before.len()*64 && #[trigger] cleared.contains(p) ==> visited.contains(p),
+            forall |p:int| 0<=p<before.len()*64 ==>
+                (#[trigger] bit_at(words@,p) <==> (bit_at(before,p)&&!cleared.contains(p))),
+        decreases words.len()-wi,
+    ))]
+    while wi<words.len() {
+        #[cfg(qtcp_verus)] proof! {
+            assert((wi as int)*64<front as int+len) by {
+                assert(wi as int<=words.len()-1);
+            }
+        }
+        let base=wi*64;
+        let mut remaining=words[wi];
+        #[cfg(qtcp_verus)] proof! {
+            assert forall |b:u64| b<64 implies
+                (((#[trigger] (remaining >> b))&1u64)==1u64 <==> bit_at(before,base as int+b as int)) by {
+                let p=base as int+b as int;
+                assert(p/64==wi as int && p%64==b as int);
+                assert(!visited.contains(p));
+                assert(!cleared.contains(p));
+                assert(bit_at(words@,p)==bit_at(before,p));
+            }
+        }
+        #[cfg_attr(qtcp_verus,verus_spec(
+            invariant layout(words@,front,len as int),layout(before,front,len as int),
+                words.len()==before.len(),wi<words.len(),base==wi*64,
+                forall |i:usize| i<len ==> observe.requires((i,)),
+                forall |p:int| 0<=p<before.len()*64 ==>
+                    (#[trigger] visited.contains(p) <==> (bit_at(before,p) &&
+                        (p<base || (base<=p<base as int+64 && ((remaining>>((p-base) as u64))&1)==0)))),
+                forall |p:int| 0<=p<before.len()*64 && #[trigger] cleared.contains(p) ==> visited.contains(p),
+                forall |p:int| 0<=p<before.len()*64 ==>
+                    (#[trigger] bit_at(words@,p) <==> (bit_at(before,p)&&!cleared.contains(p))),
+                forall |b:u64| b<64 && (#[trigger] (remaining>>b))&1==1
+                    ==> bit_at(before,base as int+b as int),
+            decreases remaining,
+        ))]
+        while remaining!=0 {
+            let (bit,rest)=pop_lowest(remaining);
+            let bit=bit as usize;
+            #[cfg(qtcp_verus)] proof! {
+                let p=base as int+bit as int;
+                assert(bit_at(before,p));
+                assert(front<=p<front as int+len);
+                assert(!visited.contains(p));
+                assert(!cleared.contains(p));
+                assert(bit_at(words@,p));
+            }
+            let offset=base+bit-front;
+            #[cfg(qtcp_verus)] proof_decl! {
+                let ghost previous=words@;
+                let ghost prior_visited=visited;
+                let ghost prior_cleared=cleared;
+            }
+            let received=observe(offset);
+            if received {
+                remove_record(words,front,len,offset);
+            }
+            #[cfg(qtcp_verus)] proof! {
+                let p=base as int+bit as int;
+                visited=visited.insert(p);
+                if received {cleared=cleared.insert(p);}
+                assert forall |b:u64| b<64 implies
+                    ((#[trigger] (rest>>b))&1==1 <==>
+                    (((remaining>>b)&1==1)&&b!=bit as u64)) by {
+                    assert(((rest>>b)&1==1 <==> ((remaining>>b)&1==1&&b!=bit as u64))) by(bit_vector)
+                        requires rest==remaining&!(1u64<<bit),bit<64,b<64;
+                }
+                assert forall |x:int| 0<=x<before.len()*64 implies
+                    (#[trigger] visited.contains(x) <==> (bit_at(before,x) &&
+                        (x<base || (base<=x<base as int+64 && ((rest>>((x-base) as u64))&1)==0)))) by {
+                    assert(visited.contains(x)==(prior_visited.contains(x)||x==p));
+                    assert(prior_visited.contains(x) <==> (bit_at(before,x) &&
+                        (x<base || (base<=x<base as int+64 && ((remaining>>((x-base) as u64))&1)==0))));
+                    if x==p {
+                        assert(bit_at(before,p));
+                        assert((rest>>bit)&1==0) by(bit_vector)
+                            requires rest==remaining&!(1u64<<bit),bit<64;
+                        assert(((x-base) as u64)==bit as u64);
+                    }else if base<=x<base as int+64 {
+                        let b=((x-base) as u64);
+                        assert(b<64);
+                        assert(b!=bit as u64);
+                        assert((rest>>b)&1==(remaining>>b)&1) by(bit_vector)
+                            requires rest==remaining&!(1u64<<bit),bit<64,b<64,b!=bit as u64;
+                    }
+                }
+                assert forall |x:int| 0<=x<before.len()*64 && #[trigger] cleared.contains(x) implies visited.contains(x) by {
+                    assert(cleared.contains(x)==(prior_cleared.contains(x)||(x==p&&received)));
+                    if x!=p {assert(prior_visited.contains(x));}
+                }
+                assert forall |x:int| 0<=x<before.len()*64 implies
+                    (#[trigger] bit_at(words@,x)<==>(bit_at(before,x)&&!cleared.contains(x))) by {
+                    assert(cleared.contains(x)==(prior_cleared.contains(x)||(x==p&&received)));
+                    if x==p && received {assert(!bit_at(words@,x));}
+                    else {
+                        assert(bit_at(words@,x)==bit_at(previous,x));
+                    }
+                }
+            }
+            remaining=rest;
+        }
+        #[cfg(qtcp_verus)] proof! {
+            assert(remaining==0);
+            assert forall |p:int| 0<=p<before.len()*64 implies
+                (#[trigger] visited.contains(p) <==> (p<(wi as int+1)*64 && bit_at(before,p))) by {
+                if base<=p<base as int+64 {
+                    let b=((p-base) as u64);
+                    assert(b<64);
+                    assert((remaining>>b)&1==0) by(bit_vector) requires remaining==0,b<64;
+                }
+            }
+        }
+        wi+=1;
+    }
+    #[cfg(qtcp_verus)] proof! {
+        assert forall |p:int| 0<=p<before.len()*64 implies
+            (#[trigger] visited.contains(p) <==> bit_at(before,p)) by {}
+        assert forall |p:int| 0<=p<words.len()*64 && #[trigger] bit_at(words@,p) implies bit_at(before,p) by {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn forward_receipt_walk_matches_scalar_map_after_partial_word_reuse() {
+    for consumed in 0..=130 {
+        for remaining in [0,1,2,63,64,65,129] {
+            let mut words=VecDeque::new();
+            let mut front=0;
+            for i in 0..(consumed+remaining) {
+                push_record(&mut words,front,i);
+            }
+            for left in ((remaining+1)..=(consumed+remaining)).rev() {
+                front=pop_record(&mut words,front,left);
+            }
+            let mut expected=vec![true;remaining];
+            for i in 0..remaining {
+                if i%3==1 {remove_record(&mut words,front,remaining,i);expected[i]=false;}
+            }
+            let mut visited=Vec::new();
+            scan_forward_receipts(&mut words,front,remaining,|i|{visited.push(i);i%2==0});
+            assert_eq!(visited,expected.iter().enumerate().filter(|(_,v)|**v).map(|(i,_)|i).collect::<Vec<_>>());
+            for p in 0..words.len()*64 {
+                let actual=words[p/64]&(1<<(p%64))!=0;
+                let want=p>=front&&p<front+remaining&&expected[p-front]&&(p-front)%2==1;
+                assert_eq!(actual,want);
+            }
+        }
+    }
+}

@@ -978,16 +978,8 @@ impl Engine {
                 let front = index.front;
                 index.ordinals.retain(|ordinal| !observe(&mut self.tx[(ordinal - front) as usize]));
             } else if let Some(bits) = self.unsacked_bits.as_mut() {
-                for (word_i, word) in bits.words.iter_mut().enumerate() {
-                    let mut remaining = *word;
-                    while remaining != 0 {
-                        let (bit, rest) = rack_bitmap::pop_lowest(remaining);
-                        remaining = rest;
-                        let bit = bit as usize;
-                        let i = word_i * 64 + bit - bits.front;
-                        if observe(&mut self.tx[i]) { *word = rack_bitmap::clear_bit(*word, bit); }
-                    }
-                }
+                rack_bitmap::scan_forward_receipts(&mut bits.words,bits.front,self.tx.len(),
+                    |i|observe(&mut self.tx[i]));
             } else {
                 for x in &mut self.tx { observe(x); }
             }
@@ -2136,9 +2128,9 @@ mod tests {
                 (state>>32) as usize
             };
             let start=if seed%2==0 {TcpSeqNumber(i32::MAX-200)} else {TcpSeqNumber(-200)};
-            let make=|cache| Engine {
-                cache_pipe:cache, unsacked_bits:Some(Box::default()),sack_cursor:true,
-                sack_history:Some(Box::default()),preserve_on_rto:true,
+            let make=|cache:bool| Engine {
+                cache_pipe:cache, unsacked_bits:Some(Box::default()),sack_cursor:cache,
+                sack_history:cache.then(Box::default),preserve_on_rto:true,
                 rack_rto_age:seed%3==0,rto_head_only:seed%3==1,
                 rack_sack_threshold:true, ..Engine::default()
             };
@@ -2148,20 +2140,41 @@ mod tests {
             let mut ack=start;
             let mut high=start;
             let mut time=0i64;
-            let check=|full:&Engine,cached:&Engine| {
+            let check=|full:&Engine,cached:&Engine,ack:TcpSeqNumber,high:TcpSeqNumber| {
                 assert_eq!(cached.pipe(),cached.scan_pipe(),"seed={seed}");
                 assert_eq!(cached.pipe(),full.pipe(),"seed={seed}");
                 assert_eq!(cached.declared_loss_bytes,full.declared_loss_bytes,"seed={seed}");
                 assert_eq!(cached.tx.len(),full.tx.len());
                 assert!(cached.tx.iter().zip(&full.tx).all(|(a,b)|
                     a.lo==b.lo&&a.hi==b.hi&&a.sacked==b.sacked&&a.lost==b.lost));
+                for e in [full,cached] {
+                    let mut cursor=e.until.unwrap_or(ack);
+                    let mut id=0;
+                    for x in &e.tx {
+                        assert_eq!(x.lo,cursor,"seed={seed}");
+                        assert!(x.len()>0 && x.record_id>id && x.attempt_id>=x.record_id);
+                        cursor=x.hi;
+                        id=x.record_id;
+                    }
+                    assert_eq!(cursor,high,"seed={seed}");
+                    let bits=e.unsacked_bits.as_ref().unwrap();
+                    let size=bits.front+e.tx.len();
+                    assert_eq!(bits.words.len(),size.div_ceil(64));
+                    for p in 0..bits.words.len()*64 {
+                        let set=bits.words[p/64]&(1<<(p%64))!=0;
+                        assert_eq!(set,p>=bits.front&&p<size&&!e.tx[p-bits.front].sacked,"seed={seed}");
+                    }
+                    assert_eq!(e.pipe(),e.tx.iter().filter(|x|!x.sacked&&!x.lost).map(Segment::len).sum::<usize>());
+                    assert!(e.repair_floor<=e.tx.len());
+                    assert!(e.tx.iter().take(e.repair_floor).all(|x|!x.lost||x.sacked));
+                }
             };
             for _ in 0..80 {
                 let hi=high+1+draw()%300;
                 time+=1;
                 for e in [&mut full,&mut cached] { e.sent(high,hi,high,ms(time),ack); }
                 high=hi;
-                check(&full,&cached);
+                check(&full,&cached,ack,high);
             }
             for _ in 0..600 {
                 time+=1+(draw()%20) as i64;
@@ -2212,10 +2225,10 @@ mod tests {
                         }
                     }
                 }
-                check(&full,&cached);
+                check(&full,&cached,ack,high);
             }
             for e in [&mut full,&mut cached] { e.rto(ack,high); }
-            check(&full,&cached);
+            check(&full,&cached,ack,high);
             assert_eq!(cached.pipe(),0);
         }
     }
