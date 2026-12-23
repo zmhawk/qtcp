@@ -36,6 +36,8 @@ pub const LAST: u16 = 24999;
 
 #[derive(Default)]
 struct Record {
+    // Record lifetime identity, independent of the recyclable SocketHandle.
+    owner: Arc<()>,
     dial_reply: Option<Reply>,
     read: Option<Waker>,
     write: Option<Waker>,
@@ -75,7 +77,7 @@ impl Record {
         let canceled=self.dial_reply.as_ref()?.is_closed();
         match s.stream_dial_action(canceled) {
             DialAction::Wait=>None,
-            DialAction::Connected=>Some((self.dial_reply.take().unwrap(),Ok(QStream::new(shared,notify,handle)))),
+            DialAction::Connected=>Some((self.dial_reply.take().unwrap(),Ok(QStream::new(shared,notify,handle,&self.owner)))),
             DialAction::Cancel=>{
                 self.dial_reply.take();
                 self.dropped=true;
@@ -195,6 +197,7 @@ pub struct QStream {
     shared: Arc<Mutex<Shared>>,
     notify: Arc<Notify>,
     handle: SocketHandle,
+    owner: Arc<()>,
     shutdown: bool,
     admission: connection_admission::PeerAdmission,
 }
@@ -222,6 +225,10 @@ impl QStream {
     /// A channel rejected delivery before an application owned the stream.
     /// There is no accepted application prefix to preserve with a FIN.
     fn cancel_unclaimed(self) {
+        self.cancel_unclaimed_inner();
+    }
+
+    fn cancel_unclaimed_inner(&self) {
         if let Ok(mut shared)=self.lock_shared()
             && let Some(rec)=shared.active.get_mut(&self.handle) {
             rec.dropped=true;
@@ -237,14 +244,22 @@ impl QStream {
         self.notify.app_waiters.fetch_add(1, Ordering::AcqRel);
         let result = self.shared.lock().map_err(|_| dead());
         self.notify.app_waiters.fetch_sub(1, Ordering::AcqRel);
-        result
+        let guard=result?;
+        // The owner Arc stays alive with the stream, so even a recycled
+        // numeric slot cannot impersonate this connection. Keep the check
+        // under the same lock as all socket/record operations.
+        let allowed=guard.active.get(&self.handle).is_some_and(|record|
+            connection_admission::stream_owner_allows(Arc::ptr_eq(&self.owner,&record.owner),record.dropped));
+        if !allowed {return Err(reset());}
+        Ok(guard)
     }
 
-    fn new(shared: &Arc<Mutex<Shared>>, notify: &Arc<Notify>, handle: SocketHandle) -> Self {
+    fn new(shared: &Arc<Mutex<Shared>>, notify: &Arc<Notify>, handle: SocketHandle,owner:&Arc<()>) -> Self {
         Self {
             shared: shared.clone(),
             notify: notify.clone(),
             handle,
+            owner:owner.clone(),
             shutdown: false,
             admission:connection_admission::peer_admission(false),
         }
@@ -777,8 +792,9 @@ impl Reactor {
                     match sockets.get::<Socket>(h).state() {
                         State::Established | State::CloseWait => {
                             awaiting.swap_remove(i);
-                            active.insert(h, Record::default());
-                            let stream=QStream::new(&self.shared,&self.notify,h);
+                            let record=Record::default();
+                            let stream=QStream::new(&self.shared,&self.notify,h,&record.owner);
+                            active.insert(h,record);
                             new_inbound.push(if self.require_peer_admission {
                                 stream.require_peer_admission()
                             } else {stream});
@@ -923,9 +939,11 @@ mod stream_tests {
             let client=sockets.add(socket());
             sockets.get_mut::<Socket>(peer).listen(4321).unwrap();
             sockets.get_mut::<Socket>(client).connect(iface.context(),(addr,4321),5432).unwrap();
-            let shared=Arc::new(Mutex::new(Shared {sockets,active:BTreeMap::from([(client,Record::default())]),failed:false}));
+            let record=Record::default();
+            let owner=record.owner.clone();
+            let shared=Arc::new(Mutex::new(Shared {sockets,active:BTreeMap::from([(client,record)]),failed:false}));
             let notify=Arc::new(Notify::new().unwrap());
-            let wire=QStream::new(&shared,&notify,client);
+            let wire=QStream::new(&shared,&notify,client,&owner);
             let mut f=Self {iface,dev,shared,client,peer,now:0};
             f.pump(false);
             assert_eq!(f.state(),State::Established);
@@ -949,6 +967,35 @@ mod stream_tests {
         fn with_socket(&mut self,h:SocketHandle,f:impl FnOnce(&mut Socket<'_>)) {
             f(self.shared.lock().unwrap().sockets.get_mut::<Socket>(h));
         }
+    }
+
+    #[test]
+    fn canceled_stream_destructor_cannot_close_reused_handle() {
+        let (mut f,old)=Fixture::new();
+        // This is the real cancellation operation, with its destructor
+        // deliberately delayed across a reactor reclamation pass.
+        old.cancel_unclaimed_inner();
+        f.pump(false);
+        {
+            let mut shared=f.shared.lock().unwrap();
+            assert!(shared.active.get(&f.client).unwrap().reclaimable(shared.sockets.get::<Socket>(f.client)));
+            shared.active.remove(&f.client);
+            shared.sockets.remove(f.client);
+            shared.sockets.get_mut::<Socket>(f.peer).listen(4321).unwrap();
+            let mut next=Socket::new(SocketBuffer::new(vec![0;128]),SocketBuffer::new(vec![0;128]));
+            next.connect(f.iface.context(),(IpAddress::v4(192,0,2,1),4321),5433).unwrap();
+            let handle=shared.sockets.add(next);
+            assert_eq!(handle,f.client);
+            shared.active.insert(handle,Record::default());
+        }
+        f.pump(false);
+        assert_eq!(f.state(),State::Established);
+        assert_eq!(old.keep_alive(1).unwrap_err().kind(),io::ErrorKind::ConnectionReset);
+        drop(old);
+        assert_eq!(f.state(),State::Established);
+        f.with_socket(f.client,|s|assert_eq!(s.send_slice(b"new"),Ok(3)));
+        f.pump(false);
+        f.with_socket(f.peer,|s| {let mut b=[0;3];assert_eq!(s.recv_slice(&mut b),Ok(3));assert_eq!(&b,b"new");});
     }
 
     #[test]

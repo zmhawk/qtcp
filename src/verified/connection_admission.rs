@@ -60,6 +60,16 @@ pub fn abort_unadmitted(gate:PeerAdmission)->bool {
     gate.required&&!gate.authorized
 }
 
+/// A numeric socket slot is not an owner identity. Only the current
+/// record's live owner can read, write, close, or cancel it.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result==(same_owner&&!dropped),
+))]
+pub fn stream_owner_allows(same_owner:bool,dropped:bool)->bool {
+    same_owner&&!dropped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
