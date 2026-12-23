@@ -1,6 +1,6 @@
 // Payload backing for an explicitly negotiated irrevocable receipt.
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
-use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard};
+use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard,tx_admission};
 
 #[path = "../verified/sparse_ranges.rs"]
 mod sparse_ranges;
@@ -11,6 +11,7 @@ mod sparse_memory;
 
 #[path = "../verified/sparse_layout.rs"]
 mod sparse_layout;
+pub(super) use sparse_layout::position;
 
 pub(super) const BLOCK_BYTES: usize = 1400;
 #[cfg(feature = "segmentation-offload")]
@@ -87,7 +88,7 @@ impl Queue {
 
     pub(super) fn room(&self) -> usize {
         let [bytes, span] = self.budgets();
-        bytes.min(span)
+        tx_admission::available(self.end,bytes.min(span))
     }
 
     pub(super) fn has_freed_holes(&self) -> bool {
@@ -145,10 +146,14 @@ impl Queue {
     /// boundaries. No temporary concatenation and no short TCP segment just
     /// because a TLS record or HTTP frame ended within this write.
     pub(super) fn append_slices<'b>(&mut self, slices: impl IntoIterator<Item = &'b [u8]>) -> usize {
+        let mut remaining = self.room();
+        if remaining==0 {
+            self.set_recycle_budget(0);
+            return 0
+        }
         let mut it = slices.into_iter().filter(|s| !s.is_empty());
         let mut current = it.next().unwrap_or(&[]);
-        let mut remaining = self.room();
-        let mut written = 0;
+        let admitted=remaining;
         let start = self.end;
         let mut slots = Vec::new();
         while remaining != 0 && !current.is_empty() {
@@ -175,13 +180,13 @@ impl Queue {
             };
             let n = block.len();
             sparse_layout::append_slot(&mut slots, &mut self.end, start, self.block_size, block);
-            written += n;
-            remaining -= n;
-            if current.is_empty() { current = it.next().unwrap_or(&[]); }
+            remaining=tx_admission::commit_prefix(remaining,n);
+            if remaining!=0 && current.is_empty() { current = it.next().unwrap_or(&[]); }
         }
         if !slots.is_empty() {
             self.runs.insert(start, Run::new(self.end, slots));
         }
+        let written=admitted-remaining;
         self.set_recycle_budget(written);
         self.peak = self.peak.max(self.resident);
         written
@@ -207,6 +212,13 @@ impl Queue {
                 break;
             }
         }
+        if tx_admission::exhausted_drained(self.base,self.end) {
+            debug_assert!(self.runs.is_empty() && self.resident==0);
+            self.base=0;
+            self.end=0;
+            self.freed_end=0;
+            self.release_cursors.fill(ReleaseCursor::default());
+        }
         debug_assert!(self.resident + self.recycled.len() * size <= self.budget);
     }
 
@@ -216,9 +228,8 @@ impl Queue {
         let size = self.block_size;
         for (index, &(lo, hi)) in board.spans[..board.len].iter().enumerate() {
             let cursor = self.release_cursors[index];
-            let lo = self.base + u64::from(lo);
-            let hi = (self.base + u64::from(hi)).min(self.end);
-            if lo >= hi { continue; }
+            let Some((lo,hi))=tx_admission::receipt_interval(self.base,self.end,lo,hi)
+                else {continue};
             let Some(next) = sparse_ranges::resume_after(cursor.start, cursor.end, cursor.resume_at, lo, hi)
                 else { continue; };
             let mut resume_at = hi;
@@ -253,7 +264,7 @@ impl Queue {
             }
             self.release_cursors[index] = ReleaseCursor { start: lo, end: hi, resume_at };
         }
-        self.early += before - self.resident;
+        self.early = self.early.saturating_add(before-self.resident);
         debug_assert!(self.resident + self.recycled.len() * size <= self.budget);
         before != self.resident
     }
@@ -301,6 +312,75 @@ impl Queue {
 mod tests {
     use super::*;
     use crate::wire::TcpSeqNumber;
+
+    #[test]
+    fn tx_coordinate_regression_vectored_does_not_pull_unaccepted_slices() {
+        let mut q=Queue::new(4,8);
+        let mut input=[b"abcd".as_slice(),b"efgh"].into_iter();
+        assert_eq!(q.append_slices(&mut input),4);
+        assert_eq!(input.next(),Some(b"efgh".as_slice()));
+        let mut input=[b"ij".as_slice()].into_iter();
+        assert_eq!(q.append_slices(&mut input),0);
+        assert_eq!(input.next(),Some(b"ij".as_slice()));
+    }
+
+    #[test]
+    fn tx_coordinate_regression_contiguous_admission_at_last_offset() {
+        let mut q=Queue::new(16,32);
+        q.set_block_size(4);
+        q.base=u64::MAX-3;
+        q.end=q.base;
+        assert_eq!(q.append(b"abcdef"),3);
+        assert_eq!(q.end,u64::MAX);
+        assert_eq!(q.bytes(0,16),b"abc");
+        assert_eq!(q.room(),0);
+        q.release(3);
+        assert_eq!(q.room(),16);
+        assert_eq!(q.append(b"def"),3);
+        assert_eq!(q.bytes(0,16),b"def");
+    }
+
+    #[test]
+    fn tx_coordinate_regression_vectored_admission_at_last_offset() {
+        let mut q=Queue::new(16,32);
+        q.set_block_size(4);
+        q.base=u64::MAX-5;
+        q.end=q.base;
+        assert_eq!(q.append_slices([b"ab".as_slice(),b"",b"cdef",b"gh"]),5);
+        assert_eq!(q.bytes(0,16),b"abcd");
+        assert_eq!(q.bytes(4,16),b"e");
+        assert_eq!(q.room(),0);
+        q.release(4);
+        assert_eq!(q.bytes(0,16),b"e");
+        assert_eq!(q.room(),0);
+        q.release(1);
+        assert_eq!(q.append_slices([b"f".as_slice(),b"gh"]),3);
+        assert_eq!(q.bytes(0,16),b"fgh");
+    }
+
+    #[test]
+    fn tx_coordinate_regression_sack_clamps_before_absolute_add() {
+        let mut q=Queue::new(16,32);
+        q.set_block_size(4);
+        q.enabled=true;
+        q.base=u64::MAX-8;
+        q.end=q.base;
+        assert_eq!(q.append(b"abcdefgh"),8);
+        let mut board=LabSackBoard::default();
+        board.len=1;
+        board.spans[0]=(4,12); // an injected overlong receipt; only the live prefix is eligible
+        assert!(q.selective_release(&board));
+        assert_eq!(q.bytes(0,8),b"abcd");
+        assert!(q.bytes(4,8).is_empty());
+        assert_eq!(q.resident,4);
+        board.spans[0]=(10,12);
+        assert!(!q.selective_release(&board));
+        q.release(8);
+        assert!(!q.has_freed_holes());
+        assert!(q.release_cursors.iter().all(|c| c.start==0 && c.end==0 && c.resume_at==0));
+        assert_eq!(q.append(b"wxyz"),4);
+        assert_eq!(q.bytes(0,8),b"wxyz");
+    }
 
     #[test]
     fn recycled_mss_storage_is_reused_without_exceeding_budget() {

@@ -970,6 +970,10 @@ impl LabPacer {
 }
 
 #[cfg(feature = "alloc")]
+#[path = "../verified/tx_admission.rs"]
+mod tx_admission;
+
+#[cfg(feature = "alloc")]
 #[derive(Debug)]
 struct LabOwnedRange {
     seq: u64,
@@ -990,13 +994,14 @@ struct LabOwnedTx {
 impl LabOwnedTx {
     fn append(&mut self, bytes: alloc::sync::Arc<[u8]>, start: usize, count: usize) {
         let new_end = self.end.checked_add(count as u64).expect("TX stream offset overflow");
+        let source_end=tx_admission::source_end(bytes.len(),start,count).expect("invalid owned source range");
         if let Some(tail) = self.ranges.back_mut().filter(|r| {
             r.end == start && r.seq + (r.end - r.start) as u64 == self.end
                 && alloc::sync::Arc::ptr_eq(&r.bytes, &bytes)
         }) {
-            tail.end = start + count;
+            tail.end = source_end;
         } else {
-            self.ranges.push_back(LabOwnedRange { seq: self.end, start, end: start + count, bytes });
+            self.ranges.push_back(LabOwnedRange { seq: self.end, start, end: source_end, bytes });
         }
         self.end = new_end;
     }
@@ -1011,12 +1016,11 @@ impl LabOwnedTx {
     }
 
     fn bytes(&self, offset: usize, size: usize) -> &[u8] {
-        let pos = self.base.saturating_add(offset as u64);
-        if pos >= self.end || size == 0 { return &[]; }
+        let Some(pos)=lab_sparse_tx::position(self.base,self.end,offset) else {return &[]};
+        if size==0 {return &[]}
         let i = self.ranges.partition_point(|r| r.seq <= pos);
-        let r = &self.ranges[i - 1];
-        let from = r.start + (pos-r.seq) as usize;
-        &r.bytes[from..r.end.min(from.saturating_add(size))]
+        let Some(r)=i.checked_sub(1).and_then(|index|self.ranges.get(index)) else {return &[]};
+        tx_admission::owned_slice(&r.bytes,r.start,r.end,r.seq,pos,size)
     }
 }
 
@@ -2090,6 +2094,8 @@ impl<'a> Socket<'a> {
 
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_sparse_tx { return q.room() != 0; }
+        #[cfg(feature = "alloc")]
+        if let Some(q) = &self.lab_owned_tx {return tx_admission::available(q.end,self.tx_buffer.window())!=0;}
         !self.tx_buffer.is_full()
     }
 
@@ -2161,6 +2167,8 @@ impl<'a> Socket<'a> {
         if !self.may_send() { return 0; }
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_sparse_tx { return q.room(); }
+        #[cfg(feature = "alloc")]
+        if let Some(q) = &self.lab_owned_tx {return tx_admission::available(q.end,self.tx_buffer.window());}
         self.tx_buffer.window()
     }
 
@@ -2394,6 +2402,8 @@ impl<'a> Socket<'a> {
     /// Controlled-SACK storage packs across slice boundaries, avoiding
     /// gratuitous short segments at TLS record or application frame boundaries.
     /// The returned byte count has the same semantics as send_slice.
+    /// Once full, no further whole input slice is pulled from the iterator;
+    /// the caller still owns and retries the suffix of a partially accepted slice.
     pub fn send_slices<'b>(&mut self, slices: impl IntoIterator<Item = &'b [u8]>) -> Result<usize, SendError> {
         #[cfg(feature = "alloc")]
         if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
@@ -2409,7 +2419,9 @@ impl<'a> Socket<'a> {
         }
         self.send_impl(|tx_buffer| {
             let mut total = 0;
-            for slice in slices {
+            let mut slices=slices.into_iter();
+            while tx_buffer.window()!=0 {
+                let Some(slice)=slices.next() else {break};
                 let n = tx_buffer.enqueue_slice(slice);
                 total += n;
                 if n < slice.len() { break; }
@@ -2429,9 +2441,9 @@ impl<'a> Socket<'a> {
     /// The caller keeps ownership of its Arc. Retransmissions see the original range.
     #[cfg(feature = "alloc")]
     pub fn lab_send_owned(&mut self, bytes: &alloc::sync::Arc<[u8]>, start: usize, len: usize) -> Result<usize, SendError> {
-        if self.lab_owned_tx.is_none() || start > bytes.len() || len > bytes.len()-start {
-            return Err(SendError::InvalidState);
-        }
+        let Some(q)=self.lab_owned_tx.as_ref() else {return Err(SendError::InvalidState)};
+        if tx_admission::source_end(bytes.len(),start,len).is_none() {return Err(SendError::InvalidState)}
+        let len=tx_admission::available(q.end,len);
         let count = self.send_impl(|tx_buffer| {
             let count = len.min(tx_buffer.window());
             tx_buffer.enqueue_unallocated(count);
@@ -8845,6 +8857,39 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[test]
+    fn tx_coordinate_regression_plain_vectored_does_not_pull_unaccepted_slices() {
+        let mut s=socket_established_with_buffer_sizes(4,16);
+        let mut input=[b"abcd".as_slice(),b"efgh"].into_iter();
+        assert_eq!(s.send_slices(&mut input),Ok(4));
+        assert_eq!(input.next(),Some(b"efgh".as_slice()));
+        let mut input=[b"ij".as_slice()].into_iter();
+        assert_eq!(s.send_slices(&mut input),Ok(0));
+        assert_eq!(input.next(),Some(b"ij".as_slice()));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn tx_coordinate_regression_owned_admission_before_ring_charge() {
+        let mut s=socket_established();
+        assert!(s.lab_enable_owned_tx());
+        let q=s.lab_owned_tx.as_mut().unwrap();
+        q.base=u64::MAX-3;
+        q.end=q.base;
+        let data:alloc::sync::Arc<[u8]>=alloc::sync::Arc::from(&b"abcdef"[..]);
+        assert_eq!(s.lab_send_owned(&data,0,6),Ok(3));
+        assert_eq!(s.send_queue(),3);
+        assert_eq!(s.send_room(),0);
+        assert!(!s.can_send());
+        assert_eq!(lab_tx_payload!(s,0,999),b"abc");
+        recv!(s, Ok(TcpRepr {seq_number:LOCAL_SEQ+1,ack_number:Some(REMOTE_SEQ+1),payload:b"abc",..RECV_TEMPL}));
+        send!(s,TcpRepr {seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+4),..SEND_TEMPL});
+        assert_eq!(s.send_queue(),0);
+        assert_eq!(s.send_room(),s.send_capacity());
+        assert_eq!(s.lab_send_owned(&data,3,3),Ok(3));
+        assert_eq!(lab_tx_payload!(s,0,999),b"def");
     }
 
     #[cfg(feature = "alloc")]
