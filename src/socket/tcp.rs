@@ -229,7 +229,7 @@ impl Socket<'static> {
     }
 }
 
-pub use rx_lifecycle::State;
+pub use rx_lifecycle::{State,StreamReadAction,StreamWriteAction,StreamShutdownAction};
 
 impl State {
     // Application write shutdown is not a data acknowledgement. These states
@@ -1957,26 +1957,9 @@ impl<'a> Socket<'a> {
     /// connection; only the remote end can close it. If you no longer wish to receive any
     /// data and would like to reuse the socket right away, use [abort](#method.abort).
     pub fn close(&mut self) {
-        match self.state {
-            // In the LISTEN state there is no established connection.
-            State::Listen => self.set_state(State::Closed),
-            // In the SYN-SENT state the remote endpoint is not yet synchronized and, upon
-            // receiving an RST, will abort the connection.
-            State::SynSent => self.set_state(State::Closed),
-            // In the SYN-RECEIVED, ESTABLISHED and CLOSE-WAIT states the transmit half
-            // of the connection is open, and needs to be explicitly closed with a FIN.
-            State::SynReceived | State::Established => self.set_state(State::FinWait1),
-            State::CloseWait => self.set_state(State::LastAck),
-            // In the FIN-WAIT-1, FIN-WAIT-2, CLOSING, LAST-ACK, TIME-WAIT and CLOSED states,
-            // the transmit half of the connection is already closed, and no further
-            // action is needed.
-            State::FinWait1
-            | State::FinWait2
-            | State::Closing
-            | State::TimeWait
-            | State::LastAck
-            | State::Closed => (),
-        }
+        let next=rx_lifecycle::close_transition(self.state);
+        if next!=self.state {self.set_state(next);}
+
     }
 
     /// Aborts the connection, if any.
@@ -2051,13 +2034,7 @@ impl<'a> Socket<'a> {
     /// `CLOSE-WAIT` state.
     #[inline]
     pub fn may_send(&self) -> bool {
-        match self.state {
-            State::Established => true,
-            // In CLOSE-WAIT, the remote endpoint has closed our receive half of the connection
-            // but we still can transmit indefinitely.
-            State::CloseWait => true,
-            _ => false,
-        }
+        rx_lifecycle::may_send(self.state)
     }
 
     /// Return whether the receive half of the full-duplex connection is open.
@@ -2076,6 +2053,23 @@ impl<'a> Socket<'a> {
     #[inline]
     fn receive_status(&self) -> rx_lifecycle::ReadStatus {
         rx_lifecycle::read_status(&self.rx_lifetime, self.state, self.can_recv())
+    }
+
+    /// Readiness for a nonblocking stream adapter, including persistent EOF
+    /// after transport retirement; valid buffered data precedes EOF or reset.
+    pub fn stream_read_action(&self)->StreamReadAction {
+        rx_lifecycle::stream_read_action(&self.rx_lifetime,self.state,self.can_recv())
+    }
+
+    /// Whether a nonblocking write can make progress, should wait, or failed
+    /// because the transmit half is closed.
+    pub fn stream_write_action(&self)->StreamWriteAction {
+        rx_lifecycle::stream_write_action(self.state,self.send_room()!=0)
+    }
+
+    /// Readiness for a fresh write-half shutdown, independent of send room.
+    pub fn stream_shutdown_action(&self)->StreamShutdownAction {
+        rx_lifecycle::stream_shutdown_action(self.state)
     }
 
     fn tx_queued(&self) -> usize {

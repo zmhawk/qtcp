@@ -132,6 +132,127 @@ pub fn read_status(lifetime: &Lifecycle, state: State, buffered: bool) -> ReadSt
     }
 }
 
+/// Read-side result for nonblocking stream adapters. Data takes precedence
+/// over EOF or reset after an established stream has accepted a prefix.
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamReadAction {
+    Data,
+    Wait,
+    Eof,
+    Reset,
+}
+
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamWriteAction {
+    Ready,
+    Wait,
+    Reset,
+}
+
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamShutdownAction {
+    Close,
+    Wait,
+    Done,
+    Reset,
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> state is Established || state is CloseWait,
+))]
+pub fn may_send(state:State)->bool {
+    matches!(state,State::Established|State::CloseWait)
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> state is SynSent || state is SynReceived,
+))]
+pub fn connecting(state:State)->bool {
+    matches!(state,State::SynSent|State::SynReceived)
+}
+
+/// Actual local close transition; idempotent once the transmit half closes.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match state {
+        State::Listen|State::SynSent=>result is Closed,
+        State::SynReceived|State::Established=>result is FinWait1,
+        State::CloseWait=>result is LastAck,
+        _=>result==state,
+    },
+    !(result is Established || result is CloseWait || result is SynSent || result is SynReceived || result is Listen),
+))]
+pub fn close_transition(state:State)->State {
+    match state {
+        State::Listen|State::SynSent=>State::Closed,
+        State::SynReceived|State::Established=>State::FinWait1,
+        State::CloseWait=>State::LastAck,
+        _=>state,
+    }
+}
+
+/// Share the actual socket's FIN receipt state with application readiness;
+/// the adapter need not observe an intermediate TCP state to learn EOF.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures
+        (result is Data) <==> !handshake(state) && buffered,
+        (result is Eof) <==> !handshake(state) && !buffered && lifetime.finished,
+        (result is Wait) <==> (state is SynSent || state is SynReceived)
+            || (!buffered && !lifetime.finished && receive_open(state)),
+        (result is Reset) <==> !(state is SynSent || state is SynReceived)
+            && (handshake(state) || (!buffered && !lifetime.finished && !receive_open(state))),
+))]
+pub fn stream_read_action(lifetime:&Lifecycle,state:State,buffered:bool)->StreamReadAction {
+    if connecting(state) {return StreamReadAction::Wait}
+    match read_status(lifetime,state,buffered) {
+        ReadStatus::Ready if buffered=>StreamReadAction::Data,
+        ReadStatus::Ready=>StreamReadAction::Wait,
+        ReadStatus::Finished=>StreamReadAction::Eof,
+        ReadStatus::InvalidState=>StreamReadAction::Reset,
+    }
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures
+        (result is Ready) <==> (state is Established || state is CloseWait) && room,
+        (result is Wait) <==> (state is SynSent || state is SynReceived)
+            || ((state is Established || state is CloseWait) && !room),
+        (result is Reset) <==> !(state is SynSent || state is SynReceived || state is Established || state is CloseWait),
+))]
+pub fn stream_write_action(state:State,room:bool)->StreamWriteAction {
+    if may_send(state) {
+        if room {StreamWriteAction::Ready} else {StreamWriteAction::Wait}
+    } else if connecting(state) {
+        StreamWriteAction::Wait
+    } else {
+        StreamWriteAction::Reset
+    }
+}
+
+/// A write-half shutdown is independent of payload buffer availability;
+/// a reset/listen state cannot acknowledge a fresh shutdown as successful.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures
+        (result is Close) <==> state is Established || state is CloseWait,
+        (result is Wait) <==> state is SynSent || state is SynReceived,
+        (result is Reset) <==> state is Closed || state is Listen,
+        (result is Done) <==> state is FinWait1 || state is FinWait2 || state is Closing || state is LastAck || state is TimeWait,
+))]
+pub fn stream_shutdown_action(state:State)->StreamShutdownAction {
+    if may_send(state) {StreamShutdownAction::Close}
+    else if connecting(state) {StreamShutdownAction::Wait}
+    else if matches!(state,State::Closed|State::Listen) {StreamShutdownAction::Reset}
+    else {StreamShutdownAction::Done}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +279,41 @@ mod tests {
                     assert_eq!(status == ReadStatus::Finished, !handshake && !buffered && finished);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stream_read_write_shutdown_actions_cover_all_states() {
+        for state in [State::Closed,State::Listen,State::SynSent,State::SynReceived,State::Established,
+            State::FinWait1,State::FinWait2,State::CloseWait,State::Closing,State::LastAck,State::TimeWait] {
+            let connected=matches!(state,State::Established|State::CloseWait);
+            let handshake=matches!(state,State::SynSent|State::SynReceived);
+            for finished in [false,true] {
+                for buffered in [false,true] {
+                    let action=stream_read_action(&Lifecycle{finished},state,buffered);
+                    let expected=if handshake {StreamReadAction::Wait}
+                        else if state==State::Listen {StreamReadAction::Reset}
+                        else if buffered {StreamReadAction::Data}
+                        else if finished {StreamReadAction::Eof}
+                        else if matches!(state,State::Established|State::FinWait1|State::FinWait2) {StreamReadAction::Wait}
+                        else {StreamReadAction::Reset};
+                    assert_eq!(action,expected);
+                }
+            }
+            for room in [false,true] {
+                let expected=if connected && room {StreamWriteAction::Ready}
+                    else if connected || handshake {StreamWriteAction::Wait}
+                    else {StreamWriteAction::Reset};
+                assert_eq!(stream_write_action(state,room),expected);
+            }
+            let shutdown=stream_shutdown_action(state);
+            assert_eq!(shutdown,if connected {StreamShutdownAction::Close}
+                else if handshake {StreamShutdownAction::Wait}
+                else if matches!(state,State::Closed|State::Listen) {StreamShutdownAction::Reset}
+                else {StreamShutdownAction::Done});
+            let closed=close_transition(state);
+            assert_eq!(close_transition(closed),closed);
+            assert!(!may_send(closed));
         }
     }
 

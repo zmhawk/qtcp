@@ -4,7 +4,7 @@
 use smoltcp::{
     iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     phy::{LinuxTcpDevice, LinuxTcpPorts},
-    socket::tcp::{Socket, State},
+    socket::tcp::{Socket, State, StreamReadAction, StreamWriteAction, StreamShutdownAction},
     time::{Instant},
     wire::{HardwareAddress, IpAddress, IpCidr},
 };
@@ -35,8 +35,40 @@ pub const LAST: u16 = 24999;
 struct Record {
     read: Option<Waker>,
     write: Option<Waker>,
-    peer_fin: bool,
+    shutdown: Option<Waker>,
+    // Waiting on a *local* kernel socket, rather than qtcp send room.
+    // A reset must wake the upload even if the local peer stays silent;
+    // ordinary writable events must not spin that task.
+    upload_stop: Option<Waker>,
+    egress_failure: Option<Waker>,
     dropped: bool,
+}
+impl Record {
+    fn notify_socket(&mut self, s: &Socket<'_>) {
+        if self.read.is_some() && s.stream_read_action()!=StreamReadAction::Wait
+            && let Some(w)=self.read.take() {w.wake();}
+        if self.write.is_some() || self.upload_stop.is_some() {
+            let action=s.stream_write_action();
+            if action!=StreamWriteAction::Wait && let Some(w)=self.write.take() {w.wake();}
+            if action==StreamWriteAction::Reset && let Some(w)=self.upload_stop.take() {w.wake();}
+        }
+        if self.shutdown.is_some() && s.stream_shutdown_action()!=StreamShutdownAction::Wait
+            && let Some(w)=self.shutdown.take() {w.wake();}
+    }
+
+    fn notify_failure(&mut self) {
+        for waiter in [&mut self.read,&mut self.write,&mut self.shutdown,&mut self.upload_stop,&mut self.egress_failure] {
+            if let Some(w)=waiter.take() {w.wake();}
+        }
+    }
+
+    fn cancel_waiters(&mut self) {
+        self.read=None;
+        self.write=None;
+        self.shutdown=None;
+        self.upload_stop=None;
+        self.egress_failure=None;
+    }
 }
 struct Shared {
     sockets: SocketSet<'static>,
@@ -152,9 +184,13 @@ pub async fn relay_plain_tcp(local: tokio::net::TcpStream, wire: QStream) -> io:
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => {
                         let mut shared = wire.lock_shared()?;
-                        if shared.failed { return Poll::Ready(Err(dead())); }
-                        if !shared.active.contains_key(&wire.handle) { return Poll::Ready(Err(reset())); }
-                        shared.sockets.get_mut::<Socket>(wire.handle).lab_delivery_workload(false);
+                        let Shared {sockets,active,failed}=&mut *shared;
+                        if *failed { return Poll::Ready(Err(dead())); }
+                        let rec=active.get_mut(&wire.handle).ok_or_else(reset)?;
+                        let socket=sockets.get_mut::<Socket>(wire.handle);
+                        if socket.stream_write_action()==StreamWriteAction::Reset {return Poll::Ready(Err(reset()))}
+                        socket.lab_delivery_workload(false);
+                        rec.upload_stop=Some(cx.waker().clone());
                         return Poll::Pending;
                     }
                 }
@@ -189,15 +225,17 @@ impl QStream {
         let Shared { sockets, active, failed } = &mut *shared;
         if *failed { return Poll::Ready(Err(dead())); }
         let rec = active.get_mut(&self.handle).ok_or_else(reset)?;
+        rec.upload_stop=None;
         let socket = sockets.get_mut::<Socket>(self.handle);
-        if socket.can_send() && socket.send_room() != 0 {
+        let action=socket.stream_write_action();
+        if action==StreamWriteAction::Ready {
             let wake = socket.unsent_bytes() == 0;
             let n = socket.send_slice(data).map_err(io::Error::other)?;
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { self.notify.wake(); }
             Poll::Ready(Ok(n))
-        } else if !connecting(socket.state()) && !socket.may_send() {
+        } else if action==StreamWriteAction::Reset {
             Poll::Ready(Err(reset()))
         } else {
             rec.write = Some(cx.waker().clone());
@@ -212,15 +250,24 @@ impl QStream {
             if *failed { return Poll::Ready(Err(dead())); }
             let rec = active.get_mut(&self.handle).ok_or_else(reset)?;
             let socket = sockets.get_mut::<Socket>(self.handle);
-            if !socket.can_recv() {
-                if rec.peer_fin || remote_fin(socket.state()) { return Poll::Ready(Ok(0)); }
-                if socket.state() == State::Closed { return Poll::Ready(Err(reset())); }
-                rec.read = Some(cx.waker().clone());
-                return Poll::Pending;
+            match socket.stream_read_action() {
+                StreamReadAction::Eof=>return Poll::Ready(Ok(0)),
+                StreamReadAction::Reset=>return Poll::Ready(Err(reset())),
+                StreamReadAction::Wait=>{
+                    rec.read=Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                StreamReadAction::Data=>{}
             }
             match local.poll_write_ready(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
+                Poll::Pending=>{
+                    rec.egress_failure=Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(result)=>{
+                    rec.egress_failure=None;
+                    result?;
+                }
             }
             let result = socket.recv(|data| {
                 let r = local.try_write(data);
@@ -240,15 +287,24 @@ impl QStream {
     fn poll_close_tx(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut shared = self.lock_shared()?;
         if shared.failed { return Poll::Ready(Err(dead())); }
-        if !shared.active.contains_key(&self.handle) { return Poll::Ready(Err(reset())); }
-        if connecting(shared.sockets.get::<Socket>(self.handle).state()) {
-            shared.active.get_mut(&self.handle).unwrap().write = Some(cx.waker().clone());
-            return Poll::Pending;
+        let Shared {sockets,active,..}=&mut *shared;
+        let rec=active.get_mut(&self.handle).ok_or_else(reset)?;
+        rec.upload_stop=None;
+        let socket=sockets.get_mut::<Socket>(self.handle);
+        match socket.stream_shutdown_action() {
+            StreamShutdownAction::Wait=>{
+                rec.shutdown=Some(cx.waker().clone());
+                Poll::Pending
+            }
+            StreamShutdownAction::Close=>{
+                socket.close();
+                drop(shared);
+                self.notify.wake();
+                Poll::Ready(Ok(()))
+            }
+            StreamShutdownAction::Done=>Poll::Ready(Ok(())),
+            StreamShutdownAction::Reset=>Poll::Ready(Err(reset())),
         }
-        shared.sockets.get_mut::<Socket>(self.handle).close();
-        drop(shared);
-        self.notify.wake();
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -258,16 +314,6 @@ fn dead() -> io::Error {
 fn reset() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionReset, "qtcp socket closed")
 }
-fn remote_fin(state: State) -> bool {
-    matches!(
-        state,
-        State::CloseWait | State::Closing | State::LastAck | State::TimeWait
-    )
-}
-fn connecting(state: State) -> bool {
-    matches!(state, State::SynSent | State::SynReceived)
-}
-
 impl AsyncRead for QStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -289,25 +335,26 @@ impl AsyncRead for QStream {
         }
         let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
         let socket = sockets.get_mut::<Socket>(this.handle);
-        if socket.can_recv() {
-            // Copy only actual received bytes into ReadBuf; avoid initializing
-            // the entire unused capacity (notably rustls's record buffers).
-            socket.recv(|data| {
-                let n = data.len().min(buf.remaining());
-                buf.put_slice(&data[..n]);
-                (n, ())
-            }).map_err(io::Error::other)?;
-            let update_due = socket.receive_window_update_due();
-            drop(shared);
-            if update_due { this.notify.wake(); }
-            Poll::Ready(Ok(()))
-        } else if rec.peer_fin || remote_fin(socket.state()) {
-            Poll::Ready(Ok(()))
-        } else if socket.state() == State::Closed {
-            Poll::Ready(Err(reset()))
-        } else {
-            rec.read = Some(cx.waker().clone());
-            Poll::Pending
+        match socket.stream_read_action() {
+            StreamReadAction::Data=>{
+                // Copy only actual received bytes into ReadBuf; avoid initializing
+                // the unused capacity (notably rustls's record buffers).
+                socket.recv(|data| {
+                    let n=data.len().min(buf.remaining());
+                    buf.put_slice(&data[..n]);
+                    (n,())
+                }).map_err(io::Error::other)?;
+                let update_due=socket.receive_window_update_due();
+                drop(shared);
+                if update_due {this.notify.wake();}
+                Poll::Ready(Ok(()))
+            }
+            StreamReadAction::Eof=>Poll::Ready(Ok(())),
+            StreamReadAction::Reset=>Poll::Ready(Err(reset())),
+            StreamReadAction::Wait=>{
+                rec.read=Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
     }
 }
@@ -341,14 +388,15 @@ impl AsyncWrite for QStream {
         if *failed { return Poll::Ready(Err(dead())); }
         let rec = active.get_mut(&this.handle).ok_or_else(reset)?;
         let socket = sockets.get_mut::<Socket>(this.handle);
-        if socket.can_send() && socket.send_room() != 0 {
+        let action=socket.stream_write_action();
+        if action==StreamWriteAction::Ready {
             let wake = socket.unsent_bytes() == 0;
             let n = socket.send_slices(bufs.iter().map(|b| &b[..])).map_err(io::Error::other)?;
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { this.notify.wake(); }
             Poll::Ready(Ok(n))
-        } else if !connecting(socket.state()) && !socket.may_send() {
+        } else if action==StreamWriteAction::Reset {
             Poll::Ready(Err(reset()))
         } else {
             rec.write = Some(cx.waker().clone());
@@ -389,8 +437,7 @@ impl Drop for QStream {
         if let Ok(mut shared) = self.lock_shared() {
             if let Some(rec) = shared.active.get_mut(&self.handle) {
                 rec.dropped = true;
-                rec.read = None;
-                rec.write = None;
+                rec.cancel_waiters();
                 // Preserve any queued bytes, including TLS alerts/close_notify.
                 shared.sockets.get_mut::<Socket>(self.handle).close();
             }
@@ -526,12 +573,7 @@ pub fn start(
             if let Ok(mut shared) = shared.lock() {
                 shared.failed = true;
                 for rec in shared.active.values_mut() {
-                    if let Some(w) = rec.read.take() {
-                        w.wake();
-                    }
-                    if let Some(w) = rec.write.take() {
-                        w.wake();
-                    }
+                    rec.notify_failure();
                 }
             }
         })?;
@@ -656,7 +698,6 @@ impl Reactor {
                 for (&h, rec) in active.iter_mut() {
                     let s = sockets.get_mut::<Socket>(h);
                     let state = s.state();
-                    rec.peer_fin |= remote_fin(state);
                     if rec.dropped {
                         if s.can_recv() {
                             let _ = s.recv(|data| (data.len(), ()));
@@ -666,17 +707,7 @@ impl Reactor {
                         }
                         continue;
                     }
-                    if (s.can_recv() || rec.peer_fin || state == State::Closed)
-                        && let Some(w) = rec.read.take()
-                    {
-                        w.wake();
-                    }
-                    if ((s.can_send() && s.send_room() != 0)
-                        || (!connecting(state) && !s.may_send()))
-                        && let Some(w) = rec.write.take()
-                    {
-                        w.wake();
-                    }
+                    rec.notify_socket(s);
                 }
                 let app_waiting = self.notify.app_waiters.load(Ordering::Acquire) != 0;
                 let flushed = !app_waiting && matches!(
@@ -768,5 +799,168 @@ impl Reactor {
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use smoltcp::{phy::{Loopback, Medium},socket::tcp::SocketBuffer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct Fixture {
+        iface: Interface,
+        dev: Loopback,
+        shared: Arc<Mutex<Shared>>,
+        client: SocketHandle,
+        peer: SocketHandle,
+        now: i64,
+    }
+    impl Fixture {
+        fn new() -> (Self,QStream) {
+            let mut dev=Loopback::new(Medium::Ip);
+            let mut iface=Interface::new(Config::new(HardwareAddress::Ip),&mut dev,Instant::ZERO);
+            let addr=IpAddress::v4(192,0,2,1);
+            iface.update_ip_addrs(|a| a.push(IpCidr::new(addr,24)).unwrap());
+            let mut sockets=SocketSet::new(vec![]);
+            let socket=||Socket::new(SocketBuffer::new(vec![0;128]),SocketBuffer::new(vec![0;128]));
+            let peer=sockets.add(socket());
+            let client=sockets.add(socket());
+            sockets.get_mut::<Socket>(peer).listen(4321).unwrap();
+            sockets.get_mut::<Socket>(client).connect(iface.context(),(addr,4321),5432).unwrap();
+            let shared=Arc::new(Mutex::new(Shared {sockets,active:BTreeMap::from([(client,Record::default())]),failed:false}));
+            let notify=Arc::new(Notify::new().unwrap());
+            let wire=QStream::new(&shared,&notify,client);
+            let mut f=Self {iface,dev,shared,client,peer,now:0};
+            f.pump(false);
+            assert_eq!(f.state(),State::Established);
+            (f,wire)
+        }
+
+        fn pump(&mut self, notify:bool) {
+            let mut shared=self.shared.lock().unwrap();
+            for _ in 0..10 {
+                self.now+=10;
+                self.iface.poll(Instant::from_millis(self.now),&mut self.dev,&mut shared.sockets);
+            }
+            if notify {
+                let Shared{sockets,active,..}=&mut *shared;
+                active.get_mut(&self.client).unwrap().notify_socket(sockets.get::<Socket>(self.client));
+            }
+        }
+        fn state(&self)->State {
+            self.shared.lock().unwrap().sockets.get::<Socket>(self.client).state()
+        }
+        fn with_socket(&mut self,h:SocketHandle,f:impl FnOnce(&mut Socket<'_>)) {
+            f(self.shared.lock().unwrap().sockets.get_mut::<Socket>(h));
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_regression_fin_persists_without_intermediate_state_observation() {
+        let (mut f,mut wire)=Fixture::new();
+        f.with_socket(f.peer,|s| {s.send_slice(b"end").unwrap();s.close();});
+        f.pump(false);
+        assert_eq!(f.state(),State::CloseWait);
+        // Complete our transmit half before the adapter sees a CloseWait.
+        f.with_socket(f.client,|s|s.close());
+        f.pump(false);
+        assert_eq!(f.state(),State::Closed);
+        let mut buf=[0;8];
+        assert_eq!(wire.read(&mut buf).await.unwrap(),3);
+        assert_eq!(&buf[..3],b"end");
+        assert_eq!(wire.read(&mut buf).await.unwrap(),0);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_regression_shutdown_after_reset_reports_failure() {
+        let (mut f,mut wire)=Fixture::new();
+        f.with_socket(f.peer,|s|s.abort());
+        f.pump(true);
+        assert_eq!(f.state(),State::Closed);
+        assert_eq!(wire.shutdown().await.unwrap_err().kind(),io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_half_close_keeps_reverse_writes_and_drains_full_queue() {
+        let (mut f,mut wire)=Fixture::new();
+        f.with_socket(f.peer,|s|s.close());
+        f.pump(true);
+        assert_eq!(f.state(),State::CloseWait);
+        let mut buf=[0;1];
+        assert_eq!(wire.read(&mut buf).await.unwrap(),0);
+        let data=[0x5a;128];
+        wire.write_all(&data).await.unwrap();
+        assert_eq!(f.shared.lock().unwrap().sockets.get::<Socket>(f.client).send_room(),0);
+        wire.shutdown().await.unwrap();
+        f.pump(true);
+        assert_eq!(f.state(),State::Closed);
+        wire.shutdown().await.unwrap(); // an already completed shutdown is idempotent.
+        let mut got=[0;128];
+        f.with_socket(f.peer,|s|{
+            assert_eq!(s.recv_slice(&mut got).unwrap(),128);
+            assert_eq!(s.recv_slice(&mut [0;1]),Err(smoltcp::socket::tcp::RecvError::Finished));
+        });
+        assert_eq!(got,data);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_reset_drains_buffered_prefix_then_reports_error() {
+        let (mut f,mut wire)=Fixture::new();
+        f.with_socket(f.peer,|s|{s.send_slice(b"prefix").unwrap();});
+        f.pump(false);
+        f.with_socket(f.peer,|s|s.abort());
+        f.pump(true);
+        let mut buf=[0;8];
+        assert_eq!(wire.read(&mut buf).await.unwrap(),6);
+        assert_eq!(&buf[..6],b"prefix");
+        assert_eq!(wire.read(&mut buf).await.unwrap_err().kind(),io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn lifecycle_terminal_waiter_is_not_woken_by_ordinary_send_room() {
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self:Arc<Self>) {self.0.fetch_add(1,Ordering::Relaxed);}
+        }
+        let (mut f,_wire)=Fixture::new();
+        let count=Arc::new(Count(AtomicUsize::new(0)));
+        {
+            let mut shared=f.shared.lock().unwrap();
+            let rec=shared.active.get_mut(&f.client).unwrap();
+            rec.upload_stop=Some(Waker::from(count.clone()));
+        }
+        f.pump(true);
+        assert_eq!(count.0.load(Ordering::Relaxed),0);
+        {
+            let mut shared=f.shared.lock().unwrap();
+            let rec=shared.active.get_mut(&f.client).unwrap();
+            rec.egress_failure=Some(Waker::from(count.clone()));
+            rec.notify_failure();
+        }
+        assert_eq!(count.0.load(Ordering::Relaxed),2);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_regression_plain_upload_wakes_on_reset_after_peer_fin() {
+        let (mut f,wire)=Fixture::new();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut local_peer=tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (local,_)=listener.accept().await.unwrap();
+        f.with_socket(f.peer,|s|s.close());
+        f.pump(true);
+        assert_eq!(f.state(),State::CloseWait);
+        let mut task=tokio::spawn(relay_plain_tcp(local,wire));
+        let mut buf=[0;1];
+        // The local egress sees EOF; keep the local upload half open and idle.
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1),local_peer.read(&mut buf)).await.unwrap().unwrap(),0);
+        f.with_socket(f.peer,|s|s.abort());
+        f.pump(true);
+        assert_eq!(f.state(),State::Closed);
+        let result=tokio::time::timeout(std::time::Duration::from_millis(300),&mut task).await;
+        if result.is_err() {task.abort();}
+        let err=result.expect("relay upload did not wake on reset").unwrap().unwrap_err();
+        assert_eq!(err.kind(),io::ErrorKind::ConnectionReset);
     }
 }
