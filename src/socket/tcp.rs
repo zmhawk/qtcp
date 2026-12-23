@@ -15,7 +15,7 @@ use crate::storage::{Assembler, RingBuffer};
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
-    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr, receive_fits,
+    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr, receive_fits, CumulativeAck,
 };
 
 mod congestion;
@@ -1023,8 +1023,8 @@ impl LabOwnedTx {
     }
 
     fn release(&mut self, count: usize) {
-        self.base += count as u64;
-        assert!(self.base <= self.end);
+        self.base = lab_sparse_tx::retirement_base(self.base, self.end, count)
+            .expect("invalid owned cumulative TX retirement");
         while self.ranges.front().is_some_and(|r| r.seq + (r.end-r.start) as u64 <= self.base) {
             self.ranges.pop_front();
         }
@@ -1103,9 +1103,12 @@ pub struct Socket<'a> {
     /// The sequence number corresponding to the beginning of the receive buffer.
     /// I.e. userspace reading n bytes adds n to remote_seq_no.
     remote_seq_no: TcpSeqNumber,
-    /// The last sequence number sent.
-    /// I.e. in an idle socket, local_seq_no+tx_buffer.len().
+    /// The send cursor, rewound on non-preserving RTO.
     remote_last_seq: TcpSeqNumber,
+    /// Prior emitted high-water mark retained across cursor rewind, or a
+    /// successful zero-window probe whose send cursor intentionally stays put.
+    /// Cleared on ACK processing once the send cursor has caught up.
+    tx_saved_high: Option<TcpSeqNumber>,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -1260,6 +1263,7 @@ impl<'a> Socket<'a> {
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
+            tx_saved_high: None,
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
@@ -1792,6 +1796,7 @@ impl<'a> Socket<'a> {
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
+        self.tx_saved_high = None;
         self.remote_last_ack = None;
         self.remote_last_win = 0;
         self.remote_win_len = 0;
@@ -2550,6 +2555,11 @@ impl<'a> Socket<'a> {
     /// Number of octets transmitted but not yet ACKed.
     fn flight_size(&self) -> usize {
         self.remote_last_seq - self.local_seq_no
+    }
+
+    #[inline]
+    fn tx_sent_frontier(&self) -> TcpSeqNumber {
+        self.local_seq_no.sent_frontier(self.remote_last_seq, self.tx_saved_high)
     }
 
     /// Select opt-in pacing and clear the scheduling state.
@@ -4162,9 +4172,12 @@ impl<'a> Socket<'a> {
             // all of the control flags we sent.
             _ => (false, false),
         };
-        let control_len = (sent_syn as usize) + (sent_fin as usize);
+        let mut ack_len = 0;
+        let mut ack_of_fin = false;
+        let mut ack_all = false;
 
-        // Reject unacceptable acknowledgements.
+        // Reject unacceptable acknowledgements before any cache, receipt,
+        // congestion-control, or connection state can be mutated.
         match (self.state, repr.control, repr.ack_number) {
             // An RST received in response to initial SYN is acceptable if it acknowledges
             // the initial SYN.
@@ -4190,6 +4203,7 @@ impl<'a> Socket<'a> {
                     net_debug!("unacceptable SYN|ACK in response to initial SYN");
                     return Some(Self::rst_reply(ip_repr, repr));
                 }
+                ack_all = self.remote_last_seq <= ack_number;
             }
             // TCP simultaneous open.
             // This is required by RFC 9293, which states "A TCP implementation MUST support
@@ -4229,38 +4243,27 @@ impl<'a> Socket<'a> {
                     net_debug!("unacceptable ACK in response to SYN|ACK");
                     return Some(Self::rst_reply(ip_repr, repr));
                 }
+                ack_all = self.remote_last_seq <= ack_number;
             }
-            // Every acknowledgement must be for transmitted but unacknowledged data.
+            // The queue includes unsent bytes. Only the actual sent
+            // frontier, including a previously emitted RTO suffix or persist
+            // probe, can authorize freeing the acknowledged prefix.
             (_, _, Some(ack_number)) => {
-                let unacknowledged = self.tx_queued() + control_len;
-
-                // Acceptable ACK range (both inclusive)
-                let mut ack_min = self.local_seq_no;
-                let ack_max = self.local_seq_no + unacknowledged;
-
-                // If we have sent a SYN, it MUST be acknowledged.
-                if sent_syn {
-                    ack_min += 1;
-                }
-
-                if ack_number < ack_min {
-                    net_debug!(
-                        "duplicate ACK ({} not in {}...{})",
-                        ack_number,
-                        ack_min,
-                        ack_max
-                    );
-                    return None;
-                }
-
-                if ack_number > ack_max {
-                    net_debug!(
-                        "unacceptable ACK ({} not in {}...{})",
-                        ack_number,
-                        ack_min,
-                        ack_max
-                    );
-                    return self.challenge_ack_reply(cx, ip_repr, repr);
+                let high = self.tx_sent_frontier();
+                match self.local_seq_no.cumulative_ack(high, ack_number, self.tx_queued(), sent_fin) {
+                    CumulativeAck::Old => {
+                        net_debug!("old ACK {} below {}", ack_number, self.local_seq_no);
+                        return None;
+                    }
+                    CumulativeAck::Invalid => {
+                        net_debug!("unacceptable ACK {} outside sent range {}..{}", ack_number, self.local_seq_no, high);
+                        return self.challenge_ack_reply(cx, ip_repr, repr);
+                    }
+                    CumulativeAck::Valid { bytes, fin, all } => {
+                        ack_len = bytes;
+                        ack_of_fin = fin;
+                        ack_all = all;
+                    }
                 }
             }
         }
@@ -4334,34 +4337,6 @@ impl<'a> Socket<'a> {
             }
         };
 
-        // Compute the amount of acknowledged octets, removing the SYN and FIN bits
-        // from the sequence space.
-        let mut ack_len = 0;
-        let mut ack_of_fin = false;
-        let mut ack_all = false;
-        if repr.control != TcpControl::Rst
-            && let Some(ack_number) = repr.ack_number
-        {
-            // Sequence number corresponding to the first byte in `tx_buffer`.
-            // This normally equals `local_seq_no`, but is 1 higher if we have sent a SYN,
-            // as the SYN occupies 1 sequence number "before" the data.
-            let tx_buffer_start_seq = self.local_seq_no + (sent_syn as usize);
-
-            if ack_number >= tx_buffer_start_seq {
-                ack_len = ack_number - tx_buffer_start_seq;
-
-                // We could've sent data before the FIN, so only remove FIN from the sequence
-                // space if all of that data is acknowledged.
-                if sent_fin && self.tx_queued() + 1 == ack_len {
-                    ack_len -= 1;
-                    tcp_trace!("received ACK of FIN");
-                    ack_of_fin = true;
-                }
-
-                ack_all = self.remote_last_seq <= ack_number;
-            }
-        }
-
         // Disregard control flags we don't care about or shouldn't act on yet.
         let mut control = repr.control;
         control = control.quash_psh();
@@ -4427,6 +4402,7 @@ impl<'a> Socket<'a> {
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
+                self.tx_saved_high = None;
                 self.remote_has_sack = repr.sack_permitted;
                 #[cfg(feature = "alloc")]
                 { self.qtcp_sack_peer_offer = repr.qtcp_irrevocable_sack && repr.sack_permitted; }
@@ -4837,16 +4813,18 @@ impl<'a> Socket<'a> {
                 }
                 b.head_copy.on_cumulative_ack(ack_number, cx.now());
             }
-            self.local_seq_no = ack_number;
-
-            // During retransmission, if an earlier segment got lost but later was
-            // successfully received, self.local_seq_no can move past self.remote_last_seq.
-            // Do not attempt to retransmit the latter segments; not only this is pointless
-            // in theory but also impossible in practice, since they have been already
-            // deallocated from the buffer.
-            if self.remote_last_seq < self.local_seq_no {
-                self.remote_last_seq = self.local_seq_no
+            // Keep the actual sent high-water mark across RTO cursor
+            // rewinds. Never retransmit a prefix just released by this ACK.
+            if sent_syn {
+                // SYN acknowledgments retain the exact handshake rule.
+                self.remote_last_seq = self.remote_last_seq.max(ack_number);
+                self.tx_saved_high = None;
+            } else {
+                (self.remote_last_seq, self.tx_saved_high) = self.local_seq_no.advance_tx_cursor(
+                    self.remote_last_seq, self.tx_saved_high, ack_number,
+                );
             }
+            self.local_seq_no = ack_number;
         }
 
         // update last remote tsval
@@ -5322,6 +5300,8 @@ impl<'a> Socket<'a> {
                         self.abort();
                         return Ok(());
                     }
+                    let high = self.tx_sent_frontier();
+                    self.tx_saved_high = (high != self.local_seq_no).then_some(high);
                     self.remote_last_seq = self.local_seq_no;
                 }
 
@@ -6251,6 +6231,12 @@ impl<'a> Socket<'a> {
 
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
+            if repr.segment_len() != 0 {
+                let high = self.local_seq_no.sent_frontier(
+                    self.tx_sent_frontier(), Some(repr.seq_number + repr.segment_len()),
+                );
+                self.tx_saved_high = (high != self.remote_last_seq).then_some(high);
+            }
             self.timer.rewind_zero_window_probe(cx.now());
             return Ok(());
         }
@@ -9424,6 +9410,172 @@ mod test {
                 ..SEND_TEMPL
             }
         );
+    }
+
+    #[test]
+    fn cumulative_ack_cannot_release_queued_but_unsent_bytes() {
+        for base in [TcpSeqNumber(-3), TcpSeqNumber(i32::MAX - 2)] {
+            let mut s = socket_established();
+            s.local_seq_no = base;
+            s.remote_last_seq = base;
+            s.remote_win_len = 3;
+            s.send_slice(b"abcdef").unwrap();
+            recv!(s, [TcpRepr {
+                seq_number: base, ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"abc", ..RECV_TEMPL
+            }]);
+            let response = send(&mut s, Instant::from_millis(1), &TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 6), ..SEND_TEMPL
+            });
+            assert_eq!(s.local_seq_no, base);
+            assert_eq!(s.send_queue(), 6);
+            assert!(response.is_some());
+            send!(s, time 2, TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 3), ..SEND_TEMPL
+            });
+            assert_eq!(s.send_queue(), 3);
+            recv!(s, time 2, [TcpRepr {
+                seq_number: base + 3, ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"def", ..RECV_TEMPL
+            }]);
+        }
+    }
+
+    #[test]
+    fn cumulative_ack_cannot_ack_an_unsent_fin() {
+        let mut s = socket_established();
+        let base = s.local_seq_no;
+        s.close();
+        assert_eq!(s.state(), State::FinWait1);
+        let reply = send(&mut s, Instant::from_millis(1), &TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 1), ..SEND_TEMPL
+        });
+        assert_eq!(s.local_seq_no, base);
+        assert_eq!(s.state(), State::FinWait1);
+        assert!(reply.is_some());
+        recv!(s, time 2, [TcpRepr {
+            seq_number: base, ack_number: Some(REMOTE_SEQ + 1),
+            control: TcpControl::Fin, ..RECV_TEMPL
+        }]);
+        send!(s, time 3, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 1), ..SEND_TEMPL
+        });
+        assert_eq!(s.state(), State::FinWait2);
+    }
+
+    #[test]
+    fn cumulative_ack_uses_saved_frontier_after_rto_rewind() {
+        let mut s = socket_established();
+        let base = s.local_seq_no;
+        s.remote_win_len = 3;
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, [TcpRepr {
+            seq_number: base, ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"abc", ..RECV_TEMPL
+        }]);
+        // RTO rewinds the cursor, but failed emission must neither erase
+        // evidence of the first 3 bytes nor authorize the unsent suffix.
+        s.cx.set_now(Instant::from_millis(1000));
+        assert_eq!(s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+            assert_eq!(repr.payload, b"abc");
+            Err::<(), ()>(())
+        }), Err(()));
+        assert_eq!(s.remote_last_seq, base);
+        assert_eq!(s.tx_sent_frontier(), base + 3);
+        send(&mut s, Instant::from_millis(1001), &TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 6), ..SEND_TEMPL
+        });
+        assert_eq!(s.send_queue(), 6);
+        send!(s, time 1002, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 3), ..SEND_TEMPL
+        });
+        assert_eq!(s.send_queue(), 3);
+        assert_eq!(s.local_seq_no, base + 3);
+        assert_eq!(s.remote_last_seq, base + 3);
+        assert_eq!(s.tx_saved_high, None);
+        recv!(s, time 1003, [TcpRepr {
+            seq_number: base + 3, ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"def", ..RECV_TEMPL
+        }]);
+    }
+
+    #[test]
+    fn cumulative_ack_zero_window_probe_requires_successful_emit() {
+        let mut s = socket_established();
+        let base = s.local_seq_no;
+        s.send_slice(b"abc").unwrap();
+        send!(s, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(base),
+            window_len: 0, ..SEND_TEMPL
+        });
+        s.cx.set_now(Instant::from_millis(1000));
+        assert_eq!(s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+            assert_eq!(repr.payload, b"a");
+            Err::<(), ()>(())
+        }), Err(()));
+        send(&mut s, Instant::from_millis(1001), &TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 1),
+            window_len: 0, ..SEND_TEMPL
+        });
+        assert_eq!(s.send_queue(), 3);
+        assert_eq!(s.tx_sent_frontier(), base);
+        recv!(s, time 1002, [TcpRepr {
+            seq_number: base, ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"a", ..RECV_TEMPL
+        }]);
+        assert_eq!(s.remote_last_seq, base);
+        assert_eq!(s.tx_sent_frontier(), base + 1);
+        send!(s, time 1003, TcpRepr {
+            seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 1),
+            window_len: 64, ..SEND_TEMPL
+        });
+        assert_eq!(s.send_queue(), 2);
+        assert_eq!(s.tx_saved_high, None);
+        recv!(s, time 1004, [TcpRepr {
+            seq_number: base + 1, ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"bc", ..RECV_TEMPL
+        }]);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn cumulative_ack_protects_owned_and_sparse_payload_storage() {
+        for sparse in [false, true] {
+            let mut s = socket_established_with_buffer_sizes(4096, 64);
+            let base = s.local_seq_no;
+            if sparse {
+                s.state = State::Closed;
+                s.set_lab_brutal(80_000_000, 15);
+                s.set_lab_brutal_rack_rto(true);
+                s.set_lab_pacing(LabPacing::Disabled);
+                s.state = State::Established;
+                s.remote_has_sack = true;
+                assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+                assert_eq!(s.send_slice(b"abcdef").unwrap(), 6);
+            } else {
+                assert!(s.lab_enable_owned_tx());
+                let bytes = alloc::sync::Arc::from(&b"abcdef"[..]);
+                assert_eq!(s.lab_send_owned(&bytes, 0, 6).unwrap(), 6);
+            }
+            s.remote_win_len = 3;
+            recv(&mut s, Instant::ZERO, |r| assert_eq!(r.unwrap().payload, b"abc"));
+            send(&mut s, Instant::from_millis(1), &TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 6), ..SEND_TEMPL
+            });
+            assert_eq!(s.local_seq_no, base);
+            assert_eq!(s.send_queue(), 6);
+            assert_eq!(lab_tx_payload!(s, 0, 6), b"abcdef");
+            send!(s, time 2, TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 3), ..SEND_TEMPL
+            });
+            assert_eq!(s.send_queue(), 3);
+            assert_eq!(lab_tx_payload!(s, 0, 3), b"def");
+            recv(&mut s, Instant::from_millis(3), |r| assert_eq!(r.unwrap().payload, b"def"));
+            send!(s, time 4, TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 6), ..SEND_TEMPL
+            });
+            assert_eq!(s.send_queue(), 0);
+        }
     }
 
     #[test]

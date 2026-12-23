@@ -29,6 +29,29 @@ impl SeqNumber {
 
     #[cfg(feature = "socket-tcp")]
     #[inline]
+    pub(crate) fn sent_frontier(self, cursor: Self, saved: Option<Self>) -> Self {
+        Self(tcp_sequence::sent_frontier(self.0, cursor.0, saved.map(|s| s.0)))
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn cumulative_ack(self, high: Self, ack: Self, queued: usize, fin: bool)
+        -> tcp_sequence::CumulativeAck
+    {
+        tcp_sequence::cumulative_ack(self.0, high.0, ack.0, queued, fin)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn advance_tx_cursor(self, cursor: Self, saved: Option<Self>, ack: Self)
+        -> (Self, Option<Self>)
+    {
+        let (cursor, saved) = tcp_sequence::advance_tx_cursor(self.0, cursor.0, saved.map(|s| s.0), ack.0);
+        (Self(cursor), saved.map(Self))
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
     pub(crate) fn receive_clip(self, right: Self, segment: Self, len: usize)
         -> Option<(usize, usize, usize, bool)>
     {

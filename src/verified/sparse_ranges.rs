@@ -525,3 +525,28 @@ pub fn cumulative_count(run_len:usize,slots:usize,size:usize,acked:u64)->usize {
     }
     count
 }
+
+/// Move the logical base of a retained transmit queue only over an
+/// acknowledged prefix. Check before addition, including u64 rollover.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match result {
+        Some(next) => base<=next<=end && next as int==base as int+count as int
+            && end as int-next as int==end as int-base as int-count as int,
+        None => base>end || base as int+count as int>end as int,
+    },
+))]
+pub fn retirement_base(base:u64,end:u64,count:usize)->Option<u64> {
+    if base>end || count as u64>end-base {return None;}
+    Some(base+count as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn cumulative_retirement_checks_absolute_end_before_addition() {
+    assert_eq!(retirement_base(u64::MAX-3,u64::MAX,3),Some(u64::MAX));
+    assert_eq!(retirement_base(u64::MAX-3,u64::MAX,4),None);
+    assert_eq!(retirement_base(u64::MAX,u64::MAX,1),None);
+    assert_eq!(retirement_base(10,9,0),None);
+    assert_eq!(retirement_base(10,15,5),Some(15));
+}

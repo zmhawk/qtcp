@@ -118,3 +118,26 @@ pub fn write_unallocated<T: Copy>(storage:&mut [T],head:usize,len:usize,offset:u
     }
     n+n2
 }
+
+/// The actual prefix retirement used by the receive and transmit ring.
+/// All remaining logical bytes retain their previous physical location.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires count<=len<=cap, cap==0 && head==0 || cap>0 && head<cap,
+    ensures result.1==len-count,
+        cap==0 ==> result.0==0,
+        cap>0 ==> result.0<cap && result.0 as int==physical(cap as int,head as int,count as int),
+        forall |i:int| 0<=i<cap as int-count as int ==>
+            #[trigger] physical(cap as int,result.0 as int,i)==physical(cap as int,head as int,count as int+i),
+))]
+pub fn retire_prefix(cap:usize,head:usize,len:usize,count:usize)->(usize,usize) {
+    let new_head=ring_index(cap,head,count);
+    #[cfg(qtcp_verus)]
+    proof! {
+        assert forall |i:int| 0<=i<cap as int-count as int implies
+            #[trigger] physical(cap as int,new_head as int,i)==physical(cap as int,head as int,count as int+i) by {
+            consume_preserves_slot(cap as int,head as int,count as int,count as int+i);
+        }
+    }
+    (new_head,len-count)
+}

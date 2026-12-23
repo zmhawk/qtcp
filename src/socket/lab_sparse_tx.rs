@@ -4,6 +4,7 @@ use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard};
 
 #[path = "../verified/sparse_ranges.rs"]
 mod sparse_ranges;
+pub(super) use sparse_ranges::retirement_base;
 
 #[path = "../verified/sparse_memory.rs"]
 mod sparse_memory;
@@ -187,8 +188,7 @@ impl Queue {
     }
 
     pub(super) fn release(&mut self, n: usize) {
-        self.base += n as u64;
-        debug_assert!(self.base <= self.end);
+        self.base = retirement_base(self.base, self.end, n).expect("invalid cumulative TX retirement");
         let size = self.block_size;
         while let Some((&start, _)) = self.runs.first_key_value() {
             if start >= self.base { break; }

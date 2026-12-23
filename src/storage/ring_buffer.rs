@@ -240,8 +240,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         let max_size = cmp::min(self.len(), capacity - self.read_at);
         let (size, result) = f(&mut self.storage[self.read_at..self.read_at + max_size]);
         assert!(size <= max_size);
-        self.read_at = rx_ring::ring_index(capacity, self.read_at, size);
-        self.length -= size;
+        (self.read_at, self.length) = rx_ring::retire_prefix(capacity, self.read_at, self.length, size);
         (size, result)
     }
 
@@ -363,8 +362,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Panics if the number of elements given exceeds the number of allocated elements.
     pub fn dequeue_allocated(&mut self, count: usize) {
         assert!(count <= self.len());
-        self.length -= count;
-        self.read_at = self.get_idx(count);
+        (self.read_at, self.length) = rx_ring::retire_prefix(self.capacity(), self.read_at, self.length, count);
     }
 }
 

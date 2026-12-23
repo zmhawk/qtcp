@@ -304,3 +304,168 @@ mod receive_tests {
         }
     }
 }
+
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CumulativeAck {
+    Old,
+    Invalid,
+    Valid { bytes: usize, fin: bool, all: bool },
+}
+
+#[cfg(qtcp_verus)]
+verus! {
+    pub open spec fn furthest(base:i32,cursor:i32,saved:Option<i32>)->int {
+        let c=serial_offset(cursor as int,base as int);
+        match saved {
+            None => c,
+            Some(s) => {
+                let h=serial_offset(s as int,base as int);
+                if h>c {h} else {c}
+            },
+        }
+    }
+}
+
+/// RTO rewinds the retransmission cursor, and a persist probe may send
+/// a byte without advancing it. Preserve the actual sent sequence frontier.
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures
+        serial_offset(result as int,base as int)==furthest(base,cursor,saved),
+        result==cursor || saved==Some(result),
+))]
+pub fn sent_frontier(base:i32,cursor:i32,saved:Option<i32>)->i32 {
+    if let Some(high)=saved {
+        if seq_distance(high,base)>seq_distance(cursor,base) { return high; }
+    }
+    cursor
+}
+
+/// Validate a synchronized connection's ACK against *emitted* sequence
+/// space, not all buffered data. SYN acknowledgment retains the separate
+/// handshake rule. A FIN occupies one coordinate, never a payload byte.
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures {
+        let advance=serial_offset(ack as int,base as int);
+        let flight=serial_offset(high as int,base as int);
+        match result {
+            CumulativeAck::Old => advance<0,
+            CumulativeAck::Invalid => advance>=0 && (advance>flight ||
+                advance>queued as int+if pending_fin {1int} else {0int}),
+            CumulativeAck::Valid{bytes,fin,all} => 0<=advance<=flight
+                && advance<=queued as int+if pending_fin {1int} else {0int}
+                && bytes<=queued && bytes as int+if fin {1int} else {0int}==advance
+                && fin==(pending_fin && advance==queued as int+1)
+                && all==(advance==flight),
+        }
+    },
+))]
+pub fn cumulative_ack(base:i32,high:i32,ack:i32,queued:usize,pending_fin:bool)->CumulativeAck {
+    let advance=seq_distance(ack,base);
+    if advance<0 {return CumulativeAck::Old;}
+    let flight=seq_distance(high,base);
+    if advance>flight {return CumulativeAck::Invalid;}
+    let advance=advance as usize;
+    let all=advance==flight as usize;
+    if advance<=queued {
+        CumulativeAck::Valid {bytes:advance,fin:false,all}
+    } else if pending_fin && advance-queued==1 {
+        CumulativeAck::Valid {bytes:queued,fin:true,all}
+    } else {
+        CumulativeAck::Invalid
+    }
+}
+
+/// An ACK may be ahead of the rewound cursor but never ahead of the
+/// previously emitted frontier. Move the cursor over retired bytes and
+/// forget a saved frontier only when the cursor has caught up with it.
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires 0<=serial_offset(cursor as int,base as int),
+        0<=serial_offset(ack as int,base as int)<=furthest(base,cursor,saved),
+    ensures
+        serial_offset(result.0 as int,base as int)==
+            if serial_offset(cursor as int,base as int)<serial_offset(ack as int,base as int) {
+                serial_offset(ack as int,base as int)
+            } else {serial_offset(cursor as int,base as int)},
+        furthest(base,result.0,result.1)==furthest(base,cursor,saved),
+        furthest(ack,result.0,result.1)==furthest(base,cursor,saved)-serial_offset(ack as int,base as int),
+        match result.1 {
+            None => true,
+            Some(s) => saved==Some(s) &&
+                serial_offset(s as int,base as int)>serial_offset(result.0 as int,base as int),
+        },
+))]
+#[cfg_attr(qtcp_verus, verifier::rlimit(20))]
+pub fn advance_tx_cursor(base:i32,cursor:i32,saved:Option<i32>,ack:i32)->(i32,Option<i32>) {
+    // On the normal path, validation has already established that the
+    // ACK cannot be beyond the cursor: there is no rewind/probe frontier.
+    if saved.is_none() { return (cursor,None); }
+    let c=seq_distance(cursor,base);
+    let a=seq_distance(ack,base);
+    let (next,d)=if a>c {(ack,a)} else {(cursor,c)};
+    let retained=match saved {
+        Some(high) if seq_distance(high,base)>d => Some(high),
+        _=>None,
+    };
+    (next,retained)
+}
+
+#[cfg(test)]
+mod tx_ack_tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_ack_matches_independent_offset_oracle() {
+        for base in [i32::MIN+2,i32::MAX-2,-3,0] {
+            for flight in 0i32..=32 {
+                let high=base.wrapping_add(flight);
+                for offset in -8i32..=40 {
+                    let ack=base.wrapping_add(offset);
+                    for queued in 0usize..=40 {
+                        for pending_fin in [false,true] {
+                            let expected=if offset<0 {CumulativeAck::Old}
+                            else if offset>flight || offset as usize>queued+usize::from(pending_fin) {CumulativeAck::Invalid}
+                            else {
+                                let bytes=queued.min(offset as usize);
+                                CumulativeAck::Valid {bytes,fin:offset as usize>queued,all:offset==flight}
+                            };
+                            assert_eq!(cumulative_ack(base,high,ack,queued,pending_fin),expected);
+                        }
+                    }
+                }
+            }
+            assert_eq!(cumulative_ack(base,base,base.wrapping_add(i32::MIN),usize::MAX,true),CumulativeAck::Old);
+            assert_eq!(cumulative_ack(base,base,base.wrapping_add(1),usize::MAX,true),CumulativeAck::Invalid);
+        }
+    }
+
+    #[test]
+    fn saved_frontier_and_ack_rebase_preserve_emitted_high() {
+        for base in [i32::MIN+2,i32::MAX-2,-3,0] {
+            for cursor in 0usize..=32 {
+                for saved in 0usize..=32 {
+                    let c=seq_add(base,cursor);
+                    for saved in [None,Some(seq_add(base,saved))] {
+                        let high=sent_frontier(base,c,saved);
+                        let distance=seq_distance(high,base) as usize;
+                        for count in 0..=distance {
+                            let ack=seq_add(base,count);
+                            let (next,retained)=advance_tx_cursor(base,c,saved,ack);
+                            assert_eq!(next,seq_add(base,cursor.max(count)));
+                            assert_eq!(sent_frontier(ack,next,retained),high);
+                            if let Some(retained)=retained {
+                                assert!(seq_distance(retained,next)>0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -273,7 +273,7 @@ pub use self::mld::{
 pub use self::udp::{HEADER_LEN as UDP_HEADER_LEN, Packet as UdpPacket, Repr as UdpRepr};
 
 #[cfg(feature = "socket-tcp")]
-pub(crate) use self::tcp::tcp_sequence::receive_fits;
+pub(crate) use self::tcp::tcp_sequence::{receive_fits, CumulativeAck};
 pub use self::tcp::{
     Control as TcpControl, HEADER_LEN as TCP_HEADER_LEN, Packet as TcpPacket, Repr as TcpRepr,
     SeqNumber as TcpSeqNumber, TcpOption, TcpTimestampGenerator, TcpTimestampRepr,
