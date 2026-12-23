@@ -38,6 +38,7 @@ pub const LAST: u16 = 24999;
 struct Record {
     // Record lifetime identity, independent of the recyclable SocketHandle.
     owner: Arc<()>,
+    h2_delivery: Option<(Arc<super::http2::PeerActivity>, u64)>,
     dial_reply: Option<Reply>,
     read: Option<Waker>,
     write: Option<Waker>,
@@ -51,6 +52,9 @@ struct Record {
 }
 impl Record {
     fn notify_socket(&mut self, s: &Socket<'_>) {
+        if let Some((activity, previous)) = &mut self.h2_delivery {
+            activity.observe_delivery(previous, s.lab_delivered_bytes());
+        }
         if self.read.is_some() && s.stream_read_action()!=StreamReadAction::Wait
             && let Some(w)=self.read.take() {w.wake();}
         if self.write.is_some() || self.upload_stop.is_some() {
@@ -218,6 +222,23 @@ impl QStream {
     fn require_peer_admission(mut self)->Self {
         self.admission=connection_admission::peer_admission(true);
         self
+    }
+
+    /// Bind progress to this socket lifetime, never to a reusable handle.
+    /// Snapshot old credit so registering the observer cannot fake activity.
+    pub(super) fn h2_activity(&self) -> io::Result<Arc<super::http2::PeerActivity>> {
+        let mut shared = self.lock_shared()?;
+        let delivered = shared
+            .sockets
+            .get::<Socket>(self.handle)
+            .lab_delivered_bytes();
+        let activity = super::http2::PeerActivity::new();
+        shared
+            .active
+            .get_mut(&self.handle)
+            .ok_or_else(reset)?
+            .h2_delivery = Some((activity.clone(), delivered));
+        Ok(activity)
     }
 
     pub fn keep_alive(&self, seconds: u64) -> io::Result<()> {
@@ -1074,6 +1095,27 @@ mod stream_tests {
         fn with_socket(&mut self,h:SocketHandle,f:impl FnOnce(&mut Socket<'_>)) {
             f(self.shared.lock().unwrap().sockets.get_mut::<Socket>(h));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h2_uses_acknowledged_payload_without_reverse_application_data() {
+        let (mut f, wire) = Fixture::new();
+        f.with_socket(f.client, |s| s.set_lab_delivery(true));
+        let activity = wire.h2_activity().unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        f.with_socket(f.client, |s| assert_eq!(s.send_slice(b"forward"), Ok(7)));
+        assert_eq!(activity.remaining(0, 10_000_000), 4_000_000);
+        f.pump(true);
+        f.with_socket(f.client, |s| {
+            assert_eq!(s.lab_delivered_bytes(), 7);
+            assert!(!s.can_recv());
+        });
+        assert_eq!(activity.remaining(0, 10_000_000), 10_000_000);
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        f.pump(true);
+        assert_eq!(activity.remaining(0, 10_000_000), 4_000_000);
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        assert_eq!(activity.remaining(0, 10_000_000), 0);
     }
 
     #[test]

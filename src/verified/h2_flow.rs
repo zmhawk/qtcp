@@ -29,8 +29,8 @@ pub fn commit_written(total:usize,offset:usize,written:usize)->Option<(usize,usi
     else {Some((offset+written,written))}
 }
 
-/// Remaining inactivity budget for one outstanding PING. Only observed
-/// inbound read progress at or after the PING can extend its initial deadline.
+/// Remaining inactivity budget for one outstanding PING. Only inbound H2
+/// data or newly acknowledged payload advances the peer activity timestamp.
 /// The subtraction formulation is valid across the full u64 timestamp domain.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>

@@ -96,12 +96,15 @@ mod linux {
             }
             let upstream = timeout(SETUP, self.dialer.connect(self.tuning)).await??;
             let heartbeat = Duration::from_secs(heartbeat_secs(self.tuning));
+            let activity = upstream.h2_activity()?;
             let client = match self.tls.clone() {
-                TlsConfig::Plain => http2::session(upstream, self.tuning.h2_window(), heartbeat).await?,
+                TlsConfig::Plain => {
+                    http2::session(upstream, self.tuning.h2_window(), heartbeat, activity).await?
+                }
                 TlsConfig::Dial(config, server_name) => {
                     let tls = timeout(SETUP, TlsConnector::from(config).connect(server_name, upstream)).await??;
                     verify_alpn(Protocol::H2, tls.get_ref().1.alpn_protocol())?;
-                    http2::session(tls, self.tuning.h2_window(), heartbeat).await?
+                    http2::session(tls, self.tuning.h2_window(), heartbeat, activity).await?
                 }
                 _ => return Err("wrong TLS role".into()),
             };
@@ -264,14 +267,29 @@ mod linux {
                 _ => Err("wrong TLS role".into()),
             };
         }
+        let activity = io.h2_activity()?;
         match config {
-            TlsConfig::Plain => http2::accept(io, routing, group_tuning.h2_window(), Duration::from_secs(heartbeat_secs(group_tuning))).await,
+            TlsConfig::Plain => http2::accept(
+                io,
+                routing,
+                group_tuning.h2_window(),
+                Duration::from_secs(heartbeat_secs(group_tuning)),
+                activity,
+            )
+            .await,
             TlsConfig::Accept(config) => {
                 let mut tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                 verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
                 let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
                 tls.get_mut().0.authorize_peer();
-                http2::accept(tls, routing, group_tuning.h2_window(), Duration::from_secs(heartbeat_secs(group_tuning))).await
+                http2::accept(
+                    tls,
+                    routing,
+                    group_tuning.h2_window(),
+                    Duration::from_secs(heartbeat_secs(group_tuning)),
+                    activity,
+                )
+                .await
             }
             _ => Err("wrong TLS role".into()),
         }

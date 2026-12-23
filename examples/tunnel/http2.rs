@@ -78,46 +78,83 @@ async fn bridge(io: &mut TcpStream, rx: RecvStream, tx: SendStream<Bytes>) -> Re
     Ok(())
 }
 
-/// Read progress is measured at the H2 transport, after TLS when enabled.
-/// Only positive inbound bytes count: local writes, EOF and Pending are not
-/// evidence of a live remote direction. The origin is per connection.
-struct ReadActivity {
+/// A PING can sit behind a large outbound backlog. The peer may be
+/// acknowledging data while its H2 flow-control window still has room,
+/// so no WINDOW_UPDATE (or PONG) has arrived on the reverse stream yet.
+pub(super) struct PeerActivity {
     origin: tokio::time::Instant,
     last: AtomicU64,
 }
-impl ReadActivity {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {origin:tokio::time::Instant::now(), last:AtomicU64::new(0)})
+
+impl PeerActivity {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            origin: tokio::time::Instant::now(),
+            last: AtomicU64::new(0),
+        })
     }
-    fn now(&self)->u64 {
+
+    fn now(&self) -> u64 {
         self.origin.elapsed().as_micros().min(u64::MAX as u128) as u64
     }
-    fn received(&self) { self.last.store(self.now(),Ordering::Release); }
-    fn remaining(&self,start:u64,limit:u64)->u64 {
-        flow::heartbeat_idle_remaining(start,self.last.load(Ordering::Acquire),self.now(),limit)
+
+    fn received(&self) {
+        // The H2 reader and device reactor can run concurrently.
+        self.last.fetch_max(self.now(), Ordering::Release);
+    }
+
+    pub(super) fn observe_delivery(&self, previous: &mut u64, delivered: u64) {
+        if delivered > *previous {
+            *previous = delivered;
+            self.received();
+        }
+    }
+
+    pub(super) fn remaining(&self, start: u64, limit: u64) -> u64 {
+        flow::heartbeat_idle_remaining(start, self.last.load(Ordering::Acquire), self.now(), limit)
     }
 }
-struct ActivityIo<T> { inner:T, activity:Arc<ReadActivity> }
-impl<T:AsyncRead+Unpin> AsyncRead for ActivityIo<T> {
-    fn poll_read(mut self:Pin<&mut Self>,cx:&mut Context<'_>,buf:&mut ReadBuf<'_>)->Poll<io::Result<()>> {
-        let before=buf.filled().len();
-        let result=Pin::new(&mut self.inner).poll_read(cx,buf);
-        if matches!(result,Poll::Ready(Ok(()))) && buf.filled().len()>before {self.activity.received();}
+
+struct ActivityIo<T> {
+    inner: T,
+    activity: Arc<PeerActivity>,
+}
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.received();
+        }
         result
     }
 }
-impl<T:AsyncWrite+Unpin> AsyncWrite for ActivityIo<T> {
-    fn poll_write(mut self:Pin<&mut Self>,cx:&mut Context<'_>,buf:&[u8])->Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx,buf)
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
-    fn poll_write_vectored(mut self:Pin<&mut Self>,cx:&mut Context<'_>,buf:&[io::IoSlice<'_>])->Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx,buf)
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, buf)
     }
-    fn is_write_vectored(&self)->bool { self.inner.is_write_vectored() }
-    fn poll_flush(mut self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>> {
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -126,22 +163,30 @@ impl<T:AsyncWrite+Unpin> AsyncWrite for ActivityIo<T> {
 /// abort usable streams solely because that control frame is still in flight.
 /// Keep the *same* ping future pending. A completely silent peer still gets
 /// the original inactivity budget, measured from ping start or last receipt.
-async fn wait_for_pong<F:Future>(pong:F, activity:&ReadActivity, budget:Duration)
-    ->Result<F::Output,tokio::time::error::Elapsed> {
-    let start=activity.now();
-    let limit=budget.as_micros().min(u64::MAX as u128) as u64;
-    let mut remaining=budget;
+async fn wait_for_pong<F: Future>(
+    pong: F,
+    activity: &PeerActivity,
+    budget: Duration,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let start = activity.now();
+    let limit = budget.as_micros().min(u64::MAX as u128) as u64;
+    let mut remaining = budget;
     tokio::pin!(pong);
     loop {
-        match timeout(remaining,&mut pong).await {
-            Ok(value)=>return Ok(value),
-            Err(expired)=>{
-                let left=activity.remaining(start,limit);
-                if left==0 {return Err(expired);}
-                if std::env::var_os("QTCP_H2_HEARTBEAT_STATS").is_some() {
-                    eprintln!("H2 heartbeat pending; inbound progress, remaining_us={left}");
+        match timeout(remaining, &mut pong).await {
+            Ok(value) => return Ok(value),
+            Err(expired) => {
+                let left = activity.remaining(start, limit);
+                if left == 0 {
+                    if std::env::var_os("QTCP_H2_HEARTBEAT_STATS").is_some() {
+                        eprintln!("H2 heartbeat expired without peer progress");
+                    }
+                    return Err(expired);
                 }
-                remaining=Duration::from_micros(left);
+                if std::env::var_os("QTCP_H2_HEARTBEAT_STATS").is_some() {
+                    eprintln!("H2 heartbeat pending; peer progress, remaining_us={left}");
+                }
+                remaining = Duration::from_micros(left);
             }
         }
     }
@@ -149,7 +194,7 @@ async fn wait_for_pong<F:Future>(pong:F, activity:&ReadActivity, budget:Duration
 
 /// One long-lived HTTP/2 connection, driven independently of every CONNECT
 /// stream. The caller keeps a SendRequest clone for future streams.
-async fn keep_alive(mut ping: h2::PingPong, heartbeat: Duration, activity:Arc<ReadActivity>) -> Result<(), Error> {
+async fn keep_alive(mut ping: h2::PingPong, heartbeat: Duration, activity:Arc<PeerActivity>) -> Result<(), Error> {
     loop {
         tokio::time::sleep(heartbeat).await;
         wait_for_pong(ping.ping(h2::Ping::opaque()),&activity,SETUP).await??;
@@ -157,9 +202,11 @@ async fn keep_alive(mut ping: h2::PingPong, heartbeat: Duration, activity:Arc<Re
 }
 
 pub async fn session<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    upstream: T, window: u32, heartbeat: Duration,
+    upstream: T,
+    window: u32,
+    heartbeat: Duration,
+    activity: Arc<PeerActivity>,
 ) -> Result<h2::client::SendRequest<Bytes>, Error> {
-    let activity=ReadActivity::new();
     let (client, mut connection) = timeout(
         SETUP,
         h2::client::Builder::new()
@@ -254,8 +301,8 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     routing: Routing,
     window: u32,
     heartbeat: Duration,
+    activity: Arc<PeerActivity>,
 ) -> Result<(), Error> {
-    let activity=ReadActivity::new();
     let mut conn = timeout(
         SETUP,
         h2::server::Builder::new()
@@ -391,8 +438,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn h2_heartbeat_only_fresh_delivery_refreshes_an_outstanding_ping() {
+        let activity = PeerActivity::new();
+        let task = tokio::spawn({
+            let activity = activity.clone();
+            async move {
+                wait_for_pong(std::future::pending::<()>(), &activity, Duration::from_secs(10)).await
+            }
+        });
+        tokio::task::yield_now().await;
+        let mut delivered = 100;
+        for n in [101, 102, 103] {
+            tokio::time::advance(Duration::from_secs(6)).await;
+            activity.observe_delivery(&mut delivered, n);
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+        activity.observe_delivery(&mut delivered, 103);
+        activity.observe_delivery(&mut delivered, 102);
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn h2_heartbeat_pending_pong_does_not_abort_active_read_progress() {
-        let activity=ReadActivity::new();
+        let activity = PeerActivity::new();
         let (tx,rx)=tokio::sync::oneshot::channel::<u8>();
         let task=tokio::spawn({let activity=activity.clone();async move {
             wait_for_pong(rx,&activity,Duration::from_secs(10)).await
@@ -410,7 +485,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn h2_heartbeat_still_expires_after_last_inbound_progress() {
-        let activity=ReadActivity::new();
+        let activity = PeerActivity::new();
         let task=tokio::spawn({let activity=activity.clone();async move {
             wait_for_pong(std::future::pending::<()>(),&activity,Duration::from_secs(10)).await
         }});
@@ -426,7 +501,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn h2_heartbeat_silent_peer_has_original_deadline_and_write_is_not_progress() {
-        let activity=ReadActivity::new();
+        let activity = PeerActivity::new();
         let (mut peer,local)=tokio::io::duplex(64);
         let mut io=ActivityIo {inner:local,activity:activity.clone()};
         let task=tokio::spawn({let activity=activity.clone();async move {

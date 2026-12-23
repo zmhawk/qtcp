@@ -3911,6 +3911,13 @@ impl<'a> Socket<'a> {
             enabled.then(|| alloc::boxed::Box::new(lab_delivery::Sampler::default()));
     }
 
+    /// Unique payload bytes credited by the delivery sampler. Repeated ACKs,
+    /// duplicate SACKs and local transmission alone do not advance this value.
+    #[cfg(feature = "alloc")]
+    pub fn lab_delivered_bytes(&self) -> u64 {
+        self.lab_delivery.as_ref().map_or(0, |obs| obs.feedback().0)
+    }
+
     #[cfg(feature = "alloc")]
     pub fn lab_delivery_report(&mut self) -> Option<[[u64; 10]; 2]> {
         self.lab_delivery.as_mut().map(|obs| obs.report())
