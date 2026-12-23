@@ -5,6 +5,8 @@ use core::{cmp, fmt, ops};
 pub(super) mod tcp_sequence;
 #[path = "../verified/wire_sack.rs"]
 mod wire_sack;
+#[path = "../verified/wire_tcp_header.rs"]
+mod wire_tcp_header;
 
 use super::{Error, Result};
 use crate::phy::ChecksumCapabilities;
@@ -257,17 +259,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     ///
     /// [set_header_len]: #method.set_header_len
     pub fn check_len(&self) -> Result<()> {
-        let len = self.buffer.as_ref().len();
-        if len < field::URGENT.end {
-            Err(Error)
-        } else {
-            let header_len = self.header_len() as usize;
-            if len < header_len || header_len < field::URGENT.end {
-                Err(Error)
-            } else {
-                Ok(())
-            }
-        }
+        wire_tcp_header::header_extent(self.buffer.as_ref()).map(|_| ()).ok_or(Error)
     }
 
     /// Consume the packet, returning the underlying buffer.
@@ -379,8 +371,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn header_len(&self) -> u8 {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
-        ((raw >> 12) * 4) as u8
+        wire_tcp_header::data_offset_bytes(data[field::FLAGS.start]) as u8
     }
 
     /// Return the window size field.
@@ -780,19 +771,17 @@ pub enum TcpOption<'a> {
 
 impl<'a> TcpOption<'a> {
     pub fn parse(buffer: &'a [u8]) -> Result<(&'a [u8], TcpOption<'a>)> {
-        let (length, option);
-        match *buffer.first().ok_or(Error)? {
+        let (kind,length)=wire_tcp_header::option_extent(buffer).ok_or(Error)?;
+        let option;
+        match kind {
             field::OPT_END => {
-                length = 1;
                 option = TcpOption::EndOfList;
             }
             field::OPT_NOP => {
-                length = 1;
                 option = TcpOption::NoOperation;
             }
             kind => {
-                length = *buffer.get(1).ok_or(Error)? as usize;
-                let data = buffer.get(2..length).ok_or(Error)?;
+                let data = &buffer[2..length];
                 match (kind, length) {
                     (field::OPT_END, _) | (field::OPT_NOP, _) => unreachable!(),
                     (field::OPT_MSS, 4) => {
@@ -1537,6 +1526,50 @@ mod test {
             },
             &[0x0c, 0x05, 0x01, 0x02, 0x03]
         )
+    }
+
+    #[cfg(feature="proto-ipv4")]
+    #[test]
+    fn hostile_header_and_option_bounds_are_checked_in_real_parser() {
+        let mut bytes=[0u8;80];
+        bytes[1]=1; bytes[3]=2; // nonzero ports
+        for size in 0..=bytes.len() {
+            for offset in 0..=15 {
+                bytes[12]=offset<<4;
+                let wire_size=offset as usize*4;
+                let packet=Packet::new_unchecked(&bytes[..size]);
+                let valid=wire_size>=20&&wire_size<=size;
+                assert_eq!(packet.check_len().is_ok(),valid);
+                let repr=Repr::parse(&packet,&SRC_ADDR.into(),&DST_ADDR.into(),&ChecksumCapabilities::ignored());
+                assert_eq!(repr.is_ok(),valid);
+                if let Ok(repr)=repr {assert_eq!(repr.payload.len(),size-wire_size);}
+            }
+        }
+        // Values at the header boundary must not read payload as options or
+        // fail to advance on a malformed zero-length option.
+        for kind in 0..=u8::MAX {
+            bytes[20]=kind;
+            for len in 0..=u8::MAX {
+                bytes[21]=len;
+                bytes[12]=0xf0;
+                let packet=Packet::new_unchecked(&bytes[..64]);
+                let size=if kind<2 {1} else {len as usize};
+                let valid_extent=kind<2||(2..=40).contains(&size);
+                let valid_shape=match kind {
+                    2=>size==4, 3=>size==3, 4=>size==2,
+                    5=>size>=10&&(size-2)%8==0, _=>true,
+                };
+                let first=TcpOption::parse(packet.options());
+                assert_eq!(first.is_ok(),valid_extent&&valid_shape);
+                if let Ok((rest,_))=first {assert_eq!(rest.len(),40-size);}
+                let parsed=Repr::parse(&packet,&SRC_ADDR.into(),&DST_ADDR.into(),&ChecksumCapabilities::ignored());
+                // For EOL and complete TLVs remaining padding is zero. NOP
+                // may leave the length byte interpreted as another option;
+                // the complete parser may safely reject that second option.
+                if kind!=1 {assert_eq!(parsed.is_ok(),valid_extent&&valid_shape);}
+                if let Ok(repr)=parsed {assert_eq!(repr.payload.len(),4);}
+            }
+        }
     }
 
     #[test]
