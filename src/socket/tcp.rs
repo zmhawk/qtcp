@@ -12715,7 +12715,10 @@ mod test {
         s.state = State::Established;
         s.remote_mss = 3;
         s.lab_brutal.as_mut().unwrap().observe(Instant::ZERO, 1000, 1000, 3);
-        assert_eq!(s.lab_brutal_snap().unwrap()[1], 34_400);
+        assert_eq!(s.lab_brutal_snap().unwrap()[2], 50);
+        s.lab_brutal.as_mut().unwrap().observe(Instant::ZERO,0,500,3);
+        s.lab_brutal.as_mut().unwrap().observe(Instant::ZERO,0,1000,3);
+        assert_eq!(s.lab_brutal_snap().unwrap(),[34_400,34_400,50,1000]);
         s.send_slice(b"aaaBBB").unwrap();
         let start = LOCAL_SEQ + 1;
         let peer = REMOTE_SEQ + 1;

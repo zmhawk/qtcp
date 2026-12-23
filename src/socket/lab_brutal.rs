@@ -6,14 +6,8 @@ use alloc::{boxed::Box, collections::VecDeque};
 pub(super) mod repair_budget;
 use repair_budget::feedback_copy_budget;
 
-const SLOTS: usize = 4;
-
-#[derive(Clone, Copy, Debug, Default)]
-struct Bin {
-    second: i64,
-    delivered: u64,
-    lost: u64,
-}
+#[path = "../verified/brutal_math.rs"]
+mod brutal_math;
 
 #[cfg(test)]
 const ONE_MILLION: u128 = 1_000_000;
@@ -350,9 +344,7 @@ impl RepairCopies {
 pub(super) struct Brutal {
     target_bps: u64,
     gain_tenths: u16,
-    bins: [Bin; SLOTS],
-    last_loss_bytes: u64,
-    ack_percent: u64,
+    feedback: brutal_math::ByteFeedback,
     pub(super) head_copy: HeadCopy,
     pub(super) repair_copies: Option<Box<RepairCopies>>,
     pub(super) auto: Option<Box<super::lab_brutal_auto::AutoRate>>,
@@ -364,9 +356,7 @@ impl Brutal {
         Self {
             target_bps,
             gain_tenths,
-            bins: [Bin::default(); SLOTS],
-            last_loss_bytes: 0,
-            ack_percent: 100,
+            feedback: brutal_math::new_feedback(),
             head_copy: HeadCopy::default(),
             repair_copies: None,
             auto: None,
@@ -410,38 +400,12 @@ impl Brutal {
         total_loss_bytes: u64,
         mss: usize,
     ) {
-        let lost = total_loss_bytes.saturating_sub(self.last_loss_bytes);
-        self.last_loss_bytes = total_loss_bytes;
-
-        let second = now.total_micros().div_euclid(1_000_000);
-        let bin = &mut self.bins[second.rem_euclid(SLOTS as i64) as usize];
-        if bin.second != second {
-            *bin = Bin {
-                second,
-                ..Bin::default()
-            };
-        }
-        bin.delivered = bin.delivered.saturating_add(delivered);
-        bin.lost = bin.lost.saturating_add(lost);
-
-        let (mut delivered, mut lost) = (0u128, 0u128);
-        for bin in &self.bins {
-            if (0..SLOTS as i64).contains(&second.saturating_sub(bin.second)) {
-                delivered += u128::from(bin.delivered);
-                lost += u128::from(bin.lost);
-            }
-        }
-        let total = delivered + lost;
-        // Use byte-weighted evidence, normalized to 50 full segments to warm up.
-        self.ack_percent = if total < 50 * mss.max(1) as u128 {
-            100
-        } else {
-            (100 * delivered / total) as u64
-        };
+        brutal_math::observe(&mut self.feedback,brutal_math::second(now.total_micros()),
+            delivered,total_loss_bytes,mss);
     }
 
     fn target(&self) -> u64 {
-        self.auto.as_ref().map_or(self.target_bps,|a|a.target)
+        brutal_math::wire_target(self.target_bps,self.auto.as_ref().map(|a|a.target))
     }
 
     pub(super) fn rate(&self) -> u64 {
@@ -451,18 +415,15 @@ impl Brutal {
     }
 
     pub(super) fn window(&self, mss: usize, srtt: Duration) -> usize {
-        let mss = mss.max(1) as u128;
-        let bdp = u128::from(self.rate()) * u128::from(srtt.total_micros().max(1000)) / 8_000_000;
-        let segments = (bdp * u128::from(self.gain_tenths) / (10 * mss)).max(4);
-        (segments * mss).min(usize::MAX as u128) as usize
+        brutal_math::window(self.rate(),srtt.total_micros(),mss,self.gain_tenths)
     }
 
     pub(super) fn snapshot(&self) -> [u64; 4] {
         [
             self.target(),
             self.rate(),
-            self.ack_percent,
-            self.last_loss_bytes,
+            self.feedback.ack_percent,
+            self.feedback.last_loss_bytes,
         ]
     }
 }
@@ -761,6 +722,39 @@ mod tests {
         assert_eq!(copy.outstanding(seq), 0);
         copy.arm(seq, 100, ms(20), Some(ms(25)));
         assert_eq!(copy.pending(seq, ms(21)), Some((100, ms(21))));
+    }
+
+    #[test]
+    fn brutal_loss_counter_regression_never_recredits_previous_loss() {
+        let mut b=Brutal::new(100_000_000,20);
+        let now=Instant::from_millis(100);
+        b.observe(now,90_000,10_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,90,10_000]);
+        b.observe(now,0,5000,1000);
+        // Older cumulative snapshot cannot reduce the consumed watermark.
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,90,10_000]);
+        b.observe(now,0,10_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,90,10_000]);
+        b.observe(now,0,20_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,81,20_000]);
+        b.reset();
+        b.observe(now,90_000,10_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,90,10_000]);
+    }
+
+    #[test]
+    fn brutal_rollback_cannot_replace_newer_telemetry_or_recredit_loss() {
+        let mut b=Brutal::new(100_000_000,20);
+        b.observe(Instant::from_millis(4000),90_000,10_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,90,10_000]);
+        // Both ticks map to slot zero. Do not treat the rolled back clock
+        // as a valid recent byte sample, but do consume the loss watermark.
+        b.observe(Instant::from_millis(0),0,100_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,100,100_000]);
+        b.observe(Instant::from_millis(4001),0,100_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,90,100_000]);
+        b.observe(Instant::from_millis(8000),0,100_000,1000);
+        assert_eq!(b.snapshot(),[100_000_000,100_000_000,100,100_000]);
     }
 
     #[test]
