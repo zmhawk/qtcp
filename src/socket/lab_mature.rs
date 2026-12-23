@@ -16,6 +16,8 @@ mod sack_delta;
 
 #[path = "../verified/rack_record.rs"]
 mod rack_record;
+#[path = "../verified/prr_accounting.rs"]
+mod prr_accounting;
 pub(super) use rack_record::ReceiptRecovery;
 
 #[path = "../verified/copy_feedback.rs"]
@@ -110,27 +112,9 @@ struct Episode {
 
 impl Episode {
     fn acknowledge(&mut self, bytes: usize, inflight: usize, safe: bool, mss: usize) {
-        if bytes == 0 {
-            return;
-        }
-        self.delivered = self.delivered.saturating_add(bytes);
-        let credit = if inflight > self.target {
-            ((self.delivered as u128 * self.target as u128)
-                .div_ceil(self.size as u128)
-                .min(usize::MAX as u128) as usize)
-                .saturating_sub(self.sent)
-        } else {
-            self.delivered
-                .saturating_sub(self.sent)
-                .max(bytes)
-                .saturating_add(if safe { mss } else { 0 })
-                .min(self.target - inflight)
-        };
-        self.credit = if self.sent == 0 && credit == 0 {
-            mss
-        } else {
-            credit
-        };
+        (self.delivered,self.credit)=prr_accounting::acknowledge(
+            self.delivered,self.sent,self.credit,bytes,inflight,self.target,self.size,safe,mss);
+
     }
 }
 
@@ -514,9 +498,7 @@ impl Engine {
 
     pub(super) fn flush_ack_mark(&mut self, now: Instant) -> bool {
         if !self.ack_mark_pending() { return false; }
-        let previous_loss = self.declared_loss_bytes;
-        self.mark(now);
-        self.declared_loss_bytes != previous_loss
+        self.mark(now)
     }
     pub(super) fn waiting_to_enter(&self) -> bool {
         self.lost && self.episode.is_none()
@@ -591,7 +573,7 @@ impl Engine {
         } else {
             for x in &mut self.tx {
                 if count_sweep_as_loss && !x.sacked && !x.lost {
-                    self.declared_loss_bytes += x.len() as u64;
+                    self.declared_loss_bytes=prr_accounting::charge_loss(self.declared_loss_bytes,x.len()).0;
                 }
                 if !x.sacked && !x.lost && let Some(trace) = self.loss_trace.as_mut() {
                     trace.record(now, x, 2);
@@ -767,8 +749,7 @@ impl Engine {
         self.update_copy_stall_head(ack, now);
         if let Some(p) = self.episode.as_mut() {
             if p.prr {
-                p.sent += hi - lo;
-                p.credit = p.credit.saturating_sub(hi - lo);
+                (p.sent,p.credit)=prr_accounting::consume(p.sent,p.credit,hi-lo);
             }
             if is_new {
                 self.counts[2] += 1;
@@ -1081,7 +1062,8 @@ impl Engine {
             .sum()
     }
 
-    pub(super) fn mark(&mut self, now: Instant) {
+    pub(super) fn mark(&mut self, now: Instant) -> bool {
+        let mut newly_declared=false;
         if self.pending_ack_mark.take().is_some() { self.ack_mark_counts[1] += 1; }
         self.mature_at = None;
         self.lost = false;
@@ -1105,7 +1087,7 @@ impl Engine {
             } else {
                 self.mature_at = self.rto_head_deadline;
                 self.lost = head_lost;
-                return;
+                return false;
             }
         }
         let evidence =
@@ -1136,7 +1118,9 @@ impl Engine {
                     if at <= now {
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, head, 4); }
                         head.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
-                        self.declared_loss_bytes += head.len() as u64;
+                        let (total,event)=prr_accounting::charge_loss(self.declared_loss_bytes,head.len());
+                        self.declared_loss_bytes=total;
+                        newly_declared|=event;
                         self.head_rescues += 1;
                         self.head_rescue_probe = Some(head.lo);
                     } else {
@@ -1177,7 +1161,9 @@ impl Engine {
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, x, 1); }
                         x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                         self.counts[3] += 1;
-                        self.declared_loss_bytes += x.len() as u64;
+                        let (total,event)=prr_accounting::charge_loss(self.declared_loss_bytes,x.len());
+                        self.declared_loss_bytes=total;
+                        newly_declared|=event;
                         if x.retries > 0 {
                             self.counts[4] += 1;
                         }
@@ -1218,6 +1204,7 @@ impl Engine {
             // Any omitted records were SACKed or later than the scan frontier.
             self.repair_floor = earliest;
         }
+        newly_declared
     }
 
     pub(super) fn force_head(&mut self) -> bool {
@@ -1225,7 +1212,7 @@ impl Engine {
             x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
             self.lost = true;
             self.repair_floor = 0;
-            self.declared_loss_bytes += x.len() as u64;
+            self.declared_loss_bytes=prr_accounting::charge_loss(self.declared_loss_bytes,x.len()).0;
             true
         } else {
             false
@@ -2820,6 +2807,43 @@ mod tests {
         m.acknowledge(start, start, ms(480), &board, dsack, 100);
         assert_eq!(m.reo_gain, 2);
         assert_eq!(m.counts[5], 1);
+    }
+
+    #[test]
+    fn prr_recovery_sent_counter_cannot_wrap_credit() {
+        let mut e=Engine::default();
+        let start=TcpSeqNumber(100);
+        e.sent(start,start+4,start,ms(0),start);
+        e.enter(start+4,8,4);
+        let p=e.episode.as_mut().unwrap();
+        p.sent=usize::MAX-1;
+        p.credit=8;
+        e.sent(start+4,start+8,start+4,ms(1),start);
+        let p=e.episode.as_ref().unwrap();
+        assert_eq!(p.sent,usize::MAX);
+        assert_eq!(p.credit,4);
+    }
+
+    #[test]
+    fn rack_loss_event_survives_saturated_byte_telemetry() {
+        let seq=TcpSeqNumber(100);
+        let mut e=Engine {defer_ack_marks:true,cache_pipe:true,rack_sack_threshold:true,..Engine::default()};
+        for k in 0..5 {
+            let lo=seq+k*100;
+            e.sent(lo,lo+100,lo,ms(20*k as i64),seq);
+        }
+        let mut board=LabSackBoard::default();
+        for k in [2,3,4] {
+            let reports=[Some(((seq+k*100).0 as u32,(seq+k*100+100).0 as u32)),None,None];
+            board.observe(seq,seq+500,reports);
+            e.acknowledge(seq,seq,Instant::from_micros(200_000+k as i64*10),&board,reports,100);
+        }
+        e.declared_loss_bytes=u64::MAX;
+        assert!(e.ack_mark_pending());
+        assert!(e.flush_ack_mark(ms(201)));
+        assert_eq!(e.declared_loss_bytes,u64::MAX);
+        assert!(e.has_loss());
+        assert!(!e.flush_ack_mark(ms(202)));
     }
 
     #[test]

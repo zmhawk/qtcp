@@ -48,3 +48,5 @@ grep -Fq "Version: $release" <<<"$version" || {
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/handshake.rs
 
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/wire_tcp_header.rs
+
+"$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/prr_accounting.rs
