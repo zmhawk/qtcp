@@ -15,7 +15,7 @@ use crate::storage::{Assembler, RingBuffer};
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
-    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
+    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr, receive_fits,
 };
 
 mod congestion;
@@ -2489,7 +2489,7 @@ impl<'a> Socket<'a> {
 
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
-        self.remote_seq_no += size;
+        self.remote_seq_no = self.remote_seq_no.after_receive_read(_old_length, size);
         if size > 0 {
             #[cfg(any(test, feature = "verbose"))]
             tcp_trace!(
@@ -3208,7 +3208,8 @@ impl<'a> Socket<'a> {
             && matches!(repr.control, TcpControl::None | TcpControl::Psh)
             && !repr.payload.is_empty()
             && repr.seq_number == next
-            && next + repr.payload.len() <= end
+            && next.receive_clip(end, repr.seq_number, repr.payload.len())
+                .is_some_and(|(lo, hi, offset, _)| lo == 0 && hi == repr.payload.len() && offset == 0)
             && repr.payload.len() <= self.rx_buffer.window()
     }
 
@@ -4278,80 +4279,20 @@ impl<'a> Socket<'a> {
         } else {
             window_start
         };
-        let segment_start = repr.seq_number;
-        let segment_end = repr.seq_number + repr.payload.len();
-
-        let (payload, payload_offset) = match self.state {
+        let (payload, payload_offset, fin_eligible) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
-            State::Listen | State::SynSent => (&[][..], 0),
+            State::Listen | State::SynSent => (&[][..], 0, false),
             _ => {
-                // https://www.rfc-editor.org/rfc/rfc9293.html#name-segment-acceptability-tests
-                let segment_in_window = match (
-                    segment_start == segment_end,
-                    window_start == window_end,
-                ) {
-                    (true, _) if segment_end == window_start - 1 => {
-                        net_debug!(
-                            "received a keep-alive or window probe packet, will send an ACK"
-                        );
-                        false
-                    }
-                    (true, true) => {
-                        if window_start == segment_start {
-                            true
-                        } else {
-                            net_debug!(
-                                "zero-length segment not inside zero-length window, will send an ACK."
-                            );
-                            false
-                        }
-                    }
-                    (true, false) => {
-                        if window_start <= segment_start && segment_start < window_end {
-                            true
-                        } else {
-                            net_debug!("zero-length segment not inside window, will send an ACK.");
-                            false
-                        }
-                    }
-                    (false, true) => {
-                        net_debug!(
-                            "non-zero-length segment with zero receive window, will only send an ACK"
-                        );
-                        false
-                    }
-                    (false, false) => {
-                        if (window_start <= segment_start && segment_start < window_end)
-                            || (window_start < segment_end && segment_end <= window_end)
-                        {
-                            true
-                        } else {
-                            net_debug!(
-                                "segment not in receive window ({}..{} not intersecting {}..{}), will send challenge ACK",
-                                segment_start,
-                                segment_end,
-                                window_start,
-                                window_end
-                            );
-                            false
-                        }
-                    }
-                };
-
-                if segment_in_window {
-                    let overlap_start = window_start.max(segment_start);
-                    let overlap_end = window_end.min(segment_end);
-
-                    // the checks done above imply this.
-                    debug_assert!(overlap_start <= overlap_end);
-
+                // Compare in one ACK-relative sequence coordinate system.
+                // In particular, never advance FIN over a clipped suffix.
+                if let Some((lo, hi, offset, fin)) =
+                    window_start.receive_clip(window_end, repr.seq_number, repr.payload.len())
+                {
                     self.local_rx_last_seq = Some(repr.seq_number);
-
-                    (
-                        &repr.payload[overlap_start - segment_start..overlap_end - segment_start],
-                        overlap_start - window_start,
-                    )
+                    (&repr.payload[lo..hi], offset, fin)
                 } else {
+                    net_debug!("segment {} outside receive window {}..{}, will send ACK",
+                        repr.seq_number, window_start, window_end);
                     // Out-of-window RSTs are silently dropped, per RFC 9293
                     // (3.10.7.4) and RFC 5961 (3.2): no reply is sent, and the
                     // TIME-WAIT timer below is not refreshed. RST senders don't
@@ -4433,14 +4374,14 @@ impl<'a> Socket<'a> {
         let mut control = repr.control;
         control = control.quash_psh();
 
-        // If a FIN is received at the end of the current segment, but
-        // we have a hole in the assembler before the current segment, disregard this FIN.
-        if control == TcpControl::Fin && window_start < segment_start {
-            tcp_trace!(
-                "ignoring FIN because we don't have full data yet. window_start={} segment_start={}",
-                window_start,
-                segment_start
-            );
+        // A FIN is eligible only after every preceding payload octet is
+        // contiguous, and its entire admitted payload fits actual storage.
+        // In particular, do not advance the ACK or close the socket before
+        // the later storage guard would reject the data.
+        if control == TcpControl::Fin
+            && (!fin_eligible || !receive_fits(self.rx_buffer.window(), payload_offset, payload.len()))
+        {
+            tcp_trace!("ignoring FIN without complete in-window payload");
             control = TcpControl::None;
         }
 
@@ -5007,9 +4948,7 @@ impl<'a> Socket<'a> {
         // the advertised receive window already imposes this bound, but use
         // the actual current storage as the last authority before modifying
         // the assembler (and advertising any SACK blocks).
-        if payload_offset > self.rx_buffer.window()
-            || payload_len > self.rx_buffer.window() - payload_offset
-        {
+        if !receive_fits(self.rx_buffer.window(), payload_offset, payload_len) {
             return Some(self.ack_reply(ip_repr, repr));
         }
 
@@ -8656,6 +8595,72 @@ mod test {
                 })
             );
         }
+    }
+
+    #[test]
+    fn clipped_fin_does_not_ack_unreceived_stream_end() {
+        for base in [TcpSeqNumber(-3), TcpSeqNumber(i32::MAX - 2)] {
+            let mut s = socket_established_with_buffer_sizes(64, 4);
+            s.remote_seq_no = base;
+            s.remote_last_ack = Some(base);
+            s.remote_last_win = 4;
+            let ack = Some(LOCAL_SEQ + 1);
+            send(&mut s, Instant::from_millis(1), &TcpRepr {
+                seq_number: base, ack_number: ack, control: TcpControl::Fin,
+                payload: b"abcdef", ..SEND_TEMPL
+            });
+            assert_eq!(s.state(), State::Established);
+            assert_eq!(s.remote_seq_no + s.rx_buffer.len(), base + 4);
+            recv!(s, time 1, [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(base + 4),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]);
+            let mut got = [0; 4];
+            assert_eq!(s.recv_slice(&mut got).unwrap(), 4);
+            assert_eq!(&got, b"abcd");
+            assert_eq!(s.remote_seq_no + s.rx_buffer.len(), base + 4);
+            // The window has reopened. The sender retransmits the missing
+            // suffix, including the FIN at its actual sequence position.
+            recv!(s, time 2, [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(base + 4),
+                window_len: 4,
+                ..RECV_TEMPL
+            }]);
+            send(&mut s, Instant::from_millis(3), &TcpRepr {
+                seq_number: base + 4, ack_number: ack, control: TcpControl::Fin,
+                payload: b"ef", ..SEND_TEMPL
+            });
+            assert_eq!(s.state(), State::CloseWait);
+            assert_eq!(s.remote_seq_no + s.rx_buffer.len(), base + 7);
+            recv!(s, time 3, [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(base + 7),
+                window_len: 2,
+                ..RECV_TEMPL
+            }]);
+            assert_eq!(s.recv_slice(&mut got).unwrap(), 2);
+            assert_eq!(&got[..2], b"ef");
+            assert_eq!(s.remote_seq_no + s.rx_buffer.len(), base + 7);
+            assert_eq!(s.recv_slice(&mut got), Err(RecvError::Finished));
+        }
+    }
+
+    #[test]
+    fn fin_cannot_advance_ack_if_storage_rejects_payload() {
+        let mut s = socket_established_with_buffer_sizes(64, 4);
+        let base = REMOTE_SEQ + 1;
+        // Fault injection: actual storage is smaller than the last advert.
+        s.remote_last_win = 8;
+        let reply = send(&mut s, Instant::from_millis(1), &TcpRepr {
+            seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
+            control: TcpControl::Fin, payload: b"abcdef", ..SEND_TEMPL
+        }).unwrap();
+        assert_eq!(s.state(), State::Established);
+        assert_eq!(reply.ack_number, Some(base));
+        assert_eq!(s.recv_queue(), 0);
     }
 
     #[test]

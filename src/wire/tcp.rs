@@ -2,7 +2,7 @@ use byteorder::{ByteOrder, NetworkEndian};
 use core::{cmp, fmt, ops};
 
 #[path = "../verified/tcp_sequence.rs"]
-mod tcp_sequence;
+pub(super) mod tcp_sequence;
 #[path = "../verified/wire_sack.rs"]
 mod wire_sack;
 
@@ -25,6 +25,20 @@ impl SeqNumber {
 
     pub fn min(self, rhs: Self) -> Self {
         if self < rhs { self } else { rhs }
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn receive_clip(self, right: Self, segment: Self, len: usize)
+        -> Option<(usize, usize, usize, bool)>
+    {
+        tcp_sequence::clip_receive(self.0, right.0, segment.0, len)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn after_receive_read(self, old_len: usize, consumed: usize) -> Self {
+        Self(tcp_sequence::receive_after_read(self.0, old_len, consumed))
     }
 
     #[cfg(feature = "socket-tcp")]
