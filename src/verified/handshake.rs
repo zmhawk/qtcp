@@ -31,6 +31,17 @@ pub struct Options {
     pub sack:bool,
 }
 
+/// Only a successfully submitted SYN may be acknowledged; serial wrap
+/// consumes exactly one wire coordinate. An unsent or failed submission
+/// is not evidence, and a retransmit cursor rewind does not erase evidence.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result == (emitted && (ack as int - isn as int)%4294967296 == 1),
+))]
+pub fn syn_ack_admitted(emitted:bool,isn:i32,ack:i32)->bool {
+    emitted && ack==isn.wrapping_add(1)
+}
+
 /// Derive the new connection's option state only from the local offer and
 /// the current SYN. MSS zero is equivalent to no option. The local controlled profile
 /// uses SACK irrespective of an optional peer negotiation flag.

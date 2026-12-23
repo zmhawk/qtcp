@@ -1083,6 +1083,8 @@ pub struct Socket<'a> {
     /// successful zero-window probe whose send cursor intentionally stays put.
     /// Cleared on ACK processing once the send cursor has caught up.
     tx_saved_high: Option<TcpSeqNumber>,
+    /// Successful local SYN submission in this connection lifetime.
+    local_syn_emitted: bool,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -1234,6 +1236,7 @@ impl<'a> Socket<'a> {
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
             tx_saved_high: None,
+            local_syn_emitted: false,
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
@@ -1781,6 +1784,7 @@ impl<'a> Socket<'a> {
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
         self.tx_saved_high = None;
+        self.local_syn_emitted = false;
         self.remote_last_ack = None;
         self.remote_last_win = 0;
         self.remote_win_len = 0;
@@ -4194,7 +4198,7 @@ impl<'a> Socket<'a> {
                 return None;
             }
             (State::SynSent, TcpControl::Rst, Some(ack_number)) => {
-                if ack_number != self.local_seq_no + 1 {
+                if !handshake::syn_ack_admitted(self.local_syn_emitted,self.local_seq_no.0,ack_number.0) {
                     net_debug!("unacceptable RST|ACK in response to initial SYN");
                     return None;
                 }
@@ -4207,7 +4211,8 @@ impl<'a> Socket<'a> {
             (State::Listen, _, Some(_)) => unreachable!(),
             // SYN|ACK in the SYN-SENT state must have the exact ACK number.
             (State::SynSent, TcpControl::Syn, Some(ack_number)) => {
-                if ack_number != self.local_seq_no + 1 {
+                if !self.local_syn_emitted {return None;}
+                if !handshake::syn_ack_admitted(self.local_syn_emitted,self.local_seq_no.0,ack_number.0) {
                     net_debug!("unacceptable SYN|ACK in response to initial SYN");
                     return Some(Self::rst_reply(ip_repr, repr));
                 }
@@ -4247,7 +4252,8 @@ impl<'a> Socket<'a> {
             }
             // ACK in the SYN-RECEIVED state must have the exact ACK number, or we RST it.
             (State::SynReceived, _, Some(ack_number)) => {
-                if ack_number != self.local_seq_no + 1 {
+                if !self.local_syn_emitted {return None;}
+                if !handshake::syn_ack_admitted(self.local_syn_emitted,self.local_seq_no.0,ack_number.0) {
                     net_debug!("unacceptable ACK in response to SYN|ACK");
                     return Some(Self::rst_reply(ip_repr, repr));
                 }
@@ -4429,7 +4435,7 @@ impl<'a> Socket<'a> {
                 self.apply_syn_options(repr);
 
                 self.remote_seq_no = repr.seq_number + 1;
-                self.remote_last_seq = self.local_seq_no + 1;
+                self.remote_last_seq = if self.local_syn_emitted {self.local_seq_no+1} else {self.local_seq_no};
                 self.remote_last_ack = Some(repr.seq_number);
                 if repr.ack_number.is_some() {
                     self.set_state(State::Established);
@@ -5912,6 +5918,7 @@ impl<'a> Socket<'a> {
             packet_meta.tx_pacing = Some((first, rate));
         }
         emit(cx, packet_meta, (ip_repr, repr))?;
+        if repr.control==TcpControl::Syn {self.local_syn_emitted=true;}
         #[cfg(feature = "alloc")]
         if borrowed_head && repr.seq_number == self.local_seq_no && !repr.payload.is_empty()
             && multi.is_some() && !self.pending_fast_retransmit
@@ -8185,8 +8192,60 @@ mod test {
     }
 
     #[test]
+    fn syn_ack_cannot_confirm_unsent_syn_or_synack() {
+        for passive in [false,true] {
+            let mut s=if passive { socket_syn_received() } else {socket_syn_sent()};
+            let initial=s.state;
+            let ack=TcpRepr {control:if passive {TcpControl::None}else{TcpControl::Syn},
+                seq_number:if passive {REMOTE_SEQ+1}else{REMOTE_SEQ},ack_number:Some(LOCAL_SEQ+1),
+                ..SEND_TEMPL};
+            let _=send(&mut s,Instant::ZERO,&ack);
+            assert_eq!(s.state,initial);
+            // A failed device submission cannot authorize handshake completion.
+            assert!(s.socket.dispatch(&mut s.cx,|_,_,_|Err::<(),()>(())).is_err());
+            let _=send(&mut s,Instant::ZERO,&ack);
+            assert_eq!(s.state,initial);
+            recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+            let _=send(&mut s,Instant::ZERO,&ack);
+            assert_eq!(s.state,State::Established);
+        }
+    }
+
+    #[test]
+    fn simultaneous_syn_before_local_submission_does_not_invent_flight() {
+        let mut s=socket_syn_sent();
+        s.local_seq_no=TcpSeqNumber(-1);
+        s.remote_last_seq=s.local_seq_no;
+        send!(s,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ,
+            ack_number:None,..SEND_TEMPL});
+        assert_eq!(s.state,State::SynReceived);
+        assert_eq!(s.remote_last_seq,TcpSeqNumber(-1));
+        assert!(!s.local_syn_emitted);
+        let premature=TcpRepr {seq_number:REMOTE_SEQ+1,ack_number:Some(TcpSeqNumber(0)),..SEND_TEMPL};
+        let _=send(&mut s,Instant::ZERO,&premature);
+        assert_eq!(s.state,State::SynReceived);
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        assert!(s.local_syn_emitted);
+        let _=send(&mut s,Instant::ZERO,&premature);
+        assert_eq!(s.state,State::Established);
+    }
+
+    #[test]
+    fn rst_cannot_confirm_unsent_active_syn() {
+        let mut s=socket_syn_sent();
+        let rst=TcpRepr{control:TcpControl::Rst,seq_number:REMOTE_SEQ,
+            ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL};
+        let _=send(&mut s,Instant::ZERO,&rst);
+        assert_eq!(s.state,State::SynSent);
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        let _=send(&mut s,Instant::ZERO,&rst);
+        assert_eq!(s.state,State::Closed);
+    }
+
+    #[test]
     fn test_syn_sent_rst() {
         let mut s = socket_syn_sent();
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
         send!(
             s,
             TcpRepr {
