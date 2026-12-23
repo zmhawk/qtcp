@@ -29,6 +29,7 @@ pub struct TuningSpec {
     pub controlled_sack: Option<bool>,
     pub phase_pacing: Option<bool>,
     pub repair_copies: Option<bool>,
+    pub rack_packet_shortcuts: Option<bool>,
     pub repair_target_ppm: Option<u32>,
     pub repair_spacing_ms: Option<u64>,
     pub repair_max_extra: Option<u8>,
@@ -89,6 +90,7 @@ impl TuningSpec {
         if let Some(v) = self.controlled_sack { base.brutal.controlled_sack = v; }
         if let Some(v) = self.phase_pacing { base.brutal.phase_pacing = v; }
         if let Some(v) = self.repair_copies { base.brutal.repair_copies = v; }
+        if let Some(v) = self.rack_packet_shortcuts { base.brutal.rack_packet_shortcuts = v; }
         if let Some(v) = self.repair_target_ppm { base.repair_target_ppm = v; }
         if let Some(v) = self.repair_spacing_ms { base.repair_spacing_ms = v; }
         if let Some(v) = self.repair_max_extra { base.repair_max_extra = v; }
@@ -144,6 +146,18 @@ impl Tuning {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packet_shortcuts_are_off_by_default_and_explicitly_inheritable() {
+        let default = Tuning::default();
+        assert!(!default.brutal.rack_packet_shortcuts);
+        let enabled: TuningSpec = toml::from_str("rack_packet_shortcuts = true").unwrap();
+        let enabled = enabled.resolve(default).unwrap();
+        assert!(enabled.brutal.rack_packet_shortcuts);
+        assert!(TuningSpec::default().resolve(enabled).unwrap().brutal.rack_packet_shortcuts);
+        let disabled: TuningSpec = toml::from_str("rack_packet_shortcuts = false").unwrap();
+        assert!(!disabled.resolve(enabled).unwrap().brutal.rack_packet_shortcuts);
+    }
+
     #[test]
     fn overrides_and_auto_restore_are_inherited() {
         let defaults = TuningSpec { rate_mbps: Some(Rate::Fixed(250)), receive_mib: Some(32), ..Default::default() }

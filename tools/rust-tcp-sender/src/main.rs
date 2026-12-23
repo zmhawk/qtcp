@@ -502,6 +502,8 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
             let mut config = tcp::SmartBrutalConfig {
                 historical_bps: history_prior,
                 window_gain_tenths: gain,
+                rack_packet_shortcuts: std::env::var("SMOL_RACK_SACK_THRESHOLD").as_deref() == Ok("1")
+                    && std::env::var("SMOL_RACK_KEEP_REO").as_deref() != Ok("1"),
                 ..smart_defaults
             };
             if let Ok(start) = std::env::var("SMOL_BRUTAL_AUTO_START_MBPS") {
@@ -598,7 +600,7 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
         .iter().any(|key| std::env::var_os(key).is_some())
     {
         sock.set_lab_rack_loss_options(
-            (auto_brutal || bbr_next || std::env::var_os("SMOL_RACK_SACK_THRESHOLD").is_some())
+            (bbr_next || std::env::var("SMOL_RACK_SACK_THRESHOLD").as_deref() == Ok("1"))
                 && std::env::var("SMOL_RACK_KEEP_REO").as_deref() != Ok("1"),
             std::env::var_os("SMOL_RACK_RETRANS_EVIDENCE").is_some(),
         );

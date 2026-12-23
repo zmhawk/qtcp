@@ -13,6 +13,7 @@
 # controlled_sack = true      # 两端协商不可撤销 SACK，普通对端用标准 SACK
 # controlled_span_mib = 256   # 逻辑发送跨度；省略时由库计算
 # phase_pacing = true         # 相位 pacing
+# rack_packet_shortcuts = false # 仅实验：按包数抢跑判丢；默认按 RTT + 乱序窗口
 # repair_copies = true        # 第二次及以后重传附加副本
 # repair_target_ppm = 10      # 整组失败概率目标，十万分之一
 # repair_spacing_ms = 8       # 副本发送间隔（毫秒）

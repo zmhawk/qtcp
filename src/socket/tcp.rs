@@ -114,6 +114,9 @@ pub struct SmartBrutalConfig {
     pub window_gain_tenths: u16,
     pub phase_pacing: bool,
     pub repair_copies: bool,
+    /// Experimental legacy packet-count shortcuts while the RACK journal is
+    /// active. The default uses send time, RTT and reordering tolerance only.
+    pub rack_packet_shortcuts: bool,
     /// Offer irrevocable SACK on SYN; ordinary peers continue with standard SACK.
     pub controlled_sack: bool,
     /// Override the default logical span, at least the receive buffer or 1.5× send buffer.
@@ -136,6 +139,7 @@ impl Default for SmartBrutalConfig {
             window_gain_tenths: 20,
             phase_pacing: true,
             repair_copies: true,
+            rack_packet_shortcuts: false,
             controlled_sack: true,
             controlled_send_span: None,
         }
@@ -3535,7 +3539,16 @@ impl<'a> Socket<'a> {
             return false;
         }
 
-        self.set_lab_rack_loss_options(true, false);
+        // The count shortcut has two entry points: eliminating the REO
+        // window after three SACKed segments, and forcing the missing head
+        // on duplicate ACKs. Disable both for the production time-based RACK
+        // profile, without removing the fallback for unavailable recovery.
+        self.set_lab_rack_loss_options(config.rack_packet_shortcuts, false);
+        self.lab_mature.as_mut().unwrap().fast_head = if config.rack_packet_shortcuts {
+            lab_mature::FastHead::Always
+        } else {
+            lab_mature::FastHead::Never
+        };
         self.set_lab_brutal_rack_rto(false);
         self.set_lab_pacing_clock(config.phase_pacing, false, false);
         self.lab_pacer.elapsed_credit = config.phase_pacing;
@@ -11617,6 +11630,57 @@ mod test {
 
     #[cfg(feature = "alloc")]
     #[test]
+    fn brutal_defaults_allow_short_reordering_despite_three_later_sacks_and_dupacks() {
+        for fixed in [false, true] {
+            for reordered in [false, true] {
+                let mut s = socket_established();
+                s.state = State::Closed;
+                assert!(if fixed {
+                    s.set_fixed_brutal(40_000_000, SmartBrutalConfig::default())
+                } else {
+                    s.set_smart_brutal(SmartBrutalConfig::default())
+                });
+                s.state = State::Established;
+                s.remote_has_sack = true;
+                s.remote_mss = 8;
+                s.set_lab_pacing(LabPacing::Disabled);
+                s.set_lab_tlp(false);
+                s.set_nagle_enabled(false);
+                s.rtte.sample(300);
+                let start = LOCAL_SEQ + 1;
+                let peer = REMOTE_SEQ + 1;
+                let wire = |n:usize| (start+n).0 as u32;
+                send!(s,time 0,TcpRepr{seq_number:peer,ack_number:Some(start),..SEND_TEMPL});
+                s.send_slice(b"aaaaaaaaBBBBBBBBCCCCCCCCDDDDDDDD").unwrap();
+                for (i,payload) in [b"aaaaaaaa",b"BBBBBBBB",b"CCCCCCCC",b"DDDDDDDD"].into_iter().enumerate() {
+                    recv!(s,time 100+i as i64,Ok(TcpRepr{seq_number:start+i*8,
+                        ack_number:Some(peer),payload,..RECV_TEMPL}));
+                }
+                for time in 403..406 {
+                    send!(s,time time,TcpRepr {seq_number:peer,ack_number:Some(start),
+                        sack_ranges:[Some((wire(8),wire(32))),None,None],..SEND_TEMPL});
+                }
+                recv_nothing!(s,time 406);
+                assert!(s.lab_mature_head());
+                assert!(!s.lab_mature.as_ref().unwrap().has_loss());
+                assert_eq!(s.lab_mature_counts()[1],0);
+                assert_eq!(s.lab_sack_start_counts()[0],0);
+                if reordered {
+                    send!(s,time 410,TcpRepr{seq_number:peer,ack_number:Some(start+32),..SEND_TEMPL});
+                    assert_eq!(s.send_queue(),0);
+                    assert_eq!(s.lab_mature_counts()[1],0);
+                } else {
+                    recv_nothing!(s,time 474);
+                    recv!(s,time 475,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),
+                        payload:b"aaaaaaaa",..RECV_TEMPL}));
+                    assert_eq!(s.lab_mature_counts()[1],1);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
     fn smart_brutal_installs_qtcp_defaults_without_fixture_options() {
         let mut s = Socket::new(SocketBuffer::new(vec![0; 4096]), SocketBuffer::new(vec![0; 4096]));
         assert!(s.lab_brutal.is_none() && s.qtcp_sack_span.is_none());
@@ -11638,8 +11702,34 @@ mod test {
         assert_eq!(s.lab_second_copy_probability_inputs(), Some([100_000, 10]));
         let m = s.lab_mature.as_ref().unwrap();
         assert!(m.copy_loss_feedback.is_some());
-        assert!(m.rack_sack_threshold && !m.rack_retrans_evidence);
+        assert!(!m.rack_sack_threshold && !m.rack_retrans_evidence);
+        assert_eq!(m.fast_head, lab_mature::FastHead::Never);
         assert!(m.preserve_on_rto && m.rack_rto_age && !m.rack_rto_zero_reo);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn brutal_legacy_packet_shortcuts_are_explicit_and_survive_reset() {
+        for fixed in [false, true] {
+            for enabled in [false, true] {
+                let mut s = socket();
+                let config = SmartBrutalConfig { rack_packet_shortcuts: enabled,
+                    ..SmartBrutalConfig::default() };
+                assert!(if fixed { s.set_fixed_brutal(40_000_000, config) }
+                    else { s.set_smart_brutal(config) });
+                s.reset();
+                s.state=State::Established;
+                s.remote_has_sack=true;
+                s.remote_win_len=64;
+                let seq=s.local_seq_no;
+                let m=s.lab_mature.as_mut().unwrap();
+                assert_eq!(m.rack_sack_threshold,enabled);
+                assert_eq!(m.fast_head.allows(false),enabled);
+                m.sent(seq,seq+10,seq,Instant::ZERO,seq);
+                assert!(s.lab_model_mature_fast_head());
+                assert_eq!(s.lab_mature.as_ref().unwrap().has_loss(),enabled);
+            }
+        }
     }
 
     #[cfg(feature = "alloc")]
