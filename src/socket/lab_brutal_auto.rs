@@ -17,12 +17,7 @@ pub(super) struct Config {
     pub historical_bps: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Startup,
-    Drain,
-    ProbeBw(usize),
-}
+use smart_math::Phase;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Feedback {
@@ -137,7 +132,10 @@ impl AutoRate {
 
     pub fn observe(&mut self, now: Instant, f: Feedback) {
         let s = f.sample;
-        if s.bps == 0 { return; }
+        if s.bps == 0 {
+            self.drain_on_ack(now,f.flight,f.transport_rtt_us,f.lost);
+            return;
+        }
         // Eligibility belongs to the delivery sample, not the queue when its ACK arrives.
         // A deliberate drain is rate-limited by us, not a measurement of
         // path capacity. Do not age the filter using our own reduced rate.
@@ -182,18 +180,13 @@ impl AutoRate {
         let probe_rate = Self::scaled(bw, CYCLE_GAIN[0], GAIN_UNIT);
         let use_remembered_peak = self.remembered_peak > probe_rate;
         let one_rtt=smart_math::one_rtt(now.total_micros(),self.phase_at.map(|at|at.total_micros()),self.min_rtt_us);
-        if self.phase == Phase::Drain && f.flight <= bdp {
-            // Start the periodic cycle at cruise; do not immediately refill
-            // a queue just drained at the end of Startup.
-            self.set_phase(Phase::ProbeBw(2), now, f.lost);
-        } else if let Phase::ProbeBw(index) = self.phase {
-            // A probe at an older peak returns to the existing drain phase
-            // after one RTT even if the path cannot fill its probe flight.
-            let probe_bdp=if index==0 && one_rtt {Self::scaled(bdp,CYCLE_GAIN[0],GAIN_UNIT)} else {0};
-            let advance=smart_math::advance_probe(index,one_rtt,use_remembered_peak,
-                f.lost,self.phase_loss,f.prior_flight,probe_bdp,f.flight,bdp);
-            if advance {self.set_phase(Phase::ProbeBw(smart_math::next_probe(index)),now,f.lost);}
-        }
+        let probe_bdp=if self.phase==Phase::ProbeBw(0) && one_rtt {
+            Self::scaled(bdp,CYCLE_GAIN[0],GAIN_UNIT)
+        } else {0};
+        let next=smart_math::feedback_phase(self.phase,true,bw,self.min_rtt_us,one_rtt,
+            use_remembered_peak,f.lost,self.phase_loss,f.prior_flight,probe_bdp,f.flight,bdp);
+        if next!=self.phase {self.set_phase(next,now,f.lost);}
+
 
         let rate = Self::scaled(bw, self.gain(), GAIN_UNIT);
         let target=smart_math::target_for_phase(rate,self.phase==Phase::Startup,
@@ -206,10 +199,11 @@ impl AutoRate {
     pub(super) fn drain_on_ack(&mut self, now: Instant, flight: u64, transport_rtt_us: u64, lost: u64) {
         if transport_rtt_us != 0 { self.min_rtt_us = transport_rtt_us; }
         let bw = self.bw();
-        if self.phase == Phase::Drain && bw != 0 && self.min_rtt_us != 0
-            && flight <= Self::scaled(bw, self.min_rtt_us, 8_000_000)
-        {
-            self.set_phase(Phase::ProbeBw(2), now, lost);
+        let bdp=Self::scaled(bw,self.min_rtt_us,8_000_000);
+        let next=smart_math::feedback_phase(self.phase,false,bw,self.min_rtt_us,false,false,
+            lost,self.phase_loss,0,0,flight,bdp);
+        if next!=self.phase {
+            self.set_phase(next,now,lost);
             let target=bw.max(self.config.floor);
             smart_math::commit_target(&mut self.target,&mut self.rises,&mut self.cuts,target);
         }
@@ -348,6 +342,20 @@ mod tests {
         a.drain_on_ack(Instant::from_millis(600), 2_000_000, 300_000, 1);
         assert_eq!(a.phase, Phase::ProbeBw(2));
         assert_eq!(a.target, 100_000_000);
+    }
+
+    #[test]
+    fn zero_rounded_delivery_rate_still_exits_drain_on_ack() {
+        let mut a=auto();
+        a.observe(Instant::ZERO,feedback(0,100_000_000,false,4_000_000));
+        a.set_phase(Phase::Drain,Instant::ZERO,1);
+        let f=feedback(1,0,false,2_000_000);
+        a.observe(Instant::from_millis(9000),f);
+        assert_eq!(a.phase,Phase::ProbeBw(2));
+        assert_eq!(a.target,100_000_000);
+        // A zero rate ACK can drain but cannot advance a periodic probe.
+        a.observe(Instant::from_millis(18000),f);
+        assert_eq!(a.phase,Phase::ProbeBw(2));
     }
 
     #[test]

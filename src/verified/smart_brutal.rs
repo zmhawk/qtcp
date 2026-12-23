@@ -216,6 +216,56 @@ pub fn advance_probe(index:usize,elapsed:bool,remembered:bool,lost:u64,phase_los
 ))]
 pub fn next_probe(index:usize)->usize {(index+1)%8}
 
+#[cfg_attr(qtcp_verus,verus_verify)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Phase { Startup, Drain, ProbeBw(usize) }
+
+/// Drain may finish from delivery/flight evidence even without a usable rate.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result <==> phase is Drain && bw>0 && rtt>0 && flight<=bdp,
+))]
+pub fn drain_ready(phase:Phase,bw:u64,rtt:u64,flight:u64,bdp:u64)->bool {
+    matches!(phase,Phase::Drain) && bw!=0 && rtt!=0 && flight<=bdp
+}
+
+/// Actual phase transition, after qualified Startup-round processing.
+/// A sample-free ACK may only exit Drain, not advance ProbeBW.
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    requires match phase {Phase::ProbeBw(i)=>i<8,_=>true},
+    ensures
+        match result {Phase::ProbeBw(i)=>i<8,_=>true},
+        phase is Startup ==> result is Startup,
+        phase is Drain ==> (if bw>0&&rtt>0&&flight<=bdp {
+            result==Phase::ProbeBw(2)
+        } else {result is Drain}),
+        match phase {
+            Phase::ProbeBw(i)=>{
+                let advance=sample&&bw>0&&rtt>0&&(if i==0 {
+                    elapsed&&(remembered||lost>phase_loss||prior_flight>=probe_bdp)
+                } else if i==1 {elapsed||flight<=bdp} else {elapsed});
+                match result {
+                    Phase::ProbeBw(j)=>j as int==if advance {(i as int+1)%8} else {i as int},
+                    _=>false,
+                }
+            },
+            _=>true,
+        },
+))]
+pub fn feedback_phase(phase:Phase,sample:bool,bw:u64,rtt:u64,elapsed:bool,remembered:bool,
+    lost:u64,phase_loss:u64,prior_flight:u64,probe_bdp:u64,flight:u64,bdp:u64)->Phase {
+    if drain_ready(phase,bw,rtt,flight,bdp) {return Phase::ProbeBw(2);}
+    if sample && bw!=0 && rtt!=0 {
+        if let Phase::ProbeBw(i)=phase {
+            if advance_probe(i,elapsed,remembered,lost,phase_loss,prior_flight,probe_bdp,flight,bdp) {
+                return Phase::ProbeBw(next_probe(i));
+            }
+        }
+    }
+    phase
+}
+
+
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
     ensures result>=floor,result>=rate,
@@ -245,6 +295,39 @@ pub fn commit_target(target:&mut u64,rises:&mut u64,cuts:&mut u64,next:u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_selection_covers_all_legal_states_and_feedback_classes() {
+        let phases=[Phase::Startup,Phase::Drain,Phase::ProbeBw(0),Phase::ProbeBw(1),
+            Phase::ProbeBw(2),Phase::ProbeBw(3),Phase::ProbeBw(4),Phase::ProbeBw(5),
+            Phase::ProbeBw(6),Phase::ProbeBw(7)];
+        for phase in phases {
+            for bits in 0..256u16 {
+                let sample=bits&1!=0;
+                let bw=if bits&2!=0 {100} else {0};
+                let rtt=if bits&4!=0 {100} else {0};
+                let elapsed=bits&8!=0;
+                let remembered=bits&16!=0;
+                let lost=if bits&32!=0 {2} else {1};
+                let prior=if bits&64!=0 {125} else {124};
+                let flight=if bits&128!=0 {100} else {101};
+                let expected=match phase {
+                    Phase::Drain if bw>0&&rtt>0&&flight<=100=>Phase::ProbeBw(2),
+                    Phase::ProbeBw(i) if sample&&bw>0&&rtt>0=>{
+                        let advance=match i {
+                            0=>elapsed&&(remembered||lost>1||prior>=125),
+                            1=>elapsed||flight<=100,
+                            _=>elapsed,
+                        };
+                        Phase::ProbeBw(if advance {(i+1)%8} else {i})
+                    },
+                    _=>phase,
+                };
+                assert_eq!(feedback_phase(phase,sample,bw,rtt,elapsed,remembered,lost,1,
+                    prior,125,flight,100),expected);
+            }
+        }
+    }
 
     #[test]
     fn smart_brutal_scaling_and_seeds_match_wide_reference() {
