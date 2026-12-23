@@ -80,6 +80,35 @@ pub fn stream_owner_allows(same_owner:bool,dropped:bool)->bool {
     same_owner&&!dropped
 }
 
+/// The dial request channel owns a client reactor; the accept receiver
+/// owns a listener. Closure of an unused channel must not stop either.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result==(if dial {!requests_closed} else {!accept_closed}),
+))]
+pub fn reactor_owner_open(dial:bool,requests_closed:bool,accept_closed:bool)->bool {
+    if dial {!requests_closed} else {!accept_closed}
+}
+
+/// Keep servicing all already owned transports, pending reset retirement
+/// and outstanding device bytes after the input side closes.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result==(!owner_open&&active==0&&awaiting==0&&!tx_pending),
+))]
+pub fn reactor_can_exit(owner_open:bool,active:usize,awaiting:usize,tx_pending:bool)->bool {
+    !owner_open&&active==0&&awaiting==0&&!tx_pending
+}
+
+/// The Tokio permit limit is a representability bound, not a policy cap.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result==(limit>0&&(!dial||limit<=max_permits)),
+))]
+pub fn valid_connection_limit(dial:bool,limit:usize,max_permits:usize)->bool {
+    limit>0&&(!dial||limit<=max_permits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

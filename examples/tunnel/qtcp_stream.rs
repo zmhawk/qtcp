@@ -28,7 +28,7 @@ use tokio::{
 };
 
 #[path="../../src/verified/connection_admission.rs"]
-mod connection_admission;
+pub(super) mod connection_admission;
 
 const MTU: usize = 1400;
 pub const FIRST: u16 = 24000;
@@ -588,6 +588,9 @@ pub fn start(
     } else {
         LinuxTcpPorts::Accept { local_port: port }
     };
+    if !connection_admission::valid_connection_limit(dial,limit,tokio::sync::Semaphore::MAX_PERMITS) {
+        return Err("max_connections must be positive and fit the dial semaphore".into());
+    }
     tuning.validate()?;
     let mut dev = match peer {
         Some(peer) => LinuxTcpDevice::<MTU>::new_ip(interface, local, peer, ports)?,
@@ -722,6 +725,7 @@ struct Reactor {
 impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
+        let mut requests_closed=false;
         let mut stat_at = std::time::Instant::now();
         let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
@@ -739,8 +743,18 @@ impl Reactor {
                 // Listening pool includes in-flight handshakes; released
                 // connections retain their TCP TIME_WAIT until the stack expires it.
                 let live = active.values().filter(|r| !r.dropped).count();
+                let owner_open=connection_admission::reactor_owner_open(self.dial,
+                    requests_closed,self.accepted.is_closed());
+                if !self.dial && !owner_open {
+                    // These sockets have not been published to an application.
+                    // Abort pending handshakes and leave attached resets to poll.
+                    for &h in &awaiting {
+                        let s=sockets.get_mut::<Socket>(h);
+                        if s.state()!=State::Closed {s.abort();}
+                    }
+                }
                 // Example-level connection bound, not a congestion-control limit.
-                while !self.dial
+                while !self.dial && owner_open
                     && connection_admission::has_room(active.len(),live,awaiting.len(),self.limit)
                 {
                     let mut s = self.tuning.socket();
@@ -748,8 +762,16 @@ impl Reactor {
                     awaiting.push(sockets.add(s));
                 }
 
-                if self.dial {
-                    while let Ok((tuning, reply)) = self.rx.try_recv() {
+                if self.dial && !requests_closed {
+                    loop {
+                        let (tuning,reply)=match self.rx.try_recv() {
+                            Ok(request)=>request,
+                            Err(mpsc::TryRecvError::Empty)=>break,
+                            Err(mpsc::TryRecvError::Disconnected)=>{
+                                requests_closed=true;
+                                break;
+                            }
+                        };
                         if reply.is_closed() {
                             continue;
                         }
@@ -837,6 +859,12 @@ impl Reactor {
                 for h in retired {
                     sockets.remove(h);
                     active.remove(&h);
+                }
+                let owner_open=connection_admission::reactor_owner_open(self.dial,
+                    requests_closed,self.accepted.is_closed());
+                if connection_admission::reactor_can_exit(owner_open,active.len(),awaiting.len(),
+                    self.dev.tx_pending()) {
+                    return Ok(());
                 }
                 if app_waiting {
                     0
@@ -927,6 +955,72 @@ mod stream_tests {
     use super::*;
     use smoltcp::{phy::{Loopback, Medium},socket::tcp::SocketBuffer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    #[ignore = "requires CAP_NET_RAW inside an isolated network namespace"]
+    fn idle_real_device_reactor_releases_owner_and_thread() {
+        let tuning=Tuning {
+            buffers:smoltcp::socket::tcp::HostedBufferConfig::new(1024*1024,1024*1024).unwrap(),
+            ..Tuning::default()
+        };
+        for dial in [true,false] {
+            let (dialer,inbound)=start(dial,"lo","127.0.0.1".parse().unwrap(),
+                dial.then(||"127.0.0.2".parse().unwrap()),36500,1,tuning,false).unwrap();
+            let weak=Arc::downgrade(&dialer.notify);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(dialer);
+            drop(inbound);
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(1);
+            while weak.strong_count()!=0 && std::time::Instant::now()<deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(weak.strong_count(),0,"device reactor still owns resources after input closure: dial={dial}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_RAW and kernel INPUT isolation in a private network namespace"]
+    async fn claimed_real_streams_outlive_closed_reactor_inputs() {
+        let tuning=Tuning {
+            buffers:smoltcp::socket::tcp::HostedBufferConfig::new(1024*1024,1024*1024).unwrap(),
+            ..Tuning::default()
+        };
+        let a="127.0.0.1".parse().unwrap();
+        let b="127.0.0.2".parse().unwrap();
+        let (client,unused)=start(true,"lo",a,Some(b),36500,1,tuning,false).unwrap();
+        let (server,mut incoming)=start(false,"lo",b,Some(a),36500,1,tuning,false).unwrap();
+        let weak_client=Arc::downgrade(&client.notify);
+        let weak_server=Arc::downgrade(&server.notify);
+        let limit=std::time::Duration::from_secs(5);
+        let mut left=tokio::time::timeout(limit,client.connect(tuning)).await
+            .expect("dial timed out").unwrap();
+        let mut right=tokio::time::timeout(limit,incoming.recv()).await
+            .expect("accept timed out").unwrap().claim();
+        drop(client);
+        drop(server);
+        drop(unused);
+        drop(incoming);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::timeout(limit,async {
+            let expected=b"owned stream survives closed inputs";
+            left.write_all(expected).await.unwrap();
+            let mut received=vec![0;expected.len()];
+            right.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received,expected);
+            right.write_all(expected).await.unwrap();
+            left.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received,expected);
+        }).await.expect("existing streams stopped before owner release");
+        // Use the existing abort path to avoid a wall-clock TIME_WAIT
+        // delay in this resource-lifetime check.
+        left.cancel_unclaimed();
+        right.cancel_unclaimed();
+        tokio::time::timeout(limit,async {
+            while weak_client.strong_count()!=0 || weak_server.strong_count()!=0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("reactors survived their final stream retirement");
+    }
 
     struct Fixture {
         iface: Interface,

@@ -258,7 +258,10 @@ impl FileConfig {
         if self.port == 0 || (super::qtcp_stream::FIRST..=super::qtcp_stream::LAST).contains(&self.port) {
             return Err("port must be nonzero and outside the qtcp local source-port pool".into());
         }
-        if self.max_connections == 0 { return Err("max_connections must be positive".into()); }
+        if !super::qtcp_stream::connection_admission::valid_connection_limit(
+            self.mode==Mode::Dial,self.max_connections,tokio::sync::Semaphore::MAX_PERMITS) {
+            return Err("max_connections must be positive and fit the dial semaphore".into());
+        }
         if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IP)".into()); }
         if self.peer.is_some_and(|peer| peer.is_unspecified() || self.local_ip.is_some_and(|local| local.is_ipv4() != peer.is_ipv4() || local.is_unspecified())) {
             return Err("peer and local_ip must have the same IP family and use concrete addresses".into());
@@ -642,6 +645,26 @@ target="127.0.0.1:8080"
 [services.web.tuning]
 rate_mbps=40
 "#).partition().is_err());
+    }
+
+    #[test]
+    fn dial_connection_limit_cannot_panic_semaphore_constructor() {
+        let mut endpoint=endpoint(r#"
+[peers.primary]
+protocol="tcp"
+port=41000
+peer="192.0.2.1"
+[forwards.web]
+peer="primary"
+service="web"
+listen="127.0.0.1:8080"
+"#,"peers.primary");
+        endpoint.max_connections=tokio::sync::Semaphore::MAX_PERMITS;
+        assert!(endpoint.validate().is_ok());
+        endpoint.max_connections=tokio::sync::Semaphore::MAX_PERMITS+1;
+        assert!(endpoint.validate().is_err());
+        endpoint.max_connections=0;
+        assert!(endpoint.validate().is_err());
     }
 
     #[test]
