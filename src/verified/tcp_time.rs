@@ -48,6 +48,42 @@ pub fn minimum_sample(old:Option<u64>,elapsed:u64)->Option<u64> {
     if elapsed==0 {old} else {Some(match old {Some(v)=>v.min(elapsed),None=>elapsed})}
 }
 
+#[cfg(qtcp_verus)]
+verus! {
+    pub open spec fn probe_rtt_us(srtt:u32,t:Option<u64>,r:Option<u64>)->int {
+        let a=srtt as int*1000;
+        let b=t.unwrap_or(0) as int;
+        let c=r.unwrap_or(0) as int;
+        let d=if a>b {a} else {b};
+        let e=if d>c {d} else {c};
+        if e>1000 {e} else {1000int}
+    }
+}
+
+/// Delay of the optional recovery probe. An invalidated cumulative SRTT
+/// does not make previously measured path minima disappear. Do not shorten
+/// the old SRTT when using this fallback, or fabricate a measurement.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures
+        have ==> result.is_some() && result.unwrap() as int == (if srtt==0 {2000int} else {srtt as int*2000}),
+        !have ==> (result.is_some() <==> (!have && (transport_min.unwrap_or(0)>0 || rack_min.unwrap_or(0)>0)
+            && probe_rtt_us(srtt,transport_min,rack_min)*2<=u64::MAX)),
+        !have && result.is_some() ==> result.unwrap() as int==probe_rtt_us(srtt,transport_min,rack_min)*2,
+        result.is_some() ==> result.unwrap()>=2000 && result.unwrap()%2==0,
+        !have && result.is_some() ==> result.unwrap() as int >= srtt as int*2000
+            && result.unwrap() as int >= transport_min.unwrap_or(0) as int*2
+            && result.unwrap() as int >= rack_min.unwrap_or(0) as int*2,
+))]
+pub fn recovery_probe_delay_us(have:bool,srtt:u32,transport_min:Option<u64>,rack_min:Option<u64>)->Option<u64> {
+    let prior=srtt as u64*1000;
+    if have { return Some(prior.max(1000)*2); }
+    let evidence=transport_min.unwrap_or(0).max(rack_min.unwrap_or(0));
+    if evidence==0 {return None;}
+    let rtt=evidence.max(prior).max(1000);
+    if rtt>u64::MAX/2 {None} else {Some(rtt*2)}
+}
+
 /// Long measurements saturate at the stored RTT's representation limit,
 /// rather than wrapping into an artificially small millisecond sample.
 #[inline]
@@ -417,6 +453,28 @@ mod tests {
                                 if !have&&!backed&&rto==initial {50} else {rto});
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+
+#[cfg(all(test,not(qtcp_verus)))]
+#[test]
+fn recovery_probe_uses_only_observed_rtt_and_never_wraps() {
+    for have in [false,true] {
+        for srtt in [0,1,300,u32::MAX] {
+            for t in [None,Some(0),Some(1),Some(296845),Some(u64::MAX)] {
+                for r in [None,Some(0),Some(305000),Some(u64::MAX)] {
+                    let expected=if have {
+                        Some(srtt.max(1) as u64*2000)
+                    } else if t.unwrap_or(0)==0 && r.unwrap_or(0)==0 {
+                        None
+                    } else {
+                        (srtt as u64*1000).max(t.unwrap_or(0)).max(r.unwrap_or(0)).max(1000).checked_mul(2)
+                    };
+                    assert_eq!(recovery_probe_delay_us(have,srtt,t,r),expected);
                 }
             }
         }

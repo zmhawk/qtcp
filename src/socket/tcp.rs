@@ -4031,6 +4031,13 @@ impl<'a> Socket<'a> {
         ]
     }
 
+    #[cfg(feature = "alloc")]
+    fn lab_recovery_probe_delay(&self) -> Option<Duration> {
+        tcp_time::recovery_probe_delay_us(self.rtte.have_measurement,self.rtte.srtt,
+            self.rtte.min_sample_us,self.lab_mature.as_ref().and_then(|m|m.model_min_rtt()))
+            .map(Duration::from_micros)
+    }
+
     // When the application has finished its current flight, RACK may no
     // longer receive later-send evidence for a lost repair. Probe the actual
     // outstanding head once after two measured RTTs, not the SACKed tail.
@@ -4040,10 +4047,11 @@ impl<'a> Socket<'a> {
         {
             let Timer::Retransmit { expires_at } = self.timer else { return None; };
             if !self.lab_tlp.enabled || self.lab_brutal.is_none() || !self.lab_mature_head()
-                || !self.rtte.have_measurement || self.pending_fast_retransmit
+                || self.pending_fast_retransmit
                 || self.lab_pending_repair != 0 || self.lab_tx_unsent() != 0 {
                 return None;
             }
+            let delay = self.lab_recovery_probe_delay()?;
             let m = self.lab_mature.as_ref()?;
             if m.has_loss() || m.waiting_for_rto_head() { return None; }
             if let Some(p) = self.lab_tlp.recovery_probes.front() {
@@ -4051,7 +4059,7 @@ impl<'a> Socket<'a> {
             }
             if self.lab_tlp.recovery_probe_head == Some(self.local_seq_no) { return None; }
             let (seq, len, sent) = m.recovery_tail_head(self.local_seq_no, self.remote_win_len)?;
-            let at=transport_deadline(sent,Duration::from_millis(u64::from(self.rtte.srtt).max(1)*2))?;
+            let at=transport_deadline(sent,delay)?;
             return transport_before_rto(at,expires_at).then_some((seq,len,at));
         }
         #[cfg(not(feature = "alloc"))]
@@ -5495,8 +5503,8 @@ impl<'a> Socket<'a> {
                 && self.lab_tlp.recovery_probes.is_empty()
                 && let Some((seq, _, at)) = self.lab_recovery_tail_probe()
                 && at <= cx.now()
+                && let Some(delay) = self.lab_recovery_probe_delay()
             {
-                let delay = Duration::from_millis(u64::from(self.rtte.srtt).max(1) * 2);
                 self.lab_tlp.recovery_probes = m.recovery_tail_candidates(
                     self.local_seq_no, self.remote_win_len, delay);
                 self.lab_tlp.recovery_probe_head = Some(seq);
@@ -12804,6 +12812,50 @@ mod test {
         // Force the first ordinary recovery, then lose that repair too.
         assert!(s.lab_mature.as_mut().unwrap().force_head() || s.lab_mature.as_ref().unwrap().has_loss());
         recv!(s,time 402,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"foo",..RECV_TEMPL}));
+        let rto = s.timer;
+        // A previous TLP may have consumed the most recent valid RTT sample;
+        // a distinct recovery head must still be eligible.
+        s.lab_tlp.last_sample = s.rtte.sample_count;
+        let at = s.lab_recovery_tail_probe().unwrap().2;
+        assert!(at < match rto { Timer::Retransmit{expires_at:Some(at)} => at, _ => panic!("RTO not armed") });
+        recv(&mut s, at, |result| {
+            let packet = result.expect("recovery-tail probe");
+            assert_eq!(packet.seq_number,start);
+            assert_eq!(packet.payload,b"foo");
+        });
+        assert_eq!(s.lab_tlp_counts()[1], 1);
+        assert_eq!(s.lab_recovery_counts()[1], 0);
+        assert_eq!(s.timer, rto);
+        assert_eq!(s.lab_every_repair_copy_stats().unwrap()[0], 1);
+        assert_eq!(s.lab_recovery_tail_probe(), None);
+    }
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn brutal_recovery_probe_uses_rack_sample_after_transport_rto_invalidation() {
+        let mut s = socket_established();
+        s.state = State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        s.rtte.sample(300);
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        s.send_slice(b"fooBAR").unwrap();
+        recv!(s,time 100,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"foo",..RECV_TEMPL}));
+        recv!(s,time 101,Ok(TcpRepr{seq_number:start+3,ack_number:Some(peer),payload:b"BAR",..RECV_TEMPL}));
+        send!(s,time 401,TcpRepr{seq_number:peer,ack_number:Some(start),
+            sack_ranges:[Some(((start+3).0 as u32,(start+6).0 as u32)),None,None],..SEND_TEMPL});
+        // Force the first ordinary recovery, then lose that repair too.
+        assert!(s.lab_mature.as_mut().unwrap().force_head() || s.lab_mature.as_ref().unwrap().has_loss());
+        recv!(s,time 402,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"foo",..RECV_TEMPL}));
+        // Invalidate cumulative SRTT as the real RTO estimator does.
+        // The independent journal already measured the unretransmitted BAR.
+        assert!(s.lab_mature.as_ref().unwrap().model_min_rtt().is_some());
+        for _ in 0..3 { s.rtte.on_rto(); }
+        assert!(!s.rtte.have_measurement);
+        // Test the deadline in the actual backed-off timer regime.
+        s.timer=Timer::Retransmit{expires_at:Some(Instant::from_millis(8_402))};
         let rto = s.timer;
         // A previous TLP may have consumed the most recent valid RTT sample;
         // a distinct recovery head must still be eligible.
