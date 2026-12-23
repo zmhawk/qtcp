@@ -235,8 +235,14 @@ pub(super) struct RepairTrain {
     pub(super) seq: TcpSeqNumber,
     pub(super) len: usize,
     pub(super) due: Instant,
-    pub(super) expires: Instant,
+    expires: Option<i64>,
     remaining: u8,
+}
+
+impl RepairTrain {
+    pub(super) fn expired(&self,now:Instant)->bool {
+        repair_budget::copy_expired(self.expires,now.total_micros())
+    }
 }
 
 #[derive(Debug)]
@@ -248,7 +254,7 @@ pub(super) struct RepairCopies {
     feedback_cap: u8,
     pub(super) feedback_budgets: [u64; 8], // trains by extras 0..=5, insufficient-sample fallbacks, target saturated
     pub(super) pending: VecDeque<RepairTrain>,
-    flight: VecDeque<(Instant, usize)>,
+    flight: VecDeque<(Option<i64>, usize)>,
     flight_bytes: usize,
     pub(super) stats: [u64; 7], // groups, nonhead, retry >=3, planned, sent, wire bytes, discarded extras
 }
@@ -286,12 +292,16 @@ impl RepairCopies {
             n
         } else { self.extras };
         if extras == 0 { return; }
-        self.pending.push_back(RepairTrain { seq, len, due: now + self.spacing,
-            expires: now + self.lifetime, remaining: extras });
         self.stats[0] += 1;
         self.stats[1] += u64::from(seq != ack);
         self.stats[2] += u64::from(attempt >= 3);
         self.stats[3] += u64::from(extras);
+        let expires=repair_budget::copy_time(now.total_micros(),self.lifetime.total_micros());
+        if let Some(due)=repair_budget::copy_due(now.total_micros(),self.spacing.total_micros(),expires) {
+            self.pending.push_back(RepairTrain {seq,len,due:Instant::from_micros(due),expires,remaining:extras});
+        } else {
+            self.stats[6]+=u64::from(extras);
+        }
     }
 
     pub(super) fn configure_feedback(&mut self, target: u32, cap: u8, spacing: Duration) {
@@ -302,34 +312,35 @@ impl RepairCopies {
     }
 
     pub(super) fn prune(&mut self, now: Instant, mut useful: impl FnMut(RepairTrain) -> bool) {
-        while self.pending.front().is_some_and(|t| t.expires <= now || !useful(*t)) {
+        while self.pending.front().is_some_and(|t| t.expired(now) || !useful(*t)) {
             self.stats[6] += u64::from(self.pending.pop_front().unwrap().remaining);
         }
-        while self.flight.front().is_some_and(|(at, _)| *at <= now) {
-            self.flight_bytes -= self.flight.pop_front().unwrap().1;
-        }
+        repair_budget::flight_prune(&mut self.flight,&mut self.flight_bytes,now.total_micros());
     }
 
     pub(super) fn outstanding(&self, now: Instant) -> usize {
-        self.flight_bytes.saturating_sub(self.flight.iter().take_while(|(at, _)| *at <= now)
-                                          .map(|(_, len)| *len).sum::<usize>())
+        repair_budget::flight_outstanding(&self.flight,self.flight_bytes,now.total_micros())
+    }
+
+    pub(super) fn cached_outstanding(&self)->usize { self.flight_bytes }
+
+    pub(super) fn next_flight_expiry(&self)->Option<Instant> {
+        self.flight.front().and_then(|(at,_)|at.map(Instant::from_micros))
     }
 
     pub(super) fn sent(&mut self, len: usize, wire: usize, now: Instant, rtt: Duration) {
         let mut t = self.pending.pop_front().expect("selected copy train");
         assert_eq!(len, t.len);
-        let until = self.flight.back().map_or(now + rtt, |x| x.0.max(now + rtt));
-        self.flight.push_back((until, len));
-        self.flight_bytes += len;
-        t.remaining -= 1;
-        if t.remaining > 0 {
-            t.due = now + self.spacing;
-            if t.due < t.expires {
-                self.pending.push_back(t);
-            } else {
-                self.stats[6] += u64::from(t.remaining);
-            }
+        let until=repair_budget::copy_time(now.total_micros(),rtt.total_micros());
+        repair_budget::flight_append(&mut self.flight,&mut self.flight_bytes,until,len);
+        let (due,remaining,discarded)=repair_budget::copy_after_send(t.remaining,
+            now.total_micros(),self.spacing.total_micros(),t.expires);
+        if let Some(due)=due {
+            t.due=Instant::from_micros(due);
+            t.remaining=remaining;
+            self.pending.push_back(t);
         }
+        self.stats[6]+=u64::from(discarded);
         self.stats[4] += 1;
         self.stats[5] += wire as u64;
     }
@@ -531,6 +542,34 @@ mod tests {
         let q = b.repair_copies.as_mut().unwrap();
         q.arm(TcpSeqNumber(7), 1, TcpSeqNumber(5), 3, Instant::from_millis(0), None);
         assert_eq!(q.stats[3], 4);
+    }
+
+    #[test]
+    fn repair_train_clock_boundary_preserves_reachable_copies() {
+        let mut q=RepairCopies::new(2,Duration::from_micros(10),Duration::from_micros(70));
+        let seq=TcpSeqNumber(100);
+        let now=Instant::from_micros(i64::MAX-20);
+        q.arm(seq,100,seq,2,now,None);
+        assert_eq!(q.pending.len(),1);
+        let first=Instant::from_micros(i64::MAX-10);
+        assert_eq!(q.pending[0].due,first);
+        q.sent(100,140,first,Duration::from_micros(100));
+        assert_eq!(q.outstanding(Instant::from_micros(i64::MAX)),100);
+        assert_eq!(q.pending[0].due,Instant::from_micros(i64::MAX));
+        q.sent(100,140,Instant::from_micros(i64::MAX),Duration::from_micros(100));
+        q.prune(Instant::from_micros(i64::MAX),|_|true);
+        assert!(q.pending.is_empty());
+        assert_eq!(q.outstanding(Instant::from_micros(i64::MAX)),200);
+        assert_eq!(q.stats,[1,0,0,2,2,280,0]);
+    }
+
+    #[test]
+    fn repair_train_unreachable_due_is_not_queued() {
+        let mut q=RepairCopies::new(2,Duration::from_micros(10),Duration::from_micros(70));
+        let seq=TcpSeqNumber(100);
+        q.arm(seq,100,seq,2,Instant::from_micros(i64::MAX-5),None);
+        assert!(q.pending.is_empty());
+        assert_eq!(q.stats,[1,0,0,2,0,0,2]);
     }
 
     #[test]

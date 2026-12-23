@@ -3478,8 +3478,7 @@ impl<'a> Socket<'a> {
     fn lab_bbr_spare_copy_credit(window: usize, mss: usize, flight: usize, copies: usize) -> usize {
         let reserve = (window / 8).max(mss.saturating_mul(4));
         let cap = (window / 16).max(mss);
-        window.saturating_sub(flight)
-            .saturating_sub(copies)
+        lab_brutal::repair_budget::copy_credit(window,flight,copies)
             .saturating_sub(reserve)
             .min(cap.saturating_sub(copies))
     }
@@ -3834,7 +3833,8 @@ impl<'a> Socket<'a> {
         let q = self.lab_bbr_copies.as_ref().or_else(|| self.lab_brutal.as_ref()?.repair_copies.as_ref())?;
         let m = self.lab_mature.as_ref()?;
         let t = *q.pending.front()?;
-        if t.expires <= now || t.seq < self.local_seq_no ||
+        if t.expired(now) ||
+            !self.local_seq_no.rack_window(t.seq,t.len,self.remote_win_len.min(self.tx_queued())) ||
             m.next_exact_retransmit_number(t.seq, t.len).is_none() {
             // Dispatch prunes acknowledged or expired work before selecting.
             return None;
@@ -3846,10 +3846,9 @@ impl<'a> Socket<'a> {
         let credit = if raw_window.is_some() && self.lab_bbr_spare_copies {
             Self::lab_bbr_spare_copy_credit(window, self.remote_mss, m.pipe(), copies)
         } else {
-            window.saturating_sub(m.pipe()).saturating_sub(copies)
+            lab_brutal::repair_budget::copy_credit(window,m.pipe(),copies)
         };
         if t.len > max_len || t.len > credit ||
-            offset + t.len > self.remote_win_len.min(self.tx_queued()) ||
             lab_tx_payload!(self, offset, t.len).len() != t.len {
             return None;
         }
@@ -3894,12 +3893,22 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     fn lab_recovery_window(&self) -> Option<usize> {
         if let Some(b) = self.lab_bbr.as_ref() {
-            Some(b.window(self.remote_mss).saturating_sub(self.lab_bbr_copies.as_ref().map_or(0, |q| q.outstanding(Instant::ZERO))))
+            Some(b.window(self.remote_mss).saturating_sub(self.lab_bbr_copies.as_ref().map_or(0, |q| q.cached_outstanding())))
         } else {
             self.lab_brutal.as_ref().map(|b| {
                 b.window(self.remote_mss, Duration::from_millis(self.rtte.srtt as u64))
                     .saturating_sub(b.head_copy.outstanding(self.local_seq_no))
             })
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    fn lab_recovery_window_at(&self,now:Instant)->Option<usize> {
+        if let Some(b)=self.lab_bbr.as_ref() {
+            Some(b.window(self.remote_mss).saturating_sub(
+                self.lab_bbr_copies.as_ref().map_or(0,|q|q.outstanding(now))))
+        } else {
+            self.lab_recovery_window()
         }
     }
 
@@ -4003,7 +4012,7 @@ impl<'a> Socket<'a> {
             let m = self.lab_mature.as_ref().unwrap();
             let next = if !m.in_recovery() || !m.has_loss() {
                 None
-            } else if let Some(window) = self.lab_recovery_window() {
+            } else if let Some(window) = self.lab_recovery_window_at(_now) {
                 m.next_with_credit(self.local_seq_no, self.remote_win_len, window.saturating_sub(m.pipe()))
                     .or_else(|| {
                         if !self.lab_bbr_head_credit || self.lab_bbr.is_none() { return None; }
@@ -4018,7 +4027,7 @@ impl<'a> Socket<'a> {
             }
             let due = m.due();
             if self.lab_bbr_head_credit && m.in_recovery()
-                && let (Some(after), Some(window)) = (self.lab_bbr_head_credit_after, self.lab_recovery_window())
+                && let (Some(after), Some(window)) = (self.lab_bbr_head_credit_after, self.lab_recovery_window_at(_now))
                 && after > _now
                 && Self::lab_head_credit_pick(m, self.local_seq_no, self.remote_win_len, window,
                     self.remote_mss, after, None).is_some()
@@ -5421,6 +5430,14 @@ impl<'a> Socket<'a> {
         let data_gated = pace_hold
             && !self.lab_pace_fin_only()
             && !self.timer.should_zero_window_probe(cx.now());
+        // Retire elapsed copy flight before computing ordinary recovery
+        // credit, so a redundant copy never holds a newly eligible repair.
+        #[cfg(feature = "alloc")]
+        if let (Some(q), Some(m)) = (self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut())),
+                                     self.lab_mature.as_ref()) {
+            let ack = self.local_seq_no;
+            q.prune(cx.now(), |t| t.seq >= ack && m.next_exact_retransmit_number(t.seq, t.len).is_some());
+        }
         #[cfg(feature = "alloc")]
         let model_window = (!pace_hold && self.lab_mature_head())
             .then(|| self.lab_recovery_window()).flatten();
@@ -5518,12 +5535,6 @@ impl<'a> Socket<'a> {
             && multi.is_none()
             && rack_repair.is_none()
             && self.lab_tlp_deadline().is_some_and(|at| at <= cx.now());
-        #[cfg(feature = "alloc")]
-        if let (Some(q), Some(m)) = (self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut())),
-                                     self.lab_mature.as_ref()) {
-            let ack = self.local_seq_no;
-            q.prune(cx.now(), |t| t.seq >= ack && m.next_exact_retransmit_number(t.seq, t.len).is_some());
-        }
         #[cfg(feature = "alloc")]
         let repair_copy = lab_brutal::repair_budget::may_select_copy(
             data_gated, multi.is_some(), rack_repair.is_some(), tlp_due, self.lab_pending_repair,
@@ -6438,6 +6449,9 @@ impl<'a> Socket<'a> {
                 #[cfg(feature = "alloc")]
                 gated(self.lab_pending_repair_copy(cx.now(), self.remote_mss)
                       .map_or(PollAt::Ingress, |t| PollAt::Time(t.due))),
+                #[cfg(feature = "alloc")]
+                gated(self.lab_bbr_copies.as_ref().and_then(|q|q.next_flight_expiry())
+                    .map_or(PollAt::Ingress,PollAt::Time)),
                 gated(
                     self.lab_tlp_deadline()
                         .map_or(PollAt::Ingress, PollAt::Time),
@@ -9060,6 +9074,42 @@ mod test {
         assert_eq!(pick(&e, seq, 200, 100, 100, at, Some(deadline)), None);
         assert_eq!(pick(&e, seq, 200, 99, 100, deadline, Some(deadline)), None);
         assert_eq!(pick(&e, seq, 200, 100, 100, deadline, Some(deadline)), Some((seq, 100)));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bbr_expired_copy_flight_must_not_hold_normal_repair() {
+        let mut s=socket_established();
+        s.state=State::Closed;
+        s.set_lab_bbr_next();
+        s.set_lab_bbr_repair_feedback(10,8,56);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.set_lab_tlp(false);
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        s.remote_win_len=64;
+        s.remote_mss=8;
+        s.set_nagle_enabled(false);
+        let base=s.local_seq_no;
+        let peer=REMOTE_SEQ+1;
+        s.send_slice(b"01234567").unwrap();
+        recv!(s,time 0,Ok(TcpRepr{seq_number:base,ack_number:Some(peer),payload:b"01234567",..RECV_TEMPL}));
+        let window=s.lab_bbr.as_ref().unwrap().window(s.remote_mss);
+        let high=s.remote_last_seq;
+        let m=s.lab_mature.as_mut().unwrap();
+        assert!(m.force_head());
+        m.enter_model_window(high);
+        // Inject an already emitted duplicate flight occupying the model
+        // window; the original record is now a known lost head.
+        let q=s.lab_bbr_copies.as_mut().unwrap();
+        q.arm(base,window,base,2,Instant::from_millis(0),Some(0));
+        q.sent(window,window+40,Instant::from_millis(8),Duration::from_millis(300));
+        assert_eq!(s.lab_mature_poll(Instant::from_millis(307)),PollAt::Ingress);
+        s.cx.set_now(Instant::from_millis(307));
+        assert_eq!(s.socket.poll_at(&mut s.cx),PollAt::Time(Instant::from_millis(308)));
+        assert_eq!(s.lab_mature_poll(Instant::from_millis(308)),PollAt::Now);
+        recv!(s,time 308,Ok(TcpRepr{seq_number:base,ack_number:Some(peer),payload:b"01234567",..RECV_TEMPL}));
+        assert!(!s.lab_mature.as_ref().unwrap().has_loss());
     }
 
     #[cfg(feature = "alloc")]
@@ -12087,6 +12137,20 @@ mod test {
         assert_eq!(s.lab_every_repair_copy_stats().unwrap()[0], 1);
         assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(4_000));
         let before_copy = s.lab_pacing_counts();
+        let before_stats=s.lab_every_repair_copy_stats();
+        let before_timer=s.timer;
+        s.cx.set_now(Instant::from_millis(3_009));
+        assert_eq!(s.socket.dispatch(&mut s.cx,|_,_,(_,repr)|{
+            assert_eq!(repr.seq_number,start);
+            assert_eq!(repr.payload,b"12345678");
+            Err(())
+        }),Err(()));
+        // A failed device emission is not a copy, a new ordinary retry, or
+        // a reason to move the original retransmit timer.
+        assert_eq!(s.lab_every_repair_copy_stats(),before_stats);
+        assert_eq!(s.lab_pacing_counts(),before_copy);
+        assert_eq!(s.timer,before_timer);
+        assert_eq!(s.lab_recovery_counts()[1],2);
         expect_data(&mut s, 3_009);   // Deliver the copy without a third timeout.
         let after_copy = s.lab_pacing_counts();
         assert_eq!(before_copy, [3, 3 * 48]);
@@ -12098,6 +12162,43 @@ mod test {
             seq_number: REMOTE_SEQ + 1, ack_number: Some(start + 8), ..SEND_TEMPL
         });
         assert_eq!(s.send_queue(), 0);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_normal_timeout_wins_over_due_redundant_copy() {
+        let mut s=socket_established();
+        let cap=s.send_capacity();
+        s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        s.remote_mss=8;
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+        let start=LOCAL_SEQ+1;
+        s.send_slice(b"12345678").unwrap();
+        let expect_data=|s:&mut TestSocket,ms| {
+            recv(s,Instant::from_millis(ms),|result|{
+                let p=result.expect("dispatch");
+                assert_eq!(p.seq_number,start);
+                assert_eq!(p.payload,b"12345678");
+            });
+        };
+        expect_data(&mut s,1);
+        expect_data(&mut s,1001);
+        expect_data(&mut s,3001);
+        assert!(s.lab_pending_repair_copy(Instant::from_millis(3009),8).is_some());
+        // Deliberately arrange the normal timer and the optional copy at the
+        // same tick. The normal retry must be emitted and counted first.
+        s.timer.set_for_retransmit(Instant::from_millis(3008),Duration::from_millis(1));
+        expect_data(&mut s,3009);
+        assert_eq!(s.lab_recovery_counts()[1],3);
+        assert_eq!(s.lab_brutal_head_copies()[0],0);
+        assert_eq!(s.lab_mature.as_ref().unwrap().next_exact_retransmit_number(start,8),Some(4));
+        assert!(s.timer.is_retransmit());
     }
 
     #[cfg(feature = "alloc")]
