@@ -117,8 +117,6 @@ pub struct SmartBrutalConfig {
     /// Experimental legacy packet-count shortcuts while the RACK journal is
     /// active. The default uses send time, RTT and reordering tolerance only.
     pub rack_packet_shortcuts: bool,
-    /// Offer irrevocable SACK on SYN; ordinary peers continue with standard SACK.
-    pub controlled_sack: bool,
     /// Override the default logical span, at least the receive buffer or 1.5× send buffer.
     pub controlled_send_span: Option<usize>,
 }
@@ -140,7 +138,6 @@ impl Default for SmartBrutalConfig {
             phase_pacing: true,
             repair_copies: true,
             rack_packet_shortcuts: false,
-            controlled_sack: true,
             controlled_send_span: None,
         }
     }
@@ -187,7 +184,7 @@ impl HostedBufferConfig {
     pub const fn rx_bytes(self) -> usize { self.rx_bytes }
     pub const fn tx_bytes(self) -> usize { self.tx_bytes }
 
-    /// Logical send span for a peer that negotiates irrevocable SACK.
+    /// Logical send span for the mandatory controlled receipt contract.
     /// It is 256 MiB by default and does not allocate additional payload storage.
     pub fn controlled_send_span(self) -> usize {
         default_controlled_send_span(self.tx_bytes, self.rx_bytes)
@@ -1041,12 +1038,6 @@ macro_rules! lab_tx_payload {
     }};
 }
 
-/// Version of the receive-side irrevocable SACK commitment for controlled peer handshakes.
-///
-/// This is application handshake metadata, not a TCP option. Absence or an
-/// unknown version never changes standard TCP SACK semantics.
-pub const IRREVOCABLE_SACK_V1: u8 = 1;
-
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
 /// Note that, for listening sockets, there is no "backlog"; to be able to simultaneously
 /// accept several connections, as many sockets must be allocated, or any new connection
@@ -1109,8 +1100,6 @@ pub struct Socket<'a> {
     remote_has_sack: bool,
     #[cfg(feature = "alloc")]
     qtcp_sack_span: Option<usize>,
-    #[cfg(feature = "alloc")]
-    qtcp_sack_peer_offer: bool,
     /// The maximum number of data octets that the remote side may receive.
     remote_mss: usize,
     /// The timestamp of the last packet received.
@@ -1253,8 +1242,6 @@ impl<'a> Socket<'a> {
             remote_has_sack: false,
             #[cfg(feature = "alloc")]
             qtcp_sack_span: None,
-            #[cfg(feature = "alloc")]
-            qtcp_sack_peer_offer: false,
             remote_mss: DEFAULT_MSS,
             remote_last_ts: None,
             local_rx_last_ack: None,
@@ -1799,8 +1786,6 @@ impl<'a> Socket<'a> {
         self.remote_win_len = 0;
         self.remote_win_scale = None;
         self.remote_has_sack = false;
-        #[cfg(feature = "alloc")]
-        { self.qtcp_sack_peer_offer = false; }
         self.remote_win_shift = handshake::receive_shift(rx_cap_log2);
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
@@ -1817,17 +1802,19 @@ impl<'a> Socket<'a> {
     /// Negotiate every peer option afresh from this SYN and local policy.
     fn apply_syn_options(&mut self,repr:&TcpRepr<'_>) {
         let bits=mem::size_of::<usize>()*8-self.rx_buffer.capacity().leading_zeros() as usize;
+        #[cfg(feature="alloc")]
+        let controlled=self.qtcp_sack_span.is_some();
+        #[cfg(not(feature="alloc"))]
+        let controlled=false;
         let options=handshake::negotiate(repr.max_seg_size,repr.window_scale,
             handshake::receive_shift(bits),self.configured_tsval_generator.is_some(),
-            repr.timestamp.is_some(),repr.sack_permitted,repr.qtcp_irrevocable_sack);
+            repr.timestamp.is_some(),repr.sack_permitted,controlled);
         self.remote_mss=options.mss;
         self.congestion_controller.inner_mut().set_mss(options.mss);
         self.remote_win_scale=options.peer_scale;
         self.remote_win_shift=options.local_scale;
         self.remote_has_sack=options.sack;
         self.tsval_generator=if options.timestamps {self.configured_tsval_generator}else{None};
-        #[cfg(feature="alloc")]
-        {self.qtcp_sack_peer_offer=options.irrevocable_offer;}
     }
 
     /// Start listening on the given endpoint.
@@ -2171,16 +2158,17 @@ impl<'a> Socket<'a> {
         }
     }
 
-    /// Enable private SYN negotiation of irrevocable SACK for a controlled peer.
-    /// Standard peers and paths that remove the option keep ordinary TCP SACK.
-    /// Set before connect/listen; by default no experimental option is sent.
+    /// Configure the mandatory irrevocable receipt contract for a controlled
+    /// endpoint pair. No wire capability or stream preface is exchanged.
+    /// Never use this for a standard TCP peer. Set before connect/listen;
+    /// the qtcp Smart/fixed Brutal profiles already configure it.
     #[cfg(feature = "alloc")]
-    pub fn set_controlled_peer_sack(&mut self, span_limit: Option<usize>) -> bool {
-        if self.state != State::Closed || span_limit.is_some_and(|n|
-            n < self.send_capacity() || n > MAX_CONTROLLED_SEND_SPAN) {
+    pub fn set_controlled_peer_sack(&mut self, span_limit: usize) -> bool {
+        if self.state != State::Closed || self.send_capacity()==0
+            || span_limit < self.send_capacity() || span_limit > MAX_CONTROLLED_SEND_SPAN {
             return false;
         }
-        self.qtcp_sack_span = span_limit;
+        self.qtcp_sack_span = Some(span_limit);
         true
     }
 
@@ -2201,14 +2189,15 @@ impl<'a> Socket<'a> {
     }
 
     #[cfg(feature = "alloc")]
-    fn activate_controlled_peer_sack(&mut self, cx: &Context, ip: &IpRepr) {
+    fn activate_controlled_peer_sack(&mut self, cx: &Context, ip: &IpRepr) -> bool {
         // A listener may have been created before another connection learned
         // the path. Import the latest prior before any application bytes send.
         if self.tx_queued() == 0 {
             self.seed_brutal_from_interface(cx);
         }
-        let Some(span) = self.qtcp_sack_span.filter(|_| self.qtcp_sack_peer_offer) else { return; };
-        if self.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), span) {
+        let Some(span) = self.qtcp_sack_span else { return true; };
+        if self.controlled_peer_sack_active() {return true}
+        if self.lab_confirm_irrevocable_sack(self.tx_buffer.capacity(),span,true) {
             let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(ip.header_len() + TCP_HEADER_LEN))
                 .saturating_sub(if self.tsval_generator.is_some() { 12 } else { 0 });
             if let Some(q) = self.lab_sparse_tx.as_mut() { q.set_block_size(mss); }
@@ -2229,54 +2218,21 @@ impl<'a> Socket<'a> {
                     }
                 }
             }
+            true
+        } else {
+            // A configured qtcp connection must never silently send using
+            // a different cache/receipt contract.
+            self.abort();
+            false
         }
     }
 
-    /// Offer irrevocable SACK for data this socket receives from a controlled peer.
-    ///
-    /// Put the returned version in the application's existing, connection-bound
-    /// handshake. The library does not emit a TCP option or any stream bytes.
-    /// The receive buffer retains SACKed bytes until they can be delivered in
-    /// order, or until the connection ends. Do not advertise this on behalf of
-    /// an independent TCP receiver.
-    pub fn irrevocable_sack_receive_version(&self) -> Option<u8> {
-        (self.state == State::Established && self.remote_has_sack)
-            .then_some(IRREVOCABLE_SACK_V1)
-    }
-
-    /// Enable early transmit buffer reclamation after the controlled peer
-    /// explicitly offered this commitment for data it receives on this connection.
-    ///
-    /// Use only a verified offer for this socket and direction. An absent or
-    /// unknown offer does not enable it. Call after TCP setup and once any
-    /// outbound handshake bytes have been cumulatively acknowledged, before
-    /// queuing bulk data. Requires Brutal and RACK RTO configured before connect
-    /// or listen. The span limit is in bytes and must not be below the transmit
-    /// buffer capacity. Returns whether reclamation is active; once enabled,
-    /// a later invocation does not revoke it. A new connection negotiates anew.
-    #[cfg(feature = "alloc")]
-    pub fn negotiate_irrevocable_sack(
-        &mut self,
-        verified_peer_version: Option<u8>,
-        span_limit: usize,
-    ) -> bool {
-        if self.state != State::Established {
-            return false;
-        }
-        if let Some(queue) = &self.lab_sparse_tx {
-            return queue.enabled;
-        }
-        if verified_peer_version != Some(IRREVOCABLE_SACK_V1) {
-            return false;
-        }
-        self.lab_confirm_irrevocable_sack(self.tx_buffer.capacity(), span_limit, true)
-    }
-
-    /// Lab entry point: call only after an explicitly configured controlled
-    /// peer promised never to discard SACKed bytes before cumulative ACK.
+    /// Low-level laboratory entry point for a locally configured controlled
+    /// peer; not a capability negotiation. Both endpoints must use the
+    /// irrevocable receipt contract before any acknowledged payload.
     #[cfg(feature = "alloc")]
     pub fn lab_confirm_irrevocable_sack(&mut self, budget: usize, span_limit: usize, reclaim: bool) -> bool {
-        if self.state != State::Established || !self.remote_has_sack
+        if !matches!(self.state,State::Established|State::CloseWait) || !self.remote_has_sack
             || !self.lab_board_enabled || (self.lab_brutal.is_none() && self.lab_bbr.is_none())
             || self.tx_queued() != 0
             || self.lab_owned_tx.is_some() || self.lab_sparse_tx.is_some()
@@ -3100,7 +3056,6 @@ impl<'a> Socket<'a> {
             window_scale: None,
             max_seg_size: None,
             sack_permitted: false,
-            qtcp_irrevocable_sack: false,
             sack_ranges: [None, None, None],
             timestamp: None,
             payload: &[],
@@ -3217,7 +3172,7 @@ impl<'a> Socket<'a> {
     }
 
     /// The Linux GRO fast path is deliberately restricted to a complete,
-    /// in-order train on a negotiated Brutal connection. The same cumulative
+    /// in-order train on a controlled Brutal connection. The same cumulative
     /// ACK carried by its data packets is applied once (data-bearing packets
     /// do not count as duplicate ACKs). SACK, out-of-order, overlapping-window
     /// and control traffic retain the per-segment path.
@@ -3548,10 +3503,8 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     fn configure_brutal(&mut self, config: SmartBrutalConfig, fixed_bps: Option<u64>) -> bool {
         let capacity = self.send_capacity();
-        let span = config.controlled_sack.then(|| {
-            config.controlled_send_span.unwrap_or_else(|| default_controlled_send_span(capacity, self.recv_capacity()))
-        });
-        if span.is_some_and(|n| n < capacity || n > MAX_CONTROLLED_SEND_SPAN) {
+        let span = config.controlled_send_span.unwrap_or_else(|| default_controlled_send_span(capacity,self.recv_capacity()));
+        if capacity==0 || span<capacity || span>MAX_CONTROLLED_SEND_SPAN {
             return false;
         }
         if let Some(rate) = fixed_bps {
@@ -4460,7 +4413,7 @@ impl<'a> Socket<'a> {
             (State::SynReceived, TcpControl::None) => {
                 self.set_state(State::Established);
                 #[cfg(feature = "alloc")]
-                self.activate_controlled_peer_sack(cx, ip_repr);
+                if !self.activate_controlled_peer_sack(cx, ip_repr) {return None;}
             }
 
             // SYN|ACK packets in the SYN-SENT state change it to ESTABLISHED.
@@ -4479,7 +4432,7 @@ impl<'a> Socket<'a> {
                 if repr.ack_number.is_some() {
                     self.set_state(State::Established);
                     #[cfg(feature = "alloc")]
-                    self.activate_controlled_peer_sack(cx, ip_repr);
+                    if !self.activate_controlled_peer_sack(cx, ip_repr) {return None;}
                 } else {
                     self.set_state(State::SynReceived);
                 }
@@ -4495,6 +4448,8 @@ impl<'a> Socket<'a> {
                 let next = rx_lifecycle::fin_transition(state, ack_of_fin);
                 self.finish_receive();
                 self.set_state(next);
+                #[cfg(feature="alloc")]
+                if state==State::SynReceived && !self.activate_controlled_peer_sack(cx,ip_repr) {return None;}
                 if next == State::TimeWait {
                     self.timer.set_for_close(cx.now());
                 }
@@ -5559,7 +5514,6 @@ impl<'a> Socket<'a> {
             window_scale: None,
             max_seg_size: None,
             sack_permitted: false,
-            qtcp_irrevocable_sack: false,
             sack_ranges: [None, None, None],
             timestamp: TcpTimestampRepr::generate_reply_with_tsval(
                 self.tsval_generator,
@@ -5604,12 +5558,7 @@ impl<'a> Socket<'a> {
                     repr.sack_permitted = self.remote_has_sack;
                     repr.window_scale = self.remote_win_scale.map(|_| self.remote_win_shift);
                 }
-                #[cfg(feature = "alloc")]
-                {
-                    repr.qtcp_irrevocable_sack = self.qtcp_sack_span.is_some()
-                        && (self.state == State::SynSent || self.qtcp_sack_peer_offer)
-                        && repr.sack_permitted;
-                }
+
             }
 
             State::FinWait1 | State::Closing | State::LastAck if fin_probe => {
@@ -6902,7 +6851,6 @@ mod test {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
-        qtcp_irrevocable_sack: false,
         sack_ranges: [None, None, None],
         timestamp: None,
         payload: &[],
@@ -6924,7 +6872,6 @@ mod test {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
-        qtcp_irrevocable_sack: false,
         sack_ranges: [None, None, None],
         timestamp: None,
         payload: &[],
@@ -8868,7 +8815,7 @@ mod test {
         s.remote_seq_no = base;
         s.remote_last_ack = Some(base);
         s.remote_last_win = s.scaled_window();
-        assert_eq!(s.irrevocable_sack_receive_version(), Some(IRREVOCABLE_SACK_V1));
+        assert!(s.remote_has_sack);
         let stream: Vec<u8> = (0..3 * cap).map(|i| ((i * 37 + i / 251) % 251) as u8).collect();
         let mut ts = 0;
         let mut receive = |s: &mut TestSocket, off: usize, n: usize| {
@@ -9267,9 +9214,42 @@ mod test {
         assert!(s.lab_feedback_copy_budgets().is_none());
     }
 
+    #[cfg(feature="alloc")]
+    #[test]
+    fn controlled_handshake_does_not_fall_back_when_local_contract_cannot_activate() {
+        let mut s=socket();
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.listen(LISTEN_END).unwrap();
+        send!(s,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,
+            sack_permitted:false,..SEND_TEMPL});
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        // Inject the failure of a local recovery prerequisite after SYN.
+        s.lab_mature=None;
+        send!(s,time 1,TcpRepr {seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        assert_eq!(s.state(),State::Closed);
+        assert_eq!(s.send_slice(b"not delivered"),Err(SendError::InvalidState));
+        assert!(!s.controlled_peer_sack_active());
+    }
+
+    #[cfg(feature="alloc")]
+    #[test]
+    fn controlled_handshake_final_ack_and_fin_still_activate_contract() {
+        let mut s=socket();
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.listen(LISTEN_END).unwrap();
+        send!(s,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,
+            sack_permitted:false,..SEND_TEMPL});
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        send!(s,time 1,TcpRepr {control:TcpControl::Fin,seq_number:REMOTE_SEQ+1,
+            ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        assert_eq!(s.state(),State::CloseWait);
+        assert!(s.controlled_peer_sack_active());
+        assert!(s.send_slice(b"reverse data").is_ok());
+    }
+
     #[cfg(feature = "alloc")]
     #[test]
-    fn sparse_receipts_are_per_connection_and_need_explicit_negotiation() {
+    fn sparse_receipts_are_per_connection_and_need_local_contract() {
         let mut s = socket();
         let cap = s.send_capacity();
         s.set_lab_brutal(80_000_000, 15);
@@ -9277,10 +9257,8 @@ mod test {
         assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2, true)); // before handshake
         s.state = State::Established;
         assert!(!s.lab_confirm_irrevocable_sack(cap, cap * 2, true)); // no peer SACK
-        assert!(!s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), cap * 2));
         s.remote_has_sack = true;
         assert!(s.lab_sparse_summary().is_none()); // ordinary SACK alone is insufficient
-        assert!(!s.negotiate_irrevocable_sack(None, cap * 2));
         assert!(!s.lab_set_sparse_rack_record_budget(32768));
         assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
         assert_eq!(s.lab_sparse_summary(), Some((true, 0, 0)));
@@ -9786,7 +9764,7 @@ mod test {
                 s.set_lab_pacing(LabPacing::Disabled);
                 s.state = State::Established;
                 s.remote_has_sack = true;
-                assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+                assert!({let budget=s.send_capacity();s.lab_confirm_irrevocable_sack(budget,8192,true)});
                 assert_eq!(s.send_slice(b"abcdef").unwrap(), 6);
             } else {
                 assert!(s.lab_enable_owned_tx());
@@ -11834,8 +11812,11 @@ mod test {
         let mut s=socket_syn_received();
         s.state=State::Closed;
         assert!(s.set_smart_brutal(SmartBrutalConfig {
-            controlled_sack:false, ..SmartBrutalConfig::default()
+            ..SmartBrutalConfig::default()
         }));
+        // Exercise the unconfigured internal RACK path; qtcp profiles
+        // activate the sparse contract on a real handshake.
+        s.qtcp_sack_span=None;
         s.state=State::SynReceived;
         s.remote_has_sack=true;
         s.set_lab_pacing(LabPacing::Disabled);
@@ -11859,7 +11840,7 @@ mod test {
     fn ordinary_brutal_rack_tracks_large_flights_after_socket_reset() {
         let mut s = socket_with_buffer_sizes(64 * 1024 * 1024, 64);
         assert!(s.set_fixed_brutal(2_000_000_000, SmartBrutalConfig {
-            controlled_sack:false, ..SmartBrutalConfig::default()
+            ..SmartBrutalConfig::default()
         }));
         s.reset(); // connect/listen executes this same path
         assert!(!s.controlled_peer_sack_active());
@@ -11879,7 +11860,7 @@ mod test {
     fn ordinary_brutal_sampler_tracks_many_disjoint_receipts_after_socket_reset() {
         let mut s=socket_with_buffer_sizes(64 * 1024 * 1024,64);
         assert!(s.set_smart_brutal(SmartBrutalConfig {
-            controlled_sack:false, ..SmartBrutalConfig::default()
+            ..SmartBrutalConfig::default()
         }));
         s.reset();
         assert!(!s.controlled_peer_sack_active());
@@ -12045,7 +12026,7 @@ mod test {
         assert!(s.set_fixed_brutal(2_000_000_000, SmartBrutalConfig::default()));
         s.state = State::Established;
         s.remote_has_sack = true;
-        assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+        assert!({let budget=s.send_capacity();s.lab_confirm_irrevocable_sack(budget,8192,true)});
         assert!(s.accepts_coalesced_data(&repr));
         assert!(!s.accepts_coalesced_data(&TcpRepr { seq_number: repr.seq_number + 1, ..repr }));
         assert!(!s.accepts_coalesced_data(&TcpRepr { control: TcpControl::Fin, ..repr }));
@@ -12076,7 +12057,7 @@ mod test {
             s.state = State::Established;
             s.remote_has_sack = true;
             s.remote_mss = 1000;
-            assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+            assert!({let budget=s.send_capacity();s.lab_confirm_irrevocable_sack(budget,8192,true)});
             s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
             assert_eq!(s.send_slice(b"return").unwrap(), 6);
             recv(&mut s, Instant::from_millis(1), |p| assert_eq!(p.unwrap().payload, b"return"));
@@ -12120,7 +12101,7 @@ mod test {
         s.state = State::Established;
         s.remote_has_sack = true;
         s.remote_mss = 1000;
-        assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+        assert!({let budget=s.send_capacity();s.lab_confirm_irrevocable_sack(budget,8192,true)});
         s.rtte.sample(300);
         s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
         let payload = [7; 1000];
@@ -12149,7 +12130,7 @@ mod test {
         assert!(s.set_fixed_brutal(500_000_000, SmartBrutalConfig::default()));
         s.state = State::Established;
         s.remote_has_sack = true;
-        assert!(s.negotiate_irrevocable_sack(Some(IRREVOCABLE_SACK_V1), 8192));
+        assert!({let budget=s.send_capacity();s.lab_confirm_irrevocable_sack(budget,8192,true)});
         s.rtte.sample(300);
         s.rtte.rto = 60_000; // prior ambiguous payload recoveries backed off the RTO
         s.close();
@@ -12250,11 +12231,11 @@ mod test {
         let mut s = Socket::new(SocketBuffer::new(vec![0; 4096]), SocketBuffer::new(vec![0; 4096]));
         assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
         assert!(s.set_smart_brutal(SmartBrutalConfig {
-            phase_pacing: false, repair_copies: false, controlled_sack: false,
+            phase_pacing: false, repair_copies: false,
             fallback_bps: 35_000_000, ..SmartBrutalConfig::default()
         }));
         assert!(!s.lab_pacer.phase && !s.lab_pacer.elapsed_credit);
-        assert!(s.qtcp_sack_span.is_none());
+        assert_eq!(s.qtcp_sack_span,Some(6144));
         assert!(s.lab_second_copy_probability_inputs().is_none());
         assert!(s.lab_mature.as_ref().unwrap().copy_loss_feedback.is_none());
         assert_eq!(s.lab_brutal_snap().unwrap()[0], 35_000_000);

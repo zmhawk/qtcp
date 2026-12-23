@@ -193,8 +193,6 @@ fn service<D: LabDevice>(dev: &mut D, iface: &mut Interface, sockets: &mut Socke
     dev.flush()
 }
 
-const IRREVOCABLE_V1: &[u8] = b"SMOLTCP-LAB-IRREVOCABLE-SACK/1\n";
-
 fn routed_test_endpoint() -> Option<(Ipv4Address, Ipv4Address, Ipv4Address, u16)> {
     let local = std::env::var("SMOL_TEST_LOCAL_IP").ok()?;
     let get = |k| std::env::var(k).expect("incomplete routed test endpoint");
@@ -212,7 +210,7 @@ fn pc_pattern(offset: usize) -> u8 {
 // the smoltcp TCP receive window or the sender's ACK socket policy.
 const DATA_PACKET_RX_QUEUE_KIB: usize = 2048;
 
-fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production: bool) {
+fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], production: bool) {
     let fd = dev.as_raw_fd();
     let packet_rx_kib = std::env::var("SMOL_LAB_PACKET_RX_KIB").ok()
         .map_or(DATA_PACKET_RX_QUEUE_KIB, |s| s.parse::<usize>().expect("packet receive queue KiB"));
@@ -235,8 +233,8 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production:
     let rx_mib = std::env::var("SMOL_PC_RX_MIB")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(if production { 128 } else if request { 64 } else { 10 })
-        .clamp(1, if production { 1024 } else if request { 64 } else { 32 });
+        .unwrap_or(if production { 128 } else { 10 })
+        .clamp(1, if production { 1024 } else { 32 });
     let mut sock = Socket::new(SocketBuffer::new(vec![0; rx_mib << 20]), SocketBuffer::new(vec![0; 1024]));
     if production {
         let mut config = tcp::SmartBrutalConfig::default();
@@ -260,7 +258,6 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production:
     }
     let h = sockets.add(sock);
     let start = Instant::now();
-    let mut offered = false;
     let mut established_at = None;
     let mut began = None;
     let mut last = None;
@@ -276,7 +273,7 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production:
     let mut long_gaps = 0u64;
     let mut gaps_300=0u64;
     let mut gaps_600=0u64;
-    let mut negotiated=false;
+    let mut controlled=false;
     let mut offset = 0usize;
     let patterned = std::env::var_os("SMOL_PC_CHECK_PATTERN").is_some();
     let exact = std::env::var("BBR_TEST_EXACT_BYTES").ok()
@@ -288,17 +285,9 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production:
         if sock.state() == State::Established && established_at.is_none() {
             established_at = Some(Instant::now());
             if production {
-                negotiated=sock.controlled_peer_sack_active();
-                assert!(negotiated,"production receiver must negotiate irrevocable SACK");
+                controlled=sock.controlled_peer_sack_active();
+                assert!(controlled,"qtcp receiver must activate its local irrevocable SACK contract");
             }
-        }
-        // On a routed test the network can deliver the application preface
-        // before the pure ACK of the SYN/ACK. Keep this fixture preface apart
-        // from the handshake; the normal isolated benchmark is unchanged.
-        let offer_ready = routed.is_none() || established_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
-        if request && !offered && offer_ready && sock.irrevocable_sack_receive_version() == Some(tcp::IRREVOCABLE_SACK_V1) {
-            assert_eq!(sock.send_slice(IRREVOCABLE_V1).unwrap(), IRREVOCABLE_V1.len());
-            offered = true;
         }
         if sock.can_recv() {
             let now = Instant::now();
@@ -348,7 +337,7 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production:
     if exact != 0 { assert_eq!(offset, exact, "incomplete finite receive"); }
     let measured = began.is_some_and(|t| t.elapsed() >= Duration::from_secs(measure as u64));
     if production {
-        assert!(negotiated);
+        assert!(controlled);
         if measured {
             if let (Some(first),Some(last))=(began,last) {
                 let gap=(first+Duration::from_secs(measure as u64)).saturating_duration_since(last.max(first+Duration::from_secs(2)));
@@ -362,7 +351,7 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production:
     let receiver_cpu_pct = steady_cpu_start.zip(steady_cpu_end).and_then(|((a, x), (b, y))| {
         (b > a).then(|| 100e-9 * (y - x) as f64 / (b - a).as_secs_f64())
     });
-    println!("{}", json!({"offered_irrevocable":offered, "negotiated_irrevocable":negotiated, "rx_socket_buffer_bytes":rx_mib << 20, "rx_window_clamp_bytes":rx_mib << 20, "packet_rcvbuf_bytes":packet_rx_bytes,"receiver_cpu_pct":receiver_cpu_pct,"packet_socket_rx":packet_socket_rx,"packet_socket_drops":packet_socket_drops, "receiver_buffer_mib":rx_mib,"io":dev.stats(),"complete_sample":measured,
+    println!("{}", json!({"controlled_irrevocable":controlled, "rx_socket_buffer_bytes":rx_mib << 20, "rx_window_clamp_bytes":rx_mib << 20, "packet_rcvbuf_bytes":packet_rx_bytes,"receiver_cpu_pct":receiver_cpu_pct,"packet_socket_rx":packet_socket_rx,"packet_socket_drops":packet_socket_drops, "receiver_buffer_mib":rx_mib,"io":dev.stats(),"complete_sample":measured,
         "assembler_max_segment_count": smoltcp::config::ASSEMBLER_MAX_SEGMENT_COUNT,
         "checked_bytes":bins.iter().sum::<usize>(), "verified_total_bytes":offset, "steady_mbps": bins[2..].iter().sum::<usize>() as f64 * 8.0 / ((measure - 2) as f64 * 1e6),
         "bins_mbps":bins.iter().map(|n| *n as f64 * 8.0 / 1e6).collect::<Vec<_>>(), "delivery_gaps":{"max_ms":max_gap, "ge_500ms":long_gaps, "ge_300ms":gaps_300, "ge_600ms":gaps_600}}));
@@ -382,6 +371,13 @@ fn main() {
         return;
     }
     assert_eq!(args.len(), 5, "usage: smoltcp-cost IFACE MAC TAG APP_MBPS (or --build-config)");
+    assert!(std::env::var_os("SMOL_PC_ALLOW_IRREVOCABLE").is_none()
+        && std::env::var_os("SMOL_PC_RETAIN_SACKED").is_none()
+        && std::env::var_os("SMOL_BRUTAL_CONTROLLED_SACK").is_none()
+        && std::env::var("SMOL_PC_RECEIVER").as_deref()!=Ok("irrevocable"),
+        "legacy capability-marker/compatibility experiments moved to experiments/rust-tcp-compat");
+    assert!(std::env::var("SMOL_BRUTAL_AUTO").as_deref()!=Ok("1") || std::env::var_os("SMOL_QTCP_DUAL").is_some(),
+        "qtcp auto profile requires a controlled dual-end test (SMOL_QTCP_DUAL=1)");
     let iface_name = &args[1];
     let mac: Vec<u8> = args[2]
         .split(':')
@@ -415,8 +411,8 @@ fn main() {
     );
     let mac: [u8; 6] = mac.try_into().unwrap();
     if let Ok(mode) = std::env::var("SMOL_PC_RECEIVER") {
-        assert!(matches!(mode.as_str(), "standard" | "irrevocable" | "qtcp"));
-        receive_pc(ring::Ring::new(dev, iface_name), mac, mode == "irrevocable", mode == "qtcp");
+        assert!(matches!(mode.as_str(), "standard" | "qtcp"));
+        receive_pc(ring::Ring::new(dev, iface_name), mac, mode == "qtcp");
     } else if std::env::var_os("SMOL_RING").is_some() {
         run(ring::Ring::new(dev, iface_name), mac, tag, app_rate);
     } else if let Ok(size) = std::env::var("SMOL_BATCH") {
@@ -559,12 +555,6 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
             }
             if explicit_copy_plan || std::env::var("SMOL_BRUTAL_REPAIR_COPIES").as_deref() == Ok("0") {
                 config.repair_copies = false;
-            }
-            // The legacy marker-based benchmark is still a separate test arm.
-            if std::env::var_os("SMOL_PC_ALLOW_IRREVOCABLE").is_some()
-                || std::env::var("SMOL_BRUTAL_CONTROLLED_SACK").as_deref() == Ok("0")
-            {
-                config.controlled_sack = false;
             }
             assert!(sock.set_smart_brutal(config), "invalid Smart Brutal configuration");
         }
@@ -710,27 +700,9 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
             idle_end.saturating_duration_since(Instant::now()),
         );
     }
-    if std::env::var_os("SMOL_PC_ALLOW_IRREVOCABLE").is_some() {
-        let sock = sockets.get_mut::<Socket>(h);
-        if sock.recv_queue() == IRREVOCABLE_V1.len() {
-            let mut candidate = [0; IRREVOCABLE_V1.len()];
-            if sock.peek_slice(&mut candidate) == Ok(candidate.len()) && candidate == IRREVOCABLE_V1 {
-                assert_eq!(sock.recv_slice(&mut candidate).unwrap(), IRREVOCABLE_V1.len());
-                let span_mib = std::env::var("SMOL_PC_TX_SPAN_MIB").ok()
-                    .and_then(|x| x.parse::<usize>().ok()).unwrap_or(10).clamp(tx_mib, 32);
-                // The legacy marker is decoded only in this isolated fixture.
-                let enabled = if std::env::var_os("SMOL_PC_RETAIN_SACKED").is_some() {
-                    sock.lab_confirm_irrevocable_sack(tx_mib << 20, span_mib << 20, false)
-                } else {
-                    sock.negotiate_irrevocable_sack(Some(tcp::IRREVOCABLE_SACK_V1), span_mib << 20)
-                };
-                assert!(enabled);
-                if let Some(records) = std::env::var_os("SMOL_PC_RACK_RECORDS") {
-                    let records: usize = records.to_str().unwrap().parse().unwrap();
-                    assert!(sock.lab_set_sparse_rack_record_budget(records));
-                }
-            }
-        }
+    if let Some(records)=std::env::var_os("SMOL_PC_RACK_RECORDS") {
+        let records:usize=records.to_str().unwrap().parse().unwrap();
+        assert!(sockets.get_mut::<Socket>(h).lab_set_sparse_rack_record_budget(records));
     }
     if std::env::var_os("SMOL_LAB_BYPASS_PACING").is_some() {
         sockets.get_mut::<Socket>(h).lab_bypass_pacing_after_startup();
@@ -758,7 +730,7 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     let mut sparse_wait_us = [0u64; 4];
     if let Ok(expect) = std::env::var("SMOL_PC_EXPECT_IRREVOCABLE") {
         let active = sockets.get::<Socket>(h).lab_sparse_summary().is_some_and(|(enabled, _, _)| enabled);
-        assert!(matches!(expect.as_str(), "0" | "1"), "invalid expected negotiation state");
+        assert!(matches!(expect.as_str(), "0" | "1"), "invalid expected controlled mode");
         assert_eq!(active, expect == "1", "wrong irrevocable SACK mode before application data");
     }
     let start = Instant::now();

@@ -1,4 +1,4 @@
-// Payload backing for an explicitly negotiated irrevocable receipt.
+// Payload backing for an explicitly configured irrevocable receipt.
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard,tx_admission};
 

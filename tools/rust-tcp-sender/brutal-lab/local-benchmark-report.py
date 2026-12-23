@@ -78,7 +78,7 @@ for status_file in sorted(root.glob("*.status")):
                 "tx_socket_buffer_bytes", tx.get("tx_mib", 0) * 2**20
             ),
             packet_socket_drops=tx.get("packet_socket_drops", 0) + rx.get("packet_socket_drops", 0),
-            qtcp_irrevocable=bool(rx.get("negotiated_irrevocable")) and bool((tx.get("sparse_tx") or [False])[0]),
+            qtcp_irrevocable=bool(rx.get("controlled_irrevocable",rx.get("negotiated_irrevocable"))) and bool((tx.get("sparse_tx") or [False])[0]),
             delivery_gaps=rx["delivery_gaps"],
             tcp_congestion=tx.get("tcp_congestion"),
             tcp_brutal_version=tx.get("tcp_brutal_version"),

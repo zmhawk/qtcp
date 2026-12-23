@@ -36,7 +36,6 @@ mod wire {
             window_scale: None,
             max_seg_size: None,
             sack_permitted: false,
-            qtcp_irrevocable_sack: false,
             sack_ranges: [None, None, None],
             payload: &PAYLOAD_BYTES,
             timestamp: None,

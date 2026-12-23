@@ -5,6 +5,18 @@ d=$(cd "$(dirname "$0")" && pwd)
 sender=$(realpath "${1:?usage: compare.sh SENDER OUTPUT_DIR}")
 mkdir -p "${2:?output directory required}"
 out=$(cd "$2" && pwd)
+# The qtcp main branch is a controlled-endpoint protocol. Preserve older
+# mixed-peer/marker experiments on experiments/rust-tcp-compat.
+MODES=${MODES:-"linux-bbr qtcp-dual-fixed"}
+for mode in $MODES; do
+    case "$mode" in
+        linux-bbr|linux-brutal|qtcp-dual|qtcp-dual-fixed) ;;
+        *) echo "Mode $mode belongs to experiments/rust-tcp-compat" >&2; exit 2;;
+    esac
+done
+if [[ "${BBR_CONTROLLED_BASELINE:-0}" == 1 ]]; then
+    echo "mixed-peer BBR baseline belongs to experiments/rust-tcp-compat" >&2; exit 2
+fi
 ethtool=${ETHTOOL:-ethtool}
 seed=${SEED:-9271}
 rate=${RATE:-100}
@@ -114,7 +126,7 @@ ip netns exec "$r" tc qdisc add dev af root netem limit "${BENCH_REVERSE_QUEUE_P
 
 # Don't load or install a kernel module. Include kernel Brutal only when available.
 for loss in ${LOSSES:-0 2 10}; do
-    for mode in ${MODES:-linux-bbr rust-bbr rust-brutal}; do
+    for mode in $MODES; do
         tag="$mode-$loss-$seed"
         [ ! -e "$out/$tag.rx" ] || { echo "Results exist for $tag" >&2; exit 1; }
         # Do not give the Linux stack the userspace sender's IP: its RST would kill the flow.
@@ -227,15 +239,6 @@ EOF
             rx_mac=$(ip -n "$b" -o link show eth0 | sed -n 's/.*link\/ether \([^ ]*\).*/\1/p')
             run_endpoint rx "$b" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 SMOL_PC_RECEIVER=qtcp SMOL_PC_RX_MIB="${RX_WINDOW_MIB:-128}" "${fixed[@]}" \
                 timeout "$rx_timeout" "$sender" eth0 "$rx_mac" "rx-$tag" 0 > "$out/$tag.rx" &
-        elif [[ ( "$mode" == linux-bbr && "${BBR_CONTROLLED_BASELINE:-0}" == 1 ) || "$mode" == bbr-controlled-* || ( "$mode" == rust-brutal-sparse-* && "$mode" != rust-brutal-sparse-stock ) ]]; then
-            ip -n "$b" addr flush scope global dev eth0
-            rx_mac=$(ip -n "$b" -o link show eth0 | sed -n 's/.*link\/ether \([^ ]*\).*/\1/p')
-            offer=standard
-            if [[ "$mode" == bbr-controlled-sack || "$mode" == bbr-controlled-both || "$mode" == bbr-controlled-next-sack* || "$mode" == bbr-controlled-next-both || "$mode" == bbr-controlled-next-spare* || ( "$mode" == rust-brutal-sparse-* && "$mode" != rust-brutal-sparse-control ) ]]; then offer=irrevocable; fi
-            if [[ "$mode" == bbr-controlled-next-clock-negotiated || "$mode" == bbr-controlled-next-clock-combined ]]; then offer=irrevocable; fi
-            pattern=(); if [[ "$mode" != linux-bbr ]]; then pattern+=(SMOL_PC_CHECK_PATTERN=1); fi
-            ip netns exec "$b" env SMOL_PC_RECEIVER="$offer" "${pattern[@]}" SMOL_PC_RX_MIB="${PC_RX_MIB-}" \
-                timeout "$rx_timeout" "$sender" eth0 "$rx_mac" "rx-$tag" 0 > "$out/$tag.rx" &
         else
             ip -n "$b" addr replace 198.18.136.2/30 dev eth0
             ip -n "$b" route replace 198.18.135.0/30 via 198.18.136.1
@@ -250,102 +253,11 @@ EOF
           linux-bbr|linux-brutal)
             run_endpoint tx "$a" timeout "$tx_timeout" python3 "$d/probe.py" "${mode#linux-}" "$linux_rate" "$gain" > "$out/$tag.tx" &
             ;;
-          bbr-controlled-*)
-            extra=()
-            if [[ -n "${BBR_TEST_FLOW_SEED:-}" ]]; then
-                extra+=(SMOL_LAB_FLOW_SEED="$BBR_TEST_FLOW_SEED")
-            fi
-            # Keep the ACK processing clock fresh during long ingress batches.
-            # The drain clock is retained only to reproduce older results.
-            case "${BBR_CONTROLLED_FRESH_CLOCK:-1}" in
-              1) extra+=(SMOL_LAB_FRESH_CLOCK=1);;
-              0) ;;
-              *) echo "BBR_CONTROLLED_FRESH_CLOCK must be 0 or 1" >&2; exit 2;;
-            esac
-            if [[ "$mode" == bbr-controlled-sack || "$mode" == bbr-controlled-both || "$mode" == bbr-controlled-next-sack* || "$mode" == bbr-controlled-next-both || "$mode" == bbr-controlled-next-spare* ]]; then extra+=(SMOL_PC_ALLOW_IRREVOCABLE=1); fi
-            if [[ "$mode" == bbr-controlled-copies || "$mode" == bbr-controlled-both || "$mode" == bbr-controlled-next-both || "$mode" == bbr-controlled-next-spare* ]]; then extra+=(SMOL_BBR_REPAIR_FEEDBACK=1); fi
-            if [[ "$mode" == bbr-controlled-next-spare* ]]; then extra+=(SMOL_BBR_REPAIR_SPARE_ONLY=1); fi
-            case "$mode" in
-              bbr-controlled-next-spare-delivery|bbr-controlled-next-sack-delivery) extra+=(SMOL_BBR_STARTUP_DELIVERY_WATERMARK=1);;
-              bbr-controlled-next-spare-conserve) extra+=(SMOL_BBR_CONSERVE=1);;
-              bbr-controlled-next-spare-headcredit) extra+=(SMOL_BBR_HEAD_CREDIT=1);;
-              bbr-controlled-next-spare-headcredit-evidence) extra+=(SMOL_BBR_HEAD_CREDIT=1 SMOL_RACK_RETRANS_EVIDENCE=1);;
-              bbr-controlled-next-spare-headcredit-evidence-keepreo) extra+=(SMOL_BBR_HEAD_CREDIT=1 SMOL_RACK_RETRANS_EVIDENCE=1 SMOL_RACK_KEEP_REO=1);;
-              bbr-controlled-next-spare-headcredit-evidence-keepreo-rackonly) extra+=(SMOL_BBR_HEAD_CREDIT=1 SMOL_RACK_RETRANS_EVIDENCE=1 SMOL_RACK_KEEP_REO=1 SMOL_BBR_RACK_ONLY_FAST_HEAD=1);;
-              bbr-controlled-next-spare-headcredit-evidence-keepreo-rackonly-oldclock) extra+=(SMOL_BBR_HEAD_CREDIT=1 SMOL_RACK_RETRANS_EVIDENCE=1 SMOL_RACK_KEEP_REO=1 SMOL_BBR_RACK_ONLY_FAST_HEAD=1 SMOL_BBR_ACK_RETIME=0);;
-              bbr-controlled-next-spare-headcredit-evidence-keepreo-startuphead) extra+=(SMOL_BBR_HEAD_CREDIT=1 SMOL_RACK_RETRANS_EVIDENCE=1 SMOL_RACK_KEEP_REO=1 SMOL_BBR_RACK_ONLY_FAST_HEAD=after-startup);;
-              bbr-controlled-next-spare-recheck0) extra+=(SMOL_BBR_STARTUP_RECHECK_BUDGET=0);;
-              bbr-controlled-next-spare-recheck2) extra+=(SMOL_BBR_STARTUP_RECHECK_BUDGET=2);;
-            esac
-            if [[ "$mode" == bbr-controlled-next* ]]; then extra+=(SMOL_BBR_NEXT=1)
-            else extra+=(SMOL_BBR_V1=1); fi
-            phase=1; quantum=400; tx_mib=4
-            case "$mode" in
-              bbr-controlled-next-clock-stock) phase=0; quantum=0;;
-              bbr-controlled-next-clock-bounded) phase=1; quantum=0;;
-              bbr-controlled-next-clock-negotiated|bbr-controlled-next-clock-fallback|bbr-controlled-next-clock-combined|bbr-controlled-next-clock-fallback-copies)
-                phase=1; quantum=0
-                tx_mib=${BBR_TEST_TX_MIB:-8}
-                [[ "$tx_mib" == 4 || "$tx_mib" == 8 ]] || { echo "BBR_TEST_TX_MIB must be 4 or 8" >&2; exit 2; }
-                expected_irrevocable=0
-                if [[ "$mode" == bbr-controlled-next-clock-negotiated || "$mode" == bbr-controlled-next-clock-combined ]]; then expected_irrevocable=1; fi
-                if [[ "$mode" == bbr-controlled-next-clock-combined || "$mode" == bbr-controlled-next-clock-fallback-copies ]]; then extra+=(SMOL_BBR_REPAIR_FEEDBACK=1); fi
-                extra+=(SMOL_PC_ALLOW_IRREVOCABLE=1 SMOL_PC_EXPECT_IRREVOCABLE="$expected_irrevocable");;
-              bbr-controlled-next-clock-bounded-8mib) phase=1; quantum=0; tx_mib=8;;
-              bbr-controlled-next-clock-batch) phase=1; quantum=400;;
-            esac
-            if [[ "$mode" == bbr-controlled-next-clock-* ]]; then extra+=(SMOL_PACE_TRACE=1); fi
-            ip netns exec "$a" env -u SMOL_PC_ALLOW_IRREVOCABLE -u SMOL_PC_EXPECT_IRREVOCABLE -u SMOL_LAB_FRESH_CLOCK -u SMOL_LAB_BOUNDED_POLL -u SMOL_BBR_REPAIR_SPARE_ONLY -u SMOL_BBR_REPAIR_FEEDBACK -u SMOL_BBR_STARTUP_RECHECK_BUDGET -u SMOL_BBR_STARTUP_DELIVERY_WATERMARK -u SMOL_BBR_CONSERVE -u SMOL_BBR_HEAD_CREDIT -u SMOL_RACK_RETRANS_EVIDENCE -u SMOL_RACK_KEEP_REO -u SMOL_BBR_RACK_ONLY_FAST_HEAD -u SMOL_LAB_FLOW_SEED -u SMOL_BBR_ACK_RETIME "${extra[@]}" SMOL_PC_CHECK_PATTERN=1 SMOL_LAB_TX_MIB="$tx_mib" SMOL_PC_TX_SPAN_MIB=24 \
-                SMOL_RACK_SACK_THRESHOLD=1 SMOL_BBR_RACK_RTO_TEST=1 SMOL_BBR_MULTI=1 SMOL_TLP=1 SMOL_BBR_WIRE_RATE=1 \
-                SMOL_RING=1 SMOL_PACE_PHASE="$phase" SMOL_PACE_QUANTUM_US="$quantum" \
-                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
-            ;;
           qtcp-dual|qtcp-dual-fixed)
             if [[ "$mode" == qtcp-dual-fixed ]]; then brutal=(SMOL_BRUTAL_MBPS="$qtcp_rate" SMOL_BRUTAL_GAIN="$gain")
             else brutal=(SMOL_BRUTAL_AUTO=1); fi
             run_endpoint tx "$a" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 "${brutal[@]}" SMOL_PC_EXPECT_IRREVOCABLE=1 \
                 SMOL_RING=1 SMOL_LAB_FRESH_CLOCK=1 \
-                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
-            ;;
-          qtcp-auto)
-            run_endpoint tx "$a" env SMOL_BRUTAL_AUTO=1 SMOL_BRUTAL_CONTROLLED_SACK=0 \
-                SMOL_RING=1 SMOL_LAB_FRESH_CLOCK=1 \
-                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
-            ;;
-          rust-bbr)
-            ip netns exec "$a" env SMOL_BBR_V1=1 SMOL_BBR_MULTI=1 SMOL_TLP=1 SMOL_BBR_WIRE_RATE=1 \
-                SMOL_RING=1 SMOL_PACE_PHASE=1 SMOL_PACE_QUANTUM_US=400 \
-                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
-            ;;
-          rust-brutal|rust-brutal-rack|rust-brutal-rack-copy|rust-brutal-rack-preserve|rust-brutal-rack-head|rust-brutal-rack-bounded|rust-brutal-rack-rto-age|rust-brutal-rack-rto-age-copy|rust-brutal-rack-rto-age-zero-reo|rust-brutal-rack-rto-age-zero-reo-stall-copy|rust-brutal-rack-rto-age-zero-reo-stall-copy-first-send|rust-brutal-profile-base|rust-brutal-profile-pc-4|rust-brutal-profile-pc-8|rust-brutal-profile-pc-16|rust-brutal-sparse-control|rust-brutal-sparse-enabled|rust-brutal-sparse-stock|rust-brutal-sparse-retain|rust-brutal-sparse-pipe-cache)
-            extra=()
-            if [[ "$mode" == rust-brutal-rack* ]]; then
-                extra=(SMOL_RACK_SACK_THRESHOLD=1)
-            fi
-            if [[ "$mode" == rust-brutal-rack-copy || "$mode" == rust-brutal-rack-rto-age-copy ]]; then extra+=(SMOL_BRUTAL_HEAD_COPY=1); fi
-            if [[ "$mode" == rust-brutal-rack-preserve ]]; then extra+=(SMOL_BRUTAL_PRESERVE_RTO=1); fi
-            if [[ "$mode" == rust-brutal-rack-head ]]; then extra+=(SMOL_BRUTAL_RTO_HEAD_ONLY=1); fi
-            if [[ "$mode" == rust-brutal-rack-bounded ]]; then extra+=(SMOL_BRUTAL_RTO_HEAD_BOUNDED=1); fi
-            if [[ "$mode" == rust-brutal-rack-rto-age* ]]; then extra+=(SMOL_BRUTAL_RACK_RTO=1); fi
-            if [[ "$mode" == rust-brutal-rack-rto-age-zero-reo* ]]; then extra+=(SMOL_BRUTAL_RACK_RTO_ZERO_REO=1); fi
-            if [[ "$mode" == *-stall-copy* ]]; then extra+=(SMOL_BRUTAL_STALLED_HEAD_COPY=1); fi
-            if [[ "$mode" == *-stall-copy-first-send ]]; then extra+=(SMOL_BRUTAL_COPY_FIRST_SEND=1); fi
-            if [[ "$mode" == rust-brutal-profile-* ]]; then
-                extra+=(SMOL_RACK_SACK_THRESHOLD=1 SMOL_BRUTAL_RACK_RTO=1 SMOL_BRUTAL_RACK_RTO_ZERO_REO=1)
-                case "$mode" in
-                  rust-brutal-profile-pc-4) extra+=(SMOL_LAB_TX_MIB=4);;
-                  rust-brutal-profile-pc-8) extra+=(SMOL_LAB_TX_MIB=8);;
-                  rust-brutal-profile-pc-16) extra+=(SMOL_LAB_TX_MIB=16);;
-                esac
-            fi
-            if [[ "$mode" == rust-brutal-sparse-* ]]; then
-                extra+=(SMOL_RACK_SACK_THRESHOLD=1 SMOL_BRUTAL_RACK_RTO=1 SMOL_BRUTAL_RACK_RTO_ZERO_REO=1                         SMOL_PC_ALLOW_IRREVOCABLE=1 SMOL_LAB_TX_MIB="${PC_TX_MIB:-4}" SMOL_PC_TX_SPAN_MIB="${PC_TX_SPAN_MIB:-10}")
-            fi
-            if [[ "$mode" == rust-brutal-sparse-* && "$mode" != rust-brutal-sparse-stock ]]; then extra+=(SMOL_PC_CHECK_PATTERN=1); fi
-            if [[ "$mode" == rust-brutal-sparse-retain ]]; then extra+=(SMOL_PC_RETAIN_SACKED=1); fi
-            if [[ "$mode" == rust-brutal-sparse-pipe-cache ]]; then extra+=(SMOL_RACK_CACHE_PIPE=1); fi
-            ip netns exec "$a" env "${extra[@]}" SMOL_BRUTAL_MBPS="$rate" SMOL_BRUTAL_GAIN="$gain" \
-                SMOL_RING=1 SMOL_PACE_PHASE=1 SMOL_PACE_QUANTUM_US="${BRUTAL_PACE_QUANTUM_US:-400}" \
                 timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
             ;;
           *) exit 2 ;;
@@ -427,7 +339,7 @@ EOF
     done
 done
 
-python3 - "$out" "$seed" "${LOSSES:-0 2 10}" "${MODES:-linux-bbr rust-bbr rust-brutal}" <<'PY'
+python3 - "$out" "$seed" "${LOSSES:-0 2 10}" "$MODES" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -441,34 +353,16 @@ for loss in losses.split():
         status = json.loads(path.with_suffix(".status").read_text())
         raw[mode] = json.loads(path.read_text())["steady_mbps"] if not any(status.values()) else None
     baseline = raw.get("linux-bbr")
-    rust_before = raw.get("rust-brutal")
-    rack_before = raw.get("rust-brutal-rack")
-    preserve = raw.get("rust-brutal-rack-preserve")
-    age_rto = raw.get("rust-brutal-rack-rto-age")
-    head_clock = raw.get("rust-brutal-rack-rto-age-zero-reo-stall-copy")
-    first_send = raw.get("rust-brutal-rack-rto-age-zero-reo-stall-copy-first-send")
+    brutal = raw.get("linux-brutal")
     rows.append({
         "forward_loss_percent": float(loss),
         "steady_mbps": raw,
         "percent_of_paired_linux_bbr": {
             mode: round(100 * mbps / baseline, 1) if mbps is not None else None for mode, mbps in raw.items()
         } if baseline else None,
-        "rack_change_percent": round(100 * (raw["rust-brutal-rack"] / rust_before - 1), 1)
-        if rust_before and raw.get("rust-brutal-rack") is not None else None,
-        "head_copy_change_percent": round(100 * (raw["rust-brutal-rack-copy"] / rack_before - 1), 1)
-        if rack_before and raw.get("rust-brutal-rack-copy") is not None else None,
-        "rto_preserve_change_percent": round(100 * (raw["rust-brutal-rack-preserve"] / rack_before - 1), 1)
-        if rack_before and raw.get("rust-brutal-rack-preserve") is not None else None,
-        "rto_age_change_vs_preserve_percent": round(100 * (age_rto / preserve - 1), 1)
-        if preserve and age_rto is not None else None,
-        "rto_age_copy_change_percent": round(100 * (raw["rust-brutal-rack-rto-age-copy"] / age_rto - 1), 1)
-        if age_rto and raw.get("rust-brutal-rack-rto-age-copy") is not None else None,
-        "rto_zero_reo_change_percent": round(100 * (raw["rust-brutal-rack-rto-age-zero-reo"] / age_rto - 1), 1)
-        if age_rto and raw.get("rust-brutal-rack-rto-age-zero-reo") is not None else None,
-        "first_send_clock_change_percent": round(100 * (first_send / head_clock - 1), 1)
-        if head_clock and first_send is not None else None,
-        "rto_head_change_percent": round(100 * (raw["rust-brutal-rack-head"] / rack_before - 1), 1)
-        if rack_before and raw.get("rust-brutal-rack-head") is not None else None,
+        "percent_of_paired_linux_brutal": {
+            mode: round(100 * mbps / brutal, 1) if mbps is not None else None for mode, mbps in raw.items()
+        } if brutal else None,
     })
 print(json.dumps(rows, indent=2))
 PY

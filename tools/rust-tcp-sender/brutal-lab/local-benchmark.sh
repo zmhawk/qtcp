@@ -33,7 +33,7 @@ loss=${BENCH_LOSS_PCT:-10}
 jitter=${BENCH_JITTER_MS:-5}
 reorder=${BENCH_REORDER_PCT:-1}
 [[ "$loss" =~ ^(0|[1-9][0-9]?|100)$ && "$jitter" =~ ^([0-9]|10)$ && "$reorder" =~ ^(0|[1-9][0-9]?|100)$ ]]
-[[ "$qtcp_mode" == qtcp-dual || "$qtcp_mode" == qtcp-auto || "$qtcp_mode" == qtcp-dual-fixed ]]
+[[ "$qtcp_mode" == qtcp-dual || "$qtcp_mode" == qtcp-dual-fixed ]]
 [[ "$linux_mode" == linux-bbr || "$linux_mode" == linux-brutal ]]
 [[ "$rate" =~ ^[1-9][0-9]*$ && "$linux_rate" =~ ^[1-9][0-9]*$ && "$qtcp_rate" =~ ^[1-9][0-9]*$ && "$gain" =~ ^[1-9][0-9]*$ ]]
 if [[ "$linux_mode" == linux-brutal ]]; then

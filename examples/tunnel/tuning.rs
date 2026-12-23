@@ -26,7 +26,6 @@ pub struct TuningSpec {
     pub send_mib: Option<usize>,
     pub h2_receive_mib: Option<usize>,
     pub controlled_span_mib: Option<usize>,
-    pub controlled_sack: Option<bool>,
     pub phase_pacing: Option<bool>,
     pub repair_copies: Option<bool>,
     pub rack_packet_shortcuts: Option<bool>,
@@ -87,7 +86,6 @@ impl TuningSpec {
             base.h2_receive_bytes = Some(bytes as u32);
         }
         if let Some(n) = self.controlled_span_mib { base.brutal.controlled_send_span = Some(mib(n)?); }
-        if let Some(v) = self.controlled_sack { base.brutal.controlled_sack = v; }
         if let Some(v) = self.phase_pacing { base.brutal.phase_pacing = v; }
         if let Some(v) = self.repair_copies { base.brutal.repair_copies = v; }
         if let Some(v) = self.rack_packet_shortcuts { base.brutal.rack_packet_shortcuts = v; }

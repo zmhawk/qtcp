@@ -29,12 +29,11 @@ pub struct Options {
     pub local_scale:u8,
     pub timestamps:bool,
     pub sack:bool,
-    pub irrevocable_offer:bool,
 }
 
 /// Derive the new connection's option state only from the local offer and
-/// the current SYN. MSS zero is equivalent to no option. The optional
-/// private receipt offer cannot be admitted without ordinary SACK.
+/// the current SYN. MSS zero is equivalent to no option. The local controlled profile
+/// uses SACK irrespective of an optional peer negotiation flag.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
     ensures
@@ -46,18 +45,16 @@ pub struct Options {
         result.peer_scale==match peer_scale {Some(v)=>Some(if v>14 {14u8}else{v}),None=>None},
         result.local_scale==if peer_scale is Some {if configured_scale>14 {14u8}else{configured_scale}}else{0u8},
         result.timestamps==(local_timestamp && peer_timestamp),
-        result.sack==sack,
-        result.irrevocable_offer==(sack && private_offer),
+        result.sack==(sack || controlled),
 ))]
 pub fn negotiate(mss:Option<u16>,peer_scale:Option<u8>,configured_scale:u8,
-    local_timestamp:bool,peer_timestamp:bool,sack:bool,private_offer:bool)->Options {
+    local_timestamp:bool,peer_timestamp:bool,sack:bool,controlled:bool)->Options {
     Options {
         mss:match mss {Some(v) if v!=0=>(v as usize).max(MIN_REMOTE_MSS),_=>DEFAULT_MSS},
         peer_scale:match peer_scale {Some(v)=>Some(v.min(14)),None=>None},
         local_scale:if peer_scale.is_some() {configured_scale.min(14)}else{0},
         timestamps:local_timestamp&&peer_timestamp,
-        sack,
-        irrevocable_offer:sack&&private_offer,
+        sack:sack||controlled,
     }
 }
 
@@ -77,14 +74,13 @@ mod tests {
                     for local in [false,true] {
                         for peer in [false,true] {
                             for sack in [false,true] {
-                                for private in [false,true] {
-                                    let opts=negotiate(mss,peer_scale,configured,local,peer,sack,private);
+                                for controlled in [false,true] {
+                                    let opts=negotiate(mss,peer_scale,configured,local,peer,sack,controlled);
                                     assert_eq!(opts.mss,mss.filter(|n|*n!=0).map_or(536,|n|(n as usize).max(48)));
                                     assert_eq!(opts.peer_scale,peer_scale.map(|n|n.min(14)));
                                     assert_eq!(opts.local_scale,if peer_scale.is_some(){configured.min(14)}else{0});
                                     assert_eq!(opts.timestamps,local&&peer);
-                                    assert_eq!(opts.sack,sack);
-                                    assert_eq!(opts.irrevocable_offer,sack&&private);
+                                    assert_eq!(opts.sack,sack||controlled);
                                 }
                             }
                         }

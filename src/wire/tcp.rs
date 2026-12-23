@@ -937,8 +937,6 @@ pub struct Repr<'a> {
     pub window_scale: Option<u8>,
     pub max_seg_size: Option<u16>,
     pub sack_permitted: bool,
-    /// Private qtcp v1 receive commitment on SYN only.
-    pub qtcp_irrevocable_sack: bool,
     pub sack_ranges: [Option<(u32, u32)>; 3],
     pub timestamp: Option<TcpTimestampRepr>,
     pub payload: &'a [u8],
@@ -969,9 +967,6 @@ impl TcpTimestampRepr {
     }
 }
 
-// RFC 6994 experimental option, private four-byte experiment identifier and version.
-const QTCP_SACK_OPTION_KIND: u8 = 253;
-const QTCP_SACK_V1: &[u8; 6] = b"QTCP\x01\x01";
 
 impl<'a> Repr<'a> {
     /// Parse a Transmission Control Protocol packet and return a high-level representation.
@@ -1021,7 +1016,6 @@ impl<'a> Repr<'a> {
         let mut sack_permitted = false;
         let mut sack_ranges = [None, None, None];
         let mut timestamp = None;
-        let mut qtcp_offers = 0u8;
         while !options.is_empty() {
             let (next_options, option) = TcpOption::parse(options)?;
             match option {
@@ -1047,11 +1041,6 @@ impl<'a> Repr<'a> {
                     };
                 }
                 TcpOption::SackPermitted => sack_permitted = true,
-                TcpOption::Unknown { kind: QTCP_SACK_OPTION_KIND, data }
-                    if data == QTCP_SACK_V1 =>
-                {
-                    qtcp_offers = qtcp_offers.saturating_add(1);
-                }
                 TcpOption::SackRange(slice) => sack_ranges = slice,
                 TcpOption::TimeStamp { tsval, tsecr } => {
                     timestamp = Some(TcpTimestampRepr::new(tsval, tsecr));
@@ -1071,16 +1060,10 @@ impl<'a> Repr<'a> {
             window_scale: window_scale,
             max_seg_size: max_seg_size,
             sack_permitted: sack_permitted,
-            qtcp_irrevocable_sack: control == Control::Syn && sack_permitted && qtcp_offers == 1,
             sack_ranges: sack_ranges,
             timestamp: timestamp,
             payload: packet.payload(),
         })
-    }
-
-    fn emits_qtcp_sack_offer(&self) -> bool {
-        self.qtcp_irrevocable_sack && self.control == Control::Syn
-            && self.sack_permitted && self.sack_ranges.iter().all(Option::is_none)
     }
 
     /// Return the length of a header that will be emitted from this high-level representation.
@@ -1100,9 +1083,6 @@ impl<'a> Repr<'a> {
         }
         if self.timestamp.is_some() {
             length += 10;
-        }
-        if self.emits_qtcp_sack_offer() {
-            length += 2 + QTCP_SACK_V1.len();
         }
         let sack_option_len = wire_sack::sack_option_len(&self.sack_ranges);
         if sack_option_len > 2 {
@@ -1170,9 +1150,6 @@ impl<'a> Repr<'a> {
                 .emit(tmp);
             }
 
-            if self.emits_qtcp_sack_offer() {
-                options = TcpOption::Unknown { kind: QTCP_SACK_OPTION_KIND, data: QTCP_SACK_V1 }.emit(options);
-            }
             if !options.is_empty() {
                 TcpOption::EndOfList.emit(options);
             }
@@ -1454,7 +1431,6 @@ mod test {
             control: Control::Syn,
             max_seg_size: None,
             sack_permitted: false,
-            qtcp_irrevocable_sack: false,
             sack_ranges: [None, None, None],
             timestamp: None,
             payload: &PAYLOAD_BYTES,

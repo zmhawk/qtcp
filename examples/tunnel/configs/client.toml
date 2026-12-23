@@ -9,7 +9,6 @@
 # receive_mib = 256           # 每条 qtcp 连接的 TCP 接收缓存 MiB
 # send_mib = 128              # 每条 qtcp 连接的 TCP 发送缓存 MiB
 # h2_receive_mib = 256        # H2 流和连接窗口，省略时跟随 TCP 接收缓存
-# controlled_sack = true      # 两端协商不可撤销 SACK，普通对端用标准 SACK
 # controlled_span_mib = 256   # 逻辑发送跨度；省略时由库计算
 # phase_pacing = true         # 相位 pacing
 # rack_packet_shortcuts = false # 仅实验：按包数抢跑判丢；默认按 RTT + 乱序窗口

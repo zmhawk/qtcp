@@ -7,6 +7,8 @@
 | `tcp` | 每条业务流独立建立透明 TCP 隧道 | 默认关闭，可启用 TLS 1.3 |
 | `h2` | HTTP/2 CONNECT，多路复用，固定映射或任意 TCP 目标 | 默认 TLS 1.3；任意目标和反向注册必须 mTLS |
 
+两端必须运行兼容的 qtcp，默认固定启用不可撤销 SACK，不协商或回退普通 TCP。旧版配置若显式设置了 `controlled_sack`，请删除该字段并同时升级两端。
+
 ## 快速开始
 
 在 Linux 构建一次：
@@ -140,7 +142,6 @@ listen = "127.0.0.1:1080"
 | `window_gain` | 2.0，拥塞窗口相对 BDP 倍率（0.5–10.0，精度 0.1） |
 | `receive_mib` / `send_mib` | 256 / 128，每连接 TCP 收发缓存，MiB |
 | `h2_receive_mib` | 自动跟随 TCP 接收缓存；显式设置可覆盖 H2 流与连接窗口，MiB |
-| `controlled_sack` | true，双方协商通过才使用不可撤销 SACK |
 | `controlled_span_mib` | 自动，根据收发缓存计算；逻辑发送跨度，不额外分配等额载荷内存 |
 | `phase_pacing` | true，相位发包调度 |
 | `repair_copies` | true，第二次及以后普通重传附加副本 |
