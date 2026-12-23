@@ -29,6 +29,24 @@ pub fn commit_written(total:usize,offset:usize,written:usize)->Option<(usize,usi
     else {Some((offset+written,written))}
 }
 
+/// Remaining inactivity budget for one outstanding PING. Only observed
+/// inbound read progress at or after the PING can extend its initial deadline.
+/// The subtraction formulation is valid across the full u64 timestamp domain.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result as int == {
+        let anchor = if started > received { started as int } else { received as int };
+        let age = if now as int > anchor { now as int-anchor } else { 0int };
+        if age >= budget as int { 0int } else { budget as int-age }
+    },
+    result <= budget,
+))]
+pub fn heartbeat_idle_remaining(started:u64,received:u64,now:u64,budget:u64)->u64 {
+    let anchor=started.max(received);
+    let age=if now>anchor {now-anchor} else {0};
+    if age>=budget {0} else {budget-age}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
