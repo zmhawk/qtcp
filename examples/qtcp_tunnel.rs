@@ -412,6 +412,7 @@ mod linux {
                         None => return Err("qtcp listener stopped".into()),
                     },
                 };
+                let io=io.claim();
                 let tls = config.tls.clone();
                 let protocol = config.protocol;
                 let routing = routing.clone();

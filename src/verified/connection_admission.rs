@@ -60,6 +60,16 @@ pub fn abort_unadmitted(gate:PeerAdmission)->bool {
     gate.required&&!gate.authorized
 }
 
+/// Publication is not application ownership. Drop before a successful
+/// claim or required peer approval must abort instead of waiting for FIN.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result==(!claimed||(gate.required&&!gate.authorized)),
+))]
+pub fn publication_drop_aborts(claimed:bool,gate:PeerAdmission)->bool {
+    !claimed||abort_unadmitted(gate)
+}
+
 /// A numeric socket slot is not an owner identity. Only the current
 /// record's live owner can read, write, close, or cancel it.
 #[inline]

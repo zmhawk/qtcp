@@ -176,7 +176,7 @@ impl Dialer {
         let mut waiting=DialWait {receiver:Some(rx),notify:self.notify.clone()};
         let result=waiting.receiver.as_mut().unwrap().await;
         waiting.receiver=None;
-        result.map_err(|_| dead())?
+        result.map_err(|_| dead())?.map(QStream::claim)
     }
 }
 
@@ -199,9 +199,17 @@ pub struct QStream {
     handle: SocketHandle,
     owner: Arc<()>,
     shutdown: bool,
+    claimed: bool,
     admission: connection_admission::PeerAdmission,
 }
 impl QStream {
+    /// Once the receiving application has actually taken the stream,
+    /// orderly shutdown becomes eligible (subject to peer admission).
+    pub(super) fn claim(mut self)->Self {
+        self.claimed=true;
+        self
+    }
+
     /// Called by the tunnel only after TLS setup and its authorization check.
     pub(super) fn authorize_peer(&mut self) {
         self.admission=connection_admission::finish_peer_admission(self.admission,true);
@@ -261,6 +269,7 @@ impl QStream {
             handle,
             owner:owner.clone(),
             shutdown: false,
+            claimed:false,
             admission:connection_admission::peer_admission(false),
         }
     }
@@ -540,9 +549,9 @@ impl Drop for QStream {
                 rec.dropped = true;
                 rec.cancel_waiters();
                 let socket=shared.sockets.get_mut::<Socket>(self.handle);
-                if connection_admission::abort_unadmitted(self.admission) {
-                    // Failed, timed out or canceled TLS/ACL setup has no
-                    // accepted business stream to drain or wait for.
+                if connection_admission::publication_drop_aborts(self.claimed,self.admission) {
+                    // No application claimed the published stream, or its
+                    // required TLS/ACL setup never succeeded.
                     socket.abort();
                 } else {
                     // Preserve queued bytes, including orderly close_notify.
@@ -929,6 +938,10 @@ mod stream_tests {
     }
     impl Fixture {
         fn new() -> (Self,QStream) {
+            let (fixture,wire)=Self::new_unclaimed();
+            (fixture,wire.claim())
+        }
+        fn new_unclaimed() -> (Self,QStream) {
             let mut dev=Loopback::new(Medium::Ip);
             let mut iface=Interface::new(Config::new(HardwareAddress::Ip),&mut dev,Instant::ZERO);
             let addr=IpAddress::v4(192,0,2,1);
@@ -999,6 +1012,30 @@ mod stream_tests {
     }
 
     #[test]
+    fn published_but_unclaimed_stream_is_aborted_on_receiver_drop() {
+        for outbound in [false,true] {
+            let (mut f,wire)=Fixture::new_unclaimed();
+            if outbound {
+                let (reply,rx)=oneshot::channel();
+                publish_reply(reply,Ok(wire));
+                assert_eq!(f.state(),State::Established);
+                // Publication succeeded, but the canceled dial never read
+                // the channel and therefore never owned the application stream.
+                drop(rx);
+            } else {
+                let (tx,rx)=async_mpsc::unbounded_channel();
+                assert!(tx.send(wire).is_ok());
+                assert_eq!(f.state(),State::Established);
+                drop(rx);
+            }
+            assert_eq!(f.state(),State::Closed);
+            f.pump(false);
+            let shared=f.shared.lock().unwrap();
+            assert!(shared.active.get(&f.client).unwrap().reclaimable(shared.sockets.get::<Socket>(f.client)));
+        }
+    }
+
+    #[test]
     fn rejected_unauthenticated_stream_releases_transport_without_waiting_for_fin() {
         let (mut f,wire)=Fixture::new();
         // Simulate a TLS setup failure/timeout before any admitted application.
@@ -1059,7 +1096,7 @@ mod stream_tests {
             drop(guard);
             publish_reply(delivery.0,delivery.1);
         }
-        let connected=rx.try_recv().unwrap().unwrap();
+        let connected=rx.try_recv().unwrap().unwrap().claim();
         assert_eq!(connected.handle,handle);
     }
 
