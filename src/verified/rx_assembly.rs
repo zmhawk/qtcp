@@ -94,6 +94,41 @@ fn range_start(spans:&[Contig],i:usize,base:usize)->usize {
     base+spans[i].hole_size
 }
 
+/// Start near the closer byte edge. A reverse walk stops *before* a
+/// touching block so insertion can still coalesce it. A forward search
+/// finishes from the returned prefix, including for gaps and duplicates.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires valid(spans@), tail as int == prefix(spans@, spans.len() as nat),
+    ensures result.0 <= spans.len(), result.1 as int == prefix(spans@, result.0 as nat),
+        result.1 <= left, result.0 == 0 || result.1 < left,
+        forall |j:int| 0 <= j < result.0 ==> #[trigger] bounds(spans@, j).1 < left,
+))]
+fn seek(spans: &[Contig], tail: usize, left: usize) -> (usize, usize) {
+    if left <= tail / 2 {
+        return (0, 0);
+    }
+    let mut i = spans.len();
+    let mut pos = tail;
+    #[cfg_attr(qtcp_verus, verus_spec(
+        invariant valid(spans@), i <= spans.len(), pos as int == prefix(spans@, i as nat),
+        decreases i,
+    ))]
+    while i > 0 && pos >= left {
+        i -= 1;
+        #[cfg(qtcp_verus)]
+        proof! { prefix_step(spans@, i as int); }
+        pos -= range_size(spans, i);
+    }
+    #[cfg(qtcp_verus)]
+    proof! {
+        assert forall |j:int| 0 <= j < i implies #[trigger] bounds(spans@, j).1 < left by {
+            prefix_monotone(spans@, j+1, i as int);
+        }
+    }
+    (i, pos)
+}
+
 #[cfg_attr(qtcp_verus, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
@@ -105,7 +140,8 @@ pub struct Plan {
 
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
-    requires valid(spans@), left<right,
+    requires tail as int == prefix(spans@, spans.len() as nat),
+        valid(spans@), left<right,
     ensures
         result.first<=result.last<=spans.len(),
         result.merged.data_size>0,
@@ -123,9 +159,9 @@ pub struct Plan {
             (inside((left as int,right as int),x)||covered(spans@,result.first as int,result.last as int,x)),
 ))]
 #[cfg_attr(qtcp_verus, verifier::rlimit(40))]
-pub(crate) fn merge_plan(spans:&[Contig],left:usize,right:usize)->Plan {
-    let mut first=0;
-    let mut remaining=left;
+pub(crate) fn merge_plan(spans: &[Contig], tail: usize, left: usize, right: usize) -> Plan {
+    let (mut first, skipped) = seek(spans, tail, left);
+    let mut remaining = left - skipped;
     #[cfg_attr(qtcp_verus, verus_spec(
         invariant valid(spans@), first<=spans.len(),
             remaining<=left, left as int-remaining==prefix(spans@,first as nat),
@@ -342,7 +378,8 @@ verus! {
 /// assembler rejects an isolated new range without altering any slot.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
-    requires used<=old(slots).len(),valid(old(slots)@.take(used as int)),empty_tail(old(slots)@,used as int),
+    requires tail as int == prefix(old(slots)@.take(used as int), used as nat),
+        used<=old(slots).len(),valid(old(slots)@.take(used as int)),empty_tail(old(slots)@,used as int),
     ensures final(slots).len()==old(slots).len(),
         result.is_none() && offset as int+size<=usize::MAX ==>
             used==old(slots).len() && size>0 &&
@@ -359,11 +396,17 @@ verus! {
         },
 ))]
 #[cfg_attr(qtcp_verus, verifier::rlimit(60))]
-pub(crate) fn insert(slots:&mut [Contig],used:usize,offset:usize,size:usize)->Option<usize> {
+pub(crate) fn insert(
+    slots: &mut [Contig],
+    used: usize,
+    tail: usize,
+    offset: usize,
+    size: usize,
+) -> Option<usize> {
     if size==0 {return Some(used);}
     let Some(end)=offset.checked_add(size) else {return None;};
     #[cfg(qtcp_verus)] proof_decl! {let ghost before=slots@.take(used as int); let ghost capacity=slots.len(); let ghost all_before=slots@;}
-    let p=merge_plan(&slots[..used],offset,end);
+    let p = merge_plan(&slots[..used], tail, offset, end);
     if p.first==p.last && used==slots.len() {
         #[cfg(qtcp_verus)] proof! {
             assert forall |k:int| 0<=k<used implies #[trigger] bounds(before,k).1<offset ||
@@ -594,7 +637,8 @@ verus! {
 /// discontiguous range, even when every range slot is occupied.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
-    requires used<=old(slots).len(),valid(old(slots)@.take(used as int)),empty_tail(old(slots)@,used as int),
+    requires tail as int == prefix(old(slots)@.take(used as int), used as nat),
+        used<=old(slots).len(),valid(old(slots)@.take(used as int)),empty_tail(old(slots)@,used as int),
     ensures final(slots).len()==old(slots).len(),
         offset==0 && old(slots).len()>0 ==> result.is_some(),
         result.is_none() ==> final(slots)@==old(slots)@,
@@ -606,7 +650,13 @@ verus! {
             final(slots)@.take(result.unwrap().0 as int),offset as int,size as int,result.unwrap().1 as int),
 ))]
 #[cfg_attr(qtcp_verus, verifier::rlimit(40))]
-pub(crate) fn insert_then_pop(slots:&mut [Contig],used:usize,offset:usize,size:usize)->Option<(usize,usize)> {
+pub(crate) fn insert_then_pop(
+    slots: &mut [Contig],
+    used: usize,
+    tail: usize,
+    offset: usize,
+    size: usize,
+) -> Option<(usize, usize)> {
     #[cfg(qtcp_verus)] proof_decl! {let ghost before=slots@.take(used as int);}
     if used==0 && offset==0 {
         return Some((0,size));
@@ -619,7 +669,9 @@ pub(crate) fn insert_then_pop(slots:&mut [Contig],used:usize,offset:usize,size:u
         }
         return Some((used,size));
     }
-    let Some(n)=insert(slots,used,offset,size) else {return None;};
+    let Some(n) = insert(slots, used, tail, offset, size) else {
+        return None;
+    };
     #[cfg(qtcp_verus)] proof_decl! {let ghost inserted=slots@.take(n as int);}
     let result=pop_front(slots,n);
     #[cfg(qtcp_verus)] proof! {
@@ -695,7 +747,8 @@ fn first_report(spans:&[Contig],limit:usize)->Option<(usize,usize,usize)> {
 /// subtracts complete ranges, and checks/report bounds only at the result.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
-    requires valid(spans@),
+    requires tail as int == prefix(spans@, spans.len() as nat),
+        valid(spans@),
     ensures match result {
         Some((i,a,b))=>
             i<spans.len() && bounds(spans@,i as int)==(a as int,b as int)
@@ -708,7 +761,12 @@ fn first_report(spans:&[Contig],limit:usize)->Option<(usize,usize,usize)> {
     },
 ))]
 #[cfg_attr(qtcp_verus, verifier::rlimit(40))]
-fn select_offsets(spans:&[Contig],hint:Option<u32>,limit:usize)->Option<(usize,usize,usize)> {
+fn select_offsets(
+    spans: &[Contig],
+    tail: usize,
+    hint: Option<u32>,
+    limit: usize,
+) -> Option<(usize, usize, usize)> {
     let Some(fallback)=first_report(spans,limit) else {return None;};
     let Some(h)=hint else {return Some(fallback);};
     let h=h as usize;
@@ -726,8 +784,12 @@ fn select_offsets(spans:&[Contig],hint:Option<u32>,limit:usize)->Option<(usize,u
     if h<fallback.2 {
         return Some(fallback);
     }
-    let mut i=fallback.0+1;
-    let mut remaining=h-fallback.2;
+    let (start, base) = seek(spans, tail, h);
+    let (mut i, mut remaining) = if start > fallback.0 {
+        (start, h - base)
+    } else {
+        (fallback.0 + 1, h - fallback.2)
+    };
     #[cfg(qtcp_verus)] proof! {
         assert forall |j:int| 0<=j<i implies !#[trigger] wanted(spans@,j,limit as int,hint) by {
             if j<fallback.0 {assert(!available(spans@,j,limit as int));}
@@ -779,7 +841,8 @@ fn select_offsets(spans:&[Contig],hint:Option<u32>,limit:usize)->Option<(usize,u
 /// never ordered as unsigned absolute wire numbers.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
-    requires valid(spans@),
+    requires tail as int == prefix(spans@, spans.len() as nat),
+        valid(spans@),
     ensures match result {
         Some((a,b))=>exists |i:int| 0<=i<spans.len()
             && reportable(#[trigger] bounds(spans@,i),limit as int)
@@ -788,9 +851,17 @@ fn select_offsets(spans:&[Contig],hint:Option<u32>,limit:usize)->Option<(usize,u
         None=>forall |i:int| 0<=i<spans.len() ==> !#[trigger] available(spans@,i,limit as int),
     },
 ))]
-pub(crate) fn sack_report(spans:&[Contig],ack:u32,last:Option<u32>,limit:usize)->Option<(u32,u32)> {
+pub(crate) fn sack_report(
+    spans: &[Contig],
+    tail: usize,
+    ack: u32,
+    last: Option<u32>,
+    limit: usize,
+) -> Option<(u32, u32)> {
     let hint=match last {Some(last)=>Some(last.wrapping_sub(ack)),None=>None};
-    let Some((i,a,b))=select_offsets(spans,hint,limit) else {return None;};
+    let Some((i, a, b)) = select_offsets(spans, tail, hint, limit) else {
+        return None;
+    };
     let left=ack.wrapping_add(a as u32);
     let right=ack.wrapping_add(b as u32);
     let _=i;
@@ -834,14 +905,20 @@ pub(crate) fn has_data_after(spans:&[Contig],offset:usize)->bool {
 // receive ring before committing newly admitted receipt metadata.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(
-    requires valid(spans@),left<=right,
+    requires tail as int == prefix(spans@, spans.len() as nat),
+        valid(spans@),left<=right,
         forall |lo:usize,hi:usize| left<=lo<hi<=right ==> cb.requires((lo,hi)),
 ))]
 #[cfg_attr(qtcp_verus, verifier::rlimit(100))]
-pub fn visit_missing<F:FnMut(usize,usize)>(spans:&[Contig],left:usize,right:usize,mut cb:F) {
-    let mut i=0;
-    let mut pos=0;
-    let mut cursor=left;
+pub fn visit_missing<F: FnMut(usize, usize)>(
+    spans: &[Contig],
+    tail: usize,
+    left: usize,
+    right: usize,
+    mut cb: F,
+) {
+    let (mut i, mut pos) = seek(spans, tail, left);
+    let mut cursor = left;
     #[cfg(qtcp_verus)] proof_decl! {
         let ghost mut written:ISet<int>=ISet::empty();
     }
@@ -934,6 +1011,63 @@ pub fn visit_missing<F:FnMut(usize,usize)>(spans:&[Contig],left:usize,right:usiz
                     assert(false);
                 }
             }
+        }
+    }
+}
+
+#[cfg(qtcp_verus)]
+verus! {
+    pub proof fn last_byte(s: Seq<Contig>, x: int)
+        requires valid(s)
+        ensures
+            covered(s, 0, s.len() as int, x) ==> 0 <= x < prefix(s, s.len()),
+            0 < prefix(s, s.len()) && x == prefix(s, s.len()) - 1 ==> covered(s, 0, s.len() as int, x),
+    {
+        if covered(s, 0, s.len() as int, x) {
+            let k = choose |k:int| 0 <= k < s.len() && #[trigger] inside(bounds(s,k), x);
+            prefix_monotone(s, k+1, s.len() as int);
+        }
+        if prefix(s, s.len()) > 0 {
+            assert(s.len() > 0);
+            let k = s.len() - 1;
+            prefix_step(s, k);
+            assert(s[k].data_size > 0);
+            if x == prefix(s, s.len()) - 1 {
+                assert(inside(bounds(s,k), x));
+            }
+        }
+    }
+
+    // The last byte of the union may have been delivered or still be
+    // buffered. Both cases yield the same new relative right edge.
+    pub proof fn tail_after_delivery(before: Seq<Contig>, after: Seq<Contig>, offset: int, size: int, d: int)
+        requires valid(before), valid(after), offset >= 0, size >= 0, d >= 0,
+            delivery_union(before, after, offset, size, d)
+        ensures prefix(after, after.len()) + d ==
+            if size > 0 && offset + size > prefix(before, before.len()) {
+                offset + size
+            } else { prefix(before, before.len()) },
+    {
+        let old_end = prefix(before, before.len());
+        let end = if size > 0 && offset + size > old_end { offset + size } else { old_end };
+        let new_end = prefix(after, after.len()) + d;
+        prefix_monotone(before, 0, before.len() as int);
+        prefix_monotone(after, 0, after.len() as int);
+        assert(old_end >= 0);
+        assert(prefix(after, after.len()) >= 0);
+        if end > new_end {
+            let x = end - 1;
+            last_byte(before, x);
+            last_byte(after, x-d);
+            assert(covered(before, 0, before.len() as int, x) || offset <= x < offset + size);
+            assert(false);
+        }
+        if new_end > end {
+            let x = new_end - 1;
+            last_byte(before, x);
+            last_byte(after, x-d);
+            assert(0 <= x < d || covered(after, 0, after.len() as int, x-d));
+            assert(false);
         }
     }
 }

@@ -48,8 +48,12 @@ impl defmt::Format for Contig {
 }
 
 impl Contig {
-    fn has_hole(&self) -> bool { self.hole_size != 0 }
-    fn has_data(&self) -> bool { self.data_size != 0 }
+    fn has_hole(&self) -> bool {
+        self.hole_size != 0
+    }
+    fn has_data(&self) -> bool {
+        self.data_size != 0
+    }
 }
 
 /// A buffer (re)assembler.
@@ -59,6 +63,8 @@ impl Contig {
 pub struct Assembler {
     contigs: [Contig; ASSEMBLER_MAX_SEGMENT_COUNT],
     used: usize,
+    // Exclusive end of the last admitted block, relative to the current head.
+    tail: usize,
 }
 
 impl fmt::Display for Assembler {
@@ -100,12 +106,14 @@ impl Assembler {
         Assembler {
             contigs: [EMPTY; ASSEMBLER_MAX_SEGMENT_COUNT],
             used: 0,
+            tail: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.contigs.fill(Contig::empty());
         self.used = 0;
+        self.tail = 0;
     }
 
     fn front(&self) -> Contig {
@@ -127,8 +135,11 @@ impl Assembler {
     /// range when all slots are occupied, or a nonrepresentable endpoint,
     /// without changing any existing range.
     pub fn add(&mut self, offset: usize, size: usize) -> Result<(), TooManyHolesError> {
-        self.used = rx_assembly::insert(&mut self.contigs, self.used, offset, size)
+        self.used = rx_assembly::insert(&mut self.contigs, self.used, self.tail, offset, size)
             .ok_or(TooManyHolesError)?;
+        if size != 0 {
+            self.tail = self.tail.max(offset + size);
+        }
         Ok(())
     }
 
@@ -137,6 +148,7 @@ impl Assembler {
     pub fn remove_front(&mut self) -> usize {
         let (used, count) = rx_assembly::pop_front(&mut self.contigs, self.used);
         self.used = used;
+        self.tail -= count;
         count
     }
 
@@ -147,23 +159,33 @@ impl Assembler {
         offset: usize,
         size: usize,
     ) -> Result<usize, TooManyHolesError> {
-        let (used, count) = rx_assembly::insert_then_pop(&mut self.contigs, self.used, offset, size)
-            .ok_or(TooManyHolesError)?;
+        let (used, count) =
+            rx_assembly::insert_then_pop(&mut self.contigs, self.used, self.tail, offset, size)
+                .ok_or(TooManyHolesError)?;
         self.used = used;
+        if size != 0 {
+            self.tail = self.tail.max(offset + size);
+        }
+        self.tail -= count;
         Ok(count)
     }
 
     /// Visit the exact unreceived portions of a bounded incoming interval
     /// without changing any existing receipt metadata.
-    #[cfg(feature="socket-tcp")]
-    pub(crate) fn visit_missing(&self,left:usize,right:usize,visit:impl FnMut(usize,usize)) {
-        rx_assembly::visit_missing(&self.contigs[..self.used],left,right,visit)
+    #[cfg(feature = "socket-tcp")]
+    pub(crate) fn visit_missing(&self, left: usize, right: usize, visit: impl FnMut(usize, usize)) {
+        rx_assembly::visit_missing(&self.contigs[..self.used], self.tail, left, right, visit)
     }
 
     /// Report a complete admitted block using the current cumulative ACK.
     #[cfg(feature = "socket-tcp")]
-    pub(crate) fn sack_report(&self, ack: u32, last: Option<u32>, window: usize) -> Option<(u32,u32)> {
-        rx_assembly::sack_report(&self.contigs[..self.used], ack, last, window)
+    pub(crate) fn sack_report(
+        &self,
+        ack: u32,
+        last: Option<u32>,
+        window: usize,
+    ) -> Option<(u32, u32)> {
+        rx_assembly::sack_report(&self.contigs[..self.used], self.tail, ack, last, window)
     }
 
     /// A proposed FIN cannot precede bytes we have already admitted.
@@ -207,7 +229,11 @@ mod test {
                     data_size,
                 };
             }
-            Assembler { used: contigs.iter().take_while(|c| c.has_data()).count(), contigs }
+            Assembler {
+                tail: contigs.iter().map(|c| c.hole_size + c.data_size).sum(),
+                used: contigs.iter().take_while(|c| c.has_data()).count(),
+                contigs,
+            }
         }
     }
 
@@ -217,23 +243,30 @@ mod test {
         })
     }
 
-    #[cfg(feature="socket-tcp")]
+    #[cfg(feature = "socket-tcp")]
     #[test]
     fn missing_interval_walk_matches_every_small_receipt_map() {
         for mask in 0u16..256 {
-            let mut a=Assembler::new();
+            let mut a = Assembler::new();
             for i in 0..8 {
-                if mask&(1<<i)!=0 {a.add(i,1).unwrap();}
+                if mask & (1 << i) != 0 {
+                    a.add(i, 1).unwrap();
+                }
             }
             for lo in 0..=8 {
                 for hi in lo..=8 {
-                    let mut writes=[0u8;8];
-                    a.visit_missing(lo,hi,|a,b| {
-                        assert!(lo<=a&&a<b&&b<=hi);
-                        for i in a..b {writes[i]+=1;}
+                    let mut writes = [0u8; 8];
+                    a.visit_missing(lo, hi, |a, b| {
+                        assert!(lo <= a && a < b && b <= hi);
+                        for i in a..b {
+                            writes[i] += 1;
+                        }
                     });
                     for i in 0..8 {
-                        assert_eq!(writes[i],u8::from(lo<=i&&i<hi&&mask&(1<<i)==0));
+                        assert_eq!(
+                            writes[i],
+                            u8::from(lo <= i && i < hi && mask & (1 << i) == 0)
+                        );
                     }
                 }
             }
@@ -262,11 +295,11 @@ mod test {
                 let old = a.clone();
                 match a.add_then_remove_front(start, n) {
                     Ok(delivered) => {
-                        present[start..start+n].fill(true);
+                        present[start..start + n].fill(true);
                         let prefix = present.iter().take_while(|&&x| x).count();
                         assert_eq!(delivered, prefix);
                         present.copy_within(prefix.., 0);
-                        present[W-prefix..].fill(false);
+                        present[W - prefix..].fill(false);
                     }
                     Err(_) => {
                         rejected += 1;
@@ -281,6 +314,7 @@ mod test {
                     actual[lo..hi].fill(true);
                 }
                 assert_eq!(actual, present);
+                assert_eq!(a.tail, a.iter_data().last().map_or(0, |(_, end)| end));
             }
         }
         assert!(rejected > 0);
@@ -289,13 +323,16 @@ mod test {
     #[test]
     fn overflowing_receive_range_is_rejected_transactionally() {
         let mut a = Assembler::new();
-        assert_eq!(a.add(usize::MAX,1), Err(TooManyHolesError));
+        assert_eq!(a.add(usize::MAX, 1), Err(TooManyHolesError));
         assert!(a.is_empty());
         a.add(4, 8).unwrap();
         let old = a.clone();
         assert_eq!(a.add(5, usize::MAX), Err(TooManyHolesError));
         assert_eq!(a, old);
-        assert_eq!(a.add_then_remove_front(usize::MAX,2), Err(TooManyHolesError));
+        assert_eq!(
+            a.add_then_remove_front(usize::MAX, 2),
+            Err(TooManyHolesError)
+        );
         assert_eq!(a, old);
     }
 
@@ -303,25 +340,64 @@ mod test {
     #[test]
     fn sack_selection_uses_half_open_relative_ranges_and_bounded_window() {
         let mut a = Assembler::new();
-        a.add(4,4).unwrap();
-        a.add(12,4).unwrap();
+        a.add(4, 4).unwrap();
+        a.add(12, 4).unwrap();
         for ack in [0u32, 0xffff_fffa, 0x7fff_fffa, 0x8000_0000] {
             let seq = |offset: u32| ack.wrapping_add(offset);
             let first = Some((seq(4), seq(8)));
             let second = Some((seq(12), seq(16)));
-            assert_eq!(a.sack_report(ack,None,64), first);
-            assert_eq!(a.sack_report(ack,Some(seq(12)),64), second);
-            assert_eq!(a.sack_report(ack,Some(seq(15)),64), second);
-            assert_eq!(a.sack_report(ack,Some(seq(16)),64), first);
-            assert_eq!(a.sack_report(ack,Some(seq(u32::MAX)),64), first);
-            assert_eq!(a.sack_report(ack,Some(seq(12)),15), first);
-            assert_eq!(a.sack_report(ack,None,7), None);
+            assert_eq!(a.sack_report(ack, None, 64), first);
+            assert_eq!(a.sack_report(ack, Some(seq(12)), 64), second);
+            assert_eq!(a.sack_report(ack, Some(seq(15)), 64), second);
+            assert_eq!(a.sack_report(ack, Some(seq(16)), 64), first);
+            assert_eq!(a.sack_report(ack, Some(seq(u32::MAX)), 64), first);
+            assert_eq!(a.sack_report(ack, Some(seq(12)), 15), first);
+            assert_eq!(a.sack_report(ack, None, 7), None);
         }
         assert!(a.has_data_after(15));
         assert!(!a.has_data_after(16));
         let mut b = Assembler::new();
-        b.add(i32::MAX as usize,1).unwrap();
-        assert_eq!(b.sack_report(0,None,usize::MAX), None);
+        b.add(i32::MAX as usize, 1).unwrap();
+        assert_eq!(b.sack_report(0, None, usize::MAX), None);
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[test]
+    fn bidirectional_search_preserves_preferred_sack_across_wrap_and_pop() {
+        let mut assembler = Assembler::new();
+        for n in 0..ASSEMBLER_MAX_SEGMENT_COUNT.min(512) {
+            assembler.add(n * 9 + 3, 3).unwrap();
+        }
+        let mut ack = u32::MAX - 12;
+        for _ in 0..3 {
+            let ranges: Vec<_> = assembler.iter_data().collect();
+            let end = ranges.last().map_or(0, |range| range.1);
+            assert_eq!(assembler.tail, end);
+            for hint in 0..=end + 1 {
+                for window in [end, end.saturating_sub(1)] {
+                    let first = ranges.iter().find(|&&(a, b)| a > 0 && b <= window);
+                    let expected = ranges
+                        .iter()
+                        .find(|&&(a, b)| a > 0 && a <= hint && hint < b && b <= window)
+                        .or(first)
+                        .map(|&(a, b)| (ack.wrapping_add(a as u32), ack.wrapping_add(b as u32)));
+                    assert_eq!(
+                        assembler.sack_report(ack, Some(ack.wrapping_add(hint as u32)), window),
+                        expected
+                    );
+                }
+            }
+            let delivered = assembler.add_then_remove_front(0, 15).unwrap();
+            ack = ack.wrapping_add(delivered as u32);
+        }
+        assembler.clear();
+        assert_eq!(assembler.tail, 0);
+        assembler.add(usize::MAX - 4, 4).unwrap();
+        assembler.add(usize::MAX - 6, 2).unwrap();
+        assert_eq!(
+            assembler.iter_data().last(),
+            Some((usize::MAX - 6, usize::MAX))
+        );
     }
 
     #[test]
