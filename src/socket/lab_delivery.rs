@@ -6,6 +6,8 @@ use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, vec};
 mod receipt_bitmap;
 #[path = "../verified/delivery_sample.rs"]
 mod delivery_sample;
+#[path = "../verified/delivery_ranges.rs"]
+mod delivery_ranges;
 
 const MAX_RECORDS: usize = 32_768;
 const MAX_RANGES: usize = 1024;
@@ -287,38 +289,28 @@ impl Sampler {
     /// Return the unique bytes and the bounds of new coverage only. Any old
     /// coverage between the bounds is harmless: records deduplicate it.
     fn insert_range(&mut self, mut a: u64, mut b: u64) -> (u64, u64, u64) {
+        let report_start = a;
         let report_end = b;
-        let mut cursor = a;
-        let mut fresh = 0;
-        let mut first_new = b;
-        let mut last_new = a;
-        let mut add = |lo, hi| {
-            if lo < hi {
-                fresh += hi - lo;
-                first_new = first_new.min(lo);
-                last_new = hi;
-            }
-        };
+        let mut delta = delivery_ranges::begin(a, b);
         if let Some((&lo, &hi)) = self.selectively_delivered.range(..=a).next_back() {
             if hi >= b {
                 // Exact duplicates and narrower reports don't change the tree.
                 return (0, a, a);
             }
             if hi >= a {
-                cursor = hi;
+                delta = delivery_ranges::cover_old(delta, report_start, report_end, lo, hi);
                 self.selectively_delivered.remove(&lo);
-                a = lo;
+                (a, b) = delivery_ranges::merge(a, b, lo, hi);
             }
         }
         while let Some((&lo, &hi)) = self.selectively_delivered.range(a..=b).next() {
-            add(cursor, lo.min(report_end));
-            cursor = cursor.max(hi);
-            b = b.max(hi);
+            delta = delivery_ranges::cover_old(delta, report_start, report_end, lo, hi);
+            (a, b) = delivery_ranges::merge(a, b, lo, hi);
             self.selectively_delivered.remove(&lo);
         }
-        add(cursor, report_end);
+        delta = delivery_ranges::cover_old(delta, report_start, report_end, report_end, report_end);
         self.selectively_delivered.insert(a, b);
-        (fresh, first_new, last_new)
+        (delta.bytes, delta.first, delta.last)
     }
 
     pub(super) fn configure_journal(&mut self, tx_bytes: usize) {
@@ -575,7 +567,7 @@ impl Sampler {
             self.journal_ack(ack, wire_ack, reports, now);
             return;
         }
-        let mut unique = ack - self.cum;
+        let mut credit = delivery_ranges::cumulative(self.cum, ack);
         // Only a record overlapping a newly covered byte can become fully
         // delivered. At most one cumulative advance and three SACK blocks
         // can introduce new coverage on this ACK.
@@ -590,12 +582,14 @@ impl Sampler {
                 break;
             }
             self.selectively_delivered.pop_first();
-            unique -= hi.min(ack) - lo;
-            if hi > ack {
-                self.selectively_delivered.insert(ack, hi);
+            let (next, suffix) = delivery_ranges::retire_old(credit, self.cum, ack, lo, hi);
+            credit = next;
+            if let Some((lo, hi)) = suffix {
+                self.selectively_delivered.insert(lo, hi);
                 break;
             }
         }
+        let mut unique = credit.remaining;
         self.cum = ack;
         self.anchor = Some(wire_ack);
         #[cfg(test)]
@@ -627,6 +621,12 @@ impl Sampler {
             return;
         }
         if unique == 0 {
+            // Cumulative retirement is independent of new delivery credit.
+            // Otherwise records already covered by SACK can linger until a
+            // later ACK and exhaust the record budget on new sends.
+            if work_len != 0 {
+                self.retire(ack);
+            }
             return;
         }
         self.delivered += unique;
@@ -811,6 +811,69 @@ mod tests {
         s.sent(base, 10, us(1));
         assert_eq!(s.high, u64::MAX - 5);
         assert_eq!(s.guard_snap()[0], 1);
+    }
+
+    #[test]
+    fn nonjournal_cumulative_ack_retires_previously_sacked_records_even_without_new_credit() {
+        let mut s = Sampler::default();
+        let base = TcpSeqNumber(i32::MAX - 5);
+        for i in 0..MAX_RECORDS {
+            s.sent(base + i, 1, us(10 + i as i64));
+        }
+        s.ack(base, [Some(((base + 1).0 as u32, (base + 4).0 as u32)), None, None], us(100_000));
+        assert_eq!(s.feedback().0, 3);
+        s.ack(base + 2, [None; 3], us(101_000));
+        assert_eq!(s.feedback().0, 4);
+        s.ack(base + 4, [None; 3], us(102_000));
+        assert_eq!(s.feedback().0, 4);
+        assert!(s.feedback().2.is_none());
+        for i in MAX_RECORDS..MAX_RECORDS + 4 {
+            s.sent(base + i, 1, us(103_000 + i as i64));
+        }
+        assert_eq!(s.guard_snap()[0], 0);
+        assert_eq!(s.records.len(), MAX_RECORDS);
+        s.ack(base + MAX_RECORDS + 4, [None; 3], us(200_000));
+        assert_eq!(s.feedback().0, (MAX_RECORDS + 4) as u64);
+        assert!(s.feedback().2.is_some());
+        assert!(s.records.is_empty());
+    }
+
+    #[test]
+    fn nonjournal_tree_merge_matches_every_small_receipt_set_and_absolute_edge() {
+        const N: usize = 8;
+        for base in [0, u64::MAX - N as u64] {
+            for mask in 0u16..(1 << N) {
+                for a in 0..N {
+                    for b in a + 1..=N {
+                        let mut s = Sampler::default();
+                        let mut old = [false; N];
+                        for (i, slot) in old.iter_mut().enumerate() {
+                            *slot = mask & (1 << i) != 0;
+                            if *slot {
+                                s.insert_range(base + i as u64, base + i as u64 + 1);
+                            }
+                        }
+                        let want = (a..b).filter(|&i| !old[i]).collect::<alloc::vec::Vec<_>>();
+                        let (fresh, first, last) = s.insert_range(base + a as u64, base + b as u64);
+                        assert_eq!(fresh, want.len() as u64);
+                        if !want.is_empty() {
+                            assert_eq!(first, base + *want.first().unwrap() as u64);
+                            assert_eq!(last, base + *want.last().unwrap() as u64 + 1);
+                        }
+                        let mut actual = [false; N];
+                        let mut previous = None;
+                        for (&lo, &hi) in &s.selectively_delivered {
+                            assert!(lo < hi && previous.is_none_or(|end| end < lo));
+                            actual[(lo-base) as usize..(hi-base) as usize].fill(true);
+                            previous = Some(hi);
+                        }
+                        old[a..b].fill(true);
+                        assert_eq!(actual, old);
+                        assert_eq!(s.insert_range(base + a as u64, base + b as u64).0, 0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
