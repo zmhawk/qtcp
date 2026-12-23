@@ -5,6 +5,10 @@ use std::{collections::{BTreeMap, BTreeSet}, io, net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use http::HeaderValue;
 
+#[path="../../src/verified/route_policy.rs"]
+pub(super) mod route_policy;
+use route_policy::{Scope,Lookup};
+
 pub const HEADER: &str = "qtcp-service";
 pub const DIRECTION_HEADER: &str = "qtcp-direction";
 const REVERSE_MAGIC: &[u8; 5] = b"QTCR1";
@@ -33,18 +37,25 @@ pub enum Routing {
 }
 impl Routing {
     pub fn select(&self, name: Option<&str>, reverse: bool) -> Option<Egress> {
-        match (self, name) {
-            (Self::Single(route), None) if !reverse => Some(route.clone()),
-            (Self::Named(routes), Some(name)) if !reverse => routes.services.get(name).cloned(),
-            (Self::Restricted(routes, allowed, client), Some(name)) => {
-                if reverse {
-                    routes.forwards.get(client.as_ref())?.get(name).cloned()
-                } else {
-                    allowed.contains(name).then(|| routes.services.get(name).cloned()).flatten()
-                }
-            }
-            _ => None,
-        }
+        let scope=match self {
+            Self::Single(_)=>Scope::Single,
+            Self::Named(_)=>Scope::Named,
+            Self::Restricted(..)=>Scope::Restricted,
+        };
+        let allowed=match (self,name) {
+            (Self::Restricted(_,allowed,_),Some(name))=>allowed.contains(name),
+            _=>false,
+        };
+        let action=route_policy::lookup(scope,name.is_some(),reverse,allowed);
+        let route=match (action,self,name) {
+            (Lookup::Single,Self::Single(route),None)=>Some(route),
+            (Lookup::Forward,Self::Named(routes),Some(name))|
+            (Lookup::Forward,Self::Restricted(routes,_,_),Some(name))=>routes.services.get(name),
+            (Lookup::Reverse,Self::Restricted(routes,_,client),Some(name))=>
+                routes.forwards.get(client.as_ref())?.get(name),
+            _=>None,
+        }?;
+        route_policy::entry_matches(action,matches!(route,Egress::Reverse(_))).then(||route.clone())
     }
 
     pub fn is_named(&self) -> bool { !matches!(self, Self::Single(_)) }
@@ -71,7 +82,7 @@ impl Routing {
 }
 
 pub fn validate_name(name: &str) -> io::Result<()> {
-    if name.is_empty() || name.len() > u16::MAX as usize
+    if route_policy::name_length(name.len()).is_none()
         || name.trim() != name || name.chars().any(char::is_control)
         || HeaderValue::from_bytes(name.as_bytes()).is_err() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid named service"));
@@ -89,7 +100,8 @@ async fn write_route(wire: &mut (impl AsyncWrite + Unpin), name: &str, reverse: 
     validate_name(name)?;
     let mut header = Vec::with_capacity(MAGIC.len() + 2 + name.len());
     header.extend_from_slice(if reverse { REVERSE_MAGIC } else { MAGIC });
-    header.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    let len=route_policy::name_length(name.len()).ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"invalid named service"))?;
+    header.extend_from_slice(&len.to_be_bytes());
     header.extend_from_slice(name.as_bytes());
     wire.write_all(&header).await
 }
@@ -118,6 +130,32 @@ mod tests {
         let mut payload = [0; 7];
         reader.read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"payload");
+    }
+
+    #[test]
+    fn restricted_directions_do_not_fallback_or_accept_wrong_map_variant() {
+        let fixed=Egress::Fixed("127.0.0.1:80".parse().unwrap());
+        let reverse=Egress::Reverse(Arc::new(super::super::reverse::Broker::default()));
+        let named=Routing::Named(Arc::new(NamedRoutes {
+            services:BTreeMap::from([("same".into(),fixed.clone()),("wrong".into(),reverse.clone())]),
+            forwards:BTreeMap::from([
+                ("a".into(),BTreeMap::from([("same".into(),reverse.clone()),("wrong".into(),fixed.clone())])),
+                ("b".into(),BTreeMap::from([("only_b".into(),reverse.clone())])),
+            ]),
+        }));
+        let a=named.clone().restrict(Arc::new(BTreeSet::from(["same".into(),"wrong".into()])),Arc::from("a")).unwrap();
+        assert!(matches!(a.select(Some("same"),false),Some(Egress::Fixed(_))));
+        assert!(matches!(a.select(Some("same"),true),Some(Egress::Reverse(_))));
+        assert!(a.select(Some("wrong"),true).is_none());
+        assert!(a.select(Some("wrong"),false).is_none());
+        assert!(a.select(Some("only_b"),true).is_none());
+        assert!(a.select(None,false).is_none());
+        let b=named.clone().restrict(Arc::new(BTreeSet::new()),Arc::from("b")).unwrap();
+        assert!(b.select(Some("same"),false).is_none());
+        assert!(b.select(Some("same"),true).is_none());
+        assert!(matches!(b.select(Some("only_b"),true),Some(Egress::Reverse(_))));
+        assert!(named.select(Some("same"),true).is_none());
+        assert!(Routing::Single(reverse).select(None,false).is_none());
     }
 
     #[test]

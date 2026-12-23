@@ -40,7 +40,7 @@ impl ClientPermissions {
     }
 
     fn identify(&self, certificates: Option<&[CertificateDer<'_>]>) -> io::Result<&Client> {
-        certificates.and_then(|chain| chain.first())
+        super::services::route_policy::first_leaf(certificates)
             .and_then(|leaf| self.0.get(leaf.as_ref()))
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "TLS client certificate is not listed in clients"))
     }
@@ -88,6 +88,7 @@ mod tests {
         assert!(br.is_forbidden(Some("web"), false));
         assert!(authorize(Some(&acl), Some(&other), routing.clone()).is_err());
         assert!(authorize(Some(&acl), None, routing.clone()).is_err());
+        assert!(authorize(Some(&acl), Some(&[]), routing.clone()).is_err());
         assert!(authorize(Some(&ClientPermissions(Arc::new(BTreeMap::new()))), Some(&a), routing.clone()).is_err());
         assert!(authorize(None, None, routing).unwrap().select(Some("ssh"), false).is_some());
     }
