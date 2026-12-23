@@ -20,41 +20,46 @@ Smart Brutal 为默认档，BBR Next 为实验档，BBRv1 用于基准对照。
 
 ## 性能测试
 
-### 高 RTT、丢包与乱序
-
-双端 qtcp（Smart Brutal 自动档、不可撤销 SACK）对比双端 Linux 内核 TCP（BBR），均为单连接、无额外隧道封装。
+双端 qtcp 固定 Brutal 与 Linux [TCP Brutal v2.0.2](https://github.com/HyNetworks/tcp-brutal/releases/tag/v2.0.2) 对比，均为单连接、无额外隧道封装。
 
 | 测试参数 | 设置 |
 | --- | --- |
 | 测试机 | KVM，2 vCPU，Intel Core i3-8100 @ 3.60 GHz，1.85 GiB RAM，Linux 7.3.10 |
-| 链路 | Linux namespace / veth / tc netem |
-| 正向瓶颈带宽 | 2 Gbps |
+| 链路 | Linux namespace / veth / tc netem，正向 2 Gbps |
 | 基础 RTT | 300 ms |
-| 正向 / 反向丢包 | 10% 随机 / 0% |
-| 正向逐包抖动 / 显式乱序 | 5 ms / 1% |
-| 发送缓存 / 接收窗口 | 128 MiB / 128 MiB（配置值） |
+| 损伤方向 | 正向；反向不注入丢包、抖动或乱序 |
+| 固定目标速率 | 无损伤：双方 1,000 Mbps；10% 丢包：Linux 实收目标 900 Mbps，qtcp IP 层实发目标 1,000 Mbps |
+| 窗口增益 | 2.0 |
+| 发送缓存 / 接收窗口 | 128 MiB / 128 MiB（配置值；Linux 接收缓存记账为 256 MiB） |
+| Linux TCP 内存阈值 | 压力 512 MiB，上限 768 MiB |
 | MTU / 网卡卸载 | 1500 B / 关闭 |
-| 测试时长 | 30 秒，去掉前 2 秒，3 轮配对 |
+| 采样 | 控制组单轮 15 秒；正式组三轮 30 秒，均去掉前 2 秒 |
 
-| 实收吞吐 | Linux BBR | qtcp |
+![TCP Brutal 与双端 qtcp 有效吞吐对照](docs/tcp-brutal-goodput.svg)
+
+| 实收吞吐（Mbps） | Linux TCP Brutal | qtcp |
 | --- | ---: | ---: |
-| 第 1 轮 | 2.095 Mbps | 402.463 Mbps |
-| 第 2 轮 | 2.343 Mbps | 402.965 Mbps |
-| 第 3 轮 | 3.190 Mbps | 416.105 Mbps |
-| **中位数** | **2.343 Mbps** | **402.965 Mbps** |
+| 无损伤（控制组） | 993.4 | 970.9 |
+| 10% 随机丢包，无抖动或乱序（控制组） | 457.8 | 531.7 |
+| 10% 丢包、5 ms 抖动、1% 乱序（第 1 轮） | 211.2 | 443.8 |
+| 10% 丢包、5 ms 抖动、1% 乱序（第 2 轮） | 161.2 | 441.3 |
+| 10% 丢包、5 ms 抖动、1% 乱序（第 3 轮） | 179.7 | 445.7 |
+| **正式组中位数** | **179.7** | **443.8** |
 
-| 指标（三轮中位数） | Linux BBR | qtcp |
+| 正式组资源指标（三轮中位数） | Linux TCP Brutal | qtcp |
 | --- | ---: | ---: |
-| 最长交付停顿 | 2.73 s | 0.50 s |
-| 发送端 CPU（单核为 100%） | 0.84% | 77.98% |
-| 接收端 CPU（单核为 100%） | 0.18% | 46.56% |
-| 整机 CPU（2 vCPU 合计为 100%） | 2.48% | 66.51% |
-| 发送端内存峰值 | 104.4 MiB | 157.2 MiB |
-| 接收端内存峰值 | 16.0 MiB | 129.6 MiB |
+| 正向链路实际发送量（GB/轮） | 1.45 | 2.11 |
+| 正向链路平均发送速率（Mbps，含启动和收尾） | 345.0 | 472.6 |
+| 最长交付停顿（秒） | 1.99 | 0.48 |
+| 发送端 CPU（单核为 100%） | 8.5% | 79.4% |
+| 接收端 CPU（单核为 100%） | 2.2% | 45.7% |
+| 整机 CPU（2 vCPU 合计为 100%） | 26.1% | 71.6% |
+| 发送端内存峰值（MiB） | 149.9 | 157.1 |
+| 接收端内存峰值（MiB） | 160.6 | 129.6 |
 
-全部通过内容校验。不同吞吐下的 CPU 占用不代表同等负载下的资源效率；结果仅代表上述测试条件，不是协议吞吐上限。
+全部通过内容校验，未出现额外本地掉包。目标速率按标称丢包换算，并非强制相等的实际发包速率；不同实收吞吐下的 CPU 占用不是等负载效率对比。
 
-[完整逐轮数据](tools/rust-tcp-sender/brutal-lab/local-benchmark-dual-results.json) · [复测脚本](tools/rust-tcp-sender/brutal-lab/local-benchmark.sh)
+[完整逐轮数据](tools/rust-tcp-sender/brutal-lab/local-benchmark-brutal-results.json) · [复测脚本](tools/rust-tcp-sender/brutal-lab/local-benchmark.sh)
 
 ## 使用
 

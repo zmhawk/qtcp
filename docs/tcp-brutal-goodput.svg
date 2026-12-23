@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1030" height="405" viewBox="0 0 1030 405" role="img" aria-labelledby="title desc">
+<title id="title">TCP Brutal 与 qtcp 固定档有效吞吐对照</title>
+<desc id="desc">三种 300 毫秒 RTT 条件下的有效吞吐，单位 Mbps。无损伤双方目标 1000 Mbps；10% 丢包时 Linux Brutal 目标 900 Mbps，qtcp 发包目标 1000 Mbps。</desc>
+<rect width="1030" height="405" rx="14" fill="#fff" stroke="#d1d5db"/>
+<g font-family="system-ui,-apple-system,BlinkMacSystemFont,Noto Sans CJK SC,sans-serif" fill="#1f2937">
+<text x="24" y="34" font-size="21" font-weight="700">TCP Brutal 与 qtcp 有效吞吐</text>
+<text x="24" y="57" font-size="13" fill="#4b5563">2 Gbps 链路 · 300 ms RTT · 单连接</text>
+<rect x="253" y="69" width="13" height="13" rx="2" fill="#B45309"/>
+<text x="273" y="80" font-size="13">Linux TCP Brutal v2.0.2</text>
+<rect x="503" y="69" width="13" height="13" rx="2" fill="#2563EB"/>
+<text x="523" y="80" font-size="13">qtcp 固定 Brutal</text>
+<line x1="253.00" y1="91" x2="253.00" y2="342" stroke="#e5e7eb"/>
+<text x="253.00" y="364" font-size="12" text-anchor="middle" fill="#4b5563">0</text>
+<line x1="424.25" y1="91" x2="424.25" y2="342" stroke="#e5e7eb"/>
+<text x="424.25" y="364" font-size="12" text-anchor="middle" fill="#4b5563">250</text>
+<line x1="595.50" y1="91" x2="595.50" y2="342" stroke="#e5e7eb"/>
+<text x="595.50" y="364" font-size="12" text-anchor="middle" fill="#4b5563">500</text>
+<line x1="766.75" y1="91" x2="766.75" y2="342" stroke="#e5e7eb"/>
+<text x="766.75" y="364" font-size="12" text-anchor="middle" fill="#4b5563">750</text>
+<line x1="938.00" y1="91" x2="938.00" y2="342" stroke="#e5e7eb"/>
+<text x="938.00" y="364" font-size="12" text-anchor="middle" fill="#4b5563">1,000</text>
+<text x="24" y="118" font-size="15" font-weight="600">无损伤</text>
+<text x="24" y="137" font-size="12" fill="#64748b">15 秒 · 单轮</text>
+<rect x="253" y="101" width="680.47" height="18" rx="3" fill="#B45309"/>
+<text x="940.47" y="115" font-size="13" font-weight="600">993.4</text>
+<rect x="253" y="124" width="665.10" height="18" rx="3" fill="#2563EB"/>
+<text x="925.10" y="138" font-size="13" font-weight="600">970.9</text>
+<text x="24" y="200" font-size="15" font-weight="600">10% 丢包，无抖动</text>
+<text x="24" y="219" font-size="12" fill="#64748b">15 秒 · 单轮</text>
+<rect x="253" y="183" width="313.62" height="18" rx="3" fill="#B45309"/>
+<text x="573.62" y="197" font-size="13" font-weight="600">457.8</text>
+<rect x="253" y="206" width="364.23" height="18" rx="3" fill="#2563EB"/>
+<text x="624.23" y="220" font-size="13" font-weight="600">531.7</text>
+<text x="24" y="282" font-size="15" font-weight="600">10% 丢包 + 5 ms 抖动</text>
+<text x="24" y="301" font-size="12" fill="#64748b">1% 乱序 · 30 秒 · 3 轮中位数</text>
+<rect x="253" y="265" width="123.11" height="18" rx="3" fill="#B45309"/>
+<text x="383.11" y="279" font-size="13" font-weight="600">179.7</text>
+<rect x="253" y="288" width="304.03" height="18" rx="3" fill="#2563EB"/>
+<text x="564.03" y="302" font-size="13" font-weight="600">443.8</text>
+<text x="24" y="389" font-size="12" fill="#4b5563">丢包组：Linux 实收目标 900 Mbps；qtcp 发包目标 1,000 Mbps（按标称 10% 丢包换算）。</text>
+<text x="997" y="364" font-size="12" text-anchor="end" fill="#4b5563">Mbps</text>
+</g>
+</svg>
