@@ -60,6 +60,12 @@ impl SeqNumber {
 
     #[cfg(feature = "socket-tcp")]
     #[inline]
+    pub(crate) fn reset_admission(self,right:Self,segment:Self)->tcp_sequence::ResetAdmission {
+        tcp_sequence::reset_admission(self.0,right.0,segment.0)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
     pub(crate) fn after_receive_read(self, old_len: usize, consumed: usize) -> Self {
         Self(tcp_sequence::receive_after_read(self.0, old_len, consumed))
     }

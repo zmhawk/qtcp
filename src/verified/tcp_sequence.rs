@@ -42,6 +42,37 @@ pub fn seq_distance(a: i32, b: i32) -> i32 {
     a.wrapping_sub(b)
 }
 
+/// Admission of a reset in a synchronized connection (RFC 5961 §3.2).
+/// A reset is a control decision on SEG.SEQ, never on clipped payload.
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetAdmission { Drop, Challenge, Accept }
+
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures
+        (result is Accept) == (segment == base),
+        (result is Challenge) == (
+            0 < (segment as int - base as int) % 4294967296
+            && (segment as int - base as int) % 4294967296 <
+                (right as int - base as int) % 4294967296
+            && (right as int - base as int) % 4294967296 < 2147483648
+        ),
+        (result is Drop) == (!(result is Accept) && !(result is Challenge)),
+))]
+pub fn reset_admission(base:i32,right:i32,segment:i32)->ResetAdmission {
+    if segment == base { return ResetAdmission::Accept; }
+    let offset=seq_distance(segment,base);
+    let window=seq_distance(right,base);
+    if offset>0 && offset<window {
+        ResetAdmission::Challenge
+    } else {
+        ResetAdmission::Drop
+    }
+}
+
 /// Convert a SACK report to offsets in a single bounded, already-sent
 /// flight. A malformed, reversed, duplicate-ACK or future report must not
 /// create a releasable range. The wire numbers have the same i32 bit pattern

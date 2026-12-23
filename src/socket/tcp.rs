@@ -15,7 +15,7 @@ use crate::storage::{Assembler, RingBuffer};
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
-    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr, receive_fits, CumulativeAck,
+    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr, receive_fits, CumulativeAck, ResetAdmission,
 };
 
 mod congestion;
@@ -4282,9 +4282,20 @@ impl<'a> Socket<'a> {
         } else {
             window_start
         };
+        // RFC 5961 §3.2: only the exact cumulative receive edge authorizes
+        // a synchronized reset. Challenge an in-window nonexact sequence;
+        // never consider payload overlap or mutate receipt history first.
+        if repr.control == TcpControl::Rst && !matches!(self.state, State::Listen | State::SynSent) {
+            match window_start.reset_admission(window_end, repr.seq_number) {
+                ResetAdmission::Drop => return None,
+                ResetAdmission::Challenge => return self.challenge_ack_reply(cx, ip_repr, repr),
+                ResetAdmission::Accept => (),
+            }
+        }
         let (payload, payload_offset, fin_eligible) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
             State::Listen | State::SynSent => (&[][..], 0, false),
+            _ if repr.control == TcpControl::Rst => (&[][..], 0, false),
             _ => {
                 // Compare in one ACK-relative sequence coordinate system.
                 // In particular, never advance FIN over a clipped suffix.
@@ -4296,15 +4307,6 @@ impl<'a> Socket<'a> {
                 } else {
                     net_debug!("segment {} outside receive window {}..{}, will send ACK",
                         repr.seq_number, window_start, window_end);
-                    // Out-of-window RSTs are silently dropped, per RFC 9293
-                    // (3.10.7.4) and RFC 5961 (3.2): no reply is sent, and the
-                    // TIME-WAIT timer below is not refreshed. RST senders don't
-                    // need a reply to make progress.
-                    if repr.control == TcpControl::Rst {
-                        net_debug!("dropping out-of-window RST");
-                        return None;
-                    }
-
                     // If we're in the TIME-WAIT state, restart the TIME-WAIT timeout, since
                     // the remote end may not have realized we've closed the connection.
                     if self.state == State::TimeWait {
@@ -10337,6 +10339,54 @@ mod test {
     }
 
     #[test]
+    fn rst_window_admission_does_not_retire_nonexact_connection() {
+        for base in [REMOTE_SEQ + 1,TcpSeqNumber(i32::MAX-2),TcpSeqNumber(-2)] {
+            let mut s=socket_established();
+            s.remote_seq_no=base;
+            s.remote_last_ack=Some(base);
+            s.remote_last_win=64;
+            let prior=s.local_rx_last_seq;
+            let rst=TcpRepr {control:TcpControl::Rst,seq_number:base+3,
+                ack_number:None,..SEND_TEMPL};
+            let reply=send(&mut s,Instant::from_millis(100),&rst);
+            assert_eq!(s.state,State::Established);
+            assert_eq!(reply.unwrap().ack_number,Some(base));
+            assert_eq!(s.local_rx_last_seq,prior);
+            assert!(send(&mut s,Instant::from_millis(101),&rst).is_none());
+            // A payload beginning before the window must not turn an invalid
+            // RST sequence into an accepted reset through payload clipping.
+            let outside=TcpRepr {seq_number:base-1,payload:b"abc",..rst};
+            assert!(send(&mut s,Instant::from_millis(2000),&outside).is_none());
+            assert_eq!(s.state,State::Established);
+            let exact=TcpRepr {seq_number:base,..rst};
+            assert!(send(&mut s,Instant::from_millis(2001),&exact).is_none());
+            assert_eq!(s.state,State::Closed);
+        }
+    }
+
+    #[test]
+    fn rst_exact_at_zero_window_and_nonexact_passive_syn() {
+        let mut s=socket_established();
+        s.remote_last_win=0;
+        let rst=TcpRepr {control:TcpControl::Rst,seq_number:REMOTE_SEQ+2,
+            ack_number:None,..SEND_TEMPL};
+        assert!(send(&mut s,Instant::from_millis(0),&rst).is_none());
+        assert_eq!(s.state,State::Established);
+        assert!(send(&mut s,Instant::from_millis(1),&TcpRepr {
+            seq_number:REMOTE_SEQ+1,..rst
+        }).is_none());
+        assert_eq!(s.state,State::Closed);
+
+        let mut s=socket_syn_received();
+        s.listen_endpoint=LISTEN_END;
+        s.remote_last_ack=Some(REMOTE_SEQ+1);
+        s.remote_last_win=64;
+        let reply=send(&mut s,Instant::from_millis(0),&rst);
+        assert_eq!(s.state,State::SynReceived);
+        assert_eq!(reply.unwrap().ack_number,Some(REMOTE_SEQ+1));
+    }
+
+    #[test]
     fn test_established_rst_bad_seq() {
         let mut s = socket_established();
         // Out-of-window RSTs are dropped silently, per RFC 9293 (3.10.7.4)
@@ -10353,7 +10403,7 @@ mod test {
 
         assert_eq!(s.state, State::Established);
 
-        // An in-window RST still resets the connection.
+        // A reset with the exact expected sequence resets the connection.
         send!(
             s,
             time 2000,
@@ -15772,8 +15822,22 @@ mod test {
                 seq_number: REMOTE_SEQ + 1 + 9,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
-            }
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 64,
+                ..RECV_TEMPL
+            })
         );
+        assert_eq!(s.state,State::Established);
+        // A legitimate peer answers the challenge with the cumulative edge.
+        send!(s, TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ + 1 + 3,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        });
         // Error must be `Illegal` even if we've received a FIN,
         // because we are missing data.
         assert_eq!(s.recv(|_| (0, ())), Err(RecvError::InvalidState));
@@ -15842,8 +15906,22 @@ mod test {
                 seq_number: REMOTE_SEQ + 1 + 9,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
-            }
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            })
         );
+        assert_eq!(s.state,State::Established);
+        // A legitimate peer answers the challenge with the cumulative edge.
+        send!(s, TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ + 1 + 3,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        });
         s.recv(|data| {
             assert_eq!(data, b"abc");
             (3, ())
