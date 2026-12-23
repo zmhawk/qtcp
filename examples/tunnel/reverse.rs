@@ -3,21 +3,46 @@
 use std::{collections::VecDeque, sync::{Arc, Mutex}, io};
 use tokio::{net::{TcpListener, TcpStream}, sync::{Notify, oneshot}, time::{timeout, Duration}};
 
+#[path="../../src/verified/reverse_assignment.rs"]
+mod reverse_assignment;
+
 /// Until activation completes the listener owns the setup deadline. If the
 /// standby is already dead, return the untouched local socket for reassignment.
 #[derive(Debug)]
 pub struct Assignment {
-    local: TcpStream,
-    accepted: oneshot::Sender<Option<TcpStream>>,
+    local: Option<TcpStream>,
+    accepted: Option<oneshot::Sender<Option<TcpStream>>>,
 }
 impl Assignment {
-    pub fn commit(self) -> io::Result<TcpStream> {
-        self.accepted.send(None).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reverse caller no longer waiting"))?;
-        Ok(self.local)
+    fn take(&mut self)->Option<(TcpStream,oneshot::Sender<Option<TcpStream>>)> {
+        reverse_assignment::take_pair(&mut self.local,&mut self.accepted)
+    }
+
+    pub fn commit(mut self) -> io::Result<TcpStream> {
+        let (local,accepted)=self.take().ok_or_else(||io::Error::other("reverse assignment already consumed"))?;
+        accepted.send(None).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reverse caller no longer waiting"))?;
+        Ok(local)
     }
 
     pub fn retry(self) {
-        let _ = self.accepted.send(Some(self.local));
+        // Drop is also the retry path if activation was canceled.
+        drop(self);
+    }
+
+    fn reclaim(mut self)->Option<TcpStream> {
+        // The standby never received this assignment. The broker can keep
+        // its local socket directly instead of waiting for a return message.
+        self.take().map(|(local,_)|local)
+    }
+}
+
+impl Drop for Assignment {
+    fn drop(&mut self) {
+        if let Some((local,accepted))=self.take() {
+            // If the listener's setup deadline expired, its receiver is
+            // gone; the uncommitted local socket then closes naturally.
+            let _=accepted.send(Some(local));
+        }
     }
 }
 
@@ -45,12 +70,15 @@ impl Broker {
             let offer = self.pending.lock().unwrap().pop_front();
             if let Some(offer) = offer {
                 let (accepted, result) = oneshot::channel();
-                match offer.send(Assignment { local, accepted }) {
+                match offer.send(Assignment { local:Some(local), accepted:Some(accepted) }) {
                     Ok(()) => match result.await {
                         Ok(Some(returned)) => local = returned,
                         _ => return,
                     },
-                    Err(returned) => local = returned.local,
+                    Err(returned) => match returned.reclaim() {
+                        Some(stream)=>local=stream,
+                        None=>return,
+                    },
                 }
             } else {
                 ready.await;
@@ -72,6 +100,44 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn dropped_uncommitted_assignment_returns_business_connection() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let broker=Arc::new(Broker::default());
+        let canceled=broker.register();
+        let healthy=broker.register();
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (local,_)=listener.accept().await.unwrap();
+        let peer=local.peer_addr().unwrap();
+        client.write_all(b"queued").await.unwrap();
+        let assign=tokio::spawn(async move {broker.assign(local).await});
+        // A task canceled while awaiting activation drops the assignment
+        // instead of explicitly calling retry().
+        drop(canceled.await.unwrap());
+        let next=timeout(Duration::from_millis(300),healthy).await.unwrap().unwrap();
+        let mut local=next.commit().unwrap();
+        assert_eq!(local.peer_addr().unwrap(),peer);
+        let mut bytes=[0;6];
+        local.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes,b"queued");
+        assign.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn assignment_cannot_commit_after_listener_cancellation() {
+        let broker=Arc::new(Broker::default());
+        let offer=broker.register();
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (local,_)=listener.accept().await.unwrap();
+        let assign=tokio::spawn(async move {broker.assign(local).await});
+        let outstanding=offer.await.unwrap();
+        assign.abort();
+        assert!(assign.await.unwrap_err().is_cancelled());
+        assert_eq!(outstanding.commit().unwrap_err().kind(),io::ErrorKind::TimedOut);
+    }
+
     #[tokio::test]
     async fn canceled_offer_does_not_steal_a_business_connection() {
         let broker = Arc::new(Broker::default());
