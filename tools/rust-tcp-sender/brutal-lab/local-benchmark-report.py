@@ -8,6 +8,8 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 rows = []
+config_path = root / "benchmark-config.json"
+config = json.loads(config_path.read_text()) if config_path.exists() else None
 
 
 def read_cpu(path):
@@ -52,6 +54,7 @@ for status_file in sorted(root.glob("*.status")):
     impairment = read_qdisc(Path(f"{prefix}.jitter.tc"))
     reverse = read_qdisc(Path(f"{prefix}.reverse.tc"))
     row["shaper_drops"] = shaper["drops"]
+    row["shaper_bytes"] = shaper["bytes"]
     row["reverse_drops"] = reverse["drops"]
     row["link"] = {
         "shaper": shaper["options"],
@@ -77,11 +80,22 @@ for status_file in sorted(root.glob("*.status")):
             packet_socket_drops=tx.get("packet_socket_drops", 0) + rx.get("packet_socket_drops", 0),
             qtcp_irrevocable=bool(rx.get("negotiated_irrevocable")) and bool((tx.get("sparse_tx") or [False])[0]),
             delivery_gaps=rx["delivery_gaps"],
+            tcp_congestion=tx.get("tcp_congestion"),
+            tcp_brutal_version=tx.get("tcp_brutal_version"),
+            tcp_brutal_params=tx.get("tcp_brutal_params"),
+            qtcp_fixed_mbps=tx.get("qtcp_fixed_mbps"),
+            qtcp_target_bps=(tx.get("brutal") or [None])[0],
+            qtcp_delivery_guard=tx.get("delivery_guard"),
+            qtcp_rack_first_fallback=tx.get("rack_first_fallback"),
+            qtcp_rack_first_rto_refusal=tx.get("rack_first_rto_refusal"),
         )
     rows.append(row)
 
-qtcp_mode = "qtcp-dual" if any(r["trial"].startswith("qtcp-dual-") for r in rows) else "qtcp-auto"
-modes = ("linux-bbr", qtcp_mode)
+qtcp_mode = config["qtcp_mode"] if config else (
+    "qtcp-dual" if any(r["trial"].startswith("qtcp-dual-") for r in rows) else "qtcp-auto"
+)
+linux_mode = config["linux_mode"] if config else "linux-bbr"
+modes = (linux_mode, qtcp_mode)
 success = {
     row["trial"]: row
     for row in rows
@@ -91,14 +105,30 @@ success = {
     and not row["packet_socket_drops"]
     and row["tx_buffer_bytes"] == 128 * 2**20
     and (
+        not config or config["linux_mode"] != "linux-brutal"
+        or (
+            row["tcp_congestion"] == "brutal"
+            and row["tcp_brutal_version"] == 0x020002
+            and row["tcp_brutal_params"] == [config.get("linux_target_mbps", config["target_mbps"]) * 125000, config["window_gain_tenths"], 0]
+            if row["trial"].startswith("linux-brutal-")
+            else (
+                row["qtcp_fixed_mbps"] == config.get("qtcp_target_mbps", config["target_mbps"])
+                and row["qtcp_target_bps"] == config.get("qtcp_target_mbps", config["target_mbps"]) * 1_000_000
+                and (row["qtcp_delivery_guard"] or [1])[0] == 0
+                and row["qtcp_rack_first_fallback"] is None
+            )
+        )
+    )
+    and (
         row["rx_socket_buffer_bytes"] == 128 * 2**20 and row["qtcp_irrevocable"]
         if row["trial"].startswith("qtcp-dual-")
         else row["rx_socket_buffer_bytes"] == 256 * 2**20
     )
 }
 seeds = sorted({row["trial"].rsplit("-", 1)[-1] for row in rows})
+loss = config.get("loss_pct", 10) if config else 10
 paired = [
-    seed for seed in seeds if all(f"{mode}-10-{seed}" in success for mode in modes)
+    seed for seed in seeds if all(f"{mode}-{loss}-{seed}" in success for mode in modes)
 ]
 metrics = (
     "steady_mbps",
@@ -113,7 +143,7 @@ metrics = (
 )
 medians = {}
 for mode in modes:
-    valid = [success[f"{mode}-10-{seed}"] for seed in paired]
+    valid = [success[f"{mode}-{loss}-{seed}"] for seed in paired]
     if valid:
         medians[mode] = {
             metric: statistics.median(row[metric] for row in valid)
@@ -122,6 +152,8 @@ for mode in modes:
 print(
     json.dumps(
         {
+            "benchmark_config": config,
+            "tcp_mem_pages": list(map(int, (root / "tcp-mem.txt").read_text().split())) if (root / "tcp-mem.txt").exists() else None,
             "kernel": (root / "kernel.txt").read_text().strip(),
             "cpu": (root / "cpu.txt").read_text().strip(),
             "sender_sha256": (root / "sender.sha256").read_text().split()[0],

@@ -108,6 +108,12 @@ with socket.socket() as s:
                     payload = conn.recv(len(PATTERN))
                 except TimeoutError:
                     continue
+                except ConnectionResetError:
+                    # A timed sender discards its unmeasured queued suffix
+                    # after the sample; this is not a data-phase success.
+                    if not fixed_interval:
+                        raise
+                    break
                 if not payload:
                     break
                 assert payload == PATTERN[: len(payload)], "bad payload"
@@ -118,10 +124,12 @@ with socket.socket() as s:
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, mode.encode())
         s.settimeout(int(os.environ.get("TX_SOCKET_TIMEOUT", "3")))
         s.connect(TARGET)
+        brutal_version = None
         if mode == "brutal":
             config = struct.pack("=QIQ", int(sys.argv[2]) * 125000, int(sys.argv[3]), 0)
             s.setsockopt(socket.IPPROTO_TCP, 23301, config)
             assert s.getsockopt(socket.IPPROTO_TCP, 23301, 20) == config
+            brutal_version = struct.unpack("=I", s.getsockopt(socket.IPPROTO_TCP, 23302, 4))[0]
         blocking_send = os.environ.get("TX_BLOCKING_SEND") == "1"
         if blocking_send:
             # A kernel send timeout keeps the timed load generator blocking
@@ -156,6 +164,9 @@ with socket.socket() as s:
             json.dumps(
                 {
                     "sent": sent,
+                    "tcp_congestion": s.getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 16).rstrip(b"\0").decode(),
+                    "tcp_brutal_version": brutal_version,
+                    "tcp_brutal_params": list(struct.unpack("=QIQ", config)) if mode == "brutal" else None,
                     "tx_socket_buffer_bytes": s.getsockopt(
                         socket.SOL_SOCKET, socket.SO_SNDBUF
                     ),
@@ -163,3 +174,9 @@ with socket.socket() as s:
                 }
             )
         )
+        if not exact and os.environ.get("RX_FIXED_INTERVAL") == "1":
+            # A timed load generator has no obligation to finish bytes beyond
+            # the measurement window. Abort only at close, after statistics
+            # are captured, so orphan retransmissions cannot keep hundreds
+            # of MiB of kernel TCP memory or the congestion module referenced.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))

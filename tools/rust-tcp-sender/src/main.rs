@@ -239,7 +239,16 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production:
         .clamp(1, if production { 1024 } else if request { 64 } else { 32 });
     let mut sock = Socket::new(SocketBuffer::new(vec![0; rx_mib << 20]), SocketBuffer::new(vec![0; 1024]));
     if production {
-        assert!(sock.set_smart_brutal(tcp::SmartBrutalConfig::default()));
+        let mut config = tcp::SmartBrutalConfig::default();
+        if let Ok(gain) = std::env::var("SMOL_BRUTAL_GAIN") {
+            config.window_gain_tenths = gain.parse().expect("gain in tenths");
+        }
+        if let Ok(rate) = std::env::var("SMOL_BRUTAL_MBPS") {
+            let bps = rate.parse::<u64>().expect("fixed Mbps").checked_mul(1_000_000).unwrap();
+            assert!(sock.set_fixed_brutal(bps, config));
+        } else {
+            assert!(sock.set_smart_brutal(config));
+        }
     }
     sock.set_nagle_enabled(false);
     if let Some((_, _, peer, port)) = routed {
@@ -502,6 +511,8 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     }
     let manual_brutal = std::env::var("SMOL_BRUTAL_MBPS").ok();
     let auto_brutal = manual_brutal.is_none() && std::env::var("SMOL_BRUTAL_AUTO").as_deref()==Ok("1");
+    let fixed_dual = manual_brutal.is_some() && std::env::var_os("SMOL_QTCP_DUAL").is_some();
+    let production_brutal = auto_brutal || fixed_dual;
     let smart_defaults = tcp::SmartBrutalConfig::default();
     let explicit_copy_plan = [
         "SMOL_BRUTAL_SECOND_COPY_LOSS_PPM", "SMOL_BRUTAL_HEAD_COPY",
@@ -511,11 +522,18 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     let mut history_prior=None;
     if manual_brutal.is_some() || auto_brutal {
         assert!(!bbr && std::env::var_os("SMOL_PACING").is_none(), "Brutal owns the pacer");
-        let default_gain = if auto_brutal { smart_defaults.window_gain_tenths } else { 15 };
+        let default_gain = if production_brutal { smart_defaults.window_gain_tenths } else { 15 };
         let gain = std::env::var("SMOL_BRUTAL_GAIN").ok().map_or(default_gain, |v| v.parse().expect("gain in tenths"));
         if let Some(value)=&manual_brutal {
             let mbps: u64 = value.parse().expect("SMOL_BRUTAL_MBPS expects integer Mbps");
-            sock.set_lab_brutal(mbps.checked_mul(1_000_000).expect("Brutal rate overflow"), gain);
+            let bps = mbps.checked_mul(1_000_000).expect("Brutal rate overflow");
+            if fixed_dual {
+                assert!(!explicit_copy_plan, "fixed dual benchmark uses production recovery defaults");
+                let config = tcp::SmartBrutalConfig {window_gain_tenths:gain,..smart_defaults};
+                assert!(sock.set_fixed_brutal(bps, config), "invalid fixed qtcp configuration");
+            } else {
+                sock.set_lab_brutal(bps, gain);
+            }
         } else {
             let key=std::env::var("SMOL_BRUTAL_PATH").ok();
             let dir=std::env::var_os("SMOL_BRUTAL_HISTORY_DIR");
@@ -601,12 +619,12 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
             sock.set_lab_brutal_head_copy();
         }
     }
-    if !auto_brutal || ["SMOL_PACE_PHASE", "SMOL_PACE_TRACE", "SMOL_PACE_AFTER_STARTUP"]
+    if !production_brutal || ["SMOL_PACE_PHASE", "SMOL_PACE_TRACE", "SMOL_PACE_AFTER_STARTUP"]
         .iter().any(|key| std::env::var_os(key).is_some())
     {
         sock.set_lab_pacing_clock(
             std::env::var("SMOL_PACE_PHASE").ok()
-                .map_or(auto_brutal && smart_defaults.phase_pacing, |value| value == "1"),
+                .map_or(production_brutal && smart_defaults.phase_pacing, |value| value == "1"),
             std::env::var("SMOL_PACE_TRACE").as_deref() == Ok("1"),
             std::env::var("SMOL_PACE_AFTER_STARTUP").as_deref() == Ok("1"),
         );
@@ -625,7 +643,7 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     );
     sock.set_lab_delivery_journal(std::env::var("SMOL_BBR_SACK_JOURNAL").as_deref() == Ok("1"));
     if std::env::var_os("SMOL_BBR_DEFER_LOSS_PLATEAU").is_some() { sock.set_lab_defer_loss_plateau(); }
-    if !auto_brutal || ["SMOL_RACK_SACK_THRESHOLD", "SMOL_RACK_KEEP_REO", "SMOL_RACK_RETRANS_EVIDENCE"]
+    if !production_brutal || ["SMOL_RACK_SACK_THRESHOLD", "SMOL_RACK_KEEP_REO", "SMOL_RACK_RETRANS_EVIDENCE"]
         .iter().any(|key| std::env::var_os(key).is_some())
     {
         sock.set_lab_rack_loss_options(
@@ -916,6 +934,9 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     summary["rack_first_rto_refusal"] = json!(sockets.get::<Socket>(h).lab_mature_first_rto_refusal());
     summary["rack_late_retries"] = json!(sockets.get::<Socket>(h).lab_rack_late_retries());
     summary["sparse_tx"] = json!(sockets.get::<Socket>(h).lab_sparse_summary());
+    if fixed_dual {
+        summary["qtcp_fixed_mbps"] = json!(manual_brutal.as_ref().unwrap().parse::<u64>().unwrap());
+    }
     if let Some(anchor) = trace_anchor {
         let (events, dropped) = sockets.get::<Socket>(h).lab_loss_trace().expect("loss trace");
         summary["loss_trace"] = json!({

@@ -8,6 +8,8 @@ out=$(cd "$2" && pwd)
 ethtool=${ETHTOOL:-ethtool}
 seed=${SEED:-9271}
 rate=${RATE:-100}
+linux_rate=${LINUX_RATE:-$rate}
+qtcp_rate=${QTCP_RATE:-$rate}
 gain=${GAIN:-15}
 link_rate=${LINK_MBIT:-120}
 queue=${QUEUE_PACKETS:-6000}
@@ -15,6 +17,9 @@ queue=${QUEUE_PACKETS:-6000}
 a=brtx-$$; r=brrt-$$; b=brrx-$$; j=brjit-$$
 jitter=${BBR_TEST_FORWARD_JITTER_MS:-0}
 [[ "$jitter" =~ ^([0-9]|10)$ ]] || { echo "forward jitter must be an integer 0–10 ms" >&2; exit 2; }
+post_shaper=${BENCH_POST_SHAPER_LOSS:-0}
+[[ "$post_shaper" =~ ^[01]$ ]]
+bridge_stage=$((jitter > 0 || post_shaper == 1))
 rtt_ms=${BBR_TEST_RTT_MS:-300}
 if ! [[ "$rtt_ms" =~ ^[1-9][0-9]{0,2}$ ]] || (( rtt_ms < 20 || rtt_ms % 2 != 0 )); then
     echo 'BBR_TEST_RTT_MS requires an even integer from 20 to 998' >&2
@@ -22,7 +27,7 @@ if ! [[ "$rtt_ms" =~ ^[1-9][0-9]{0,2}$ ]] || (( rtt_ms < 20 || rtt_ms % 2 != 0 )
 fi
 forward_delay=$((rtt_ms / 2))
 reverse_delay=$forward_delay
-if (( jitter && forward_delay < 20 )); then echo 'jitter path requires RTT >=40 ms' >&2; exit 2; fi
+if (( bridge_stage && forward_delay < 20 )); then echo 'jitter path requires RTT >=40 ms' >&2; exit 2; fi
 if [[ -n "${BBR_TEST_MEASURE_SECS:-}" ]]; then
     [[ "$BBR_TEST_MEASURE_SECS" =~ ^([4-9]|[1-3][0-9]|4[0-8])$ ]]
     export BBR_TEST_MEASURE_SECS
@@ -73,7 +78,7 @@ for n in "$a" "$b" "$r"; do
 done
 ip -n "$a" link add eth0 type veth peer name af netns "$r"
 extra_ports=()
-if ((jitter)); then
+if ((bridge_stage)); then
     # Separate L2 stage: leave the rate/forward-loss queue and the
     # sender's fq unchanged, and vary transit time after serialization.
     ip netns add "$j"
@@ -86,7 +91,7 @@ if ((jitter)); then
         ip -n "$j" link set "$v" master br0
         extra_ports+=("$j $v")
     done
-    if ((jitter)); then forward_delay=$((forward_delay - 20)); fi
+    forward_delay=$((forward_delay - 20))
 else
     ip -n "$b" link add eth0 type veth peer name bf netns "$r"
 fi
@@ -136,8 +141,8 @@ for loss in ${LOSSES:-0 2 10}; do
             [[ "$loss" == 10 && -z "${BURST_MS:-}" ]]
             drop=(gemodel 0.04% 0.36% 100% 0%)
         fi
-        if [[ "${BENCH_POST_SHAPER_LOSS:-0}" == 1 ]]; then
-            ((jitter))
+        if [[ "$post_shaper" == 1 ]]; then
+            ((bridge_stage))
             ip netns exec "$j" tc qdisc del dev jb root 2>/dev/null || :
             ip netns exec "$r" tc qdisc del dev af root
             ip netns exec "$r" tc qdisc add dev af root netem limit "${BENCH_REVERSE_QUEUE_PACKETS:-6000}" delay "${reverse_delay}ms"
@@ -145,7 +150,7 @@ for loss in ${LOSSES:-0 2 10}; do
         else
             ip netns exec "$r" tc qdisc replace dev bf root netem limit "$queue" delay "${forward_delay}ms" rate "${link_rate}mbit" loss "${drop[@]}" seed "$seed" "${duplicate[@]}"
         fi
-        if ((jitter)); then
+        if ((bridge_stage)); then
             if [[ -n "$slow_first_seq" && "$mode" != linux-* ]]; then
                 # Keep the link shaper ahead of this bridge. Delay the
                 # selected full-sized data segment, not its small neighbor.
@@ -161,10 +166,15 @@ for loss in ${LOSSES:-0 2 10}; do
                 impairment=()
                 jitter_queue=6000
                 if [[ "${BENCH_POST_SHAPER_LOSS:-0}" == 1 ]]; then
-                    impairment=(loss "${drop[@]}" reorder "${BENCH_REORDER_PCT:-1}%" 0%)
+                    impairment=(loss "${drop[@]}")
+                    if [[ "${BENCH_REORDER_PCT:-1}" != 0 ]]; then
+                        impairment+=(reorder "${BENCH_REORDER_PCT:-1}%" 0%)
+                    fi
                     jitter_queue=$queue
                 fi
-                ip netns exec "$j" tc qdisc replace dev jb root netem limit "$jitter_queue" delay 20ms "${jitter}ms" seed "$seed" "${impairment[@]}"
+                variation=()
+                if ((jitter)); then variation+=("${jitter}ms"); fi
+                ip netns exec "$j" tc qdisc replace dev jb root netem limit "$jitter_queue" delay 20ms "${variation[@]}" seed "$seed" "${impairment[@]}"
             fi
         fi
         if ((drop_data_ordinal || drop_initial_syn)); then
@@ -210,10 +220,12 @@ EOF
             sleep .25
             for pid in "${captures[@]}"; do kill -0 "$pid"; done
         fi
-        if [[ "$mode" == qtcp-dual ]]; then
+        if [[ "$mode" == qtcp-dual || "$mode" == qtcp-dual-fixed ]]; then
             ip -n "$b" addr flush scope global dev eth0
+            fixed=()
+            if [[ "$mode" == qtcp-dual-fixed ]]; then fixed+=(SMOL_BRUTAL_MBPS="$qtcp_rate" SMOL_BRUTAL_GAIN="$gain"); fi
             rx_mac=$(ip -n "$b" -o link show eth0 | sed -n 's/.*link\/ether \([^ ]*\).*/\1/p')
-            run_endpoint rx "$b" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 SMOL_PC_RECEIVER=qtcp SMOL_PC_RX_MIB="${RX_WINDOW_MIB:-128}" \
+            run_endpoint rx "$b" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 SMOL_PC_RECEIVER=qtcp SMOL_PC_RX_MIB="${RX_WINDOW_MIB:-128}" "${fixed[@]}" \
                 timeout "$rx_timeout" "$sender" eth0 "$rx_mac" "rx-$tag" 0 > "$out/$tag.rx" &
         elif [[ ( "$mode" == linux-bbr && "${BBR_CONTROLLED_BASELINE:-0}" == 1 ) || "$mode" == bbr-controlled-* || ( "$mode" == rust-brutal-sparse-* && "$mode" != rust-brutal-sparse-stock ) ]]; then
             ip -n "$b" addr flush scope global dev eth0
@@ -236,7 +248,7 @@ EOF
         fi
         case "$mode" in
           linux-bbr|linux-brutal)
-            run_endpoint tx "$a" timeout "$tx_timeout" python3 "$d/probe.py" "${mode#linux-}" "$rate" "$gain" > "$out/$tag.tx" &
+            run_endpoint tx "$a" timeout "$tx_timeout" python3 "$d/probe.py" "${mode#linux-}" "$linux_rate" "$gain" > "$out/$tag.tx" &
             ;;
           bbr-controlled-*)
             extra=()
@@ -288,8 +300,10 @@ EOF
                 SMOL_RING=1 SMOL_PACE_PHASE="$phase" SMOL_PACE_QUANTUM_US="$quantum" \
                 timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
             ;;
-          qtcp-dual)
-            run_endpoint tx "$a" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 SMOL_BRUTAL_AUTO=1 SMOL_PC_EXPECT_IRREVOCABLE=1 \
+          qtcp-dual|qtcp-dual-fixed)
+            if [[ "$mode" == qtcp-dual-fixed ]]; then brutal=(SMOL_BRUTAL_MBPS="$qtcp_rate" SMOL_BRUTAL_GAIN="$gain")
+            else brutal=(SMOL_BRUTAL_AUTO=1); fi
+            run_endpoint tx "$a" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 "${brutal[@]}" SMOL_PC_EXPECT_IRREVOCABLE=1 \
                 SMOL_RING=1 SMOL_LAB_FRESH_CLOCK=1 \
                 timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
             ;;
@@ -337,6 +351,22 @@ EOF
           *) exit 2 ;;
         esac
         tx=$!
+        diag_pid=
+        if [[ "${BENCH_TCP_DIAG:-0}" == 1 && "$mode" == linux-* ]]; then
+            (
+                for delay in 1 2 4 6; do
+                    sleep "$delay"
+                    date -Ins
+                    cat /proc/net/sockstat
+                    for endpoint in "$a" "$b"; do
+                        echo "$endpoint"
+                        ip netns exec "$endpoint" ss -tinmO
+                        ip netns exec "$endpoint" nstat -az TcpExtTCPMemoryPressures TcpExtTCPToZeroWindowAdv TcpExtTCPFromZeroWindowAdv TcpExtTCPRcvQDrop
+                    done
+                done
+            ) > "$out/$tag.tcp-diag" 2>&1 &
+            diag_pid=$!
+        fi
         burst_pid=
         if [[ "${FEEDBACK_STEPS:-0}" == 1 ]]; then
             [[ "$loss" == 0 && -z "${BURST_MS:-}" && "${TEST_BURST_MODEL:-0}" != 1 ]]
@@ -365,6 +395,7 @@ EOF
         rx_status=0; tx_status=0
         wait "$rx" || rx_status=$?
         wait "$tx" || tx_status=$?
+        if [[ -n "$diag_pid" ]]; then wait "$diag_pid" || :; fi
         if [[ -n "$resource_root" ]]; then
             cat /proc/stat > "$out/$tag.cpu-after"
             for side in tx rx; do
@@ -386,7 +417,7 @@ EOF
         if [[ "${BENCH_POST_SHAPER_LOSS:-0}" == 1 ]]; then
             ip netns exec "$r" tc -j -s qdisc show dev af > "$out/$tag.reverse.tc"
         fi
-        if ((jitter)); then
+        if ((bridge_stage)); then
             ip netns exec "$j" tc -j -s qdisc show dev jb > "$out/$tag.jitter.tc"
         fi
         if ((drop_data_ordinal || drop_initial_syn)); then

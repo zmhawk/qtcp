@@ -10,6 +10,18 @@
 
 逐轮 JSON、时间序列和抓包留在 Git 仓库之外。复测时把脚本的输出目录也设在仓库外；不需要历史报告才能运行仓库里的复测脚本。
 
+## 双端 qtcp 与内核 TCP Brutal 对照
+
+在专用 Linux 测试机上预先加载官方 TCP Brutal v2.0.2；脚本不会安装模块或更改系统默认拥塞控制。使用对齐损失补偿口径的目标和相同窗口增益，双端 qtcp 调用正式固定 Brutal 库入口并验证不可撤销 SACK 协商。内核发送端则逐 socket 选择 Brutal，并回读版本及设置。
+
+```sh
+sudo env BENCH_LINUX_MODE=linux-brutal BENCH_QTCP_MODE=qtcp-dual-fixed \
+  BENCH_LINUX_RATE_MBPS=900 BENCH_QTCP_RATE_MBPS=1000 BENCH_GAIN=20 \
+  bash tools/rust-tcp-sender/brutal-lab/local-benchmark.sh /path/to/sender /path/to/results
+```
+
+默认链路为 2 Gbps、300 ms RTT、10% 正向随机丢包、5 ms 逐包抖动和 1% 显式乱序；三轮配对，30 秒采样。也可设置 `BENCH_LOSS_PCT=0`、`BENCH_JITTER_MS=0`、`BENCH_REORDER_PCT=0` 测无损伤对照，或设置 `BENCH_LOSS_PCT=10` 保持丢包而关闭抖动和乱序。不同算法的速率参数语义不同：Linux TCP Brutal 会根据确认率补偿发包速率，qtcp 固定档为 IP 层总发送预算。按标称 10% 丢包将 Linux 目标设置为 900 Mbps、qtcp 为 1000 Mbps，使预期发包目标接近；实际发包量仍取决于内核丢包估计及包头开销。以有效实收为主指标，同时保留链路实际发送字节、内存和 CPU 统计。无损伤对照时两边目标都设 1000 Mbps。
+
 ## 常规主动发送器：时钟 A/B 对照
 
 这里走常规主动连接的
