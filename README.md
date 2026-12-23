@@ -20,7 +20,7 @@ Smart Brutal 为默认档，BBR Next 为实验档，BBRv1 用于基准对照。
 
 ## 性能测试
 
-双端 qtcp 固定 Brutal 与 Linux [TCP Brutal v2.0.2](https://github.com/HyNetworks/tcp-brutal/releases/tag/v2.0.2) 对比，均为单连接、无额外隧道封装。
+Linux BBR 和 Linux [TCP Brutal v2.0.2](https://github.com/HyNetworks/tcp-brutal/releases/tag/v2.0.2) 分别与双端 qtcp 固定 Brutal 配对测试，均为单连接、无额外隧道封装。
 
 | 测试参数 | 设置 |
 | --- | --- |
@@ -28,38 +28,38 @@ Smart Brutal 为默认档，BBR Next 为实验档，BBRv1 用于基准对照。
 | 链路 | Linux namespace / veth / tc netem，正向 2 Gbps |
 | 基础 RTT | 300 ms |
 | 损伤方向 | 正向；反向不注入丢包、抖动或乱序 |
-| 固定目标速率 | 无损伤：双方 1,000 Mbps；10% 丢包：Linux 实收目标 900 Mbps，qtcp IP 层实发目标 1,000 Mbps |
-| 窗口增益 | 2.0 |
+| 固定目标速率 | 无损伤：TCP Brutal 与 qtcp 均为 1,000 Mbps；10% 丢包：TCP Brutal 实收目标 900 Mbps，qtcp IP 层实发目标 1,000 Mbps；BBR 自动控速 |
+| 窗口增益 | 固定 Brutal 档 2.0；BBR 原生策略 |
 | 发送缓存 / 接收窗口 | 128 MiB / 128 MiB（配置值；Linux 接收缓存记账为 256 MiB） |
 | Linux TCP 内存阈值 | 压力 512 MiB，上限 768 MiB |
 | MTU / 网卡卸载 | 1500 B / 关闭 |
 | 采样 | 控制组单轮 15 秒；正式组三轮 30 秒，均去掉前 2 秒 |
 
-![TCP Brutal 与双端 qtcp 有效吞吐对照](docs/tcp-brutal-goodput.svg)
+![Linux BBR、TCP Brutal 与双端 qtcp 有效吞吐对照](docs/tcp-brutal-goodput.svg)
 
-| 实收吞吐（Mbps） | Linux TCP Brutal | qtcp |
-| --- | ---: | ---: |
-| 无损伤（控制组） | 993.4 | 970.9 |
-| 10% 随机丢包，无抖动或乱序（控制组） | 457.8 | 531.7 |
-| 10% 丢包、5 ms 抖动、1% 乱序（第 1 轮） | 211.2 | 443.8 |
-| 10% 丢包、5 ms 抖动、1% 乱序（第 2 轮） | 161.2 | 441.3 |
-| 10% 丢包、5 ms 抖动、1% 乱序（第 3 轮） | 179.7 | 445.7 |
-| **正式组中位数** | **179.7** | **443.8** |
+| 实收吞吐（Mbps） | Linux BBR | qtcp（BBR 组） | Linux TCP Brutal | qtcp（Brutal 组） |
+| --- | ---: | ---: | ---: | ---: |
+| 无损伤（控制组） | 990.3 | 951.0 | 993.4 | 970.9 |
+| 10% 随机丢包，无抖动或乱序（控制组） | 245.5 | 498.4 | 457.8 | 531.7 |
+| 10% 丢包、5 ms 抖动、1% 乱序（第 1 轮） | 230.1 | 426.1 | 211.2 | 443.8 |
+| 10% 丢包、5 ms 抖动、1% 乱序（第 2 轮） | 226.2 | 446.8 | 161.2 | 441.3 |
+| 10% 丢包、5 ms 抖动、1% 乱序（第 3 轮） | 247.3 | 444.3 | 179.7 | 445.7 |
+| **正式组中位数** | **230.1** | **444.3** | **179.7** | **443.8** |
 
-| 正式组资源指标（三轮中位数） | Linux TCP Brutal | qtcp |
-| --- | ---: | ---: |
-| 正向链路实际发送量（GB/轮） | 1.45 | 2.11 |
-| 正向链路平均发送速率（Mbps，含启动和收尾） | 345.0 | 472.6 |
-| 最长交付停顿（秒） | 1.99 | 0.48 |
-| 发送端 CPU（单核为 100%） | 8.5% | 79.4% |
-| 接收端 CPU（单核为 100%） | 2.2% | 45.7% |
-| 整机 CPU（2 vCPU 合计为 100%） | 26.1% | 71.6% |
-| 发送端内存峰值（MiB） | 149.9 | 157.1 |
-| 接收端内存峰值（MiB） | 160.6 | 129.6 |
+| 正式组资源指标（三轮中位数） | Linux BBR | qtcp（BBR 组） | Linux TCP Brutal | qtcp（Brutal 组） |
+| --- | ---: | ---: | ---: | ---: |
+| 正向链路实际发送量（GB/轮） | 1.17 | 2.12 | 1.45 | 2.11 |
+| 正向链路平均发送速率（Mbps，含启动和收尾） | 277.8 | 474.1 | 345.0 | 472.6 |
+| 最长交付停顿（秒） | 1.52 | 0.47 | 1.99 | 0.48 |
+| 发送端 CPU（单核为 100%） | 8.6% | 80.3% | 8.5% | 79.4% |
+| 接收端 CPU（单核为 100%） | 2.8% | 46.0% | 2.2% | 45.7% |
+| 整机 CPU（2 vCPU 合计为 100%） | 17.1% | 71.2% | 26.1% | 71.6% |
+| 发送端内存峰值（MiB） | 138.7 | 162.6 | 149.9 | 157.1 |
+| 接收端内存峰值（MiB） | 154.8 | 129.6 | 160.6 | 129.6 |
 
-全部通过内容校验，未出现额外本地掉包。目标速率按标称丢包换算，并非强制相等的实际发包速率；不同实收吞吐下的 CPU 占用不是等负载效率对比。
+全部通过内容校验，未出现额外本地掉包。两组 qtcp 实测分别列出，不合并；固定档速率按标称丢包换算，并非强制相等的实际发包速率。不同实收吞吐下的 CPU 占用不是等负载效率对比。
 
-[完整逐轮数据](tools/rust-tcp-sender/brutal-lab/local-benchmark-brutal-results.json) · [复测脚本](tools/rust-tcp-sender/brutal-lab/local-benchmark.sh)
+[BBR 逐轮数据](tools/rust-tcp-sender/brutal-lab/local-benchmark-bbr-results.json) · [TCP Brutal 逐轮数据](tools/rust-tcp-sender/brutal-lab/local-benchmark-brutal-results.json) · [复测脚本](tools/rust-tcp-sender/brutal-lab/local-benchmark.sh)
 
 ## 使用
 

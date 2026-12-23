@@ -22,6 +22,8 @@ sudo env BENCH_LINUX_MODE=linux-brutal BENCH_QTCP_MODE=qtcp-dual-fixed \
 
 默认链路为 2 Gbps、300 ms RTT、10% 正向随机丢包、5 ms 逐包抖动和 1% 显式乱序；三轮配对，30 秒采样。也可设置 `BENCH_LOSS_PCT=0`、`BENCH_JITTER_MS=0`、`BENCH_REORDER_PCT=0` 测无损伤对照，或设置 `BENCH_LOSS_PCT=10` 保持丢包而关闭抖动和乱序。不同算法的速率参数语义不同：Linux TCP Brutal 会根据确认率补偿发包速率，qtcp 固定档为 IP 层总发送预算。按标称 10% 丢包将 Linux 目标设置为 900 Mbps、qtcp 为 1000 Mbps，使预期发包目标接近；实际发包量仍取决于内核丢包估计及包头开销。以有效实收为主指标，同时保留链路实际发送字节、内存和 CPU 统计。无损伤对照时两边目标都设 1000 Mbps。
 
+Linux BBR 对照沿用同一参数，设 `BENCH_LINUX_MODE=linux-bbr`、`BENCH_QTCP_MODE=qtcp-dual-fixed`；BBR 不使用固定目标速率。两种 Linux 基线分别与 qtcp 配对，不合并两批 qtcp 实收。
+
 ## 常规主动发送器：时钟 A/B 对照
 
 这里走常规主动连接的
