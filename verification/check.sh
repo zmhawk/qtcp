@@ -27,3 +27,4 @@ grep -Fq "Version: $release" <<<"$version" || {
 
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/rx_lifecycle.rs
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/receipt_bitmap.rs
+"$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/delivery_sample.rs

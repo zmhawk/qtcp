@@ -4,6 +4,8 @@ use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, vec};
 
 #[path = "../verified/receipt_bitmap.rs"]
 mod receipt_bitmap;
+#[path = "../verified/delivery_sample.rs"]
+mod delivery_sample;
 
 const MAX_RECORDS: usize = 32_768;
 const MAX_RANGES: usize = 1024;
@@ -52,18 +54,7 @@ impl Packet {
             covered: 0,
             words: vec![0; len.div_ceil(64) as usize].into_boxed_slice(),
         });
-        let mut at = (a - start) as usize;
-        let end = (b - start) as usize;
-        let mut fresh = 0u64;
-        while at < end {
-            let off = at % 64;
-            let span = (64 - off).min(end - at);
-            let word = &mut part.words[at / 64];
-            let (updated, added) = receipt_bitmap::add_word(*word, off, span);
-            fresh += u64::from(added);
-            *word = updated;
-            at += span;
-        }
+        let fresh = receipt_bitmap::cover_range(&mut part.words, (a - start) as usize, (b - start) as usize);
         part.covered += fresh;
         let full = part.covered == len;
         if full {
@@ -216,7 +207,10 @@ impl Sampler {
             self.fail_closed(1);
             return;
         };
-        let end = start + len as u64;
+        let Some(end) = start.checked_add(len as u64) else {
+            self.fail_closed(1);
+            return;
+        };
         if start > self.high {
             self.fail_closed(2);
             return;
@@ -359,7 +353,7 @@ impl Sampler {
                 for (mut start, packet) in fifo {
                     if packet.stride == 0 { self.records.push_back((start, packet)); continue; }
                     while start < packet.end {
-                        let end = packet.end.min(start + u64::from(packet.stride));
+                        let end = start + (packet.end - start).min(u64::from(packet.stride));
                         self.records.push_back((start, Packet { end, stride: 0, ..packet }));
                         start = end;
                     }
@@ -398,8 +392,7 @@ impl Sampler {
                 self.counters[7] += 1;
                 continue;
             }
-            if at > p.sent_us {
-                let rtt = (at - p.sent_us) as u64;
+            if let Some(rtt) = delivery_sample::elapsed(at, p.sent_us).filter(|rtt| *rtt != 0) {
                 self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |min| min.min(rtt)));
             }
             if chosen.as_ref().is_none_or(|q| (p.sent_us, p.end) > (q.sent_us, q.end)) {
@@ -468,8 +461,7 @@ impl Sampler {
                     *ambiguous += 1;
                     continue;
                 }
-                if at > p.sent_us {
-                    let rtt = (at - p.sent_us) as u64;
+                if let Some(rtt) = delivery_sample::elapsed(at, p.sent_us).filter(|rtt| *rtt != 0) {
                     *min_rtt = Some(min_rtt.map_or(rtt, |v| v.min(rtt)));
                 }
                 if chosen.as_ref().is_none_or(|q| (p.sent_us, p.end) > (q.sent_us, q.end)) {
@@ -497,8 +489,7 @@ impl Sampler {
                     self.counters[7] += 1;
                     continue;
                 }
-                if at > p.sent_us {
-                    let rtt = (at - p.sent_us) as u64;
+                if let Some(rtt) = delivery_sample::elapsed(at, p.sent_us).filter(|rtt| *rtt != 0) {
                     self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |v| v.min(rtt)));
                 }
                 if chosen.as_ref().is_none_or(|q: &Packet| (p.sent_us, p.end) > (q.sent_us, q.end)) {
@@ -665,8 +656,7 @@ impl Sampler {
                     self.counters[7] += 1;
                     continue;
                 }
-                if at > p.sent_us {
-                    let rtt = (at - p.sent_us) as u64;
+                if let Some(rtt) = delivery_sample::elapsed(at, p.sent_us).filter(|rtt| *rtt != 0) {
                     self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |v| v.min(rtt)));
                 }
                 if chosen.as_ref().is_none_or(|q: &Packet| (p.sent_us, p.end) > (q.sent_us, q.end)) {
@@ -683,24 +673,18 @@ impl Sampler {
             self.app_until = None;
         }
         if let Some(p) = chosen {
-            let ack_us = at.saturating_sub(p.delivered_us);
-            let send_us = p.sent_us.saturating_sub(p.first_send_us);
-            let interval = ack_us.max(send_us);
             self.first_send_us = self.first_send_us.max(p.sent_us);
-            if ack_us <= 0
-                || send_us < 0
-                || interval <= 0
-                || (interval as u64) < self.min_rtt_us.unwrap_or(0)
-            {
-                self.counters[5] += 1;
-            } else {
-                let bytes = self.delivered - p.delivered;
-                let bps = bytes.saturating_mul(8_000_000) / interval as u64;
-                let naive = bytes.saturating_mul(8_000_000) / ack_us as u64;
+            if let (Some((ack_us, interval, rtt_us, send_guard)), Some(bytes)) = (
+                delivery_sample::intervals(at, p.delivered_us, p.sent_us, p.first_send_us,
+                    self.min_rtt_us.unwrap_or(0)),
+                delivery_sample::delta(self.delivered, p.delivered),
+            ) {
+                let bps = delivery_sample::rate(bytes, interval);
+                let naive = delivery_sample::rate(bytes, ack_us);
                 self.last = Some(RateSample {
                     bps,
                     prior: p.delivered,
-                    rtt_us: (at - p.sent_us).max(0) as u64,
+                    rtt_us,
                     app_limited: p.app_limited,
                 });
                 self.counters[3] += 1;
@@ -715,7 +699,9 @@ impl Sampler {
                     self.bins[5] = self.bins[5].saturating_add(bps);
                     self.bins[6] = self.bins[6].max(bps);
                 }
-                self.bins[7] += u64::from(send_us > ack_us);
+                self.bins[7] += u64::from(send_guard);
+            } else {
+                self.counters[5] += 1;
             }
         }
     }
@@ -736,6 +722,95 @@ mod tests {
     use super::*;
     fn us(n: i64) -> Instant {
         Instant::from_micros(n)
+    }
+
+    #[test]
+    fn delivery_rejects_ack_before_selected_send_without_losing_bytes() {
+        for mode in 0..3 {
+            let mut s = Sampler::default();
+            if mode != 0 { s.configure_journal(1 << 20); }
+            if mode == 2 { s.select_fifo(true); }
+            let base = TcpSeqNumber(100);
+            s.sent(base, 100, us(100));
+            s.sent(base + 100, 100, us(1000));
+            s.ack(base + 200, [None; 3], us(500));
+            assert_eq!(s.feedback().0, 200);
+            assert!(s.feedback().2.is_none(), "mode {mode}: ACK before send produced a rate");
+            s.sent(base + 200, 100, us(2000));
+            s.ack(base + 300, [None; 3], us(3000));
+            assert_eq!(s.feedback().0, 300);
+            assert!(s.feedback().2.is_some());
+        }
+    }
+
+    #[test]
+    fn delivery_full_signed_clock_range_is_safe() {
+        for mode in 0..3 {
+            let mut s = Sampler::default();
+            if mode != 0 { s.configure_journal(1 << 20); }
+            if mode == 2 { s.select_fifo(true); }
+            let base = TcpSeqNumber(100);
+            s.sent(base, 100, us(i64::MIN));
+            s.ack(base + 100, [None; 3], us(i64::MAX));
+            assert_eq!(s.feedback().0, 100);
+            assert_eq!(s.feedback().2.unwrap().rtt_us, u64::MAX);
+            assert_eq!(s.min_rtt_us, Some(u64::MAX));
+        }
+    }
+
+    #[test]
+    fn delivery_wide_rate_multiplies_before_dividing_without_underreporting() {
+        let mut s = Sampler::default();
+        // Inject a long-lived snapshot: test arithmetic, not a claim that
+        // this many bytes can be outstanding in a real TCP window.
+        s.delivered = 4_000_000_000_000;
+        let p = Packet { end: 1, sent_us: 10, first_send_us: 0,
+            delivered_us: 0, delivered: 0, app_limited: false,
+            ambiguous: false, used: false, stride: 0 };
+        s.sample_from(Some(p), 1_000_000_000);
+        assert_eq!(s.last.unwrap().bps, 32_000_000_000);
+    }
+
+    #[test]
+    fn delivery_snapshot_excludes_repeated_coverage_across_sack_and_cumulative_ack() {
+        for mode in 0..3 {
+            let mut s = Sampler::default();
+            if mode != 0 { s.configure_journal(1 << 20); }
+            if mode == 2 { s.select_fifo(true); }
+            let base = TcpSeqNumber(i32::MAX - 90);
+            let wire = |n: usize| (base + n).0 as u32;
+            for i in 0..3 { s.sent(base + i * 100, 100, us(100 + 10 * i as i64)); }
+            let reports = [Some((wire(100), wire(165))), Some((wire(150), wire(200))), None];
+            s.ack(base, reports, us(1000));
+            assert_eq!(s.feedback().0, 100);
+            s.ack(base, reports, us(1050));
+            assert_eq!(s.feedback().0, 100);
+            assert!(s.feedback().2.is_none());
+            s.sent(base + 300, 100, us(1100));
+            s.ack(base + 400, [None; 3], us(2000));
+            let (delivered, flight, sample) = s.feedback();
+            assert_eq!((delivered, flight), (400, 0));
+            let sample = sample.unwrap();
+            assert_eq!(sample.prior, 100);
+            assert_eq!(sample.bps, 2_400_000);
+            s.ack(base + 400, [None; 3], us(2100));
+            assert_eq!(s.feedback().0, 400);
+            assert!(s.feedback().2.is_none());
+        }
+    }
+
+    #[test]
+    fn delivery_absolute_send_endpoint_refuses_overflow() {
+        let mut s = Sampler::default();
+        let base = TcpSeqNumber(100);
+        // A synthetic near-u64 lifetime, not a normal wire flight.
+        s.anchor = Some(base);
+        s.cum = u64::MAX - 5;
+        s.high = s.cum;
+        s.delivered = s.cum;
+        s.sent(base, 10, us(1));
+        assert_eq!(s.high, u64::MAX - 5);
+        assert_eq!(s.guard_snap()[0], 1);
     }
 
     #[test]
