@@ -196,8 +196,19 @@ pub struct QStream {
     notify: Arc<Notify>,
     handle: SocketHandle,
     shutdown: bool,
+    admission: connection_admission::PeerAdmission,
 }
 impl QStream {
+    /// Called by the tunnel only after TLS setup and its authorization check.
+    pub(super) fn authorize_peer(&mut self) {
+        self.admission=connection_admission::finish_peer_admission(self.admission,true);
+    }
+
+    fn require_peer_admission(mut self)->Self {
+        self.admission=connection_admission::peer_admission(true);
+        self
+    }
+
     pub fn keep_alive(&self, seconds: u64) -> io::Result<()> {
         let mut shared = self.lock_shared()?;
         if !shared.active.contains_key(&self.handle) { return Err(reset()); }
@@ -235,6 +246,7 @@ impl QStream {
             notify: notify.clone(),
             handle,
             shutdown: false,
+            admission:connection_admission::peer_admission(false),
         }
     }
 }
@@ -512,8 +524,15 @@ impl Drop for QStream {
                 && !rec.dropped {
                 rec.dropped = true;
                 rec.cancel_waiters();
-                // Preserve any queued bytes, including TLS alerts/close_notify.
-                shared.sockets.get_mut::<Socket>(self.handle).close();
+                let socket=shared.sockets.get_mut::<Socket>(self.handle);
+                if connection_admission::abort_unadmitted(self.admission) {
+                    // Failed, timed out or canceled TLS/ACL setup has no
+                    // accepted business stream to drain or wait for.
+                    socket.abort();
+                } else {
+                    // Preserve queued bytes, including orderly close_notify.
+                    socket.close();
+                }
             }
         }
         self.notify.wake();
@@ -528,6 +547,7 @@ pub fn start(
     port: u16,
     limit: usize,
     tuning: Tuning,
+    require_peer_admission: bool,
 ) -> Result<
     (Dialer, async_mpsc::UnboundedReceiver<QStream>),
     Box<dyn std::error::Error + Send + Sync>,
@@ -632,6 +652,7 @@ pub fn start(
                 port,
                 tuning,
                 limit,
+                require_peer_admission,
                 shared: shared.clone(),
                 notify,
                 iface,
@@ -664,6 +685,7 @@ struct Reactor {
     peer: Option<IpAddr>,
     port: u16,
     limit: usize,
+    require_peer_admission: bool,
     shared: Arc<Mutex<Shared>>,
     notify: Arc<Notify>,
     iface: Interface,
@@ -756,7 +778,10 @@ impl Reactor {
                         State::Established | State::CloseWait => {
                             awaiting.swap_remove(i);
                             active.insert(h, Record::default());
-                            new_inbound.push(QStream::new(&self.shared, &self.notify, h));
+                            let stream=QStream::new(&self.shared,&self.notify,h);
+                            new_inbound.push(if self.require_peer_admission {
+                                stream.require_peer_admission()
+                            } else {stream});
                         }
                         State::Closed if sockets.get::<Socket>(h).transport_reclaimable() => {
                             awaiting.swap_remove(i);
@@ -924,6 +949,38 @@ mod stream_tests {
         fn with_socket(&mut self,h:SocketHandle,f:impl FnOnce(&mut Socket<'_>)) {
             f(self.shared.lock().unwrap().sockets.get_mut::<Socket>(h));
         }
+    }
+
+    #[test]
+    fn rejected_unauthenticated_stream_releases_transport_without_waiting_for_fin() {
+        let (mut f,wire)=Fixture::new();
+        // Simulate a TLS setup failure/timeout before any admitted application.
+        drop(wire.require_peer_admission());
+        assert_eq!(f.state(),State::Closed);
+        {
+            let shared=f.shared.lock().unwrap();
+            assert!(shared.active.get(&f.client).unwrap().dropped);
+            assert!(!shared.sockets.get::<Socket>(f.client).transport_reclaimable());
+        }
+        f.pump(false);
+        let shared=f.shared.lock().unwrap();
+        assert!(shared.active.get(&f.client).unwrap().reclaimable(shared.sockets.get::<Socket>(f.client)));
+    }
+
+    #[test]
+    fn authorized_stream_still_uses_graceful_shutdown_and_retains_data() {
+        let (mut f,wire)=Fixture::new();
+        let mut wire=wire.require_peer_admission();
+        wire.authorize_peer();
+        f.with_socket(f.client,|s|assert_eq!(s.send_slice(b"accepted"),Ok(8)));
+        drop(wire);
+        assert_eq!(f.state(),State::FinWait1);
+        f.pump(false);
+        f.with_socket(f.peer,|s| {
+            let mut buf=[0u8;8];
+            assert_eq!(s.recv_slice(&mut buf),Ok(8));
+            assert_eq!(&buf,b"accepted");
+        });
     }
 
     #[test]

@@ -248,6 +248,7 @@ mod linux {
                 TlsConfig::Accept(config) => {
                     let mut tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                     let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
+                    tls.get_mut().0.authorize_peer();
                     let target = match tcp_route(&mut tls, &routing).await? {
                         Egress::Fixed(target) => target,
                         Egress::Reverse(broker) => {
@@ -266,9 +267,10 @@ mod linux {
         match config {
             TlsConfig::Plain => http2::accept(io, routing, group_tuning.h2_window(), Duration::from_secs(heartbeat_secs(group_tuning))).await,
             TlsConfig::Accept(config) => {
-                let tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
+                let mut tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                 verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
                 let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
+                tls.get_mut().0.authorize_peer();
                 http2::accept(tls, routing, group_tuning.h2_window(), Duration::from_secs(heartbeat_secs(group_tuning))).await
             }
             _ => Err("wrong TLS role".into()),
@@ -338,6 +340,7 @@ mod linux {
         let (dialer, mut inbound) = qtcp_stream::start(
             is_dial, &config.interface, config.local_ip, config.peer_ip,
             config.wire_port, config.max_connections, config.tuning,
+            matches!(&config.tls,TlsConfig::Accept(_)),
         )?;
         eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, services={}, forwards={}",
             config.protocol, config.mode, config.local_ip,

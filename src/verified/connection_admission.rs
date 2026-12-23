@@ -26,6 +26,40 @@ pub fn next_port(first:u16,last:u16,current:u16)->u16 {
     if current==last {first} else {current+1}
 }
 
+/// A transport is not yet a usable tunnel until required setup has
+/// succeeded. Pending/rejected setup must not use graceful FIN retirement.
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct PeerAdmission {
+    pub required:bool,
+    pub authorized:bool,
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result.required==required, !result.authorized,
+))]
+pub fn peer_admission(required:bool)->PeerAdmission {
+    PeerAdmission {required,authorized:false}
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result.required==old.required,
+        result.authorized==(old.authorized||verified),
+))]
+pub fn finish_peer_admission(old:PeerAdmission,verified:bool)->PeerAdmission {
+    PeerAdmission {required:old.required,authorized:old.authorized||verified}
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result==(gate.required&&!gate.authorized),
+))]
+pub fn abort_unadmitted(gate:PeerAdmission)->bool {
+    gate.required&&!gate.authorized
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
