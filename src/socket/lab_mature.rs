@@ -428,7 +428,10 @@ impl Engine {
         let mut candidates: Vec<_> = self.tx.iter().filter(|x| !x.sacked && !x.lost
             && !x.tail_probed && ack.rack_window(x.lo, x.len(), win)
             && (x.retries != 0 || (in_recovery && x.lo == ack)))
-            .map(|x| RecoveryTailProbe {seq:x.lo, len:x.len(), sent:x.sent, due:x.sent + delay,retries:x.retries})
+            .filter_map(|x| {
+                let due=rack_timing::deadline(x.sent.total_micros(),delay.total_micros(),0)?;
+                Some(RecoveryTailProbe {seq:x.lo,len:x.len(),sent:x.sent,due:Instant::from_micros(due),retries:x.retries})
+            })
             .collect();
         candidates.sort_unstable_by_key(|p| (p.due, p.seq - ack));
         candidates.into()
@@ -1312,6 +1315,21 @@ mod tests {
         assert!(!e.recovery_tail_candidate_valid(q[0],lo,300));
         assert!(e.recovery_tail_candidate_valid(q[1],lo,300));
         assert_eq!(e.recovery_tail_candidates(lo,300,Duration::from_millis(600)).len(),1);
+    }
+
+    #[test]
+    fn recovery_tail_batch_omits_unreachable_probe_deadlines() {
+        let mut e=Engine::default();
+        let ack=TcpSeqNumber(100);
+        let high=ack+200;
+        e.sent(ack,ack+100,ack,ms(0),ack);
+        e.sent(ack+100,high,ack+100,ms(1),ack);
+        e.sent(ack,ack+100,high,Instant::from_micros(i64::MAX-5),ack);
+        e.sent(ack+100,high,high,Instant::from_micros(i64::MAX-10),ack);
+        let candidates=e.recovery_tail_candidates(ack,200,Duration::from_micros(10));
+        assert_eq!(candidates.len(),1);
+        assert_eq!(candidates[0].seq,ack+100);
+        assert_eq!(candidates[0].due,Instant::from_micros(i64::MAX));
     }
 
     #[test]

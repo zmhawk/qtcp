@@ -264,24 +264,28 @@ impl fmt::Display for State {
 /// set RTO <- 1 second,
 const RTTE_INITIAL_RTO: u16 = 1000;
 
-// Minimum "safety margin" for the RTO that kicks in when the
-// variance gets very low.
-const RTTE_MIN_MARGIN: u32 = 5;
-
-/// K, according to RFC 6298
-const RTTE_K: u32 = 4;
-
 // RFC 6298 (2.4): Whenever RTO is computed, if it is less than 1 second, then the
 // RTO SHOULD be rounded up to 1 second.
 const RTTE_MIN_RTO: u16 = 1000;
 
-// RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
-// seconds
-const RTTE_MAX_RTO: u16 = 60_000;
+#[path = "../verified/tcp_time.rs"]
+mod tcp_time;
 
 /// Convert a user-supplied RTO to milliseconds, clamped to a usable range.
 fn rto_millis(duration: Duration) -> u16 {
-    duration.total_millis().clamp(1, RTTE_MAX_RTO as u64) as u16
+    tcp_time::configured_rto(duration.total_micros())
+}
+
+/// None represents a deadline beyond the signed Instant domain, never an
+/// already-due deadline. Timer variants retain their armed state.
+fn transport_deadline(timestamp:Instant,delay:Duration)->Option<Instant> {
+    tcp_time::deadline(timestamp.total_micros(),delay.total_micros()).map(Instant::from_micros)
+}
+fn transport_due(timestamp:Instant,at:Option<Instant>)->bool {
+    tcp_time::deadline_due(timestamp.total_micros(),at.map(|t|t.total_micros()))
+}
+fn transport_before_rto(at:Instant,rto:Option<Instant>)->bool {
+    tcp_time::before_rto(at.total_micros(),rto.map(|t|t.total_micros()))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -303,6 +307,8 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    // True after a timeout even when doubling is already at the cap.
+    backed_off: bool,
     sample_count: u64,
     min_sample_us: Option<u64>,
 }
@@ -319,6 +325,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            backed_off: false,
             sample_count: 0,
             min_sample_us: None,
         }
@@ -350,24 +357,12 @@ impl RttEstimator {
     }
 
     fn sample(&mut self, new_rtt: u32) {
-        self.sample_count += 1;
-        if self.have_measurement {
-            // RFC 6298 (2.3) When a subsequent RTT measurement R' is made, a host MUST set (...)
-            let diff = (self.srtt as i32 - new_rtt as i32).unsigned_abs();
-            self.rttvar = (self.rttvar * 3 + diff).div_ceil(4);
-            self.srtt = (self.srtt * 7 + new_rtt).div_ceil(8);
-        } else {
-            // RFC 6298 (2.2) When the first RTT measurement R is made, the host MUST set (...)
-            self.have_measurement = true;
-            self.srtt = new_rtt;
-            self.rttvar = new_rtt / 2;
-        }
-
-        // RFC 6298 (2.2), (2.3)
-        let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(self.min_rto as u32, RTTE_MAX_RTO as u32) as u16;
-
-        self.rto_count = 0;
+        self.sample_count=self.sample_count.saturating_add(1);
+        (self.srtt,self.rttvar,self.rto)=tcp_time::update_rtt(self.have_measurement,
+            self.srtt,self.rttvar,new_rtt,self.min_rto);
+        self.have_measurement=true;
+        self.rto_count=0;
+        self.backed_off=false;
 
         tcp_trace!(
             "rtte: sample={:?} srtt={:?} rttvar={:?} rto={:?}",
@@ -396,12 +391,9 @@ impl RttEstimator {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
-            if timestamp >= sent_timestamp {
-                let elapsed = (timestamp - sent_timestamp).total_micros();
-                if elapsed > 0 {
-                    self.min_sample_us = Some(self.min_sample_us.map_or(elapsed, |old| old.min(elapsed)));
-                }
-                self.sample((elapsed / 1000) as u32);
+            if let Some(elapsed)=tcp_time::elapsed_us(timestamp.total_micros(),sent_timestamp.total_micros()) {
+                self.min_sample_us=tcp_time::minimum_sample(self.min_sample_us,elapsed);
+                self.sample(tcp_time::sample_ms(elapsed));
             }
             self.timestamp = None;
         }
@@ -411,18 +403,13 @@ impl RttEstimator {
         // RFC 6298 (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
         // maximum value discussed in (2.5) above may be used to provide
         // an upper bound to this doubling operation.
-        self.rto = (self.rto as u32 * 2).min(RTTE_MAX_RTO as u32) as u16;
-        tcp_trace!("rtte: doubling rto to {:?}", self.rto);
-
-        // RFC 6298: a TCP implementation MAY clear SRTT and RTTVAR after
-        // backing off the timer multiple times as it is likely that the current
-        // SRTT and RTTVAR are bogus in this situation.  Once SRTT and RTTVAR
-        // are cleared, they should be initialized with the next RTT sample
-        // taken per (2.2) rather than using (2.3).
-        self.rto_count += 1;
-        if self.rto_count >= 3 {
-            self.rto_count = 0;
-            self.have_measurement = false;
+        let invalidate=self.rto_count==2;
+        // RFC 6298: three consecutive timeouts invalidate the estimate.
+        (self.rto,self.rto_count,self.have_measurement)=tcp_time::backoff_rto(
+            self.rto,self.rto_count,self.have_measurement);
+        self.backed_off=true;
+        tcp_trace!("rtte: doubling rto to {:?}",self.rto);
+        if invalidate {
             tcp_trace!("rtte: too many retransmissions, clearing srtt, rttvar.");
         }
     }
@@ -531,15 +518,15 @@ enum Timer {
         keep_alive_at: Option<Instant>,
     },
     Retransmit {
-        expires_at: Instant,
+        expires_at: Option<Instant>,
     },
     FastRetransmit,
     ZeroWindowProbe {
-        expires_at: Instant,
+        expires_at: Option<Instant>,
         delay: Duration,
     },
     Close {
-        expires_at: Instant,
+        expires_at: Option<Instant>,
     },
 }
 
@@ -555,16 +542,14 @@ impl Timer {
 
     fn should_keep_alive(&self, timestamp: Instant) -> bool {
         match *self {
-            Timer::Idle {
-                keep_alive_at: Some(keep_alive_at),
-            } if timestamp >= keep_alive_at => true,
+            Timer::Idle { keep_alive_at } => transport_due(timestamp,keep_alive_at),
             _ => false,
         }
     }
 
     fn should_retransmit(&self, timestamp: Instant) -> bool {
         match *self {
-            Timer::Retransmit { expires_at } if timestamp >= expires_at => true,
+            Timer::Retransmit { expires_at } => transport_due(timestamp,expires_at),
             Timer::FastRetransmit => true,
             _ => false,
         }
@@ -572,36 +557,31 @@ impl Timer {
 
     fn should_close(&self, timestamp: Instant) -> bool {
         match *self {
-            Timer::Close { expires_at } if timestamp >= expires_at => true,
+            Timer::Close { expires_at } => transport_due(timestamp,expires_at),
             _ => false,
         }
     }
 
     fn should_zero_window_probe(&self, timestamp: Instant) -> bool {
         match *self {
-            Timer::ZeroWindowProbe { expires_at, .. } if timestamp >= expires_at => true,
+            Timer::ZeroWindowProbe { expires_at, .. } => transport_due(timestamp,expires_at),
             _ => false,
         }
     }
 
     fn poll_at(&self) -> PollAt {
         match *self {
-            Timer::Idle {
-                keep_alive_at: Some(keep_alive_at),
-            } => PollAt::Time(keep_alive_at),
-            Timer::Idle {
-                keep_alive_at: None,
-            } => PollAt::Ingress,
-            Timer::ZeroWindowProbe { expires_at, .. } => PollAt::Time(expires_at),
-            Timer::Retransmit { expires_at, .. } => PollAt::Time(expires_at),
+            Timer::Idle { keep_alive_at: expires_at }
+            | Timer::ZeroWindowProbe { expires_at, .. }
+            | Timer::Retransmit { expires_at }
+            | Timer::Close { expires_at } => expires_at.map_or(PollAt::Ingress,PollAt::Time),
             Timer::FastRetransmit => PollAt::Now,
-            Timer::Close { expires_at } => PollAt::Time(expires_at),
         }
     }
 
     fn set_for_idle(&mut self, timestamp: Instant, interval: Option<Duration>) {
         *self = Timer::Idle {
-            keep_alive_at: interval.map(|interval| timestamp + interval),
+            keep_alive_at: interval.and_then(|interval|transport_deadline(timestamp,interval)),
         }
     }
 
@@ -621,7 +601,7 @@ impl Timer {
 
     fn rewind_keep_alive(&mut self, timestamp: Instant, interval: Option<Duration>) {
         if let Timer::Idle { keep_alive_at } = self {
-            *keep_alive_at = interval.map(|interval| timestamp + interval)
+            *keep_alive_at = interval.and_then(|interval|transport_deadline(timestamp,interval))
         }
     }
 
@@ -632,7 +612,7 @@ impl Timer {
             | Timer::Retransmit { .. }
             | Timer::ZeroWindowProbe { .. } => {
                 *self = Timer::Retransmit {
-                    expires_at: timestamp + delay,
+                    expires_at: transport_deadline(timestamp,delay),
                 }
             }
             Timer::Close { .. } => (),
@@ -645,22 +625,22 @@ impl Timer {
 
     fn set_for_close(&mut self, timestamp: Instant) {
         *self = Timer::Close {
-            expires_at: timestamp + CLOSE_DELAY,
+            expires_at: transport_deadline(timestamp,CLOSE_DELAY),
         }
     }
 
     fn set_for_zero_window_probe(&mut self, timestamp: Instant, delay: Duration) {
         *self = Timer::ZeroWindowProbe {
-            expires_at: timestamp + delay,
+            expires_at: transport_deadline(timestamp,delay),
             delay,
         }
     }
 
     fn rewind_zero_window_probe(&mut self, timestamp: Instant) {
         if let Timer::ZeroWindowProbe { mut delay, .. } = *self {
-            delay = (delay * 2).min(Duration::from_millis(RTTE_MAX_RTO as _));
+            delay=Duration::from_micros(tcp_time::zero_probe_backoff(delay.total_micros()));
             *self = Timer::ZeroWindowProbe {
-                expires_at: timestamp + delay,
+                expires_at: transport_deadline(timestamp,delay),
                 delay,
             }
         }
@@ -1561,9 +1541,8 @@ impl<'a> Socket<'a> {
     /// retransmit timer has not backed off.
     pub fn set_initial_rto(&mut self, duration: Duration) {
         let initial_rto = rto_millis(duration);
-        if !self.rtte.have_measurement && self.rtte.rto == self.rtte.initial_rto {
-            self.rtte.rto = initial_rto;
-        }
+        self.rtte.rto=tcp_time::initial_rto_change(self.rtte.rto,self.rtte.initial_rto,
+            initial_rto,self.rtte.have_measurement,self.rtte.backed_off);
         self.rtte.initial_rto = initial_rto;
     }
 
@@ -4066,12 +4045,12 @@ impl<'a> Socket<'a> {
             let m = self.lab_mature.as_ref()?;
             if m.has_loss() || m.waiting_for_rto_head() { return None; }
             if let Some(p) = self.lab_tlp.recovery_probes.front() {
-                return (p.due < expires_at).then_some((p.seq, p.len, p.due));
+                return transport_before_rto(p.due,expires_at).then_some((p.seq,p.len,p.due));
             }
             if self.lab_tlp.recovery_probe_head == Some(self.local_seq_no) { return None; }
             let (seq, len, sent) = m.recovery_tail_head(self.local_seq_no, self.remote_win_len)?;
-            let at = sent + Duration::from_millis(u64::from(self.rtte.srtt).max(1) * 2);
-            return (at < expires_at).then_some((seq, len, at));
+            let at=transport_deadline(sent,Duration::from_millis(u64::from(self.rtte.srtt).max(1)*2))?;
+            return transport_before_rto(at,expires_at).then_some((seq,len,at));
         }
         #[cfg(not(feature = "alloc"))]
         None
@@ -4138,9 +4117,9 @@ impl<'a> Socket<'a> {
         if self.local_seq_no >= last_start {
             delay += LAB_TLP_ACK_DELAY;
         }
-        let at = t.anchor? + delay;
+        let at=transport_deadline(t.anchor?,delay)?;
         // Preserve this stack's RTO at ties / until a valid RTT exists.
-        (at < expires_at).then_some(at)
+        transport_before_rto(at,expires_at).then_some(at)
     }
 
     fn lab_rack_deadline(&self) -> Option<(Instant, usize)> {
@@ -6273,8 +6252,8 @@ impl<'a> Socket<'a> {
             } else if self.lab_tlp.enabled && self.lab_brutal.is_some()
                 && self.controlled_peer_sack_active() && self.rtte.have_measurement
             {
-                self.lab_tlp.fin_probe_at = Some(cx.now() +
-                    Duration::from_millis(u64::from(self.rtte.srtt).max(1) * 2));
+                self.lab_tlp.fin_probe_at=transport_deadline(cx.now(),
+                    Duration::from_millis(u64::from(self.rtte.srtt).max(1)*2));
             }
         }
 
@@ -7212,7 +7191,7 @@ mod test {
         s.remote_last_seq = LOCAL_SEQ + 1 + 1;
         s.remote_seq_no = REMOTE_SEQ + 1 + 1;
         s.timer = Timer::Retransmit {
-            expires_at: Instant::from_millis_const(1000),
+            expires_at: Some(Instant::from_millis_const(1000)),
         };
         s
     }
@@ -7225,7 +7204,7 @@ mod test {
             s.remote_last_ack = Some(REMOTE_SEQ + 1 + 1);
         }
         s.timer = Timer::Close {
-            expires_at: Instant::from_secs(1) + CLOSE_DELAY,
+            expires_at: Some(Instant::from_secs(1) + CLOSE_DELAY),
         };
         s
     }
@@ -10558,7 +10537,7 @@ mod test {
         assert_eq!(
             s.timer,
             Timer::Close {
-                expires_at: Instant::from_secs(5) + CLOSE_DELAY
+                expires_at: Some(Instant::from_secs(5) + CLOSE_DELAY)
             }
         );
     }
@@ -12338,7 +12317,7 @@ mod test {
         // a distinct recovery head must still be eligible.
         s.lab_tlp.last_sample = s.rtte.sample_count;
         let at = s.lab_recovery_tail_probe().unwrap().2;
-        assert!(at < match rto { Timer::Retransmit{expires_at} => expires_at, _ => panic!("RTO not armed") });
+        assert!(at < match rto { Timer::Retransmit{expires_at:Some(at)} => at, _ => panic!("RTO not armed") });
         recv(&mut s, at, |result| {
             let packet = result.expect("recovery-tail probe");
             assert_eq!(packet.seq_number,start);
@@ -12486,7 +12465,7 @@ mod test {
             recv!(s, time 100, Ok(TcpRepr { seq_number:start, ack_number:Some(peer), payload:b"foo", ..RECV_TEMPL }));
             // Give this already-running timer priority over TLP.
             s.timer = Timer::Retransmit {
-                expires_at: Instant::from_millis(1100),
+                expires_at: Some(Instant::from_millis(1100)),
             };
             assert_eq!(s.lab_tlp_deadline(), None);
             recv_nothing!(s, time 1099);
@@ -16148,6 +16127,125 @@ mod test {
         assert!(r.should_retransmit(Instant::from_millis(1301)));
         r.set_for_idle(Instant::from_millis(1301), None);
         assert!(!r.should_retransmit(Instant::from_millis(1350)));
+    }
+
+    #[test]
+    fn rtte_samples_once_across_wrap_and_never_samples_a_canceled_retry() {
+        let mut r=RttEstimator::default();
+        let base=TcpSeqNumber(i32::MAX-50);
+        r.on_send(Instant::from_millis(100),base);
+        r.on_send(Instant::from_millis(101),base+100);
+        r.on_ack(Instant::from_millis(199),base-1);
+        assert_eq!(r.sample_count,0);
+        r.on_ack(Instant::from_millis(200),base);
+        r.on_ack(Instant::from_millis(201),base);
+        assert_eq!(r.sample_count,1);
+        assert_eq!(r.min_sample_us,Some(100_000));
+        r.on_send(Instant::from_millis(210),base+100);
+        assert!(r.timestamp.is_none()); // Old sequence frontier.
+        r.on_send(Instant::from_millis(220),base+200);
+        r.on_retransmit();
+        r.on_ack(Instant::from_millis(300),base+200);
+        assert_eq!(r.sample_count,1);
+        r.on_send(Instant::from_millis(310),base+300);
+        r.on_ack(Instant::from_millis(300),base+300); // Clock rollback.
+        assert_eq!(r.sample_count,1);
+        assert_eq!(r.min_sample_us,Some(100_000));
+        assert!(r.timestamp.is_none());
+    }
+
+    #[test]
+    fn rtte_extreme_samples_keep_rto_and_smoothed_values_bounded() {
+        let mut r=RttEstimator::default();
+        r.sample(u32::MAX);
+        assert_eq!(r.srtt,u32::MAX);
+        assert_eq!(r.rttvar,u32::MAX/2);
+        assert_eq!(r.retransmission_timeout(),Duration::from_millis(60_000));
+        let old_var=r.rttvar as u64;
+        r.sample(1);
+        assert_eq!(r.srtt,(7*u64::from(u32::MAX)+1).div_ceil(8) as u32);
+        assert_eq!(r.rttvar,(3*old_var+u64::from(u32::MAX-1)).div_ceil(4) as u32);
+        assert_eq!(r.retransmission_timeout(),Duration::from_millis(60_000));
+    }
+
+    #[test]
+    fn rtte_elapsed_full_clock_domain_never_panics_or_wraps_to_short_rtt() {
+        let mut r=RttEstimator::default();
+        let seq=TcpSeqNumber(5);
+        r.on_send(Instant::from_micros(i64::MIN),seq);
+        r.on_ack(Instant::from_micros(i64::MAX),seq);
+        assert_eq!(r.min_sample_us,Some(u64::MAX));
+        assert_eq!(r.srtt,u32::MAX);
+        assert_eq!(r.retransmission_timeout(),Duration::from_millis(60_000));
+    }
+
+    #[test]
+    fn rtte_elapsed_millisecond_conversion_cannot_wrap_to_zero() {
+        let mut r=RttEstimator::default();
+        let seq=TcpSeqNumber(5);
+        r.on_send(Instant::ZERO,seq);
+        r.on_ack(Instant::from_micros((i64::from(u32::MAX)+1)*1000),seq);
+        assert_eq!(r.srtt,u32::MAX);
+        assert_eq!(r.retransmission_timeout(),Duration::from_millis(60_000));
+    }
+
+    #[test]
+    fn rtte_capped_backoff_is_not_undone_by_reconfiguring_initial_rto() {
+        let mut s=socket_established();
+        s.set_initial_rto(Duration::from_millis(60_000));
+        for _ in 0..3 {s.rtte.on_rto();}
+        assert_eq!(s.rtte.rto_count,0);
+        s.set_initial_rto(Duration::from_millis(50));
+        assert_eq!(s.rtte.retransmission_timeout(),Duration::from_millis(60_000));
+        s.reset();
+        assert_eq!(s.rtte.retransmission_timeout(),Duration::from_millis(50));
+    }
+
+    #[test]
+    fn tcp_timer_unreachable_deadlines_never_fire_early() {
+        let near=Instant::from_micros(i64::MAX-10);
+        let last=Instant::from_micros(i64::MAX);
+        let delay=Duration::from_micros(11);
+        let mut timer=Timer::new();
+        timer.set_for_retransmit(near,delay);
+        assert!(timer.is_retransmit());
+        assert!(!timer.should_retransmit(last));
+        assert_eq!(timer.poll_at(),PollAt::Ingress);
+        timer.set_for_close(near);
+        assert!(!timer.should_close(last));
+        assert_eq!(timer.poll_at(),PollAt::Ingress);
+        timer.set_for_idle(near,Some(delay));
+        assert!(!timer.should_keep_alive(last));
+        assert_eq!(timer.poll_at(),PollAt::Ingress);
+        timer.set_for_zero_window_probe(near,delay);
+        assert!(timer.is_zero_window_probe());
+        assert!(!timer.should_zero_window_probe(last));
+        assert_eq!(timer.poll_at(),PollAt::Ingress);
+    }
+
+    #[test]
+    fn tcp_timer_exact_final_clock_tick_is_still_reachable() {
+        let mut timer=Timer::new();
+        let start=Instant::from_micros(i64::MIN);
+        let end=Instant::from_micros(i64::MAX);
+        timer.set_for_retransmit(start,Duration::MAX);
+        assert_eq!(timer.poll_at(),PollAt::Time(end));
+        assert!(!timer.should_retransmit(Instant::from_micros(i64::MAX-1)));
+        assert!(timer.should_retransmit(end));
+        timer.set_for_close(Instant::from_micros(i64::MAX-1));
+        let close=timer;
+        timer.set_for_retransmit(start,Duration::ZERO);
+        assert_eq!(timer,close); // A close timer cannot become a retransmit timer.
+        assert!(!timer.should_close(end));
+    }
+
+    #[test]
+    fn tcp_timer_zero_window_backoff_cannot_overflow_before_capping() {
+        let mut timer=Timer::new();
+        timer.set_for_zero_window_probe(Instant::ZERO,Duration::MAX);
+        assert!(!timer.should_zero_window_probe(Instant::ZERO));
+        timer.rewind_zero_window_probe(Instant::ZERO);
+        assert_eq!(timer.poll_at(),PollAt::Time(Instant::from_millis(60_000)));
     }
 
     #[test]
