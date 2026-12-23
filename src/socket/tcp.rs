@@ -3239,6 +3239,11 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn set_lab_mature(&mut self, enabled: bool) {
+        // Replacing the recovery engine invalidates all optional snapshots.
+        // Keep already transmitted duplicate flight accounting intact.
+        self.lab_tlp.recovery_probes.clear();
+        if let Some(q)=self.lab_bbr_copies.as_mut() {q.discard_pending();}
+        if let Some(q)=self.lab_brutal.as_mut().and_then(|b|b.repair_copies.as_mut()) {q.discard_pending();}
         self.lab_mature = enabled.then(|| alloc::boxed::Box::new(lab_mature::Engine::default()));
     }
 
@@ -3806,7 +3811,7 @@ impl<'a> Socket<'a> {
         let t = *q.pending.front()?;
         if t.expired(now) ||
             !self.local_seq_no.rack_window(t.seq,t.len,self.remote_win_len.min(self.tx_queued())) ||
-            m.next_exact_retransmit_number(t.seq, t.len).is_none() {
+            !m.repair_record_matches(t.seq,t.len,t.record_id) {
             // Dispatch prunes acknowledged or expired work before selecting.
             return None;
         }
@@ -5403,7 +5408,7 @@ impl<'a> Socket<'a> {
         if let (Some(q), Some(m)) = (self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut())),
                                      self.lab_mature.as_ref()) {
             let ack = self.local_seq_no;
-            q.prune(cx.now(), |t| t.seq >= ack && m.next_exact_retransmit_number(t.seq, t.len).is_some());
+            q.prune(cx.now(), |t| t.seq >= ack && m.repair_record_matches(t.seq,t.len,t.record_id));
         }
         #[cfg(feature = "alloc")]
         let model_window = (!pace_hold && self.lab_mature_head())
@@ -6066,18 +6071,18 @@ impl<'a> Socket<'a> {
                     let frontier = self.remote_last_seq + i * wire_mss;
                     let q = self.lab_bbr_copies.as_mut().or_else(|| self.lab_brutal.as_mut().and_then(|b| b.repair_copies.as_mut()));
                     let prior = if q.is_some() && lo < frontier {
-                        m.next_exact_retransmit_number(lo, part.len())
+                        m.exact_repair_record(lo,part.len())
                     } else { None };
                     m.sent(lo, lo + part.len(), frontier, cx.now(), self.local_seq_no);
                     if m.recovery_identity_lost(self.lab_sparse_tx.as_ref().is_some_and(|q|q.has_freed_holes())) {
                         self.abort();
                         return Ok(());
                     }
-                    if let (Some(q), Some(attempt)) = (q, prior) {
+                    if let (Some(q),Some((attempt,record_id)))=(q,prior) {
                         let feedback = if attempt >= 2 && q.feedback_target.is_some() {
                             m.copy_loss_feedback.as_ref().and_then(|f| f.snapshot(cx.now()).0)
                         } else { None };
-                        q.arm(lo, part.len(), self.local_seq_no, attempt, cx.now(), feedback);
+                        q.arm_record(lo,part.len(),self.local_seq_no,attempt,record_id,cx.now(),feedback);
                     }
                 }
             }

@@ -29,6 +29,8 @@ const TRACKED: usize = 8192;
 struct Segment {
     lo: TcpSeqNumber,
     hi: TcpSeqNumber,
+    record_id: u64,
+    attempt_id: u64,
     first_sent: Instant,
     sent: Instant,
     sacked: bool,
@@ -45,6 +47,7 @@ pub(super) struct RecoveryTailProbe {
     pub(super) sent: Instant,
     pub(super) due: Instant,
     retries: u8,
+    attempt_id: u64,
 }
 
 impl Segment {
@@ -241,6 +244,8 @@ impl FastHead {
 #[derive(Debug, Default)]
 pub(super) struct Engine {
     tx: VecDeque<Segment>,
+    // Never reused during RTO fallback; zero disables optional snapshots.
+    identity_counter: u64,
     pub(super) ack_profile: Option<Box<AckProfile>>,
     pub(super) unsacked_index: Option<Box<UnsackedIndex>>,
     pub(super) unsacked_bits: Option<Box<UnsackedBits>>,
@@ -407,7 +412,7 @@ impl Engine {
         // even though a later retransmission is still missing.
         let in_recovery = self.in_recovery();
         self.tx.front().filter(|x| !x.sacked && !x.lost && ack.rack_window(x.lo, x.len(), win)
-            && !x.tail_probed && (in_recovery || x.retries != 0))
+            && !x.tail_probed && x.attempt_id!=0 && (in_recovery || x.retries != 0))
             .map(|x| (x.lo, x.len(), x.sent))
     }
 
@@ -421,11 +426,11 @@ impl Engine {
         }
         let in_recovery = self.in_recovery();
         let mut candidates: Vec<_> = self.tx.iter().filter(|x| !x.sacked && !x.lost
-            && !x.tail_probed && ack.rack_window(x.lo, x.len(), win)
+            && !x.tail_probed && x.attempt_id!=0 && ack.rack_window(x.lo, x.len(), win)
             && (x.retries != 0 || (in_recovery && x.lo == ack)))
             .filter_map(|x| {
                 let due=rack_timing::deadline(x.sent.total_micros(),delay.total_micros(),0)?;
-                Some(RecoveryTailProbe {seq:x.lo,len:x.len(),sent:x.sent,due:Instant::from_micros(due),retries:x.retries})
+                Some(RecoveryTailProbe {seq:x.lo,len:x.len(),sent:x.sent,due:Instant::from_micros(due),retries:x.retries,attempt_id:x.attempt_id})
             })
             .collect();
         candidates.sort_unstable_by_key(|p| (p.due, p.seq - ack));
@@ -438,7 +443,7 @@ impl Engine {
         }
         self.tx.binary_search_by(|x| if x.lo == p.seq { core::cmp::Ordering::Equal } else if x.lo < p.seq { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }).ok().is_some_and(|i| {
             let x = &self.tx[i];
-            rack_record::probe_matches(x.lo==p.seq,x.len(),p.len,x.sent.total_micros(),
+            rack_record::identity_matches(x.attempt_id,p.attempt_id) && rack_record::probe_matches(x.lo==p.seq,x.len(),p.len,x.sent.total_micros(),
                 p.sent.total_micros(),x.retries,p.retries,x.sacked,x.lost,x.tail_probed)
         })
     }
@@ -446,6 +451,7 @@ impl Engine {
     pub(super) fn recovery_tail_probe_sent(&mut self, p: RecoveryTailProbe) {
         if let Ok(i) = self.tx.binary_search_by(|x| if x.lo == p.seq { core::cmp::Ordering::Equal } else if x.lo < p.seq { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }) {
             let x=&mut self.tx[i];
+            if !rack_record::identity_matches(x.attempt_id,p.attempt_id) {return;}
             let len=x.len();
             rack_record::consume_probe(x.lo==p.seq,len,p.len,x.sent.total_micros(),
                 p.sent.total_micros(),x.retries,p.retries,x.sacked,x.lost,&mut x.tail_probed);
@@ -457,9 +463,12 @@ impl Engine {
             .map(|s| rack_record::next_retry(s.retries))
     }
     /// Exact, currently missing range in the ordinary retransmission journal.
-    pub(super) fn next_exact_retransmit_number(
-        &self, lo: TcpSeqNumber, len: usize,
-    ) -> Option<u8> {
+    #[cfg(test)]
+    pub(super) fn next_exact_retransmit_number(&self,lo:TcpSeqNumber,len:usize)->Option<u8> {
+        self.exact_repair_record(lo,len).map(|(attempt,_)|attempt)
+    }
+
+    pub(super) fn exact_repair_record(&self,lo:TcpSeqNumber,len:usize)->Option<(u8,u64)> {
         if self.until.is_some() { return None; }
         let i = self.tx.binary_search_by(|s| {
             if s.lo == lo { core::cmp::Ordering::Equal }
@@ -468,6 +477,12 @@ impl Engine {
         }).ok()?;
         let r = &self.tx[i];
         rack_record::retry_number(r.lo==lo,r.len(),len,r.sacked,r.retries)
+            .map(|attempt|(attempt,r.record_id))
+    }
+
+    pub(super) fn repair_record_matches(&self,lo:TcpSeqNumber,len:usize,id:u64)->bool {
+        self.exact_repair_record(lo,len)
+            .is_some_and(|(_,current)|rack_record::identity_matches(current,id))
     }
 
     pub(super) fn repair_rtt(&self) -> Option<u64> {
@@ -683,9 +698,12 @@ impl Engine {
                 index.ordinals.insert(index.front + self.tx.len() as u64);
             }
             if let Some(bits) = self.unsacked_bits.as_mut() { bits.push(self.tx.len()); }
+            let identity=rack_record::allocate_identity(&mut self.identity_counter);
             self.tx.push_back(Segment {
                 lo,
                 hi,
+                record_id:identity,
+                attempt_id:identity,
                 first_sent: now,
                 sent: now,
                 retries: 0,
@@ -737,6 +755,7 @@ impl Engine {
             self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
                 Some(tx.first_sent.total_micros()), now.total_micros());
             tx.sent = now;
+            tx.attempt_id=rack_record::allocate_identity(&mut self.identity_counter);
             tx.retries = rack_record::next_retry(tx.retries);
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             self.counts[1] += 1;
@@ -1348,11 +1367,82 @@ mod tests {
     }
 
     #[test]
+    fn stale_tail_probe_rejected_after_saturated_retry_with_equal_time() {
+        let mut e=Engine::default();
+        let lo=TcpSeqNumber(100);
+        e.sent(lo,lo+100,lo,ms(0),lo);
+        e.sent(lo,lo+100,lo+100,ms(300),lo);
+        // Fault-injected counter boundary; successful attempts may share a
+        // polling timestamp. A saturated retry count is not an identity.
+        e.tx[0].retries=u8::MAX;
+        let old=e.recovery_tail_candidates(lo,100,Duration::from_millis(600))[0];
+        assert!(e.recovery_tail_candidate_valid(old,lo,100));
+        e.sent(lo,lo+100,lo+100,ms(300),lo);
+        assert!(!e.recovery_tail_candidate_valid(old,lo,100));
+        e.recovery_tail_probe_sent(old);
+        assert!(e.recovery_tail_head(lo,100).is_some());
+    }
+
+    #[test]
+    fn fallback_and_wire_reuse_do_not_match_old_repair_identity() {
+        let mut e=Engine::default();
+        let lo=TcpSeqNumber(-40);
+        let hi=lo+100;
+        e.sent(lo,hi,lo,ms(0),lo);
+        let (_,old)=e.exact_repair_record(lo,100).unwrap();
+        let mut copies=super::super::lab_brutal::RepairCopies::new(2,Duration::from_millis(8),Duration::from_millis(1000));
+        copies.arm_record(lo,100,lo,2,old,ms(100),None);
+        assert_eq!(copies.pending.len(),1);
+        e.sent(lo,hi,hi,ms(100),lo);
+        let probe=e.recovery_tail_candidates(lo,100,Duration::from_millis(600))[0];
+        assert!(e.repair_record_matches(lo,100,old));
+        e.sent(lo,hi,hi,ms(101),lo);
+        // Normal retries do not cancel the still-useful copy train.
+        assert!(e.repair_record_matches(lo,100,old));
+        copies.prune(ms(102),|t|e.repair_record_matches(t.seq,t.len,t.record_id));
+        assert_eq!(copies.pending.len(),1);
+        e.rto(lo,hi);
+        let mut board=LabSackBoard::default();
+        board.observe(hi,hi,[None;3]);
+        e.acknowledge(hi,lo,ms(200),&board,[None;3],100);
+        // Fault-injected reuse of wire coordinates after an entire wrap.
+        e.sent(lo,hi,lo,ms(0),lo);
+        e.sent(lo,hi,hi,ms(100),lo);
+        let (_,new)=e.exact_repair_record(lo,100).unwrap();
+        assert_ne!(old,new);
+        assert!(!e.repair_record_matches(lo,100,old));
+        assert!(e.repair_record_matches(lo,100,new));
+        copies.prune(ms(201),|t|e.repair_record_matches(t.seq,t.len,t.record_id));
+        assert!(copies.pending.is_empty());
+        assert_eq!(copies.stats[6],2);
+        assert!(!e.recovery_tail_candidate_valid(probe,lo,100));
+        e.recovery_tail_probe_sent(probe);
+        assert!(e.recovery_tail_head(lo,100).is_some());
+    }
+
+    #[test]
+    fn identity_exhaustion_does_not_disable_normal_repairs() {
+        let mut e=Engine {identity_counter:u64::MAX-1,..Engine::default()};
+        let lo=TcpSeqNumber(100);
+        let hi=lo+100;
+        e.sent(lo,hi,lo,ms(0),lo);
+        assert_eq!(e.exact_repair_record(lo,100),Some((1,u64::MAX)));
+        e.sent(lo,hi,hi,ms(100),lo);
+        assert!(e.recovery_tail_candidates(lo,100,Duration::from_millis(600)).is_empty());
+        assert!(e.repair_record_matches(lo,100,u64::MAX));
+        e.sent(hi,hi+100,hi,ms(101),lo);
+        assert_eq!(e.exact_repair_record(hi,100),Some((1,0)));
+        assert!(!e.repair_record_matches(hi,100,0));
+        assert!(e.force_head()==false); // previously retransmitted head remains tracked
+        assert_eq!(e.tx.len(),2);
+    }
+
+    #[test]
     fn stale_tail_probe_beyond_serial_half_space_is_rejected() {
         let mut e=Engine::default();
         let ack=TcpSeqNumber(5);
         e.sent(ack,ack+100,ack,ms(0),ack);
-        let p=RecoveryTailProbe {seq:ack+i32::MAX as usize,len:1,sent:ms(0),due:ms(1),retries:0};
+        let p=RecoveryTailProbe {seq:ack+i32::MAX as usize,len:1,sent:ms(0),due:ms(1),retries:0,attempt_id:1};
         assert!(!e.recovery_tail_candidate_valid(p,ack,100));
     }
 

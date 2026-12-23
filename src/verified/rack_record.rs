@@ -11,6 +11,31 @@ use vstd::prelude::*;
 ))]
 pub fn next_retry(old:u8)->u8 { old.saturating_add(1) }
 
+/// Nonzero identities never wrap within one recovery engine lifetime.
+/// Exhaustion disables optional snapshot work, not the normal repair.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures if *old(counter)==u64::MAX {
+        result==0 && *final(counter)==u64::MAX
+    } else {
+        result as int==*old(counter) as int+1 && result>0 && *final(counter)==result
+    },
+))]
+pub fn allocate_identity(counter:&mut u64)->u64 {
+    match counter.checked_add(1) {
+        Some(id)=>{*counter=id;id}
+        None=>0,
+    }
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result==(current!=0 && current==expected),
+))]
+pub fn identity_matches(current:u64,expected:u64)->bool {
+    current!=0 && current==expected
+}
+
 /// Under the journal's contiguous-record invariant, matching both endpoints
 /// and absence of a discarded prefix establishes complete flight coverage.
 #[inline]

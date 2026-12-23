@@ -228,6 +228,7 @@ impl HeadCopy {
 pub(super) struct RepairTrain {
     pub(super) seq: TcpSeqNumber,
     pub(super) len: usize,
+    pub(super) record_id:u64,
     pub(super) due: Instant,
     expires: Option<i64>,
     remaining: u8,
@@ -266,9 +267,15 @@ impl RepairCopies {
         self.feedback_cap = cap;
     }
 
+    #[cfg(test)]
     pub(super) fn arm(&mut self, seq: TcpSeqNumber, len: usize, ack: TcpSeqNumber,
                       attempt: u8, now: Instant, feedback_ppm: Option<u32>) {
-        if !repair_budget::should_arm(attempt, len) { return; }
+        self.arm_record(seq,len,ack,attempt,1,now,feedback_ppm);
+    }
+
+    pub(super) fn arm_record(&mut self,seq:TcpSeqNumber,len:usize,ack:TcpSeqNumber,
+                      attempt:u8,record_id:u64,now:Instant,feedback_ppm:Option<u32>) {
+        if record_id==0 || !repair_budget::should_arm(attempt,len) {return;}
         let extras = if let Some(target) = self.feedback_target {
             let n = if let Some(ppm) = feedback_ppm {
                 let budget = feedback_copy_budget(ppm, target);
@@ -292,9 +299,15 @@ impl RepairCopies {
         self.stats[3] += u64::from(extras);
         let expires=repair_budget::copy_time(now.total_micros(),self.lifetime.total_micros());
         if let Some(due)=repair_budget::copy_due(now.total_micros(),self.spacing.total_micros(),expires) {
-            self.pending.push_back(RepairTrain {seq,len,due:Instant::from_micros(due),expires,remaining:extras});
+            self.pending.push_back(RepairTrain {seq,len,record_id,due:Instant::from_micros(due),expires,remaining:extras});
         } else {
             self.stats[6]+=u64::from(extras);
+        }
+    }
+
+    pub(super) fn discard_pending(&mut self) {
+        while let Some(train)=self.pending.pop_front() {
+            self.stats[6]=self.stats[6].saturating_add(u64::from(train.remaining));
         }
     }
 
