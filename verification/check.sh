@@ -22,3 +22,4 @@ grep -Fq "Version: $release" <<<"$version" || {
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/sparse_memory.rs
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/sparse_layout.rs
 "$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/rx_ring.rs
+"$VERUS" --no-cheating --cfg qtcp_verus --crate-type lib src/verified/rx_assembly.rs

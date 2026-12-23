@@ -13,12 +13,9 @@ impl fmt::Display for TooManyHolesError {
 
 impl core::error::Error for TooManyHolesError {}
 
-/// A contiguous chunk of absent data, followed by a contiguous chunk of present data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Contig {
-    hole_size: usize,
-    data_size: usize,
-}
+#[path = "../verified/rx_assembly.rs"]
+mod rx_assembly;
+use rx_assembly::Contig;
 
 impl fmt::Display for Contig {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -51,43 +48,8 @@ impl defmt::Format for Contig {
 }
 
 impl Contig {
-    const fn empty() -> Contig {
-        Contig {
-            hole_size: 0,
-            data_size: 0,
-        }
-    }
-
-    fn hole_and_data(hole_size: usize, data_size: usize) -> Contig {
-        Contig {
-            hole_size,
-            data_size,
-        }
-    }
-
-    fn has_hole(&self) -> bool {
-        self.hole_size != 0
-    }
-
-    fn has_data(&self) -> bool {
-        self.data_size != 0
-    }
-
-    fn total_size(&self) -> usize {
-        self.hole_size + self.data_size
-    }
-
-    fn shrink_hole_by(&mut self, size: usize) {
-        self.hole_size -= size;
-    }
-
-    fn shrink_hole_to(&mut self, size: usize) {
-        debug_assert!(self.hole_size >= size);
-
-        let total_size = self.total_size();
-        self.hole_size = size;
-        self.data_size = total_size - size;
-    }
+    fn has_hole(&self) -> bool { self.hole_size != 0 }
+    fn has_data(&self) -> bool { self.data_size != 0 }
 }
 
 /// A buffer (re)assembler.
@@ -96,6 +58,7 @@ impl Contig {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Assembler {
     contigs: [Contig; ASSEMBLER_MAX_SEGMENT_COUNT],
+    used: usize,
 }
 
 impl fmt::Display for Assembler {
@@ -127,7 +90,7 @@ impl defmt::Format for Assembler {
 }
 
 // Invariant on Assembler::contigs:
-// - There's an index `i` where all contigs before have data, and all contigs after don't (are unused).
+// - All contigs before `used` have data; all following slots are empty.
 // - All contigs with data must have hole_size != 0, except the first.
 
 impl Assembler {
@@ -136,11 +99,13 @@ impl Assembler {
         const EMPTY: Contig = Contig::empty();
         Assembler {
             contigs: [EMPTY; ASSEMBLER_MAX_SEGMENT_COUNT],
+            used: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.contigs.fill(Contig::empty());
+        self.used = 0;
     }
 
     fn front(&self) -> Contig {
@@ -153,167 +118,44 @@ impl Assembler {
         if front.has_hole() { 0 } else { front.data_size }
     }
 
-    fn back(&self) -> Contig {
-        self.contigs[self.contigs.len() - 1]
-    }
-
     /// Return whether the assembler contains no data.
     pub fn is_empty(&self) -> bool {
-        !self.front().has_data()
+        self.used == 0
     }
 
-    /// Remove a contig at the given index.
-    fn remove_contig_at(&mut self, at: usize) {
-        debug_assert!(self.contigs[at].has_data());
-
-        if self.contigs.get(at + 1).is_none_or(|c| !c.has_data()) {
-            self.contigs[at] = Contig::empty();
-            return;
-        }
-        let used = self.contigs.partition_point(Contig::has_data);
-        self.contigs.copy_within(at + 1..used, at);
-        self.contigs[used - 1] = Contig::empty();
-    }
-
-    /// Add a contig at the given index, and return a pointer to it.
-    fn add_contig_at(&mut self, at: usize) -> Result<&mut Contig, TooManyHolesError> {
-        if self.back().has_data() {
-            return Err(TooManyHolesError);
-        }
-
-        let used = self.contigs.partition_point(Contig::has_data);
-        // Only move the occupied prefix, not thousands of unused slots.
-        self.contigs.copy_within(at..used, at + 1);
-        self.contigs[at] = Contig::empty();
-        Ok(&mut self.contigs[at])
-    }
-
-    /// Add a new contiguous range to the assembler,
-    /// or return `Err(TooManyHolesError)` if too many discontinuities are already recorded.
-    pub fn add(&mut self, mut offset: usize, size: usize) -> Result<(), TooManyHolesError> {
-        if size == 0 {
-            return Ok(());
-        }
-
-        let mut i = 0;
-
-        // Find index of the contig containing the start of the range.
-        loop {
-            if i == self.contigs.len() {
-                // The new range is after all the previous ranges, but there/s no space to add it.
-                return Err(TooManyHolesError);
-            }
-            let contig = &mut self.contigs[i];
-            if !contig.has_data() {
-                // The new range is after all the previous ranges. Add it.
-                *contig = Contig::hole_and_data(offset, size);
-                return Ok(());
-            }
-            if offset <= contig.total_size() {
-                break;
-            }
-            offset -= contig.total_size();
-            i += 1;
-        }
-
-        let contig = &mut self.contigs[i];
-        if offset < contig.hole_size {
-            // Range starts within the hole.
-
-            if offset + size < contig.hole_size {
-                // Range also ends within the hole.
-                let new_contig = self.add_contig_at(i)?;
-                new_contig.hole_size = offset;
-                new_contig.data_size = size;
-
-                // Previous contigs[index] got moved to contigs[index+1]
-                self.contigs[i + 1].shrink_hole_by(offset + size);
-                return Ok(());
-            }
-
-            // The range being added covers both a part of the hole and a part of the data
-            // in this contig, shrink the hole in this contig.
-            contig.shrink_hole_to(offset);
-        }
-
-        // coalesce contigs to the right.
-        let mut j = i + 1;
-        while j < self.contigs.len()
-            && self.contigs[j].has_data()
-            && offset + size >= self.contigs[i].total_size() + self.contigs[j].hole_size
-        {
-            self.contigs[i].data_size += self.contigs[j].total_size();
-            j += 1;
-        }
-        let shift = j - i - 1;
-        if shift != 0 {
-            for x in i + 1..self.contigs.len() {
-                if !self.contigs[x].has_data() {
-                    break;
-                }
-
-                self.contigs[x] = self
-                    .contigs
-                    .get(x + shift)
-                    .copied()
-                    .unwrap_or_else(Contig::empty);
-            }
-        }
-
-        if offset + size > self.contigs[i].total_size() {
-            // The added range still extends beyond the current contig. Increase data size.
-            let left = offset + size - self.contigs[i].total_size();
-            self.contigs[i].data_size += left;
-
-            // Decrease hole size of the next, if any.
-            if i + 1 < self.contigs.len() && self.contigs[i + 1].has_data() {
-                self.contigs[i + 1].hole_size -= left;
-            }
-        }
-
+    /// Add a new contiguous range to the assembler. Reject an isolated
+    /// range when all slots are occupied, or a nonrepresentable endpoint,
+    /// without changing any existing range.
+    pub fn add(&mut self, offset: usize, size: usize) -> Result<(), TooManyHolesError> {
+        self.used = rx_assembly::insert(&mut self.contigs, self.used, offset, size)
+            .ok_or(TooManyHolesError)?;
         Ok(())
     }
 
     /// Remove a contiguous range from the front of the assembler.
     /// If no such range, return 0.
     pub fn remove_front(&mut self) -> usize {
-        let front = self.front();
-        if front.has_hole() || !front.has_data() {
-            0
-        } else {
-            self.remove_contig_at(0);
-            debug_assert!(front.data_size > 0);
-            front.data_size
-        }
+        let (used, count) = rx_assembly::pop_front(&mut self.contigs, self.used);
+        self.used = used;
+        count
     }
 
-    /// Add a segment, then remove_front.
-    ///
-    /// This is equivalent to calling `add` then `remove_front` individually,
-    /// except it's guaranteed to not fail when offset = 0.
-    /// This is required for TCP: we must never drop the next expected segment, or
-    /// the protocol might get stuck.
+    /// Add a segment, then remove_front. The in-order path cannot exhaust
+    /// the range slots because it can immediately deliver the leading data.
     pub fn add_then_remove_front(
         &mut self,
         offset: usize,
         size: usize,
     ) -> Result<usize, TooManyHolesError> {
-        // This is the only case where a segment at offset=0 would cause the
-        // total amount of contigs to rise (and therefore can potentially cause
-        // a TooManyHolesError). Handle it in a way that is guaranteed to succeed.
-        if offset == 0 && size < self.contigs[0].hole_size {
-            self.contigs[0].hole_size -= size;
-            return Ok(size);
-        }
-
-        self.add(offset, size)?;
-        Ok(self.remove_front())
+        let (used, count) = rx_assembly::insert_then_pop(&mut self.contigs, self.used, offset, size)
+            .ok_or(TooManyHolesError)?;
+        self.used = used;
+        Ok(count)
     }
 
     /// Iterate over all of the contiguous data ranges.
     ///
-    /// Returns `(offset, size)` tuples for each contiguous data range, where
-    /// offset is relative to the start of the assembler.
+    /// Returns half-open `(start, end)` tuples relative to the assembler head.
     ///
     ///    Data        Hole        Data
     /// |--- 100 ---|--- 200 ---|--- 100 ---|
@@ -321,7 +163,7 @@ impl Assembler {
     /// Would return the ranges: ``(0, 100), (300, 400)``
     pub fn iter_data(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         let mut offset = 0;
-        self.contigs.iter().take_while(|c| c.has_data()).map(move |contig| {
+        self.contigs[..self.used].iter().map(move |contig| {
             offset += contig.hole_size;
             let left = offset;
             offset += contig.data_size;
@@ -346,7 +188,7 @@ mod test {
                     data_size,
                 };
             }
-            Assembler { contigs }
+            Assembler { used: contigs.iter().take_while(|c| c.has_data()).count(), contigs }
         }
     }
 
@@ -400,6 +242,19 @@ mod test {
             }
         }
         assert!(rejected > 0);
+    }
+
+    #[test]
+    fn overflowing_receive_range_is_rejected_transactionally() {
+        let mut a = Assembler::new();
+        assert_eq!(a.add(usize::MAX,1), Err(TooManyHolesError));
+        assert!(a.is_empty());
+        a.add(4, 8).unwrap();
+        let old = a.clone();
+        assert_eq!(a.add(5, usize::MAX), Err(TooManyHolesError));
+        assert_eq!(a, old);
+        assert_eq!(a.add_then_remove_front(usize::MAX,2), Err(TooManyHolesError));
+        assert_eq!(a, old);
     }
 
     #[test]
