@@ -811,13 +811,14 @@ impl Engine {
         &mut self, ack: TcpSeqNumber, prev_ack: TcpSeqNumber, now: Instant,
         board: &LabSackBoard, reports: [Option<(u32, u32)>; 3], mss: usize,
     ) {
-        self.acknowledge_shared(ack, prev_ack, now, board, reports, mss, None);
+        self.acknowledge_shared(ack, prev_ack, now, board, reports, mss, None, true);
     }
 
     pub(super) fn acknowledge_shared(
         &mut self, ack: TcpSeqNumber, prev_ack: TcpSeqNumber, now: Instant,
         board: &LabSackBoard, reports: [Option<(u32, u32)>; 3], mss: usize,
         journal: Option<&super::lab_delivery::Sampler>,
+        timestamp_free: bool,
     ) {
         if ack < prev_ack {
             return;
@@ -885,10 +886,8 @@ impl Engine {
             }
             // Never mistake a quick ACK of the older copy for evidence
             // about when a retransmission sent later left the network.
-            if now >= x.sent
-                && (x.retries == 0 || (retrans_evidence
-                    && min_rtt.is_some_and(|min| rack_timing::elapsed(now.total_micros(), x.sent.total_micros())
-                        .is_some_and(|sample| sample >= min.total_micros()))))
+            if rack_timing::delivery_time_evidence(now.total_micros(),x.sent.total_micros(),
+                x.retries!=0,retrans_evidence,timestamp_free,min_rtt.map(|min|min.total_micros()))
                 && best.is_none_or(|(time, end)| rack_timing::newer(x.sent.total_micros(), time.total_micros(), x.hi > end))
             {
                 best = Some((x.sent, x.hi));
@@ -2438,6 +2437,23 @@ mod tests {
             let board = LabSackBoard::default();
             e.acknowledge(start + 100, start, ms(now), &board, [None; 3], 100);
             assert_eq!(e.latest.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn retransmitted_receipt_remains_valid_without_timing_evidence() {
+        for (allowed,known,time,expected) in [(false,true,ms(201),false),
+            (true,false,ms(201),false), (true,true,ms(199),false),(true,true,ms(200),true)] {
+            let start=TcpSeqNumber(i32::MAX-50);
+            let end=start+100;
+            let mut e=Engine{rack_retrans_evidence:true,
+                min_rtt:known.then(||Duration::from_millis(100)),..Engine::default()};
+            e.sent(start,end,start,ms(1),start);
+            e.sent(start,end,end,ms(100),start);
+            e.acknowledge_shared(end,start,time,&LabSackBoard::default(),[None;3],100,None,allowed);
+            assert!(e.tx.is_empty());
+            assert_eq!(e.latest.is_some(),expected);
+            assert_eq!(e.pipe(),0);
         }
     }
 

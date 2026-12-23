@@ -3536,7 +3536,8 @@ impl<'a> Socket<'a> {
         // window after three SACKed segments, and forcing the missing head
         // on duplicate ACKs. Disable both for the production time-based RACK
         // profile, without removing the fallback for unavailable recovery.
-        self.set_lab_rack_loss_options(config.rack_packet_shortcuts, false);
+        // Time-based repair evidence is independent of legacy packet shortcuts.
+        self.set_lab_rack_loss_options(config.rack_packet_shortcuts, true);
         self.lab_mature.as_mut().unwrap().fast_head = if config.rack_packet_shortcuts {
             lab_mature::FastHead::Always
         } else {
@@ -4759,6 +4760,7 @@ impl<'a> Socket<'a> {
                         recovery_reports,
                         self.remote_mss,
                         self.lab_delivery.as_deref().filter(|obs| obs.shares_receipts()),
+                        self.tsval_generator.is_none() && repr.timestamp.is_none(),
                     );
                 }
                 #[cfg(feature = "alloc")]
@@ -12290,7 +12292,7 @@ mod test {
         assert_eq!(s.lab_second_copy_probability_inputs(), Some([100_000, 10]));
         let m = s.lab_mature.as_ref().unwrap();
         assert!(m.copy_loss_feedback.is_some());
-        assert!(!m.rack_sack_threshold && !m.rack_retrans_evidence);
+        assert!(!m.rack_sack_threshold && m.rack_retrans_evidence);
         assert_eq!(m.fast_head, lab_mature::FastHead::Never);
         assert!(m.preserve_on_rto && m.rack_rto_age && !m.rack_rto_zero_reo);
     }
@@ -12312,6 +12314,7 @@ mod test {
                 let seq=s.local_seq_no;
                 let m=s.lab_mature.as_mut().unwrap();
                 assert_eq!(m.rack_sack_threshold,enabled);
+                assert!(m.rack_retrans_evidence);
                 assert_eq!(m.fast_head.allows(false),enabled);
                 m.sent(seq,seq+10,seq,Instant::ZERO,seq);
                 assert!(s.lab_model_mature_fast_head());

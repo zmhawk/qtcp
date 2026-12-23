@@ -37,6 +37,23 @@ pub fn elapsed(now:i64,sent:i64)->Option<u64> {
     if now < sent { None } else { Some((now as i128-sent as i128) as u64) }
 }
 
+/// RFC 8985 section 6.2's timestamp-free heuristic: a newly received
+/// acknowledgment of a retransmitted interval is plausible timing evidence
+/// only when a positive measured minimum RTT has elapsed since the repair.
+/// This does not prove which copy arrived; it can only schedule recovery.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> now>=sent && (!retransmitted || (enabled && timestamp_free
+        && match minimum { Some(min)=>min>0 && now as int-sent as int>=min as int,None=>false})),
+))]
+pub fn delivery_time_evidence(now:i64,sent:i64,retransmitted:bool,enabled:bool,timestamp_free:bool,minimum:Option<u64>)->bool {
+    match elapsed(now,sent) {
+        None=>false,
+        Some(rtt)=> !retransmitted || (enabled && timestamp_free
+            && match minimum {Some(min)=>min>0 && rtt>=min,None=>false}),
+    }
+}
+
 // RACK's actual time deadline: an unrepresentably distant event is not
 // already due. In the normal domain this is exactly sent + RTT + REO.
 #[inline]
