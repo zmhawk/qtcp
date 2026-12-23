@@ -17,6 +17,9 @@ mod sack_delta;
 #[path = "../verified/rack_record.rs"]
 mod rack_record;
 
+#[path = "../verified/copy_feedback.rs"]
+mod copy_feedback;
+
 const TRACKED: usize = 8192;
 
 #[derive(Debug)]
@@ -75,47 +78,21 @@ impl Segment {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct FeedbackBin {
-    tick: i64,
-    stats: [u64; 4],
-}
-
 /// Sender-inferred loss from confirmed or retransmitted original records.
 /// Two seconds of resolved attempts; no guesses from an idle/stale window.
 #[derive(Debug, Default)]
 pub(super) struct CopyLossFeedback {
-    bins: [FeedbackBin; 4],
-    totals: [u64; 4],
+    window: copy_feedback::FeedbackWindow,
 }
 
 impl CopyLossFeedback {
-    fn tick(now: Instant) -> i64 { now.total_micros().div_euclid(500_000) }
-
     fn add(&mut self, now: Instant, sample: [u64; 4]) {
-        if sample == [0; 4] { return; }
-        let tick = Self::tick(now);
-        let bin = &mut self.bins[tick.rem_euclid(4) as usize];
-        if bin.tick != tick { *bin = FeedbackBin { tick, stats: [0; 4] }; }
-        for (i, n) in sample.into_iter().enumerate() {
-            bin.stats[i] += n;
-            self.totals[i] += n;
-        }
+        if sample==[0;4] {return;}
+        copy_feedback::add_tick(&mut self.window,copy_feedback::tick(now.total_micros()),sample);
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> (Option<u32>, [u64; 4], [u64; 4]) {
-        let tick = Self::tick(now);
-        let mut recent = [0u64; 4];
-        for bin in &self.bins {
-            if (0..4).contains(&(tick - bin.tick)) {
-                for (n, x) in recent.iter_mut().zip(bin.stats) { *n += x; }
-            }
-        }
-        let den = recent[0] + recent[1];
-        let ppm = if den >= 128 {
-            Some(((u128::from(recent[1]) * 1_000_000 + u128::from(den / 2)) / u128::from(den)) as u32)
-        } else { None };
-        (ppm, recent, self.totals)
+        copy_feedback::snapshot_tick(&self.window,copy_feedback::tick(now.total_micros()))
     }
 }
 
@@ -1576,6 +1553,63 @@ mod tests {
         assert_eq!(e.lost_head_with_credit(seq, 100, 99), None);
         assert_eq!(e.lost_head_with_credit(seq + 1, 100, 100), None);
         assert_eq!(e.lost_head_with_credit(seq, 100, 100), Some((seq, 100)));
+    }
+
+    #[test]
+    fn copy_feedback_clock_rollback_cannot_erase_a_newer_bucket() {
+        let mut f=CopyLossFeedback::default();
+        f.add(ms(2000),[127,1,0,0]);
+        // A backwards timestamp aliases the same modulo-four bucket.
+        f.add(ms(0),[0,128,0,0]);
+        assert_eq!(f.snapshot(ms(0)),(None,[0;4],[127,129,0,0]));
+        assert_eq!(f.snapshot(ms(2000)),(Some(7813),[127,1,0,0],[127,129,0,0]));
+        f.add(ms(2500),[128,0,0,0]);
+        assert_eq!(f.snapshot(ms(2500)),(Some(3906),[255,1,0,0],[255,129,0,0]));
+    }
+
+    #[test]
+    fn copy_feedback_ack_history_preserves_newer_samples_across_clock_rollback() {
+        let start=TcpSeqNumber(i32::MAX-40);
+        let middle=start+12_800;
+        let high=middle+12_800;
+        let mut e=Engine {copy_loss_feedback:Some(Box::default()),..Engine::default()};
+        for i in 0..128 {
+            let lo=start+i*100;
+            e.sent(lo,lo+100,lo,ms(0),start);
+        }
+        e.acknowledge(middle,start,ms(2000),&LabSackBoard::default(),[None;3],100);
+        assert_eq!(e.copy_loss_feedback.as_ref().unwrap().snapshot(ms(2000)),
+            (Some(0),[128,0,0,0],[128,0,0,0]));
+        // Confirm a second flight after a rolled-back clock observation.
+        for i in 0..128 {
+            let lo=middle+i*100;
+            e.sent(lo,lo+100,lo,ms(0),middle);
+        }
+        e.acknowledge(high,middle,ms(0),&LabSackBoard::default(),[None;3],100);
+        e.acknowledge(high,high,ms(0),&LabSackBoard::default(),[None;3],100);
+        let f=e.copy_loss_feedback.as_ref().unwrap();
+        assert_eq!(f.snapshot(ms(0)),(None,[0;4],[256,0,0,0]));
+        assert_eq!(f.snapshot(ms(2000)),(Some(0),[128,0,0,0],[256,0,0,0]));
+    }
+
+    #[test]
+    fn copy_feedback_wide_denominator_keeps_the_exact_ratio() {
+        let mut f=CopyLossFeedback::default();
+        f.add(ms(0),[u64::MAX,0,0,0]);
+        f.add(ms(500),[0,u64::MAX,0,0]);
+        assert_eq!(f.snapshot(ms(500)),
+            (Some(500_000),[u64::MAX,u64::MAX,0,0],[u64::MAX,u64::MAX,0,0]));
+    }
+
+    #[test]
+    fn copy_feedback_saturates_lifetime_counts_but_not_the_recent_ratio() {
+        let mut f=CopyLossFeedback::default();
+        f.add(ms(0),[u64::MAX,u64::MAX,0,0]);
+        f.add(ms(1),[1,0,0,0]); // A full bucket cannot wrap.
+        f.add(ms(500),[u64::MAX,0,0,0]); // Ratio uses the wide sum, not clipped display.
+        assert_eq!(f.snapshot(ms(500)),
+            (Some(333_333),[u64::MAX,u64::MAX,0,0],[u64::MAX,u64::MAX,0,0]));
+        assert_eq!(f.snapshot(ms(2500)),(None,[0;4],[u64::MAX,u64::MAX,0,0]));
     }
 
     #[test]
