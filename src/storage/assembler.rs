@@ -357,6 +357,52 @@ mod test {
     }
 
     #[test]
+    fn receive_assembler_preserves_all_admitted_ranges_until_contiguous_delivery() {
+        // A reference per-byte receipt map, not an alternate interval algorithm.
+        // Failed admission must leave the ENTIRE old state unchanged.
+        const W: usize = 97;
+        let mut rng = 0x28aa_76b1_04c9_52d3u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as usize
+        };
+        let mut rejected = 0;
+        for _ in 0..128 {
+            let mut a = Assembler::new();
+            let mut present = [false; W];
+            for _ in 0..512 {
+                let start = next() % W;
+                let n = (next() % 13 + 1).min(W - start);
+                let old = a.clone();
+                match a.add_then_remove_front(start, n) {
+                    Ok(delivered) => {
+                        present[start..start+n].fill(true);
+                        let prefix = present.iter().take_while(|&&x| x).count();
+                        assert_eq!(delivered, prefix);
+                        present.copy_within(prefix.., 0);
+                        present[W-prefix..].fill(false);
+                    }
+                    Err(_) => {
+                        rejected += 1;
+                        assert_ne!(start, 0, "must accept the next expected byte");
+                        assert_eq!(a, old);
+                    }
+                }
+                let mut actual = [false; W];
+                for (lo, hi) in a.iter_data() {
+                    assert!(lo < hi && hi <= W);
+                    assert!(actual[lo..hi].iter().all(|&x| !x));
+                    actual[lo..hi].fill(true);
+                }
+                assert_eq!(actual, present);
+            }
+        }
+        assert!(rejected > 0);
+    }
+
+    #[test]
     fn test_new() {
         let assr = Assembler::new();
         assert_eq!(assr, contigs![]);

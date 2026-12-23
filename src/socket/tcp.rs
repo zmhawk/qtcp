@@ -5018,6 +5018,16 @@ impl<'a> Socket<'a> {
             return None;
         }
 
+        // Receipt must never precede storage admission. In normal operation
+        // the advertised receive window already imposes this bound, but use
+        // the actual current storage as the last authority before modifying
+        // the assembler (and advertising any SACK blocks).
+        if payload_offset > self.rx_buffer.window()
+            || payload_len > self.rx_buffer.window() - payload_offset
+        {
+            return Some(self.ack_reply(ip_repr, repr));
+        }
+
         let assembler_was_empty = self.assembler.is_empty();
 
         // Try adding payload octets to the assembler.
@@ -8661,6 +8671,92 @@ mod test {
                 })
             );
         }
+    }
+
+    #[test]
+    fn receive_never_sacks_bytes_beyond_actual_storage() {
+        let mut s = socket_established_with_buffer_sizes(64, 16);
+        s.remote_has_sack = true;
+        let base = REMOTE_SEQ + 1;
+        // Fault-inject a stale advertised window larger than physical storage.
+        // Normal socket window calculation must not create this state.
+        s.remote_last_win = 32;
+        let reply = send(&mut s, Instant::from_millis(1), &TcpRepr {
+            seq_number: base+15,
+            ack_number: Some(LOCAL_SEQ+1),
+            payload: b"xy",
+            ..SEND_TEMPL
+        }).unwrap();
+        assert_eq!(reply.ack_number, Some(base));
+        assert_eq!(reply.sack_ranges, [None,None,None]);
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.recv_queue(), 0);
+        assert_eq!(reply.window_len, 16);
+    }
+
+    #[test]
+    fn irrevocable_receive_retains_reported_bytes_through_full_assembler_and_wrap() {
+        use crate::config::ASSEMBLER_MAX_SEGMENT_COUNT;
+        let slots = ASSEMBLER_MAX_SEGMENT_COUNT;
+        // Use a non-power-of-two ring to exercise physical wrap independently
+        // of serial wrap. Unit tests use four ranges; the hosted integration
+        // test exercises all 8192 production ranges.
+        let cap = 2 * slots + 17;
+        let mut s = socket_established_with_buffer_sizes(64, cap);
+        s.remote_has_sack = true;
+        s.set_ack_delay(None);
+        let base = TcpSeqNumber(-9);
+        s.remote_seq_no = base;
+        s.remote_last_ack = Some(base);
+        s.remote_last_win = s.scaled_window();
+        assert_eq!(s.irrevocable_sack_receive_version(), Some(IRREVOCABLE_SACK_V1));
+        let stream: Vec<u8> = (0..3 * cap).map(|i| ((i * 37 + i / 251) % 251) as u8).collect();
+        let mut ts = 0;
+        let mut receive = |s: &mut TestSocket, off: usize, n: usize| {
+            ts += 1;
+            send(s, Instant::from_millis(ts), &TcpRepr {
+                seq_number: base + off,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &stream[off..off+n],
+                ..SEND_TEMPL
+            })
+        };
+        // Keep a few contiguous bytes unread, then make the assembler full
+        // with isolated out-of-order bytes. Every one is actually SACKed.
+        receive(&mut s, 0, 7);
+        let mut delivered = vec![0; 5];
+        assert_eq!(s.recv_slice(&mut delivered).unwrap(), 5);
+        assert_eq!(delivered, stream[..5]);
+        for i in 0..slots {
+            let off = 8 + i * 2;
+            let reply = receive(&mut s, off, 1).unwrap();
+            assert_eq!(reply.sack_ranges[0], Some(((base+off).0 as u32, (base+off+1).0 as u32)));
+        }
+        let drops = s.lab_rx_assembler_drops();
+        receive(&mut s, 8 + slots*2, 1);
+        assert_eq!(s.lab_rx_assembler_drops(), drops+1);
+        // Consume previously contiguous data while all SACKed bytes remain
+        // out of order, then fill only the missing bytes; never retransmit
+        // any SACKed byte. A lost promise would corrupt the read or stall it.
+        let mut pair = [0; 2];
+        assert_eq!(s.recv_slice(&mut pair).unwrap(), 2);
+        assert_eq!(pair, stream[5..7]);
+        for i in 0..slots {
+            let off = 7 + i*2;
+            receive(&mut s, off, 1);
+            assert_eq!(s.recv_slice(&mut pair).unwrap(), 2);
+            assert_eq!(pair, stream[off..off+2]);
+        }
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.recv_queue(), 0);
+        // The next valid range crosses the physical ring boundary after
+        // previous application reads, and serial numbers already wrapped.
+        let off = 7 + slots*2;
+        receive(&mut s, off+4, 8);
+        receive(&mut s, off, 4);
+        let mut rest = [0; 12];
+        assert_eq!(s.recv_slice(&mut rest).unwrap(), 12);
+        assert_eq!(rest, stream[off..off+12]);
     }
 
     #[test]

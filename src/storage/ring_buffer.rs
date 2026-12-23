@@ -9,6 +9,9 @@ use crate::storage::Resettable;
 
 use super::{Empty, Full};
 
+#[path = "../verified/rx_ring.rs"]
+mod rx_ring;
+
 /// A ring buffer.
 ///
 /// This ring buffer implementation provides many ways to interact with it:
@@ -93,21 +96,14 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.window() == 0
     }
 
-    /// Shorthand for `(self.read + idx) % self.capacity()` with an
-    /// additional check to ensure that the capacity is not zero.
+    /// Circular address for a bounded logical coordinate, including an empty ring.
     fn get_idx(&self, idx: usize) -> usize {
-        let len = self.capacity();
-        if len > 0 {
-            (self.read_at + idx) % len
-        } else {
-            0
-        }
+        rx_ring::ring_index(self.capacity(), self.read_at, idx)
     }
 
-    /// Shorthand for `(self.read + idx) % self.capacity()` with no
-    /// additional checks to ensure the capacity is not zero.
+    /// Circular address when the caller has already reserved capacity.
     fn get_idx_unchecked(&self, idx: usize) -> usize {
-        (self.read_at + idx) % self.capacity()
+        rx_ring::ring_index(self.capacity(), self.read_at, idx)
     }
 }
 
@@ -244,11 +240,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         let max_size = cmp::min(self.len(), capacity - self.read_at);
         let (size, result) = f(&mut self.storage[self.read_at..self.read_at + max_size]);
         assert!(size <= max_size);
-        self.read_at = if capacity > 0 {
-            (self.read_at + size) % capacity
-        } else {
-            0
-        };
+        self.read_at = rx_ring::ring_index(capacity, self.read_at, size);
         self.length -= size;
         (size, result)
     }
@@ -294,23 +286,10 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Return the largest contiguous slice of unallocated buffer elements starting
     /// at the given offset past the last allocated element, and up to the given size.
     #[must_use]
-    pub fn get_unallocated(&mut self, offset: usize, mut size: usize) -> &mut [T] {
-        let start_at = self.get_idx(self.length + offset);
-        // We can't access past the end of unallocated data.
-        if offset > self.window() {
-            return &mut [];
-        }
-        // We can't enqueue more than there is free space.
-        let clamped_window = self.window() - offset;
-        if size > clamped_window {
-            size = clamped_window
-        }
-        // We can't contiguously enqueue past the end of the storage.
-        let until_end = self.capacity() - start_at;
-        if size > until_end {
-            size = until_end
-        }
-
+    pub fn get_unallocated(&mut self, offset: usize, size: usize) -> &mut [T] {
+        let (start_at, size) = rx_ring::unallocated_chunk(
+            self.capacity(), self.read_at, self.length, offset, size,
+        );
         &mut self.storage[start_at..start_at + size]
     }
 
@@ -322,19 +301,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     where
         T: Copy,
     {
-        let (size_1, offset, data) = {
-            let slice = self.get_unallocated(offset, data.len());
-            let slice_len = slice.len();
-            slice.copy_from_slice(&data[..slice_len]);
-            (slice_len, offset + slice_len, &data[slice_len..])
-        };
-        let size_2 = {
-            let slice = self.get_unallocated(offset, data.len());
-            let slice_len = slice.len();
-            slice.copy_from_slice(&data[..slice_len]);
-            slice_len
-        };
-        size_1 + size_2
+        rx_ring::write_unallocated(&mut self.storage, self.read_at, self.length, offset, data)
     }
 
     /// Enqueue the given number of unallocated buffer elements.
@@ -350,11 +317,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// at the given offset past the first allocated element, and up to the given size.
     #[must_use]
     pub fn get_allocated(&self, offset: usize, mut size: usize) -> &[T] {
-        let start_at = self.get_idx(offset);
         // We can't read past the end of the allocated data.
         if offset > self.length {
             return &mut [];
         }
+        let start_at = self.get_idx(offset);
         // We can't read more than we have allocated.
         let clamped_length = self.length - offset;
         if size > clamped_length {
@@ -710,6 +677,45 @@ mod test {
             buf.copy_from_slice(b"ABCD");
         }
         assert_eq!(&ring.storage[..], b"ABCDEFGHIJKL");
+    }
+
+    #[test]
+    fn ring_write_matches_bytewise_reference_for_all_small_layouts() {
+        for cap in 0..=12usize {
+            let original: Vec<u8> = (0..cap).map(|x| x as u8 + 128).collect();
+            let data: Vec<u8> = (0..=cap).map(|x| x as u8).collect();
+            for head in 0..cap.max(1) {
+                for len in 0..=cap {
+                    for offset in 0..=cap+1 {
+                        for requested in 0..=cap+1 {
+                            let mut ring = RingBuffer::new(original.clone());
+                            ring.read_at = head;
+                            ring.length = len;
+                            let mut want = original.clone();
+                            let expected = requested.min((cap-len).saturating_sub(offset));
+                            for i in 0..expected {
+                                want[(head+len+offset+i)%cap] = data[i];
+                            }
+                            assert_eq!(ring.write_unallocated(offset,&data[..requested]),expected);
+                            assert_eq!(&ring.storage[..],&want);
+                            assert_eq!(ring.read_at,head);
+                            assert_eq!(ring.length,len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalid_ring_offsets_do_not_overflow_or_mutate() {
+        let mut ring = RingBuffer::new(vec![0; 7]);
+        assert_eq!(ring.enqueue_slice(b"abc"), 3);
+        assert_eq!(ring.dequeue_many(1), b"a");
+        assert!(ring.get_unallocated(usize::MAX, 1).is_empty());
+        assert!(ring.get_allocated(usize::MAX, 1).is_empty());
+        assert_eq!(ring.write_unallocated(usize::MAX, b"x"), 0);
+        assert_eq!(ring.dequeue_many(2), b"bc");
     }
 
     #[test]
