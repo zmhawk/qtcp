@@ -3605,7 +3605,7 @@ impl<'a> Socket<'a> {
             || !(5..=100).contains(&gain_tenths) || historical_bps==Some(0) {
             return false;
         }
-        let initial=historical_bps.map_or(fallback_bps, |x| (u128::from(x) * 9 / 10) as u64).max(fallback_bps);
+        let initial=lab_brutal_auto::smart_math::warm_start(fallback_bps,historical_bps.unwrap_or(0));
         self.set_lab_brutal(initial,gain_tenths);
         self.lab_brutal.as_mut().unwrap().auto=Some(alloc::boxed::Box::new(lab_brutal_auto::AutoRate::new(
             lab_brutal_auto::Config { initial, floor, historical_bps: historical_bps.unwrap_or(0) }
@@ -3649,20 +3649,16 @@ impl<'a> Socket<'a> {
     /// use current history rather than a snapshot taken when they were opened.
     #[cfg(feature = "alloc")]
     pub fn prime_brutal_path_history(&mut self, verified_bps: u64) -> bool {
-        if self.state != State::Established || self.tx_queued() != 0 || self.flight_size() != 0
-            || verified_bps == 0 {
+        let delivered=self.lab_delivery.as_ref().map_or(0,|obs|obs.feedback().0);
+        if !lab_brutal_auto::smart_math::can_prime(self.state==State::Established,
+            self.tx_queued(),self.flight_size(),self.lab_pacer.packets,delivered,verified_bps) {
             return false;
         }
         let Some(b) = self.lab_brutal.as_mut() else { return false; };
         let Some(auto) = b.auto.as_mut() else { return false; };
-        // A warm prior only accelerates startup; it cannot ratchet the next
-        // cold connection down by repeatedly discounting its own history.
-        let start = ((u128::from(verified_bps) * 9 / 10) as u64)
-            .max(auto.config.initial);
-        if verified_bps <= auto.config.historical_bps { return false; }
-        **auto = lab_brutal_auto::AutoRate::new(lab_brutal_auto::Config {
-            initial: start, historical_bps: verified_bps, ..auto.config
-        });
+        // This is per-path, per-connection evidence; a reused socket must
+        // return to the original configured prior, not this connection.
+        if !auto.prime_path(verified_bps) { return false; }
         self.lab_pacer.mode = LabPacing::Fixed(b.rate());
         true
     }
@@ -12050,6 +12046,43 @@ mod test {
         // If the additional probe also disappears, the original normal FIN
         // retransmit still fires without any modification to its deadline.
         recv(&mut s, Instant::from_millis(60_001), fin);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_manual_path_prime_is_connection_local() {
+        let mut s=socket_established();
+        s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state=State::Established;
+        assert!(s.prime_brutal_path_history(200_000_000));
+        assert_eq!(s.lab_brutal_snap().unwrap()[0],180_000_000);
+        assert!(!s.prime_brutal_path_history(200_000_000));
+        s.reset();
+        assert_eq!(s.lab_brutal_snap().unwrap()[0],40_000_000);
+        // A new manually supplied peak must not be compared with that of the old path.
+        s.state=State::Established;
+        assert!(s.prime_brutal_path_history(60_000_000));
+        assert_eq!(s.lab_brutal_snap().unwrap()[0],54_000_000);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_manual_prime_does_not_restart_an_idle_used_connection() {
+        let mut s=socket_established();
+        s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        s.remote_mss=8;
+        s.send_slice(b"12345678").unwrap();
+        let base=LOCAL_SEQ+1;
+        let peer=REMOTE_SEQ+1;
+        recv!(s,time 1,Ok(TcpRepr{seq_number:base,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+        send!(s,time 301,TcpRepr{seq_number:peer,ack_number:Some(base+8),..SEND_TEMPL});
+        assert_eq!(s.tx_queued(),0);
+        assert_eq!(s.flight_size(),0);
+        assert!(!s.prime_brutal_path_history(500_000_000));
     }
 
     #[cfg(feature = "alloc")]

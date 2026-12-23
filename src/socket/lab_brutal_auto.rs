@@ -2,6 +2,9 @@
 //! to own flow control, pacing, loss detection and retransmission.
 use super::{Instant, lab_delivery::RateSample};
 
+#[path = "../verified/smart_brutal.rs"]
+pub(super) mod smart_math;
+
 const BW_ROUNDS: usize = 10;
 const STARTUP_GAIN: u64 = 2885;
 const GAIN_UNIT: u64 = 1000;
@@ -36,6 +39,7 @@ pub(super) struct AutoRate {
     pub config: Config,
     pub target: u64,
     startup_floor: u64,
+    starting_peak: u64,
     phase: Phase,
     phase_at: Option<Instant>,
     phase_loss: u64,
@@ -61,6 +65,7 @@ impl AutoRate {
             config,
             target: config.initial,
             startup_floor: config.initial,
+            starting_peak: config.historical_bps,
             phase: Phase::Startup,
             phase_at: None,
             phase_loss: 0,
@@ -85,16 +90,23 @@ impl AutoRate {
     /// base policy. Reusing this socket for a different path must not carry
     /// its previous path's learned value across reset.
     pub(super) fn seed_path(&mut self, verified_bps: u64) {
-        self.remembered_peak = self.remembered_peak.max(verified_bps);
-        let initial = Self::scaled(verified_bps, 9, 10).max(self.config.initial);
-        self.startup_floor = self.startup_floor.max(initial);
-        self.target = self.target.max(initial);
+        (self.starting_peak,self.startup_floor,self.target,self.remembered_peak)=
+            smart_math::seed_path(self.config.initial,self.starting_peak,
+                self.startup_floor,self.target,self.remembered_peak,verified_bps);
+    }
+
+    /// Manual priming uses the same connection-local seed as automatic
+    /// interface history. Never promote a path into the reusable config.
+    pub(super) fn prime_path(&mut self,verified_bps:u64)->bool {
+        if verified_bps<=self.starting_peak {return false;}
+        self.seed_path(verified_bps);
+        true
     }
 
     pub(super) fn remember_path_peak(&mut self, verified_bps: u64) {
         // An active connection uses shared knowledge for its next probe, not
         // as an instantaneous replacement for its measured current capacity.
-        self.remembered_peak = self.remembered_peak.max(verified_bps);
+        self.remembered_peak = smart_math::remember_peak(self.remembered_peak,verified_bps);
     }
 
     pub(super) fn history_state(&self) -> (usize, u64) {
@@ -116,12 +128,11 @@ impl AutoRate {
     }
 
     fn bw(&self) -> u64 {
-        self.recent.iter().copied().max().unwrap_or(0)
+        smart_math::max_rate(&self.recent)
     }
 
     fn scaled(value: u64, multiplier: u64, divisor: u64) -> u64 {
-        (u128::from(value) * u128::from(multiplier) / u128::from(divisor))
-            .min(u128::from(u64::MAX)) as u64
+        smart_math::scaled(value,multiplier,divisor)
     }
 
     pub fn observe(&mut self, now: Instant, f: Feedback) {
@@ -140,40 +151,29 @@ impl AutoRate {
             self.min_rtt_us = if self.min_rtt_us == 0 { s.rtt_us } else { self.min_rtt_us.min(s.rtt_us) };
         }
 
-        if self.next_round.is_none_or(|end| s.prior >= end) {
+        if smart_math::round_due(self.next_round,s.prior) {
             self.next_round = Some(f.delivered);
-            if !app_limited {
+            if smart_math::qualifies_round(app_limited,self.round_peak) {
                 // Close and age the previous qualified delivery round. Idle
                 // and app-limited ACKs do not retire the path's bandwidth.
-                if self.round_peak != 0 {
-                    self.verified_round_peak = self.round_peak.min(self.previous_peak);
-                    self.history_peak = self.history_peak.max(self.verified_round_peak);
-                    self.previous_peak = self.round_peak;
-                    if self.phase == Phase::Startup {
-                        let bw = self.bw();
-                        if self.startup_rate == 0 || u128::from(bw) * 4 >= u128::from(self.startup_rate) * 5 {
-                            self.startup_rate = bw;
-                            self.plateau_rounds = 0;
-                        } else {
-                            self.plateau_rounds += 1;
-                            if self.plateau_rounds == 3 {
-                                self.set_phase(Phase::Drain, now, f.lost);
-                            }
-                        }
-                    }
-                    self.round = (self.round + 1) % BW_ROUNDS;
-                    self.recent[self.round] = 0;
-                    self.round_peak = 0;
+                (self.verified_round_peak,self.history_peak,self.previous_peak)=
+                    smart_math::close_round(self.round_peak,self.previous_peak,self.history_peak);
+                if self.phase == Phase::Startup {
+                    let bw=self.bw();
+                    let (rate,plateau,exit)=smart_math::startup_round(self.startup_rate,bw,self.plateau_rounds);
+                    self.startup_rate=rate;
+                    self.plateau_rounds=plateau;
+                    if exit {self.set_phase(Phase::Drain,now,f.lost);}
                 }
+                self.round=smart_math::advance_round(&mut self.recent,self.round);
+                self.round_peak=0;
             }
         }
 
         let before_bw = self.bw();
-        if !app_limited || (before_bw != 0 && s.bps >= before_bw) {
-            self.recent[self.round] = self.recent[self.round].max(s.bps);
-            self.remembered_peak = self.remembered_peak.max(s.bps);
-            if !app_limited { self.round_peak = self.round_peak.max(s.bps); }
-            self.samples += 1;
+        if smart_math::record_sample(&mut self.recent,self.round,&mut self.remembered_peak,
+            &mut self.round_peak,before_bw,s.bps,app_limited) {
+            self.samples=self.samples.saturating_add(1);
         }
         let bw = self.bw();
         if bw == 0 || self.min_rtt_us == 0 { return; }
@@ -181,33 +181,24 @@ impl AutoRate {
         let bdp = Self::scaled(bw, self.min_rtt_us, 8_000_000);
         let probe_rate = Self::scaled(bw, CYCLE_GAIN[0], GAIN_UNIT);
         let use_remembered_peak = self.remembered_peak > probe_rate;
-        let elapsed = self.phase_at.map_or(0, |at| (now - at).total_micros());
-        let one_rtt = elapsed >= self.min_rtt_us;
+        let one_rtt=smart_math::one_rtt(now.total_micros(),self.phase_at.map(|at|at.total_micros()),self.min_rtt_us);
         if self.phase == Phase::Drain && f.flight <= bdp {
             // Start the periodic cycle at cruise; do not immediately refill
             // a queue just drained at the end of Startup.
             self.set_phase(Phase::ProbeBw(2), now, f.lost);
         } else if let Phase::ProbeBw(index) = self.phase {
-            let advance = match index {
-                // A probe at an older peak returns to the existing drain phase
-                // after one RTT even if the path cannot fill its probe flight.
-                0 => one_rtt && (use_remembered_peak || f.lost > self.phase_loss
-                    || f.prior_flight >= Self::scaled(bdp, CYCLE_GAIN[0], GAIN_UNIT)),
-                1 => one_rtt || f.flight <= bdp,
-                _ => one_rtt,
-            };
-            if advance { self.set_phase(Phase::ProbeBw((index + 1) % CYCLE_GAIN.len()), now, f.lost); }
+            // A probe at an older peak returns to the existing drain phase
+            // after one RTT even if the path cannot fill its probe flight.
+            let probe_bdp=if index==0 && one_rtt {Self::scaled(bdp,CYCLE_GAIN[0],GAIN_UNIT)} else {0};
+            let advance=smart_math::advance_probe(index,one_rtt,use_remembered_peak,
+                f.lost,self.phase_loss,f.prior_flight,probe_bdp,f.flight,bdp);
+            if advance {self.set_phase(Phase::ProbeBw(smart_math::next_probe(index)),now,f.lost);}
         }
 
         let rate = Self::scaled(bw, self.gain(), GAIN_UNIT);
-        let target = match self.phase {
-            Phase::Startup => rate.max(self.startup_floor),
-            Phase::ProbeBw(0) => rate.max(self.remembered_peak),
-            _ => rate,
-        }.max(self.config.floor);
-        self.rises += u64::from(target > self.target);
-        self.cuts += u64::from(target < self.target);
-        self.target = target;
+        let target=smart_math::target_for_phase(rate,self.phase==Phase::Startup,
+            self.phase==Phase::ProbeBw(0),self.startup_floor,self.remembered_peak,self.config.floor);
+        smart_math::commit_target(&mut self.target,&mut self.rises,&mut self.cuts,target);
     }
 
     /// Ambiguous/retransmitted data is still valid evidence that the pipe
@@ -219,9 +210,8 @@ impl AutoRate {
             && flight <= Self::scaled(bw, self.min_rtt_us, 8_000_000)
         {
             self.set_phase(Phase::ProbeBw(2), now, lost);
-            self.rises += u64::from(bw > self.target);
-            self.cuts += u64::from(bw < self.target);
-            self.target = bw.max(self.config.floor);
+            let target=bw.max(self.config.floor);
+            smart_math::commit_target(&mut self.target,&mut self.rises,&mut self.cuts,target);
         }
     }
 
@@ -243,6 +233,40 @@ mod tests {
             lost:0,
         }
     }
+    #[test]
+    fn smart_brutal_backwards_clock_does_not_advance_probe_cycle() {
+        let mut a=auto();
+        a.set_phase(Phase::ProbeBw(7),Instant::from_millis(1000),0);
+        a.observe(Instant::from_millis(0),feedback(0,40_000_000,false,0));
+        assert_eq!(a.phase,Phase::ProbeBw(7));
+        assert_eq!(a.target,40_000_000);
+        a.observe(Instant::from_millis(1299),feedback(1,40_000_000,false,0));
+        assert_eq!(a.phase,Phase::ProbeBw(7));
+        a.observe(Instant::from_millis(1300),feedback(2,40_000_000,false,0));
+        assert_eq!(a.phase,Phase::ProbeBw(0));
+    }
+
+    #[test]
+    fn smart_brutal_phase_age_handles_full_signed_clock_range() {
+        let mut a=auto();
+        a.set_phase(Phase::ProbeBw(7),Instant::from_micros(i64::MIN),0);
+        a.observe(Instant::from_micros(i64::MAX),feedback(0,40_000_000,false,0));
+        assert_eq!(a.phase,Phase::ProbeBw(0));
+        assert_eq!(a.target,50_000_000);
+    }
+
+    #[test]
+    fn smart_brutal_drain_floor_does_not_report_a_nonexistent_cut() {
+        let mut a=auto();
+        a.target=a.config.floor;
+        a.recent[0]=100_000;
+        a.set_phase(Phase::Drain,Instant::ZERO,0);
+        a.drain_on_ack(Instant::from_millis(300),0,300_000,0);
+        assert_eq!(a.target,a.config.floor);
+        assert_eq!(a.phase,Phase::ProbeBw(2));
+        assert_eq!((a.rises,a.cuts),(0,0));
+    }
+
     #[test]
     fn startup_uses_delivery_model_and_exits_on_three_no_growth_rounds() {
         let mut a=auto();
