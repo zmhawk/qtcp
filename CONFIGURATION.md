@@ -30,7 +30,7 @@ Linux 接收路径默认使用非阻塞 `recvmmsg` 批量获取报文，不等�
 
 调用 `Socket::set_controlled_peer_sack(Some(span_bytes))` 后再建立 TCP 连接，
 受控双方才交换私有的 SYN 能力标记；不改变应用字节流。对端不支持、标记
-缺失或版本不匹配时保留普通 SACK。库默认不为任意普通 TCP 对端开启这个私有协商。
+缺失或版本不匹配时保留普通 SACK，不提前释放数据。qtcp 的正式支持目标为双端受控的连接与隧道；直接连接普通 TCP 对端仅为低优先级实验性兼容，不承诺性能或全面互操作性，不用于替代系统 TCP。
 可用 `controlled_peer_sack_active()` 查询，`send_room()` 查看可安全入队的
 实际空间，`send_slice()` 可用于大小块发送，`send_slices()` 可将多段应用缓冲区一次写入并跨切片边界拼接 TCP 段。仅在部署双方受控且协议兼容时开启。
 
@@ -85,11 +85,11 @@ fn new_sender(fixed_bps: Option<u64>) -> Socket<'static> {
 }
 ```
 
-`new_sender(None)` 自动调速；`new_sender(Some(100_000_000))` 固定 IP 层总发包预算 100 Mbps。两者默认均启用重传副本和受控 SACK 协商，普通 TCP 对端自动回退标准 SACK。若需要对照关闭副本，可显式设置 `SmartBrutalConfig::repair_copies = false`。
+`new_sender(None)` 自动调速；`new_sender(Some(100_000_000))` 固定 IP 层总发包预算 100 Mbps。两者默认均启用重传副本和受控 SACK 协商，普通 TCP 对端实验性回退标准 SACK。正式性能基准使用两端 qtcp。若需要对照关闭副本，可显式设置 `SmartBrutalConfig::repair_copies = false`。默认 RACK 按发送时间、RTT 和乱序容忍窗口判丢；只有实验对照才显式启用 `SmartBrutalConfig::rack_packet_shortcuts = true`。
 
 拿到 socket 后：
 
-1. 出站用 `socket.connect(iface.context(), remote, local_port)`；入站用 `socket.listen(local_port)`。示例中的策略应在调用这两者**之前**设置。单向传输只需在**发送数据**的一侧设置。
+1. 出站用 `socket.connect(iface.context(), remote, local_port)`；入站用 `socket.listen(local_port)`。示例中的策略应在调用这两者**之前**设置。正式双端 qtcp 连接应在两端设置生产策略，以便 SYN 时协商不可撤销 SACK；只配置发送端属于普通 TCP 兼容性实验。
 2. 用 `sockets.add(socket)` 注册到应用的 `SocketSet`。在设备可读或定时器到期时调用 `iface.poll(now, &mut device, &mut sockets)`；用 `iface.poll_delay(now, &sockets)` 安排下次唤醒，别只在收到包时才驱动协议栈。 Linux 后端遇到本机发送背压会暂存未提交的包；当 `device.tx_pending()` 时，仍要监听 `rx_fd()` 可读事件；同时根据 `tx_retry_delay()` 安排重试或监听 `tx_fd()` 可写事件。 `iface.poll_egress()` 会批量刷新设备已接收但尚未提交的队列，即使此时 socket 已没有新数据。不能把非阻塞发送失败当成已发到公网。
    内置 Linux 后端在 `iface.poll()` 中自动刷新接收阶段的单调时钟，不会把长 ACK 批次误记为同一时刻。通用自定义设备若有真实单调时钟可实现 `Device::poll_clock()`，否则调用方可用 `poll_maintenance(now)`、`poll_ingress_single(now, ...)` 和 `poll_egress(now, ...)` 分步驱动并及时刷新时钟。
 3. 通过 socket 的 `send_slice` / `recv_slice` 收发应用数据，按返回的实际字节数推进缓冲区。设备、地址、路由和连接生命周期由应用管理。完整事件循环可参考 [smoltcp 客户端示例](examples/client.rs)。
@@ -129,7 +129,7 @@ use smoltcp::socket::tcp::SmartBrutalConfig;
 assert!(socket.set_smart_brutal(SmartBrutalConfig::default()));
 ```
 
-该档统一开启相位 pacing、RACK 丢包恢复和按发送时间筛选超时重传、二次及之后按反馈发副本（8 ms 间隔、最多 5 份额外副本、10 ppm 整组失败目标），以及不可撤销 SACK 私有握手。普通对端仍用标准 SACK。受控 Brutal 连接按实测 RTT 对顺序数据的累计 ACK 做亚毫秒合批（最多 500 µs），乱序、补缺口、控制报文和必要窗口更新不延迟；普通对端保持原 ACK 策略。Linux 设备自动使用内核提供的 GRO 元数据：受控 Brutal 连接的完整顺序数据批次可直接处理，同一批次的累积 ACK 只处理一次；乱序、窗口重叠、SACK 或控制报文仍逐段处理。仅对设备已重建校验和的报文避免重复验算，普通收到的报文继续正常校验。默认逻辑发送跨度取接收缓存和发送缓存 1.5 倍中较大者（默认 256 MiB）；物理发送缓存默认 128 MiB，已确认数据可回收，记录按实际在途跨度增长，带宽采样的报文和选择确认区间预算也随该跨度扩展。发送载荷按应用写入批次建立索引、按 MSS 独立回收；近期回收的完整 MSS 载荷可在同一物理缓存预算内复用，空队列释放载荷储备，不改变 SACK 确认语义。 在发送队列暂时没有新数据、当前队首属于恢复期或已经重传过、且没有已判丢待重传段时，如果累计确认仍堵在旧缺口，Brutal 可以在该段最后一次发送后两倍平滑 RTT 启动静默尾部探测，并批量安排其余未确认重传段在各自的探测时限到达后发送。不同缺口不必等待队首逐个恢复，正常 RACK/RTO 调度及副本策略保留。仅剩本端 FIN 未确认时，受控 Brutal 连接可在最后一次正常 FIN 发送后两倍平滑 RTT 额外探测一次，原有 RTO 不延迟、不取消。对照实验可显式覆盖配置；通用 TCP 不受影响。
+该档统一开启相位 pacing、RACK 丢包恢复和按发送时间筛选超时重传、二次及之后按反馈发副本（8 ms 间隔、最多 5 份额外副本、10 ppm 整组失败目标），以及不可撤销 SACK 私有握手。普通对端仍用标准 SACK。受控 Brutal 连接按实测 RTT 对顺序数据的累计 ACK 做亚毫秒合批（最多 500 µs），乱序、补缺口、控制报文和必要窗口更新不延迟；普通对端保持原 ACK 策略。Linux 设备自动使用内核提供的 GRO 元数据：受控 Brutal 连接的完整顺序数据批次可直接处理，同一批次的累积 ACK 只处理一次；乱序、窗口重叠、SACK 或控制报文仍逐段处理。仅对设备已重建校验和的报文避免重复验算，普通收到的报文继续正常校验。默认逻辑发送跨度取接收缓存和发送缓存 1.5 倍中较大者（默认 256 MiB）；物理发送缓存默认 128 MiB，已确认数据可回收，记录按实际逻辑发送跨度动态分配，带宽采样和 RACK 的容量按每条记录至少占用一个有效载荷字节的上界配置，不再依赖固定的报文数或 SACK 区间数。发送载荷按应用写入批次建立索引、按 MSS 独立回收；近期回收的完整 MSS 载荷可在同一物理缓存预算内复用，空队列释放载荷储备，不改变 SACK 确认语义。 在发送队列暂时没有新数据、当前队首属于恢复期或已经重传过、且没有已判丢待重传段时，如果累计确认仍堵在旧缺口，Brutal 可以在该段最后一次发送后两倍平滑 RTT 启动静默尾部探测，并批量安排其余未确认重传段在各自的探测时限到达后发送。不同缺口不必等待队首逐个恢复，正常 RACK/RTO 调度及副本策略保留。仅剩本端 FIN 未确认时，受控 Brutal 连接可在最后一次正常 FIN 发送后两倍平滑 RTT 额外探测一次，原有 RTO 不延迟、不取消。对照实验可显式覆盖配置；通用 TCP 不受影响。
 
 `SmartBrutalConfig::historical_bps` 仅用于显式提供进程外已验证路径历史，默认 `None` 不代表关闭自动历史。库在同一 Interface 内按本地地址与目标地址的有向路径查找已学习峰值。有历史时，仍以历史实收的 90% 起步。 建连后仍保留已确认的历史和本连接测到的高点，不随近期交付窗口滚出。巡航和排队阶段继续用近期交付率；若历史高点高于常规上探目标，上探阶段会尝试历史高点，一个最小 RTT 后进入排空队列阶段，不把上探目标当成已交付带宽。没有有效的网络交付样本前，使用配置的起点，不拿握手小包或应用空闲估带宽。
 
@@ -200,7 +200,7 @@ fn new_managed_desktop_receiver(tx_bytes: usize) -> Result<Socket<'static>, Host
 1. **建连前准备发送端：** Brutal 模式须另调用 `socket.set_lab_brutal_rack_rto(false)`；BBR Next 已启用相同的保留式恢复。
 2. **接收端发送能力：** TCP 建立后，把 `socket.irrevocable_sack_receive_version()` 返回的 `Option<u8>` 作为可选字段放进应用原有的握手。版本 1 表示本端承诺保留已经 SACK 的数据，直到能按序交付或连接结束。不要替独立的下游 TCP 接收端代发承诺。
 3. **发送端应用结果：** 从已验证、绑定到当前连接的握手取出对端接收方向的版本。在本端握手字节已获累计 ACK、业务数据尚未排队时，调用 `socket.negotiate_irrevocable_sack(peer_version, seq_span_bytes)`。序列跨度不得小于发送缓冲区；例如 4 MiB 发送缓冲可配 16 MiB 跨度。
-4. **不支持就照常收发：** 没有字段、版本不匹配、对端不支持普通 SACK 或本地前置条件不满足，都不会启用提前回收。不要为了探测而向标准对端的业务流插入字节。启用后不在连接中途撤销；新连接重新协商。
+4. **不支持就保守回退（实验）：** 没有字段、版本不匹配、对端不支持普通 SACK 或本地前置条件不满足，都不会启用提前回收。不要为了探测而向标准对端的业务流插入字节。启用后不在连接中途撤销；新连接重新协商。
 
 Brutal 和重传副本都不依赖这项扩展。它只减少发送端保留的数据，不扩大对端接收窗口，也不改变 TCP 有序交付。集成方负责已有握手的字段编码、对端验证与调用时机。隔离测试工具中的专用标记只属于其旧测试协议。
 

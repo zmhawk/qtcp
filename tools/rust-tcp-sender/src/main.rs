@@ -883,6 +883,8 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     summary["every_repair_copy"] = json!(sockets.get::<Socket>(h).lab_every_repair_copy_stats());
     summary["second_copy_late_head"] = json!(sockets.get::<Socket>(h).lab_second_copy_late_head_counts());
     summary["staged_head_copies"] = json!(sockets.get::<Socket>(h).lab_staged_head_copies());
+    summary["rack_first_fallback"] = json!(sockets.get::<Socket>(h).lab_mature_first_fallback());
+    summary["rack_first_rto_refusal"] = json!(sockets.get::<Socket>(h).lab_mature_first_rto_refusal());
     summary["rack_late_retries"] = json!(sockets.get::<Socket>(h).lab_rack_late_retries());
     summary["sparse_tx"] = json!(sockets.get::<Socket>(h).lab_sparse_summary());
     if let Some(anchor) = trace_anchor {

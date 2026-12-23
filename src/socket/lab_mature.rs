@@ -289,6 +289,7 @@ pub(super) struct Engine {
     pub(super) loss_trace: Option<Box<LossTrace>>,
     pub(super) copy_loss_feedback: Option<Box<CopyLossFeedback>>,
     pub(super) lab_track_limit: Option<usize>,
+    pub(super) payload_span_budget: Option<usize>,
     latest: Option<(Instant, TcpSeqNumber, Duration)>,
     // Pruning requires ordered first sends and sent >= first_sent for all
     // records. Either kind of clock rollback disables pruning for this journal.
@@ -343,6 +344,10 @@ pub(super) struct Engine {
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
     pub(super) counts: [u64; 7],
+    // First fallback: reason, lo, hi, frontier, ack, record count,
+    // first lo, last hi, timestamp. Kept for benchmark diagnosis.
+    pub(super) first_fallback: Option<[i64; 9]>,
+    pub(super) first_rto_refusal: Option<[i64; 10]>,
     cache_pipe: bool,
     pipe_bytes: usize,
     // RACK classified repairs beyond the old three-retry gate: head, other.
@@ -351,16 +356,16 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    pub(super) fn provision_sparse_span(&mut self, span: usize) {
-        // Sparse blocks on the hosted path can produce a full packet and a
-        // short tail. Size the journal for the whole configured sequence
-        // span, not the old (much smaller) generic fallback ceiling.
-        let average = super::lab_sparse_tx::BLOCK_BYTES / 2;
-        self.lab_track_limit = Some(span.div_ceil(average).max(TRACKED));
+    pub(super) fn provision_send_span(&mut self, span: usize) {
+        // Each live record owns at least one payload byte. Size to the
+        // actual logical span, not an assumed average segment length.
+        // VecDeque and the bitmap grow lazily with real in-flight traffic.
+        self.payload_span_budget = Some(super::record_budget::span_budget(span, TRACKED));
     }
 
     pub(super) fn record_room(&self) -> usize {
-        self.lab_track_limit.unwrap_or(TRACKED).saturating_sub(self.tx.len())
+        self.lab_track_limit.or(self.payload_span_budget).unwrap_or(TRACKED)
+            .saturating_sub(self.tx.len())
     }
 
     // Sender-only diagnostics; sampled by the lab, never by the transmit path.
@@ -640,6 +645,26 @@ impl Engine {
             .reduce(|a, b| a.max(b));
     }
 
+    pub(super) fn note_rto_refusal(&mut self,ack:TcpSeqNumber,high:TcpSeqNumber,win:usize,now:Instant) {
+        if self.first_rto_refusal.is_none() {
+            let x=self.tx.front();
+            self.first_rto_refusal=Some([ack.0 as i64,high.0 as i64,win as i64,
+                self.until.map_or(0,|s|s.0 as i64),self.tx.len() as i64,
+                x.map_or(0,|s|s.lo.0 as i64),x.map_or(0,|s|s.hi.0 as i64),
+                x.map_or(0,|s|i64::from(s.sacked)), self.tx.back().map_or(0,|s|s.hi.0 as i64),now.total_micros()]);
+        }
+    }
+
+    fn note_fallback(&mut self, reason:i64, lo:TcpSeqNumber, hi:TcpSeqNumber,
+        frontier:TcpSeqNumber, ack:TcpSeqNumber, now:Instant)
+    {
+        if self.first_fallback.is_none() {
+            self.first_fallback=Some([reason,lo.0 as i64,hi.0 as i64,frontier.0 as i64,ack.0 as i64,
+                self.tx.len() as i64,self.tx.front().map_or(0,|x|x.lo.0 as i64),
+                self.tx.back().map_or(0,|x|x.hi.0 as i64),now.total_micros()]);
+        }
+    }
+
     pub(super) fn sent(
         &mut self,
         lo: TcpSeqNumber,
@@ -648,8 +673,26 @@ impl Engine {
         now: Instant,
         ack: TcpSeqNumber,
     ) {
-        if self.until.is_some() {
-            return;
+        if let Some(until) = self.until {
+            // During legacy recovery only the discarded prefix is unknown.
+            // Keep the new, contiguous suffix journaled even before its
+            // cumulative ACK arrives; otherwise that suffix becomes another
+            // unknown prefix as soon as fallback clears.
+            if ack >= until && self.tx.is_empty() && ack == frontier && lo == frontier {
+                self.until = None;
+            } else {
+                if hi <= until { return; }
+                if lo < until || (lo == frontier
+                    && self.tx.back().map_or(until, |x| x.hi) != lo)
+                {
+                    // A packet straddling the old boundary, or a gap between
+                    // the unknown prefix and the tracked suffix, cannot be
+                    // represented as an exact segment. Extend the fallback
+                    // through the actual emitted high instead of inventing it.
+                    self.rto(ack, frontier.max(hi));
+                    return;
+                }
+            }
         }
         let is_new = lo == frontier;
         if is_new && self.record_room() != 0 {
@@ -689,6 +732,8 @@ impl Engine {
         {
             let tx = &mut self.tx[i];
             if tx.hi != hi || tx.sacked {
+                let reason=if tx.hi != hi {2} else {3};
+                self.note_fallback(reason,lo,hi,frontier,ack,now);
                 self.rto(ack, frontier);
                 self.counts[6] += 1;
                 return;
@@ -714,6 +759,7 @@ impl Engine {
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             self.counts[1] += 1;
         } else {
+            self.note_fallback(if is_new {1} else {4},lo,hi,frontier,ack,now);
             self.rto(ack, frontier.max(hi));
             self.counts[6] += 1;
             return;
@@ -733,12 +779,12 @@ impl Engine {
         // recovery, revisit the journal here only if a timer became due or a
         // head-specific path needs its existing per-send handling. ACKs and
         // retransmissions still refresh the journal immediately.
-        if !is_new || (self.episode.is_some() && (
+        if self.until.is_none() && (!is_new || (self.episode.is_some() && (
             self.mature_at.is_some_and(|at| now >= at)
             || self.rto_head_end.is_some()
             || (self.head_rescue && self.rwnd_stall)
             || self.latest.is_some_and(|(sent, end, _)| sent > now || (sent == now && end > hi))
-        )) {
+        ))) {
             self.mark(now);
         }
     }
@@ -770,10 +816,10 @@ impl Engine {
             self.head_rescue_probe = None;
         }
         if let Some(until) = self.until {
-            if ack >= until {
-                self.until = None;
-            }
-            return;
+            if ack < until { return; }
+            // The old prefix is now retired. Process this ACK against the
+            // tracked suffix immediately, including a partial or full ACK.
+            self.until = None;
         }
         let clock = self.ack_profile.as_mut().and_then(|p| {
             p.seen += 1;
@@ -1784,10 +1830,32 @@ mod tests {
     }
 
     #[test]
+    fn fallback_tracks_new_suffix_while_untracked_prefix_drains() {
+        let start=TcpSeqNumber(i32::MAX-50);
+        let mid=start+100;
+        let end=start+200;
+        let mut e=Engine::default();
+        e.enable_cached_pipe();
+        e.sent(start,mid,start,ms(1),start);
+        e.rto(start,mid);
+        e.sent(start,mid,start,ms(300),start);
+        assert!(!e.has_head(start));
+        e.sent(mid,end,mid,ms(301),start);
+        assert!(!e.has_head(start));
+        let board=LabSackBoard::default();
+        e.acknowledge(mid,start,ms(600),&board,[None;3],100);
+        assert!(e.has_head(mid),"new suffix must already be recorded when fallback clears");
+        assert_eq!(e.pipe(),100);
+        e.acknowledge(end,mid,ms(601),&board,[None;3],100);
+        assert_eq!(e.pipe(),0);
+        assert_eq!(e.counts[6],0);
+    }
+
+    #[test]
     fn hosted_sparse_span_tracks_beyond_legacy_limit_without_preallocating() {
         let span = 24 * 1024 * 1024;
         let mut e = Engine::default();
-        e.provision_sparse_span(span);
+        e.provision_send_span(span);
         assert_eq!(e.tx.capacity(), 0);
         let start = TcpSeqNumber(10);
         // 12 MiB in 1200-byte segments exceeds the old journal limit.

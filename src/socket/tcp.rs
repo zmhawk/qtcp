@@ -1708,6 +1708,7 @@ impl<'a> Socket<'a> {
             let (rack_sack_threshold, rack_retrans_evidence) = (m.rack_sack_threshold, m.rack_retrans_evidence);
             let (rack_rto_age, rack_rto_zero_reo) = (m.rack_rto_age, m.rack_rto_zero_reo);
             let fast_head = m.fast_head;
+            let provisioned_span = m.payload_span_budget.is_some();
             let cache_pipe = m.cached_pipe_enabled();
             let defer_ack_marks = m.defer_ack_marks;
             let indexed_rack = m.unsacked_index.is_some();
@@ -1717,6 +1718,7 @@ impl<'a> Socket<'a> {
             let copy_loss_feedback = m.copy_loss_feedback.is_some();
             let (copy_stall_enabled, copy_stall_first_send) = (m.copy_stall_enabled, m.copy_stall_first_send);
             **m = lab_mature::Engine::default();
+            if provisioned_span { m.provision_send_span(self.tx_buffer.capacity()); }
             if cache_pipe { m.enable_cached_pipe(); }
             m.defer_ack_marks = defer_ack_marks;
             m.unsacked_index = indexed_rack.then(alloc::boxed::Box::default);
@@ -1754,9 +1756,11 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "alloc")]
         if let Some(obs) = self.lab_delivery.as_mut() {
             let (large, skip, budget) = (obs.large_sack, obs.skip_full_sack, obs.journal_budget);
+            let provisioned_span = obs.payload_span_budget.is_some();
             let fifo = obs.fifo_enabled;
             let train = obs.lab_fifo_train;
             **obs = lab_delivery::Sampler::default();
+            if provisioned_span { obs.provision_send_span(self.tx_buffer.capacity()); }
             obs.journal_budget = budget;
             obs.select_fifo(fifo);
             obs.lab_fifo_train = train;
@@ -2274,9 +2278,9 @@ impl<'a> Socket<'a> {
             return false;
         }
         if reclaim {
-            self.lab_mature.as_mut().unwrap().provision_sparse_span(span_limit);
+            self.lab_mature.as_mut().unwrap().provision_send_span(span_limit);
             if self.lab_brutal.is_some() && let Some(obs) = self.lab_delivery.as_mut() {
-                obs.provision_controlled_span(span_limit);
+                obs.provision_send_span(span_limit);
             }
         }
         let mut q = lab_sparse_tx::Queue::new(budget, span_limit);
@@ -3320,6 +3324,16 @@ impl<'a> Socket<'a> {
     }
 
     #[cfg(feature = "alloc")]
+    pub fn lab_mature_first_fallback(&self) -> Option<[i64;9]> {
+        self.lab_mature.as_ref().and_then(|m| m.first_fallback)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_mature_first_rto_refusal(&self) -> Option<[i64;10]> {
+        self.lab_mature.as_ref().and_then(|m| m.first_rto_refusal)
+    }
+
+    #[cfg(feature = "alloc")]
     pub fn lab_rack_late_retries(&self) -> [u64; 2] {
         self.lab_mature.as_ref().map_or([0; 2], |m| m.rack_late_retries)
     }
@@ -3604,7 +3618,13 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     fn configure_brutal_bookkeeping(&mut self) {
         // Share optimized ACK/SACK bookkeeping across fixed and automatic modes.
+        // The ordinary peer's logical flight is bounded by our send buffer;
+        // private negotiation may expand it later but is not required for
+        // correctly sized recovery or delivery metadata.
+        let span = self.send_capacity();
         let mature = self.lab_mature.as_mut().expect("Brutal initializes mature recovery");
+        mature.provision_send_span(span);
+        self.lab_delivery.as_mut().unwrap().provision_send_span(span);
         mature.unsacked_bits = Some(alloc::boxed::Box::default());
         mature.sack_cursor = true;
         mature.sack_history = Some(alloc::boxed::Box::default());
@@ -5281,7 +5301,7 @@ impl<'a> Socket<'a> {
                 net_debug!("retransmitting after rto");
                 self.lab_recovery_counts[1] += 1;
                 #[cfg(feature = "alloc")]
-                let payload_high = self.remote_last_seq.min(self.local_seq_no + self.tx_queued());
+                let payload_high = self.tx_sent_frontier().min(self.local_seq_no + self.tx_queued());
                 #[cfg(feature = "alloc")]
                 let preserve = (self.lab_bbr.is_some() || self.lab_brutal.is_some())
                     && self.lab_mature_head()
@@ -5299,7 +5319,13 @@ impl<'a> Socket<'a> {
                 #[cfg(feature = "alloc")]
                 if !preserve {
                     if let Some(m) = self.lab_mature.as_mut() {
-                        m.rto(self.local_seq_no, self.remote_last_seq);
+                        // SYN and FIN consume serial space, not payload
+                        // records. A SYN retransmit must not poison the first
+                        // data flight with a phantom untracked prefix.
+                        if payload_high > self.local_seq_no {
+                            m.note_rto_refusal(self.local_seq_no,payload_high,self.remote_win_len,cx.now());
+                        }
+                        m.rto(self.local_seq_no, payload_high);
                     }
                 }
                 if self.lab_tlp.enabled {
@@ -6439,6 +6465,9 @@ mod lab_delivery;
 #[cfg(feature = "alloc")]
 #[path = "lab_mature.rs"]
 mod lab_mature;
+#[cfg(feature = "alloc")]
+#[path = "../verified/record_budget.rs"]
+mod record_budget;
 
 #[derive(Debug)]
 struct LabRackTx {
@@ -11626,6 +11655,82 @@ mod test {
             payload:    &b"ABCDEF"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn ordinary_brutal_syn_retransmit_does_not_poison_payload_journal() {
+        let mut s=socket_syn_received();
+        s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig {
+            controlled_sack:false, ..SmartBrutalConfig::default()
+        }));
+        s.state=State::SynReceived;
+        s.remote_has_sack=true;
+        s.set_lab_pacing(LabPacing::Disabled);
+        for time in [50,1050] {
+            recv(&mut s,Instant::from_millis(time),|r| {
+                let r=r.unwrap();
+                assert_eq!(r.control,TcpControl::Syn);
+                assert_eq!(r.seq_number,LOCAL_SEQ);
+            });
+        }
+        send!(s,time 1350,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        assert_eq!(s.state(),State::Established);
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s,time 1351,Ok(TcpRepr{seq_number:LOCAL_SEQ+1,ack_number:Some(REMOTE_SEQ+1),payload:b"abcdef",..RECV_TEMPL}));
+        assert!(s.lab_mature_head(),"SYN timeout must not hide first payload records");
+        assert_eq!(s.lab_mature.as_ref().unwrap().pipe(),6);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn ordinary_brutal_rack_tracks_large_flights_after_socket_reset() {
+        let mut s = socket_with_buffer_sizes(64 * 1024 * 1024, 64);
+        assert!(s.set_fixed_brutal(2_000_000_000, SmartBrutalConfig {
+            controlled_sack:false, ..SmartBrutalConfig::default()
+        }));
+        s.reset(); // connect/listen executes this same path
+        assert!(!s.controlled_peer_sack_active());
+        let base=TcpSeqNumber(i32::MAX - 200);
+        let engine=s.lab_mature.as_mut().unwrap();
+        for i in 0..12_000 {
+            let lo=base+i*1400;
+            engine.sent(lo,lo+1400,lo,Instant::from_micros(i as i64),base);
+        }
+        assert_eq!(engine.counts[6],0);
+        assert!(engine.has_head(base));
+        assert_eq!(engine.pipe(),12_000*1400);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn ordinary_brutal_sampler_tracks_many_disjoint_receipts_after_socket_reset() {
+        let mut s=socket_with_buffer_sizes(64 * 1024 * 1024,64);
+        assert!(s.set_smart_brutal(SmartBrutalConfig {
+            controlled_sack:false, ..SmartBrutalConfig::default()
+        }));
+        s.reset();
+        assert!(!s.controlled_peer_sack_active());
+        let base=TcpSeqNumber(i32::MAX-200);
+        let obs=s.lab_delivery.as_mut().unwrap();
+        for i in 0..4096 {
+            obs.sent(base+i*1400,1400,Instant::from_micros(i as i64));
+        }
+        for i in 0..2048 {
+            let lo=base+(2*i+1)*1400;
+            obs.ack(base,[Some((lo.0 as u32,(lo+1400).0 as u32)),None,None],
+                Instant::from_micros(300_000+i as i64));
+        }
+        assert_eq!(obs.guard_snap()[0],0);
+        assert_eq!(obs.feedback().0,2048*1400);
+        for i in 4096..36_000 {
+            obs.sent(base+i*1400,1400,Instant::from_micros(400_000+i as i64));
+        }
+        assert_eq!(obs.guard_snap()[0],0);
+        obs.ack(base+36_000*1400,[None;3],Instant::from_micros(800_000));
+        assert_eq!(obs.feedback().0,36_000*1400);
+        assert_eq!(obs.feedback().1,0);
     }
 
     #[cfg(feature = "alloc")]

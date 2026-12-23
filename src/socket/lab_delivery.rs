@@ -102,7 +102,7 @@ pub(super) struct Sampler {
     // the last valid wire SACK ranges as hints, not as the receipt authority.
     previous_journal_sacks: [(u64, u64); 3],
     pub(super) journal_budget: Option<usize>,
-    controlled_span_budget: Option<usize>,
+    pub(super) payload_span_budget: Option<usize>,
     selectively_delivered: BTreeMap<u64, u64>,
     #[cfg(test)]
     walk_all_nonjournal: bool,
@@ -238,7 +238,7 @@ impl Sampler {
         let used = if self.lab_fifo_train && self.fifo.is_some() { self.fifo_units }
             else { self.fifo.as_ref().map_or(self.records.len(), VecDeque::len) };
         let limit = self.journal_budget.unwrap_or(MAX_RECORDS)
-            .max(self.controlled_span_budget.unwrap_or(0));
+            .max(self.payload_span_budget.unwrap_or(0));
         if used.saturating_add(units) > limit {
             self.fail_closed(3);
             return;
@@ -320,11 +320,11 @@ impl Sampler {
         self.journal_budget = Some((tx_bytes / estimate).max(1));
     }
 
-    /// Scale delivery metadata with the negotiated logical span, not only
-    /// the physical payload budget. Do not switch the selected SACK algorithm.
-    pub(super) fn provision_controlled_span(&mut self, span_bytes: usize) {
-        let records = span_bytes.div_ceil(super::lab_sparse_tx::BLOCK_BYTES / 2).max(MAX_RECORDS);
-        self.controlled_span_budget = Some(records);
+    /// Use the actual logical payload span. One outstanding record or
+    /// disjoint SACK interval per byte is already a conservative worst
+    /// case; allocation remains lazy and ordinary SACK retains payload.
+    pub(super) fn provision_send_span(&mut self, span_bytes: usize) {
+        self.payload_span_budget = Some(super::record_budget::span_budget(span_bytes, MAX_RECORDS));
     }
 
     pub(super) fn select_fifo(&mut self, enable: bool) {
@@ -595,7 +595,7 @@ impl Sampler {
         #[cfg(test)]
         let mut last = ack;
         let max_ranges = (if self.large_sack { 8192 } else { MAX_RANGES })
-            .max(self.controlled_span_budget.unwrap_or(0));
+            .max(self.payload_span_budget.unwrap_or(0));
         for (a, b) in reports.into_iter().flatten() {
             let (a, b) = (
                 self.offset(TcpSeqNumber(a as i32)),
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn hosted_controlled_sampler_supports_gigabit_sequence_span() {
         let mut s = Sampler::default();
-        s.provision_controlled_span(256 * 1024 * 1024);
+        s.provision_send_span(256 * 1024 * 1024);
         assert!(!s.shares_receipts());
         let start = TcpSeqNumber(100);
         let n = MAX_RECORDS + 4096;
