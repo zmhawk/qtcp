@@ -756,23 +756,23 @@ impl LabPacer {
             (self.mode, self.ack_retime_basis) else { return };
         let Some(next) = self.next else { return };
         let at = now.total_micros();
-        let remaining = next.total_micros().saturating_sub(at).max(0) as u64;
+        let remaining = verified_pacing::positive_elapsed(next.total_micros(),at);
         // The fix is a rescue for a stale long wait, not a new per-ACK
         // pacing strategy. Normal slots and overdue slots stay untouched.
         if remaining <= (u64::from(srtt_ms) * 1_000).max(250_000) { return; }
         let new_wire = Self::bbr_wire_rate(model_bps, mss, headers);
         if new_wire <= old_wire || old_wire == 0 { return; }
-        let revised = (u128::from(remaining) * u128::from(old_wire))
-            .div_ceil(u128::from(new_wire)) as i64;
-        self.next = Some(Instant::from_micros(at.saturating_add(revised)));
-        self.ack_retimes[0] += 1;
-        self.ack_retimes[1] = self.ack_retimes[1].saturating_add(remaining - revised as u64);
+        let revised = verified_pacing::reprice_deadline(at,next.total_micros(),old_wire,new_wire);
+        self.next = Some(Instant::from_micros(revised));
+        self.ack_retimes[0] = self.ack_retimes[0].saturating_add(1);
+        self.ack_retimes[1] = self.ack_retimes[1].saturating_add(
+            verified_pacing::positive_elapsed(next.total_micros(),revised));
         self.mode = LabPacing::Fixed(new_wire);
     }
 
     #[cfg(feature = "alloc")]
     fn bbr_wire_rate(payload_bps: u64, mss: u64, headers: u64) -> u64 {
-        payload_bps.saturating_mul(mss.saturating_add(headers)).div_ceil(mss)
+        verified_pacing::payload_wire_rate(payload_bps,mss,headers)
     }
 
     fn mark_credit_idle(&mut self) {
@@ -788,13 +788,8 @@ impl LabPacer {
             && old != wire_rate && old != 0 && wire_rate != 0
         {
             // A rate change must not revalue already earned/spent wire bytes.
-            let delta = i128::from(next.total_micros()) - i128::from(now.total_micros());
-            let scaled = delta.saturating_mul(i128::from(old));
-            let rate = i128::from(wire_rate);
-            let revised = if scaled > 0 { scaled.saturating_add(rate - 1) / rate } else { scaled / rate };
-            self.next = Some(Instant::from_micros(
-                (i128::from(now.total_micros()) + revised).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-            ));
+            self.next = Some(Instant::from_micros(verified_pacing::reprice_deadline(
+                now.total_micros(),next.total_micros(),old,wire_rate)));
         }
         self.mode = LabPacing::Fixed(wire_rate);
     }
@@ -834,7 +829,7 @@ impl LabPacer {
             let (LabPacing::Fixed(bps), Some(next)) = (self.mode, self.next) else { return 1; };
             // Charge exactly the same virtual wire time as sent(). Do not
             // discard overdue slots when the OS wakes the sender late.
-            let elapsed = now.total_micros().saturating_sub(next.total_micros()).max(0) as u64;
+            let elapsed = verified_pacing::positive_elapsed(now.total_micros(),next.total_micros());
             return verified_pacing::elapsed_segments(elapsed, wire_bytes, bps);
         }
         if let Some(period) = self.credit_train_period(startup) {
@@ -12587,6 +12582,59 @@ mod test {
         assert_eq!(p.next, Some(us(4100)));
         p.mark_credit_idle();
         assert_eq!(p.segment_credit(us(100_000), 1000, false), 1);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn pacer_retime_regression_full_domain_future_debt() {
+        let mut p=LabPacer {elapsed_credit:true,mode:LabPacing::Fixed(u64::MAX),
+            next:Some(Instant::from_micros(i64::MAX)),..LabPacer::default()};
+        p.update_wire_rate(Instant::from_micros(i64::MIN),u64::MAX-1);
+        assert_eq!(p.next,Some(Instant::from_micros(i64::MAX)));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn pacer_retime_regression_full_domain_earned_credit() {
+        let mut p=LabPacer {elapsed_credit:true,mode:LabPacing::Fixed(u64::MAX),
+            next:Some(Instant::from_micros(i64::MIN)),..LabPacer::default()};
+        p.update_wire_rate(Instant::from_micros(i64::MAX),u64::MAX-1);
+        assert_eq!(p.next,Some(Instant::from_micros(i64::MIN)));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn pacer_retime_regression_ack_rescue_full_domain() {
+        let mut p=LabPacer {mode:LabPacing::Fixed(10),
+            next:Some(Instant::from_micros(i64::MAX)),ack_retime_basis:Some((1,0)),..LabPacer::default()};
+        p.accelerate_on_ack(Instant::from_micros(i64::MIN),20,1);
+        assert_eq!(p.next,Some(Instant::ZERO));
+        assert_eq!(p.ack_retimes,[1,i64::MAX as u64]);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn pacer_retime_regression_bbr_wire_rate_does_not_saturate_before_division() {
+        let payload=u64::MAX/2;
+        assert_eq!(LabPacer::bbr_wire_rate(payload,1400,40),
+            ((payload as u128*1440).div_ceil(1400)) as u64);
+    }
+
+    #[cfg(all(feature = "segmentation-offload",target_pointer_width = "64"))]
+    #[test]
+    fn pacer_retime_regression_segment_credit_full_domain() {
+        let p=LabPacer {elapsed_credit:true,mode:LabPacing::Fixed(1),
+            next:Some(Instant::from_micros(i64::MIN)),..LabPacer::default()};
+        assert_eq!(p.segment_credit(Instant::from_micros(i64::MAX),1_000_000_000_000,false),3);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn pacer_retime_regression_fixed_delay_saturates_only_after_division() {
+        let bytes=(u64::MAX/8_000_000+100) as usize;
+        let mut p=LabPacer {mode:LabPacing::Fixed(8_000_000),..LabPacer::default()};
+        p.sent(Instant::ZERO,bytes,0,0,false);
+        assert_eq!(p.next,Some(Instant::from_micros(bytes as i64)));
     }
 
     #[cfg(feature = "alloc")]
