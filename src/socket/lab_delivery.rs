@@ -2,6 +2,9 @@
 use super::{Instant, TcpSeqNumber};
 use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, vec};
 
+#[path = "../verified/receipt_bitmap.rs"]
+mod receipt_bitmap;
+
 const MAX_RECORDS: usize = 32_768;
 const MAX_RANGES: usize = 1024;
 
@@ -55,10 +58,10 @@ impl Packet {
         while at < end {
             let off = at % 64;
             let span = (64 - off).min(end - at);
-            let mask = (u64::MAX >> (64 - span)) << off;
             let word = &mut part.words[at / 64];
-            fresh += u64::from((mask & !*word).count_ones());
-            *word |= mask;
+            let (updated, added) = receipt_bitmap::add_word(*word, off, span);
+            fresh += u64::from(added);
+            *word = updated;
             at += span;
         }
         part.covered += fresh;
@@ -79,8 +82,7 @@ impl Packet {
         while at < end {
             let off = at % 64;
             let span = (64 - off).min(end - at);
-            let mask = (u64::MAX >> (64 - span)) << off;
-            if part.words[at / 64] & mask != mask {
+            if !receipt_bitmap::contains_word(part.words[at / 64], off, span) {
                 return false;
             }
             at += span;
@@ -188,16 +190,24 @@ impl Sampler {
     pub(super) fn sent_train(&mut self, seq: TcpSeqNumber, len: usize, mss: usize, now: Instant) -> bool {
         if !self.lab_fifo_train || self.fifo.is_none() || len <= mss || mss > u16::MAX as usize
             || self.offset(seq) != Some(self.high) { return false; }
-        self.sent_record(seq, len, mss as u16, now);
+        self.sent_record(seq, len, mss as u16, now, false);
         self.fifo_trains += 1;
         true
     }
 
     pub(super) fn sent(&mut self, seq: TcpSeqNumber, len: usize, now: Instant) {
-        self.sent_record(seq, len, 0, now)
+        self.sent_record(seq, len, 0, now, false)
     }
 
-    fn sent_record(&mut self, seq: TcpSeqNumber, len: usize, stride: u16, now: Instant) {
+    /// Persist data is real sequence space, but persist timing is not a
+    /// bandwidth or RTT sample. A new probe can remain in the FIFO as an
+    /// explicitly ambiguous record; actual retransmission takes the existing
+    /// materialization path so its older copy is also marked ambiguous.
+    pub(super) fn sent_probe(&mut self, seq: TcpSeqNumber, len: usize, now: Instant) {
+        self.sent_record(seq, len, 0, now, true);
+    }
+
+    fn sent_record(&mut self, seq: TcpSeqNumber, len: usize, stride: u16, now: Instant, probe: bool) {
         if self.disabled {
             return;
         }
@@ -249,7 +259,7 @@ impl Sampler {
             delivered_us: self.delivered_us,
             delivered: self.delivered,
             app_limited: self.app_until.is_some(),
-            ambiguous: new_start != start,
+            ambiguous: probe || new_start != start,
             used: false,
             stride,
         };
@@ -384,6 +394,10 @@ impl Sampler {
             if count_units {
                 drained += if p.stride == 0 { 1 } else { (p.end - start).div_ceil(u64::from(p.stride)) as usize };
             }
+            if p.ambiguous {
+                self.counters[7] += 1;
+                continue;
+            }
             if at > p.sent_us {
                 let rtt = (at - p.sent_us) as u64;
                 self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |min| min.min(rtt)));
@@ -507,7 +521,7 @@ impl Sampler {
                 let (Some(a), Some(b)) =
                     (self.offset(TcpSeqNumber(a as i32)), self.offset(TcpSeqNumber(b as i32)))
                 else { continue };
-                if a < ack || b <= a || b > self.high { continue; }
+                if a <= ack || b <= a || b > self.high { continue; }
                 current[count] = (a, b);
                 count += 1;
 
@@ -603,7 +617,7 @@ impl Sampler {
                 self.offset(TcpSeqNumber(b as i32)),
             );
             if let (Some(a), Some(b)) = (a, b) {
-                if a >= ack && b > a && b <= self.high {
+                if a > ack && b > a && b <= self.high {
                     if let Some((fresh, lo, hi)) = self.sack_range(a, b, max_ranges) {
                         unique += fresh;
                         if fresh != 0 {
@@ -1124,7 +1138,9 @@ mod tests {
                 let (x, y) = (n(), n());
                 let (lo, hi) = (x.min(y).max(i), x.max(y));
                 if lo < hi {
-                    oracle[lo..hi].fill(true);
+                    // Keep submitting malformed head-touching reports as
+                    // well: the independent receipt oracle ignores them.
+                    if lo > i { oracle[lo..hi].fill(true); }
                     *slot = Some(((base + lo).0 as u32, (base + hi).0 as u32));
                 }
             }

@@ -790,8 +790,9 @@ impl Engine {
         // A first block below SND.UNA indicates duplicate delivery; widen only
         // while we have recently retransmitted, and bound the lifetime and ceiling.
         if reports[0].is_some_and(|(a, b)| {
-            let (a, b) = (TcpSeqNumber(a as i32), TcpSeqNumber(b as i32));
-            a < b && b <= ack && b >= ack - (mss * 32)
+            ack.duplicate_offsets(a, b).is_some_and(|(_, end)| {
+                end.unsigned_abs() as usize <= mss.saturating_mul(32)
+            })
         }) && self.counts[1] > 0
         {
             self.reo_gain = self.reo_gain.max(1).saturating_add(1).min(8);

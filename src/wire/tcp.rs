@@ -66,6 +66,20 @@ impl SeqNumber {
 
     #[cfg(feature = "socket-tcp")]
     #[inline]
+    pub(crate) fn filter_receipts(self, high: Self, reports: [Option<(u32, u32)>; 3])
+        -> ([Option<(u32, u32)>; 3], [Option<(u32, u32)>; 3])
+    {
+        tcp_sequence::filter_receipts(self.0, high.0, reports)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn duplicate_offsets(self, a: u32, b: u32) -> Option<(i32, i32)> {
+        tcp_sequence::duplicate_offsets(self.0, a as i32, b as i32)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
     pub(crate) fn sack_offsets(self, high: Self, a: u32, b: u32) -> Option<(u32, u32)> {
         tcp_sequence::sack_offsets(self.0, high.0, a as i32, b as i32)
     }

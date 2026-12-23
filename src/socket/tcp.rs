@@ -466,6 +466,7 @@ impl LabTlp {
         high: TcpSeqNumber,
         ack: TcpSeqNumber,
         repr: &TcpRepr,
+        reports: [Option<(u32, u32)>; 3],
         is_window_update: bool,
     ) -> bool {
         if ack > una {
@@ -482,7 +483,7 @@ impl LabTlp {
         }
 
         // A newer SACK means this is a hole rather than silent flight. Let RACK/SACK handle it.
-        for span in repr.sack_ranges.iter().flatten() {
+        for span in reports.iter().flatten() {
             if lab_sack_offsets(ack, high, *span).is_some() {
                 let end = TcpSeqNumber(span.1 as i32);
                 self.sacked_end = Some(self.sacked_end.map_or(end, |old| old.max(end)));
@@ -494,15 +495,19 @@ impl LabTlp {
                 return false;
             }
             // D-SACK in the first report covers the retransmitted range below cumulative ACK.
-            let dsack = repr.sack_ranges[0].is_some_and(|(lo, hi)| {
-                let (lo, hi) = (TcpSeqNumber(lo as i32), TcpSeqNumber(hi as i32));
-                lo <= start && hi >= end && hi <= ack && hi > lo
+            let dsack = reports[0].is_some_and(|(lo, hi)| {
+                ack.duplicate_offsets(lo, hi).is_some_and(|(lo, hi)| {
+                    // The retained probe's sequence coordinates are in the
+                    // same bounded flight as the acknowledged endpoint.
+                    let (start, end) = (start.0.wrapping_sub(ack.0), end.0.wrapping_sub(ack.0));
+                    start != i32::MIN && start < end && lo <= start && end <= hi
+                })
             });
             let duplicate = ack == end
                 && ack == una
                 && !is_window_update
                 && repr.payload.is_empty()
-                && repr.sack_ranges.iter().all(Option::is_none);
+                && reports.iter().all(Option::is_none);
             if !retransmitted || dsack || duplicate {
                 self.probe = None;
             } else if ack > end {
@@ -4536,6 +4541,23 @@ impl<'a> Socket<'a> {
         // when this ACK changes FIN-WAIT-1 to FIN-WAIT-2 or CLOSING to TIME-WAIT.
         let payload_tx = was_payload_tx || self.state.payload_tx();
         let payload_end = self.remote_last_seq.min(self.local_seq_no + self.tx_queued());
+        // Share a single bounded receipt admission decision. Use the
+        // retransmit cursor's payload edge (conservative across non-preserving
+        // RTO, where the recovery journal may have been discarded). A
+        // cumulative ACK may still validly advance beyond this cursor.
+        let data_ack = repr.ack_number.map(|ack| ack - usize::from(ack_of_fin));
+        let (receipts, receipt_offsets) = if self.remote_has_sack && payload_tx && !sent_syn {
+            data_ack.map_or(([None; 3], [None; 3]),
+                |ack| ack.filter_receipts(payload_end, repr.sack_ranges))
+        } else { ([None; 3], [None; 3]) };
+        // Only a valid first-block D-SACK is additional recovery evidence;
+        // it is deliberately absent from the delivery and release inputs.
+        let mut recovery_reports = receipts;
+        if self.remote_has_sack && let (Some(ack), Some((lo, hi))) = (data_ack, repr.sack_ranges[0])
+            && ack.duplicate_offsets(lo, hi).is_some()
+        {
+            recovery_reports[0] = Some((lo, hi));
+        }
         #[cfg(feature = "alloc")]
         let mut brutal_delivered = ack_len as u64;
         #[cfg(feature = "alloc")]
@@ -4560,14 +4582,9 @@ impl<'a> Socket<'a> {
 
         #[cfg(feature = "alloc")]
         if payload_tx && !sent_syn {
-            if let (Some(obs), Some(ack)) = (self.lab_delivery.as_mut(), repr.ack_number) {
-                let reports = if self.remote_has_sack {
-                    repr.sack_ranges
-                } else {
-                    [None; 3]
-                };
+            if let (Some(obs), Some(ack)) = (self.lab_delivery.as_mut(), data_ack) {
                 let (before, prior_flight, _) = obs.feedback();
-                obs.ack(ack - usize::from(ack_of_fin), reports, cx.now());
+                obs.ack(ack, receipts, cx.now());
                 brutal_delivered = obs.feedback().0.saturating_sub(before);
                 if self.lab_brutal.as_ref().is_some_and(|b| b.auto.is_some()) {
                     let (delivered, flight, sample) = obs.feedback();
@@ -4638,6 +4655,7 @@ impl<'a> Socket<'a> {
                     self.remote_last_seq,
                     ack_number,
                     repr,
+                    recovery_reports,
                     is_window_update,
                 )
             {
@@ -4714,7 +4732,7 @@ impl<'a> Socket<'a> {
             if self.lab_board_enabled && payload_tx && !sent_syn && self.remote_has_sack {
                 let data_ack = ack_number - usize::from(ack_of_fin);
                 self.lab_board
-                    .observe(data_ack, payload_end, repr.sack_ranges);
+                    .observe_offsets(data_ack, payload_end, receipt_offsets);
                 #[cfg(feature = "alloc")]
                 if let Some(m) = self.lab_mature.as_mut() {
                     if m.head_rescue {
@@ -4727,7 +4745,7 @@ impl<'a> Socket<'a> {
                         self.local_seq_no,
                         cx.now(),
                         &self.lab_board,
-                        repr.sack_ranges,
+                        recovery_reports,
                         self.remote_mss,
                         self.lab_delivery.as_deref().filter(|obs| obs.shares_receipts()),
                     );
@@ -4744,7 +4762,7 @@ impl<'a> Socket<'a> {
                         cx.now(),
                         data_ack,
                         &self.lab_board,
-                        repr.sack_ranges.iter().any(Option::is_some),
+                        receipts.iter().any(Option::is_some),
                     );
                 }
             }
@@ -4760,7 +4778,7 @@ impl<'a> Socket<'a> {
                         && self.remote_win_len > 0
                     {
                         self.lab_pending_repair =
-                            self.lab_sack_hint(ack_number, end, repr.sack_ranges, 1);
+                            self.lab_sack_hint(ack_number, end, receipts, 1);
                     }
                 }
             }
@@ -4860,7 +4878,7 @@ impl<'a> Socket<'a> {
             && self.lab_recovery_end.is_none()
             && matches!(self.timer, Timer::Retransmit { .. })
             && repr.ack_number.is_some()
-            && self.lab_sack_hint(self.local_seq_no, self.remote_last_seq, repr.sack_ranges, 0) > 0
+            && self.lab_sack_hint(self.local_seq_no, self.remote_last_seq, receipts, 0) > 0
         {
             if is_window_update {
                 self.lab_window_update_evidence += 1;
@@ -6000,11 +6018,12 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "alloc")]
         if self.state.payload_tx()
             && !is_keep_alive
-            && !is_zero_window_probe
             && !repr.payload.is_empty()
         {
             if let Some(obs) = self.lab_delivery.as_mut() {
-                if !obs.sent_train(repr.seq_number, repr.payload.len(), wire_mss, cx.now()) {
+                if is_zero_window_probe {
+                    obs.sent_probe(repr.seq_number, repr.payload.len(), cx.now());
+                } else if !obs.sent_train(repr.seq_number, repr.payload.len(), wire_mss, cx.now()) {
                     for (i, part) in repr.payload.chunks(wire_mss).enumerate() {
                         obs.sent(repr.seq_number + i * wire_mss, part.len(), cx.now());
                     }
@@ -6594,7 +6613,13 @@ impl LabSackBoard {
         self.len = 0;
     }
 
+    #[cfg(test)]
     fn observe(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber, reports: [Option<(u32, u32)>; 3]) {
+        let (_, offsets) = ack.filter_receipts(high, reports);
+        self.observe_offsets(ack, high, offsets);
+    }
+
+    fn observe_offsets(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber, offsets: [Option<(u32, u32)>; 3]) {
         if let Some(prev) = self.ack {
             if ack < prev {
                 return;
@@ -6611,10 +6636,8 @@ impl LabSackBoard {
             self.len = 0;
             return;
         }
-        for range in reports.into_iter().flatten() {
-            if let Some((a, b)) = lab_sack_offsets(ack, high, range) {
-                self.insert(a, b);
-            }
+        for (a, b) in offsets.into_iter().flatten() {
+            self.insert(a, b);
         }
     }
 
@@ -9575,6 +9598,98 @@ mod test {
                 seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 6), ..SEND_TEMPL
             });
             assert_eq!(s.send_queue(), 0);
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn ack_receipts_invalid_head_sack_cannot_poison_shared_journal() {
+        let mut s = socket_established_with_buffer_sizes(4096,64);
+        s.state = State::Closed;
+        s.set_lab_brutal(80_000_000,15);
+        s.set_lab_delivery_journal(true);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.set_lab_tlp(false);
+        s.state = State::Established;
+        s.remote_has_sack = true;
+        s.remote_mss = 4;
+        let base = s.local_seq_no;
+        let wire = |n:usize| (base+n).0 as u32;
+        s.send_slice(b"abcdefgh").unwrap();
+        recv!(s, time 1, [
+            TcpRepr { seq_number:base, ack_number:Some(REMOTE_SEQ+1), payload:b"abcd", ..RECV_TEMPL },
+            TcpRepr { seq_number:base+4, ack_number:Some(REMOTE_SEQ+1), payload:b"efgh", ..RECV_TEMPL }
+        ]);
+        assert!(s.lab_delivery.as_ref().unwrap().shares_receipts());
+        assert_eq!(s.lab_mature.as_ref().unwrap().pipe(),8);
+        // A normal SACK may only start strictly above the cumulative ACK.
+        // Poisoning byte coverage here could later mark the second record
+        // completely received based on an otherwise valid one-byte SACK.
+        send!(s, time 2, TcpRepr {
+            seq_number:REMOTE_SEQ+1, ack_number:Some(base),
+            sack_ranges:[Some((wire(0),wire(7))),None,None], ..SEND_TEMPL
+        });
+        let after_invalid=s.lab_delivery.as_ref().unwrap().feedback().0;
+        assert_eq!(s.lab_board.len,0);
+        send!(s, time 3, TcpRepr {
+            seq_number:REMOTE_SEQ+1, ack_number:Some(base),
+            sack_ranges:[Some((wire(7),wire(8))),None,None], ..SEND_TEMPL
+        });
+        assert_eq!(s.lab_mature.as_ref().unwrap().pipe(),8);
+        assert_eq!(after_invalid,0);
+        assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0,1);
+        // A valid overlapping report now completes the second record.
+        send!(s, time 4, TcpRepr {
+            seq_number:REMOTE_SEQ+1, ack_number:Some(base),
+            sack_ranges:[Some((wire(4),wire(7))),None,None], ..SEND_TEMPL
+        });
+        assert_eq!(s.lab_mature.as_ref().unwrap().pipe(),4);
+        assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0,4);
+        send!(s, time 5, TcpRepr {
+            seq_number:REMOTE_SEQ+1, ack_number:Some(base+8), ..SEND_TEMPL
+        });
+        assert_eq!(s.lab_mature.as_ref().unwrap().pipe(),0);
+        assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0,8);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn ack_receipts_new_persist_byte_is_counted_without_rate_sample() {
+        for journal in [false,true] {
+            let mut s = socket_established_with_buffer_sizes(4096,64);
+            s.set_lab_delivery(true);
+            s.set_lab_delivery_journal(journal);
+            if journal {s.set_lab_delivery_fifo();}
+            let base=s.local_seq_no;
+            s.send_slice(b"x").unwrap();
+            recv!(s, time 1, [TcpRepr {
+                seq_number:base, ack_number:Some(REMOTE_SEQ+1), payload:b"x", ..RECV_TEMPL
+            }]);
+            send!(s, time 2, TcpRepr {
+                seq_number:REMOTE_SEQ+1, ack_number:Some(base+1), window_len:0, ..SEND_TEMPL
+            });
+            assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0,1);
+            s.send_slice(b"abc").unwrap();
+            let due=2+s.rtte.retransmission_timeout().total_millis() as i64;
+            recv!(s, time due, [TcpRepr {
+                seq_number:base+1, ack_number:Some(REMOTE_SEQ+1), payload:b"a", ..RECV_TEMPL
+            }]);
+            send!(s, time due+1, TcpRepr {
+                seq_number:REMOTE_SEQ+1, ack_number:Some(base+2), window_len:64, ..SEND_TEMPL
+            });
+            let after_probe=s.lab_delivery.as_ref().unwrap().feedback();
+            recv!(s, time due+2, [TcpRepr {
+                seq_number:base+2, ack_number:Some(REMOTE_SEQ+1), payload:b"bc", ..RECV_TEMPL
+            }]);
+            assert_eq!(s.lab_delivery_guard_snap()[0],0);
+            assert_eq!(after_probe.0,2);
+            assert!(after_probe.2.is_none());
+            if journal { assert!(s.lab_delivery_fifo_active()); }
+            send!(s, time due+3, TcpRepr {
+                seq_number:REMOTE_SEQ+1, ack_number:Some(base+4), ..SEND_TEMPL
+            });
+            assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().0,4);
+            assert_eq!(s.lab_delivery.as_ref().unwrap().feedback().1,0);
         }
     }
 

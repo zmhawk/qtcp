@@ -469,3 +469,99 @@ mod tx_ack_tests {
         }
     }
 }
+
+#[cfg(qtcp_verus)]
+verus! {
+    pub open spec fn validated_receipt(ack:i32,high:i32,report:Option<(u32,u32)>)->Option<(u32,u32)> {
+        match report {
+            None => None,
+            Some((a,b)) => {
+                let lo=serial_offset(a as i32 as int,ack as int);
+                let hi=serial_offset(b as i32 as int,ack as int);
+                let limit=serial_offset(high as int,ack as int);
+                if 0<lo<hi<=limit {Some((lo as u32,hi as u32))} else {None}
+            },
+        }
+    }
+}
+
+/// Keep a wire receipt and its ACK-relative interval together. Every
+/// sender subsystem sees the same accepted reports; invalid or reordered
+/// endpoints, the cumulative ACK itself, and unsent suffixes contribute
+/// no selective receipt. A D-SACK is processed separately as evidence of
+/// duplicate delivery, never as fresh coverage.
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result.1==validated_receipt(ack,high,report),
+        result.0==if result.1.is_some() {report} else {None},
+))]
+fn receipt_pair(ack:i32,high:i32,report:Option<(u32,u32)>)->(Option<(u32,u32)>,Option<(u32,u32)>) {
+    if let Some((a,b))=report {
+        if let Some(offsets)=sack_offsets(ack,high,a as i32,b as i32) {
+            return (report,Some(offsets));
+        }
+    }
+    (None,None)
+}
+
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures forall |i:int| 0<=i<3 ==>
+        #[trigger] result.1@[i]==validated_receipt(ack,high,reports@[i])
+        && result.0@[i]==if result.1@[i].is_some() {reports@[i]} else {None},
+))]
+pub fn filter_receipts(ack:i32,high:i32,reports:[Option<(u32,u32)>;3])
+    ->([Option<(u32,u32)>;3],[Option<(u32,u32)>;3])
+{
+    let (a,x)=receipt_pair(ack,high,reports[0]);
+    let (b,y)=receipt_pair(ack,high,reports[1]);
+    let (c,z)=receipt_pair(ack,high,reports[2]);
+    ([a,b,c],[x,y,z])
+}
+
+/// Valid D-SACK below (or ending at) the cumulative ACK. Both endpoints
+/// must lie in one unambiguous serial half-space. This is reordering/loss
+/// evidence, not selective payload credit.
+#[cfg(any(feature = "socket-tcp", qtcp_verus, test))]
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match result {
+        Some((lo,hi)) => lo as int==serial_offset(a as int,ack as int)
+            && hi as int==serial_offset(b as int,ack as int)
+            && -2147483648<lo<hi<=0,
+        None => !(-2147483648<serial_offset(a as int,ack as int)
+            <serial_offset(b as int,ack as int)<=0),
+    },
+))]
+pub fn duplicate_offsets(ack:i32,a:i32,b:i32)->Option<(i32,i32)> {
+    let lo=seq_distance(a,ack);
+    let hi=seq_distance(b,ack);
+    if lo!=i32::MIN && lo<hi && hi<=0 {Some((lo,hi))} else {None}
+}
+
+#[cfg(test)]
+#[test]
+fn shared_receipt_filter_preserves_only_valid_payload_and_separates_dsack() {
+    for base in [i32::MIN+2,i32::MAX-2,-3,0] {
+        for left in -32i32..=40 {
+            for right in -32i32..=40 {
+                let wire=(base.wrapping_add(left) as u32,base.wrapping_add(right) as u32);
+                let high=base.wrapping_add(24);
+                let valid=0<left && left<right && right<=24;
+                let (reports,offsets)=filter_receipts(base,high,[Some(wire),None,Some(wire)]);
+                let accepted=valid.then_some(wire);
+                let interval=valid.then_some((left as u32,right as u32));
+                assert_eq!(reports,[accepted,None,accepted]);
+                assert_eq!(offsets,[interval,None,interval]);
+                assert_eq!(duplicate_offsets(base,wire.0 as i32,wire.1 as i32),
+                    (left<right && right<=0).then_some((left,right)));
+            }
+        }
+        let ambiguous=base.wrapping_add(i32::MIN);
+        assert_eq!(duplicate_offsets(base,ambiguous,base),None);
+        assert_eq!(filter_receipts(base,base.wrapping_add(24),
+            [Some((base as u32,base.wrapping_add(1) as u32)),None,None]),([None;3],[None;3]));
+    }
+}
