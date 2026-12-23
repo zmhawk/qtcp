@@ -1175,7 +1175,9 @@ pub struct Socket<'a> {
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
 
-    /// tsval generator - if some, tcp timestamp is enabled
+    /// Application's reusable timestamp offer, independent of its negotiation.
+    configured_tsval_generator: Option<TcpTimestampGenerator>,
+    /// Active timestamp generator for the current/default connection.
     tsval_generator: Option<TcpTimestampGenerator>,
 
     /// 0 if not seen or timestamp not enabled
@@ -1191,16 +1193,11 @@ pub struct Socket<'a> {
     synack_paused: bool,
 }
 
-const DEFAULT_MSS: usize = 536;
-
-/// Minimum MSS we accept from the remote, same value as Linux's `TCP_MIN_SND_MSS`.
-/// Without it, a peer advertising a tiny MSS could force segments to carry little
-/// or no payload once the TCP options length is subtracted from the effective MSS,
-/// stalling the connection in an endless stream of empty segments.
-///
-/// Must exceed the maximum possible length of the TCP options (currently 12, for
-/// timestamps) so that every segment carries some payload.
-const MIN_REMOTE_MSS: usize = 48;
+#[path="../verified/handshake.rs"]
+mod handshake;
+use handshake::DEFAULT_MSS;
+#[cfg(test)]
+use handshake::MIN_REMOTE_MSS;
 
 impl<'a> Socket<'a> {
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
@@ -1251,7 +1248,7 @@ impl<'a> Socket<'a> {
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
-            remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
+            remote_win_shift: handshake::receive_shift(rx_cap_log2),
             remote_win_scale: None,
             remote_has_sack: false,
             #[cfg(feature = "alloc")]
@@ -1302,6 +1299,7 @@ impl<'a> Socket<'a> {
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Some(0),
             nagle: false,
+            configured_tsval_generator: None,
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
@@ -1318,6 +1316,7 @@ impl<'a> Socket<'a> {
 
     /// Enable or disable TCP Timestamp.
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
+        self.configured_tsval_generator = generator;
         self.tsval_generator = generator;
     }
 
@@ -1649,6 +1648,10 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte.reset();
+        // Preserve the selected algorithm, not the old connection's cwnd,
+        // recovery marks or learned remote flow-window state.
+        let congestion_control=self.congestion_control();
+        self.set_congestion_control(congestion_control);
         self.assembler = Assembler::new();
         self.lab_rx_assembler_drops = 0;
         self.tx_buffer.clear();
@@ -1670,6 +1673,10 @@ impl<'a> Socket<'a> {
         self.rx_buffer.clear();
         self.rx_lifetime = rx_lifecycle::new();
         self.local_rx_last_seq = None;
+        self.local_rx_last_ack = None;
+        self.local_rx_dup_acks = 0;
+        self.tsval_generator = self.configured_tsval_generator;
+        self.last_remote_tsval = 0;
         self.lab_recovery_end = None;
         self.lab_pending_repair = 0;
         self.lab_recovery_counts = [0; 3];
@@ -1794,7 +1801,7 @@ impl<'a> Socket<'a> {
         self.remote_has_sack = false;
         #[cfg(feature = "alloc")]
         { self.qtcp_sack_peer_offer = false; }
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = handshake::receive_shift(rx_cap_log2);
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -1805,6 +1812,22 @@ impl<'a> Socket<'a> {
             self.rx_waker.wake();
             self.tx_waker.wake();
         }
+    }
+
+    /// Negotiate every peer option afresh from this SYN and local policy.
+    fn apply_syn_options(&mut self,repr:&TcpRepr<'_>) {
+        let bits=mem::size_of::<usize>()*8-self.rx_buffer.capacity().leading_zeros() as usize;
+        let options=handshake::negotiate(repr.max_seg_size,repr.window_scale,
+            handshake::receive_shift(bits),self.configured_tsval_generator.is_some(),
+            repr.timestamp.is_some(),repr.sack_permitted,repr.qtcp_irrevocable_sack);
+        self.remote_mss=options.mss;
+        self.congestion_controller.inner_mut().set_mss(options.mss);
+        self.remote_win_scale=options.peer_scale;
+        self.remote_win_shift=options.local_scale;
+        self.remote_has_sack=options.sack;
+        self.tsval_generator=if options.timestamps {self.configured_tsval_generator}else{None};
+        #[cfg(feature="alloc")]
+        {self.qtcp_sack_peer_offer=options.irrevocable_offer;}
     }
 
     /// Start listening on the given endpoint.
@@ -4400,7 +4423,9 @@ impl<'a> Socket<'a> {
             // reason is TCP simultaneous open).
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
-                self.tuple = None;
+                let endpoint=self.listen_endpoint;
+                self.reset();
+                self.listen_endpoint=endpoint;
                 self.set_state(State::Listen);
                 return None;
             }
@@ -4415,15 +4440,7 @@ impl<'a> Socket<'a> {
             // SYN packets in the LISTEN state change it to SYN-RECEIVED.
             (State::Listen, TcpControl::Syn) => {
                 tcp_trace!("received SYN");
-                if let Some(max_seg_size) = repr.max_seg_size {
-                    // Treat a zero MSS as if the option were absent, like Linux does.
-                    if max_seg_size != 0 {
-                        self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
-                        self.congestion_controller
-                            .inner_mut()
-                            .set_mss(self.remote_mss);
-                    }
-                }
+                self.apply_syn_options(repr);
 
                 self.tuple = Some(Tuple {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
@@ -4435,19 +4452,6 @@ impl<'a> Socket<'a> {
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
                 self.tx_saved_high = None;
-                self.remote_has_sack = repr.sack_permitted;
-                #[cfg(feature = "alloc")]
-                { self.qtcp_sack_peer_offer = repr.qtcp_irrevocable_sack && repr.sack_permitted; }
-
-                self.remote_win_scale = repr.window_scale;
-                // Remote doesn't support window scaling, don't do it.
-                if self.remote_win_scale.is_none() {
-                    self.remote_win_shift = 0;
-                }
-                // Remote doesn't support timestamping, don't do it.
-                if repr.timestamp.is_none() {
-                    self.tsval_generator = None;
-                }
                 self.set_state(State::SynReceived);
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
@@ -4467,33 +4471,11 @@ impl<'a> Socket<'a> {
                 } else {
                     tcp_trace!("received SYN");
                 }
-                if let Some(max_seg_size) = repr.max_seg_size {
-                    // Treat a zero MSS as if the option were absent, like Linux does.
-                    if max_seg_size != 0 {
-                        self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
-                        self.congestion_controller
-                            .inner_mut()
-                            .set_mss(self.remote_mss);
-                    }
-                }
+                self.apply_syn_options(repr);
 
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no + 1;
                 self.remote_last_ack = Some(repr.seq_number);
-                self.remote_has_sack = repr.sack_permitted;
-                #[cfg(feature = "alloc")]
-                { self.qtcp_sack_peer_offer = repr.qtcp_irrevocable_sack && repr.sack_permitted; }
-
-                self.remote_win_scale = repr.window_scale;
-                // Remote doesn't support window scaling, don't do it.
-                if self.remote_win_scale.is_none() {
-                    self.remote_win_shift = 0;
-                }
-                // Remote doesn't support timestamping, don't do it.
-                if repr.timestamp.is_none() {
-                    self.tsval_generator = None;
-                }
-
                 if repr.ack_number.is_some() {
                     self.set_state(State::Established);
                     #[cfg(feature = "alloc")]
@@ -7641,6 +7623,150 @@ mod test {
         s2.remote_last_ack = Some(REMOTE_SEQ + 1 + 6 + 1);
         s2.remote_last_win = 58;
         sanity!(s, s2);
+    }
+
+    fn interrupted_passive_syn(s:&mut TestSocket, syn:TcpRepr<'_>) {
+        assert!(send(s,Instant::ZERO,&syn).is_none());
+        assert_eq!(s.state(),State::SynReceived);
+        recv(s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        let reset=TcpRepr {control:TcpControl::Rst,seq_number:syn.seq_number+1,ack_number:None,..SEND_TEMPL};
+        assert!(send(s,Instant::from_millis(5),&reset).is_none());
+        assert_eq!(s.state(),State::Listen);
+        assert_eq!(s.listen_endpoint,LISTEN_END);
+    }
+
+    #[test]
+    fn handshake_reuse_regression_missing_mss_does_not_inherit_previous_peer() {
+        let mut s=socket_listen();
+        interrupted_passive_syn(&mut s,TcpRepr {
+            control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,max_seg_size:Some(10),..SEND_TEMPL});
+        send!(s,time 10,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ+500,
+            ack_number:None,max_seg_size:None,..SEND_TEMPL});
+        assert_eq!(s.remote_mss,DEFAULT_MSS);
+    }
+
+    #[test]
+    fn handshake_reuse_regression_window_scaling_is_negotiated_fresh() {
+        let mut s=socket_with_buffer_sizes(64,131072);
+        s.listen(LISTEN_END).unwrap();
+        interrupted_passive_syn(&mut s,TcpRepr {
+            control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,window_scale:None,..SEND_TEMPL});
+        send!(s,time 10,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ+500,
+            ack_number:None,window_scale:Some(3),..SEND_TEMPL});
+        assert_eq!(s.remote_win_scale,Some(3));
+        assert_eq!(s.remote_win_shift,2);
+    }
+
+    #[test]
+    fn handshake_reuse_regression_timestamp_policy_survives_previous_peer() {
+        let mut s=socket_listen();
+        s.set_tsval_generator(Some(||123));
+        interrupted_passive_syn(&mut s,TcpRepr {
+            control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,timestamp:None,..SEND_TEMPL});
+        send!(s,time 10,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ+500,
+            ack_number:None,timestamp:Some(TcpTimestampRepr::new(99,0)),..SEND_TEMPL});
+        assert!(s.timestamp_enabled());
+        recv(&mut s,Instant::from_millis(10),|r|assert_eq!(r.unwrap().timestamp,Some(TcpTimestampRepr::new(123,99))));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn handshake_reuse_regression_canceled_peer_does_not_seed_other_path() {
+        let mut s=socket_with_buffer_sizes(4096,4096);
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        let local:IpAddress=LOCAL_ADDR.into();
+        let remote:IpAddress=REMOTE_ADDR.into();
+        let other:IpAddress=OTHER_ADDR.into();
+        s.cx.remember_brutal_path_bandwidth(local,remote,500_000_000);
+        assert!(s.cx.brutal_path_starting_bandwidth(local,other).is_none());
+        let configured_span=s.qtcp_sack_span;
+        s.set_timeout(Some(Duration::from_secs(30)));
+        s.listen(LISTEN_END).unwrap();
+        interrupted_passive_syn(&mut s,TcpRepr {
+            control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,..SEND_TEMPL});
+        assert_eq!(s.qtcp_sack_span,configured_span);
+        assert_eq!(s.timeout(),Some(Duration::from_secs(30)));
+        assert_eq!(s.lab_brutal_snap().unwrap()[0],40_000_000);
+        let repr=TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ+500,
+            ack_number:None,..SEND_TEMPL};
+        let ip=IpReprIpvX(IpvXRepr {src_addr:OTHER_ADDR,dst_addr:LOCAL_ADDR,next_header:IpProtocol::Tcp,
+            payload_len:repr.buffer_len(),hop_limit:64});
+        s.cx.set_now(Instant::from_millis(10));
+        assert!(s.socket.accepts(&mut s.cx,&ip,&repr));
+        assert!(s.socket.process(&mut s.cx,&ip,&repr).is_none());
+        assert_eq!(s.lab_brutal_snap().unwrap()[0],40_000_000);
+    }
+
+    #[test]
+    fn handshake_reuse_regression_clears_previous_ack_evidence() {
+        let mut s=socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().payload,b"abcdef"));
+        let ack=TcpRepr {seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL};
+        send(&mut s,Instant::from_millis(1),&ack);
+        send(&mut s,Instant::from_millis(2),&ack);
+        assert!(s.local_rx_dup_acks>0);
+        s.abort();
+        s.listen(LISTEN_END).unwrap();
+        assert_eq!(s.local_rx_last_ack,None);
+        assert_eq!(s.local_rx_dup_acks,0);
+    }
+
+    #[test]
+    fn handshake_reuse_regression_clears_old_timestamp_echo() {
+        let mut s=socket_established();
+        s.set_tsval_generator(Some(||1));
+        send!(s,TcpRepr {seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),
+            timestamp:Some(TcpTimestampRepr::new(999,0)),..SEND_TEMPL});
+        assert_eq!(s.last_remote_tsval,999);
+        s.abort();
+        s.listen(LISTEN_END).unwrap();
+        assert_eq!(s.last_remote_tsval,0);
+        assert!(s.timestamp_enabled());
+    }
+
+    #[test]
+    fn handshake_reuse_active_reconnect_restores_timestamp_offer() {
+        let mut s=socket();
+        s.set_tsval_generator(Some(||42));
+        s.socket.connect(&mut s.cx,REMOTE_END,LOCAL_END.port).unwrap();
+        recv(&mut s,Instant::ZERO,|r|assert!(r.unwrap().timestamp.is_some()));
+        send!(s,time 1,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ,
+            ack_number:Some(LOCAL_SEQ+1),timestamp:None,..SEND_TEMPL});
+        assert_eq!(s.state(),State::Established);
+        assert!(!s.timestamp_enabled());
+        s.abort();
+        s.socket.connect(&mut s.cx,REMOTE_END,LOCAL_END.port).unwrap();
+        assert!(s.timestamp_enabled());
+        recv(&mut s,Instant::from_millis(2),|r|assert_eq!(r.unwrap().timestamp,Some(TcpTimestampRepr::new(42,0))));
+    }
+
+    #[cfg(feature="socket-tcp-cubic")]
+    #[test]
+    fn handshake_reuse_cubic_reset_preserves_selected_algorithm() {
+        let mut s=socket_established();
+        s.set_congestion_control(CongestionControl::Cubic);
+        let initial=s.congestion_controller.inner().window();
+        s.congestion_controller.inner_mut().on_rto(Instant::ZERO,1000);
+        assert_ne!(s.congestion_controller.inner().window(),initial);
+        s.abort();
+        s.listen(LISTEN_END).unwrap();
+        assert_eq!(s.congestion_control(),CongestionControl::Cubic);
+        assert_eq!(s.congestion_controller.inner().window(),initial);
+    }
+
+    #[cfg(feature="socket-tcp-reno")]
+    #[test]
+    fn handshake_reuse_regression_resets_reno_without_changing_selection() {
+        let mut s=socket_established();
+        s.set_congestion_control(CongestionControl::Reno);
+        let initial=s.congestion_controller.inner().window();
+        s.congestion_controller.inner_mut().on_rto(Instant::ZERO,1000);
+        assert_ne!(s.congestion_controller.inner().window(),initial);
+        s.abort();
+        s.listen(LISTEN_END).unwrap();
+        assert_eq!(s.congestion_control(),CongestionControl::Reno);
+        assert_eq!(s.congestion_controller.inner().window(),initial);
     }
 
     #[test]
@@ -13774,6 +13900,9 @@ mod test {
             ..socket_listen()
         };
         s.tx_buffer = SocketBuffer::new(vec![0; 2 * MAX_SEGMENTABLE_SIZE]);
+        // This tests oversized GSO geometry, not a congestion window.
+        // The default controller can be Reno/Cubic in feature builds.
+        s.set_congestion_control(CongestionControl::None);
         s.set_nagle_enabled(true);
 
         send!(
