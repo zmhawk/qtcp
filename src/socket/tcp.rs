@@ -659,12 +659,7 @@ impl Timer {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum AckDelayTimer {
-    Idle,
-    Waiting(Instant),
-    Immediate,
-}
+use tcp_time::AckDelayTimer;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -1171,8 +1166,9 @@ pub struct Socket<'a> {
     /// ACK or window updates (ie, no data) won't be sent until expiry.
     ack_delay_timer: AckDelayTimer,
 
-    /// Used for rate-limiting: No more challenge ACKs will be sent until this instant.
-    challenge_ack_timer: Instant,
+    /// Used for rate-limiting: no challenge ACK until this signed microsecond
+    /// deadline; None represents an unreachable future deadline.
+    challenge_ack_timer: Option<i64>,
 
     /// Nagle's Algorithm enabled.
     nagle: bool,
@@ -1305,7 +1301,7 @@ impl<'a> Socket<'a> {
             lab_recovery_counts: [0; 3],
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
-            challenge_ack_timer: Instant::from_secs(0),
+            challenge_ack_timer: Some(0),
             nagle: false,
             tsval_generator: None,
             last_remote_tsval: 0,
@@ -1506,7 +1502,10 @@ impl<'a> Socket<'a> {
     ///
     /// By default, the ACK delay is set to 10ms.
     pub fn set_ack_delay(&mut self, duration: Option<Duration>) {
-        self.ack_delay = duration
+        self.ack_delay = duration;
+        if duration.is_none_or(|d| d == Duration::ZERO) {
+            self.ack_delay_timer = AckDelayTimer::Idle;
+        }
     }
 
     /// Set the minimum retransmission timeout.
@@ -1800,7 +1799,7 @@ impl<'a> Socket<'a> {
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
-        self.challenge_ack_timer = Instant::from_secs(0);
+        self.challenge_ack_timer = Some(0);
 
         #[cfg(feature = "async")]
         {
@@ -3110,6 +3109,9 @@ impl<'a> Socket<'a> {
         reply_repr.seq_number = self.remote_last_seq;
         reply_repr.ack_number = Some(self.remote_seq_no + self.rx_buffer.len());
         self.remote_last_ack = reply_repr.ack_number;
+        // An immediate ACK (gap, gap-fill, or challenge) also services the
+        // pending cumulative ACK, just like the normal dispatch path.
+        self.ack_delay_timer = AckDelayTimer::Idle;
 
         // From RFC 1323:
         // The window field [...] of every outgoing segment, with the exception of SYN
@@ -3143,14 +3145,10 @@ impl<'a> Socket<'a> {
         ip_repr: &IpRepr,
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
-        if cx.now() < self.challenge_ack_timer {
-            return None;
-        }
-
-        // Rate-limit to 1 per second max.
-        self.challenge_ack_timer = cx.now() + Duration::from_secs(1);
-
-        Some(self.ack_reply(ip_repr, repr))
+        let (allowed,next) = tcp_time::challenge_ack_step(
+            self.challenge_ack_timer,cx.now().total_micros());
+        self.challenge_ack_timer = next;
+        if allowed {Some(self.ack_reply(ip_repr, repr))} else {None}
     }
 
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
@@ -5008,29 +5006,12 @@ impl<'a> Socket<'a> {
         if let Some(ack_delay) = self.ack_delay
             && self.ack_to_transmit()
         {
-            self.ack_delay_timer = match self.ack_delay_timer {
-                AckDelayTimer::Idle if ack_batch.is_some_and(|d| d != Duration::ZERO) =>
-                    AckDelayTimer::Waiting(cx.now() + ack_delay.min(ack_batch.unwrap())),
-                AckDelayTimer::Waiting(t) if ack_batch.is_some_and(|d| d != Duration::ZERO) =>
-                    AckDelayTimer::Waiting(t.min(cx.now() + ack_delay.min(ack_batch.unwrap()))),
-                AckDelayTimer::Idle if self.immediate_ack_to_transmit() => AckDelayTimer::Immediate,
-                AckDelayTimer::Idle => {
-                    tcp_trace!("starting delayed ack timer");
-                    AckDelayTimer::Waiting(cx.now() + ack_delay)
-                }
-                AckDelayTimer::Waiting(_) if self.immediate_ack_to_transmit() => {
-                    tcp_trace!("delayed ack timer already started, forcing expiry");
-                    AckDelayTimer::Immediate
-                }
-                timer @ AckDelayTimer::Waiting(_) => {
-                    tcp_trace!("waiting until delayed ack timer expires");
-                    timer
-                }
-                AckDelayTimer::Immediate => {
-                    tcp_trace!("delayed ack timer already force-expired");
-                    AckDelayTimer::Immediate
-                }
-            };
+            let immediate = !ack_batch.is_some_and(|d|d != Duration::ZERO)
+                && self.ack_delay_timer != AckDelayTimer::Immediate
+                && self.immediate_ack_to_transmit();
+            self.ack_delay_timer = tcp_time::schedule_ack(
+                self.ack_delay_timer,cx.now().total_micros(),ack_delay.total_micros(),
+                ack_batch.map(|d|d.total_micros()), immediate);
         }
 
         // Per RFC 5681, we should send an immediate ACK when either:
@@ -5047,11 +5028,13 @@ impl<'a> Socket<'a> {
         }
     }
 
+    fn timeout_deadline(&self) -> Option<i64> {
+        tcp_time::inactivity_deadline(self.remote_last_ts.map(|t|t.total_micros()),
+            self.timeout.map(|d|d.total_micros()))
+    }
+
     fn timed_out(&self, timestamp: Instant) -> bool {
-        match (self.remote_last_ts, self.timeout) {
-            (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
-            (_, _) => false,
-        }
+        tcp_time::deadline_due(timestamp.total_micros(),self.timeout_deadline())
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
@@ -5139,11 +5122,7 @@ impl<'a> Socket<'a> {
     }
 
     fn delayed_ack_expired(&self, timestamp: Instant) -> bool {
-        match self.ack_delay_timer {
-            AckDelayTimer::Idle => true,
-            AckDelayTimer::Waiting(t) => t <= timestamp,
-            AckDelayTimer::Immediate => true,
-        }
+        tcp_time::ack_ready(self.ack_delay_timer,timestamp.total_micros())
     }
 
     fn ack_to_transmit(&self) -> bool {
@@ -6375,17 +6354,12 @@ impl<'a> Socket<'a> {
             let delayed_ack_poll_at = match (want_ack, self.ack_delay_timer) {
                 (false, _) => PollAt::Ingress,
                 (true, AckDelayTimer::Idle) => PollAt::Now,
-                (true, AckDelayTimer::Waiting(t)) => PollAt::Time(t),
+                (true, AckDelayTimer::Waiting(at)) => at.map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t))),
                 (true, AckDelayTimer::Immediate) => PollAt::Now,
             };
 
-            let timeout_poll_at = match (self.remote_last_ts, self.timeout) {
-                // If we're transmitting or retransmitting data, we need to poll at the moment
-                // when the timeout would expire.
-                (Some(remote_last_ts), Some(timeout)) => PollAt::Time(remote_last_ts + timeout),
-                // Otherwise we have no timeout.
-                (_, _) => PollAt::Ingress,
-            };
+            let timeout_poll_at = self.timeout_deadline()
+                .map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t)));
 
             // We wait for the earliest of our timers to fire.
             let rack_poll_at = self.lab_rack_deadline().map_or(PollAt::Ingress, |(at, _)| {
@@ -6530,11 +6504,11 @@ impl LabRack {
     }
 
     fn sample(&mut self, sent: Instant, end: TcpSeqNumber, now: Instant) {
-        let rtt = now - sent;
-        if rtt == Duration::ZERO {
-            return;
-        }
-        self.min_rtt = Some(self.min_rtt.map_or(rtt, |v| v.min(rtt)));
+        let Some(us)=tcp_time::elapsed_us(now.total_micros(),sent.total_micros()) else {return};
+        if us==0 {return}
+        let rtt=Duration::from_micros(us);
+        self.min_rtt = tcp_time::minimum_sample(self.min_rtt.map(|v|v.total_micros()),us)
+            .map(Duration::from_micros);
         if self
             .delivered
             .is_none_or(|(ts, seq, _)| sent > ts || (sent == ts && end > seq))
@@ -6589,8 +6563,9 @@ impl LabRack {
             return None;
         }
         // Fixed conservative initial reordering allowance; no DSACK adaptation yet.
-        let reo = (self.min_rtt? / 4).max(Duration::from_millis(1));
-        Some((tx.sent + rtt + reo, tx.end - ack))
+        let at=tcp_time::legacy_rack_deadline(tx.sent.total_micros(),rtt.total_micros(),
+            self.min_rtt?.total_micros())?;
+        Some((Instant::from_micros(at),tx.end - ack))
     }
 }
 
@@ -15672,6 +15647,91 @@ mod test {
     // =========================================================================================//
     // Tests for delayed ACK
     // =========================================================================================//
+
+    #[test]
+    fn ack_clock_regression_huge_delay_is_not_due() {
+        let mut s = socket_established();
+        s.set_ack_delay(Some(Duration::MAX));
+        assert!(send(&mut s, Instant::ZERO, &TcpRepr {
+            seq_number: REMOTE_SEQ+1, ack_number: Some(LOCAL_SEQ+1),
+            payload: b"a", ..SEND_TEMPL
+        }).is_none());
+        assert!(!s.delayed_ack_expired(Instant::ZERO));
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        assert!(!s.delayed_ack_expired(Instant::from_micros(i64::MAX)));
+    }
+
+    #[test]
+    fn ack_clock_regression_timeout_huge_delay_is_not_due() {
+        let mut s = socket_established();
+        s.remote_last_ts = Some(Instant::ZERO);
+        s.set_timeout(Some(Duration::MAX));
+        assert!(!s.timed_out(Instant::ZERO));
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        assert!(!s.timed_out(Instant::from_micros(i64::MAX)));
+        s.remote_last_ts = Some(Instant::from_micros(i64::MAX-10));
+        s.set_timeout(Some(Duration::from_micros(10)));
+        assert!(!s.timed_out(Instant::from_micros(i64::MAX-1)));
+        assert!(s.timed_out(Instant::from_micros(i64::MAX)));
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Time(Instant::from_micros(i64::MAX)));
+    }
+
+    #[test]
+    fn ack_clock_regression_challenge_does_not_wrap() {
+        let mut s = socket_established();
+        let repr = TcpRepr {seq_number: REMOTE_SEQ, ack_number: Some(LOCAL_SEQ+1), ..SEND_TEMPL};
+        let now = Instant::from_micros(i64::MAX-500_000);
+        assert!(send(&mut s, now, &repr).is_some());
+        assert!(send(&mut s, Instant::from_micros(i64::MAX), &repr).is_none());
+    }
+
+    #[test]
+    fn ack_clock_regression_disabling_delay_releases_pending_ack() {
+        for disabled in [None, Some(Duration::ZERO)] {
+            let mut s = socket_established();
+            s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+            assert!(send(&mut s, Instant::ZERO, &TcpRepr {
+                seq_number: REMOTE_SEQ+1, ack_number: Some(LOCAL_SEQ+1),
+                payload: b"a", ..SEND_TEMPL
+            }).is_none());
+            assert!(!s.delayed_ack_expired(Instant::ZERO));
+            s.set_ack_delay(disabled);
+            assert!(s.delayed_ack_expired(Instant::ZERO));
+            assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+            recv!(s, Ok(TcpRepr {seq_number:LOCAL_SEQ+1, ack_number:Some(REMOTE_SEQ+2), window_len:63, ..RECV_TEMPL}));
+        }
+    }
+
+    #[test]
+    fn ack_clock_regression_gap_ack_retires_previous_delay() {
+        let mut s = socket_established();
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        let repr = TcpRepr {seq_number: REMOTE_SEQ+1, ack_number:Some(LOCAL_SEQ+1), payload:b"a", ..SEND_TEMPL};
+        assert!(send(&mut s, Instant::ZERO, &repr).is_none());
+        assert!(send(&mut s, Instant::from_millis(5), &TcpRepr {seq_number:REMOTE_SEQ+3,..repr}).is_some());
+        assert!(send(&mut s, Instant::from_millis(6), &TcpRepr {seq_number:REMOTE_SEQ+2,..repr}).is_some());
+        assert!(send(&mut s, Instant::from_millis(8), &TcpRepr {seq_number:REMOTE_SEQ+4,..repr}).is_none());
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Time(Instant::from_millis(8)+ACK_DELAY_DEFAULT));
+    }
+
+    #[test]
+    fn ack_clock_regression_legacy_rack_rejects_backwards_sample() {
+        let mut rack=LabRack::default();
+        let base=TcpSeqNumber(10);
+        rack.sample(Instant::from_millis(10),base+4,Instant::from_millis(9));
+        assert!(rack.min_rtt.is_none());
+        assert!(rack.delivered.is_none());
+    }
+
+    #[test]
+    fn ack_clock_regression_legacy_rack_deadline_does_not_wrap() {
+        let mut rack=LabRack::default();
+        let base=TcpSeqNumber(10);
+        let sent=Instant::from_micros(i64::MAX-500);
+        rack.sent(base,base+4,sent,base);
+        rack.sample(sent,base+8,Instant::from_micros(i64::MAX));
+        assert!(rack.deadline(base).is_none());
+    }
 
     #[test]
     fn test_delayed_ack() {

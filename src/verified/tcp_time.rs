@@ -134,6 +134,7 @@ pub fn initial_rto_change(current:u16,initial:u16,new:u16,have:bool,backed_off:b
         Some(at)=>at as int==now as int+delay as int,
         None=>now as int+delay as int>i64::MAX,
     },
+    result==deadline_value(now,delay),
 ))]
 pub fn deadline(now:i64,delay:u64)->Option<i64> {
     let at=now as i128+delay as i128;
@@ -166,9 +167,199 @@ pub fn zero_probe_backoff(delay:u64)->u64 {
     ((delay as u128)*2).min(60_000_000u128) as u64
 }
 
+// None in a waiting state means a deadline beyond the clock's domain,
+// not an inactive or immediately-ready ACK.
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum AckDelayTimer {
+    Idle,
+    Waiting(Option<i64>),
+    Immediate,
+}
+
+#[cfg(qtcp_verus)]
+verus! {
+    pub open spec fn deadline_value(now:i64,delay:u64)->Option<i64> {
+        let at=now as int+delay as int;
+        if at>i64::MAX {None} else {Some(at as i64)}
+    }
+    pub open spec fn earliest_value(a:Option<i64>,b:Option<i64>)->Option<i64> {
+        match (a,b) {
+            (Some(x),Some(y))=>Some(if x<=y {x} else {y}),
+            (Some(x),None)=>Some(x),
+            (None,Some(y))=>Some(y),
+            (None,None)=>None,
+        }
+    }
+    pub open spec fn batch_value(batch:Option<u64>,delay:u64)->Option<u64> {
+        match batch {
+            Some(d) if d!=0 => Some(if d<delay {d} else {delay}),
+            _=>None,
+        }
+    }
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result==earliest_value(a,b),
+        match a {Some(x)=>match result {Some(t)=>t<=x,None=>false},None=>true},
+        match b {Some(x)=>match result {Some(t)=>t<=x,None=>false},None=>true},
+))]
+pub fn earliest_deadline(a:Option<i64>,b:Option<i64>)->Option<i64> {
+    match (a,b) {
+        (Some(x),Some(y))=>Some(x.min(y)),
+        (Some(x),None)=>Some(x),
+        (None,Some(y))=>Some(y),
+        (None,None)=>None,
+    }
+}
+
+/// Retain the existing controlled-peer ACK batching priority. A later
+/// segment cannot postpone an already waiting deadline; an immediate ACK is
+/// sticky until emission, and no representable deadline is lost to infinity.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result==match (timer,batch_value(batch,delay)) {
+        (AckDelayTimer::Immediate,_)=>AckDelayTimer::Immediate,
+        (AckDelayTimer::Idle,Some(d))=>AckDelayTimer::Waiting(deadline_value(now,d)),
+        (AckDelayTimer::Waiting(at),Some(d))=>AckDelayTimer::Waiting(earliest_value(at,deadline_value(now,d))),
+        (_,None) if immediate=>AckDelayTimer::Immediate,
+        (AckDelayTimer::Idle,None)=>AckDelayTimer::Waiting(deadline_value(now,delay)),
+        (AckDelayTimer::Waiting(at),None)=>AckDelayTimer::Waiting(at),
+    },
+))]
+pub fn schedule_ack(timer:AckDelayTimer,now:i64,delay:u64,batch:Option<u64>,immediate:bool)->AckDelayTimer {
+    let batch=match batch {Some(d) if d!=0=>Some(d.min(delay)),_=>None};
+    match (timer,batch) {
+        (AckDelayTimer::Immediate,_)=>AckDelayTimer::Immediate,
+        (AckDelayTimer::Idle,Some(d))=>AckDelayTimer::Waiting(deadline(now,d)),
+        (AckDelayTimer::Waiting(at),Some(d))=>AckDelayTimer::Waiting(earliest_deadline(at,deadline(now,d))),
+        (_,None) if immediate=>AckDelayTimer::Immediate,
+        (AckDelayTimer::Idle,None)=>AckDelayTimer::Waiting(deadline(now,delay)),
+        (AckDelayTimer::Waiting(at),None)=>AckDelayTimer::Waiting(at),
+    }
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> match timer {
+        AckDelayTimer::Waiting(at)=>match at {Some(t)=>now>=t,None=>false},
+        _=>true,
+    },
+))]
+pub fn ack_ready(timer:AckDelayTimer,now:i64)->bool {
+    match timer {
+        AckDelayTimer::Waiting(at)=>deadline_due(now,at),
+        _=>true,
+    }
+}
+
+/// A connection timeout is armed only when both last activity and the
+/// configured duration exist. Dispatch and poll use this same deadline.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result==match (last,delay) {
+        (Some(t),Some(d))=>deadline_value(t,d),
+        _=>None,
+    },
+))]
+pub fn inactivity_deadline(last:Option<i64>,delay:Option<u64>)->Option<i64> {
+    match (last,delay) {(Some(t),Some(d))=>deadline(t,d),_=>None}
+}
+
+/// Challenge ACK limiter: preserve the original one-second period and
+/// reject subsequent requests until its actual representable expiration.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result.0 <==> match until {Some(t)=>now>=t,None=>false},
+        result.1==if result.0 {deadline_value(now,1000000)} else {until},
+        result.0 ==> match result.1 {Some(t)=>t as int==now as int+1000000,None=>now as int+1000000>i64::MAX},
+))]
+pub fn challenge_ack_step(until:Option<i64>,now:i64)->(bool,Option<i64>) {
+    if deadline_due(now,until) {(true,deadline(now,1_000_000))} else {(false,until)}
+}
+
+/// The optional legacy head-only RACK retains its fixed quarter-min-RTT
+/// allowance, with a one-millisecond floor and exact signed deadline.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match result {
+        Some(at)=>at as int==sent as int+rtt as int+(if min_rtt as int/4>1000 {min_rtt as int/4} else {1000int}),
+        None=>sent as int+rtt as int+(if min_rtt as int/4>1000 {min_rtt as int/4} else {1000int})>i64::MAX,
+    },
+))]
+pub fn legacy_rack_deadline(sent:i64,rtt:u64,min_rtt:u64)->Option<i64> {
+    let reo=(min_rtt/4).max(1000);
+    let at=sent as i128+rtt as i128+reo as i128;
+    if at>i64::MAX as i128 {None} else {Some(at as i64)}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tcp_time_ack_schedule_against_wide_reference() {
+        let times=[i64::MIN,-1000,0,1,i64::MAX-500,i64::MAX];
+        let spans=[0u64,1,500,10000,u64::MAX];
+        let infinity=i64::MAX as i128+1;
+        for now in times {
+            for delay in spans {
+                for batch in [None,Some(0),Some(1),Some(500),Some(u64::MAX)] {
+                    for immediate in [false,true] {
+                        for timer in [AckDelayTimer::Idle,AckDelayTimer::Immediate,
+                            AckDelayTimer::Waiting(None),AckDelayTimer::Waiting(Some(i64::MIN)),
+                            AckDelayTimer::Waiting(Some(0)),AckDelayTimer::Waiting(Some(i64::MAX))] {
+                            let effective=batch.filter(|&d|d!=0).map_or(delay,|d|d.min(delay));
+                            let new=now as i128+effective as i128;
+                            let expected=match timer {
+                                AckDelayTimer::Immediate=>AckDelayTimer::Immediate,
+                                _ if immediate && batch.unwrap_or(0)==0=>AckDelayTimer::Immediate,
+                                AckDelayTimer::Waiting(at) if batch.unwrap_or(0)==0=>AckDelayTimer::Waiting(at),
+                                AckDelayTimer::Waiting(at)=>AckDelayTimer::Waiting(
+                                    i64::try_from(new.min(at.map_or(infinity,|t|t as i128))).ok()),
+                                AckDelayTimer::Idle=>AckDelayTimer::Waiting(i64::try_from(new).ok()),
+                            };
+                            let actual=schedule_ack(timer,now,delay,batch,immediate);
+                            assert_eq!(actual,expected);
+                            for query in times {
+                                let expected_ready=match expected {
+                                    AckDelayTimer::Waiting(at)=>query as i128>=at.map_or(infinity,|t|t as i128),
+                                    _=>true,
+                                };
+                                assert_eq!(ack_ready(actual,query),expected_ready);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_time_challenge_timeout_and_legacy_rack_against_wide_reference() {
+        let times=[i64::MIN,-1,0,1,i64::MAX-1_000_000,i64::MAX-1,i64::MAX];
+        for now in times {
+            for until in [None,Some(i64::MIN),Some(0),Some(i64::MAX)] {
+                let ready=until.is_some_and(|t|now>=t);
+                assert_eq!(challenge_ack_step(until,now),
+                    (ready,if ready {i64::try_from(now as i128+1_000_000).ok()} else {until}));
+            }
+            for delay in [0,1,1000,60_000_000,u64::MAX] {
+                assert_eq!(inactivity_deadline(Some(now),Some(delay)),i64::try_from(now as i128+delay as i128).ok());
+                assert_eq!(inactivity_deadline(None,Some(delay)),None);
+                assert_eq!(inactivity_deadline(Some(now),None),None);
+                for min in [0,1,3999,4000,4001,100000,u64::MAX] {
+                    assert_eq!(legacy_rack_deadline(now,delay,min),
+                        i64::try_from(now as i128+delay as i128+(min/4).max(1000) as i128).ok());
+                }
+            }
+        }
+        let (allowed,until)=challenge_ack_step(Some(0),0);
+        assert!(allowed);
+        assert_eq!(challenge_ack_step(until,999_999),(false,until));
+        assert_eq!(challenge_ack_step(until,1_000_000),(true,Some(2_000_000)));
+    }
+
     #[test]
     fn tcp_time_rtt_update_matches_wide_reference_at_extrema() {
         let values=[0,1,10,1000,65535,1_000_000,i32::MAX as u32,i32::MAX as u32+1,u32::MAX];
