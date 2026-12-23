@@ -561,36 +561,35 @@ impl Engine {
             // RFC 8985 §6.3: classify by age at the time of the RTO,
             // not by the time since the new head repair.
             let min_rtt = self.min_rtt.or(connection_rtt).unwrap_or(Duration::ZERO);
-            let reo = if self.rack_rto_zero_reo && !self.rto_reo_seen {
-                Duration::ZERO
-            } else {
-                ((min_rtt / 4) * self.reo_gain.max(1)).min(self.srtt.or(connection_rtt).unwrap_or(min_rtt))
-            };
-            self.rack_rto_reo[0] = reo.total_micros();
-            self.rack_rto_reo[if reo == Duration::ZERO { 1 } else { 2 }] += 1;
+            let reo = rack_timing::rto_reo(min_rtt.total_micros(),
+                self.srtt.or(connection_rtt).unwrap_or(min_rtt).total_micros(),
+                self.reo_gain, self.rack_rto_zero_reo, self.rto_reo_seen);
+            self.rack_rto_reo[0] = reo;
+            self.rack_rto_reo[if reo == 0 { 1 } else { 2 }] += 1;
             // A lost first data flight may leave RACK without a data sample
             // even though the transport already measured the handshake RTT.
             // Use that measurement only as an RTO age bound, not as evidence
             // for ACK-driven loss marking; without either sample, repair only
             // the oldest outstanding segment as before.
-            let age = self.last_rack_rtt.or(connection_rtt).map(|rtt| rtt + reo);
+            let rtt = self.last_rack_rtt.or(connection_rtt).map(|rtt| rtt.total_micros());
             self.rack_rto_counts[0] += 1;
             for (i, x) in self.tx.iter_mut().enumerate() {
-                if x.sacked { continue; }
-                if i == 0 {
-                    if !x.lost && let Some(trace) = self.loss_trace.as_mut() {
-                        trace.record(now, x, 2);
+                match rack_timing::rto_age_action(x.sacked,i==0,x.lost,
+                    now.total_micros(),x.sent.total_micros(),rtt,reo) {
+                    1 => {
+                        if !x.lost && let Some(trace) = self.loss_trace.as_mut() {
+                            trace.record(now, x, 2);
+                        }
+                        x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
+                        self.rto_first_repair = Some(x.hi);
                     }
-                    x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
-                    self.rto_first_repair = Some(x.hi);
-                } else if !x.lost {
-                    if age.is_some_and(|threshold| now - x.sent >= threshold) {
+                    2 => {
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, x, 2); }
                         x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
                         self.rack_rto_counts[1] += 1;
-                    } else {
-                        self.rack_rto_counts[2] += 1;
                     }
+                    3 => self.rack_rto_counts[2] += 1,
+                    _ => (),
                 }
             }
         } else if self.rto_head_only && (!self.rto_head_bounded || self.srtt.is_some()) {
@@ -640,11 +639,7 @@ impl Engine {
         self.pending_ack_mark = None;
         self.mature_at = None;
         self.lost = false;
-        self.until = [old, Some(high)]
-            .into_iter()
-            .flatten()
-            .filter(|&seq| seq > ack)
-            .reduce(|a, b| a.max(b));
+        self.until = ack.rack_fallback_frontier(old, high);
     }
 
     pub(super) fn note_rto_refusal(&mut self,ack:TcpSeqNumber,high:TcpSeqNumber,win:usize,now:Instant) {
@@ -680,7 +675,7 @@ impl Engine {
             // Keep the new, contiguous suffix journaled even before its
             // cumulative ACK arrives; otherwise that suffix becomes another
             // unknown prefix as soon as fallback clears.
-            if ack >= until && self.tx.is_empty() && ack == frontier && lo == frontier {
+            if ack.rack_endpoint_reached(until) && self.tx.is_empty() && ack == frontier && lo == frontier {
                 self.until = None;
             } else {
                 if hi <= until { return; }
@@ -691,7 +686,7 @@ impl Engine {
                     // the unknown prefix and the tracked suffix, cannot be
                     // represented as an exact segment. Extend the fallback
                     // through the actual emitted high instead of inventing it.
-                    self.rto(ack, frontier.max(hi));
+                    self.rto(ack, ack.rack_fallback_frontier(Some(frontier),hi).unwrap_or(ack));
                     return;
                 }
             }
@@ -753,7 +748,9 @@ impl Engine {
             if self.rto_head_end == Some(tx.hi) && tx.lo == ack && tx.lost {
                 self.rto_head_probes += 1;
                 if self.rto_head_bounded {
-                    self.rto_head_deadline = self.srtt.map(|rtt| now + rtt.max(Duration::from_millis(1)));
+                    self.rto_head_deadline = self.srtt.and_then(|rtt|
+                        rack_timing::rto_head_deadline(now.total_micros(),rtt.total_micros()))
+                        .map(Instant::from_micros);
                 }
             }
             if self.rto_first_repair == Some(tx.hi) && tx.lo == ack {
@@ -772,7 +769,7 @@ impl Engine {
             self.counts[1] += 1;
         } else {
             self.note_fallback(if is_new {1} else {4},lo,hi,frontier,ack,now);
-            self.rto(ack, frontier.max(hi));
+            self.rto(ack, ack.rack_fallback_frontier(Some(frontier),hi).unwrap_or(ack));
             self.counts[6] += 1;
             return;
         }
@@ -817,18 +814,18 @@ impl Engine {
         if ack < prev_ack {
             return;
         }
-        if self.rto_head_end.is_some_and(|end| ack >= end) {
+        if self.rto_head_end.is_some_and(|end| ack.rack_endpoint_reached(end)) {
             self.rto_head_end = None;
             self.rto_head_deadline = None;
         }
-        if self.rto_first_repair.is_some_and(|end| ack >= end) {
+        if self.rto_first_repair.is_some_and(|end| ack.rack_endpoint_reached(end)) {
             self.rto_first_repair = None;
         }
         if self.head_rescue_probe.is_some_and(|seq| ack > seq) {
             self.head_rescue_probe = None;
         }
         if let Some(until) = self.until {
-            if ack < until { return; }
+            if !ack.rack_endpoint_reached(until) { return; }
             // The old prefix is now retired. Process this ACK against the
             // tracked suffix immediately, including a partial or full ACK.
             self.until = None;
@@ -838,7 +835,7 @@ impl Engine {
             (p.seen % 64 == 1).then_some(p.clock)
         });
         let begin = clock.map_or(0, |clock| clock());
-        if self.episode.as_ref().is_some_and(|r| ack >= r.end) {
+        if self.episode.as_ref().is_some_and(|r| ack.rack_endpoint_reached(r.end)) {
             self.episode = None;
             self.reo_episodes = self.reo_episodes.saturating_sub(1);
             if self.reo_episodes == 0 {
@@ -1099,7 +1096,12 @@ impl Engine {
         self.lost = false;
         self.repair_floor = 0;
         if let Some(end) = self.rto_head_end {
-            if self.rto_head_deadline.is_some_and(|at| now >= at) {
+            let (matches_head,lost,sacked)=self.tx.front().map_or((false,false,false),
+                |x|(x.hi==end,x.lost,x.sacked));
+            let (escalate,head_lost)=rack_timing::rto_head_state(
+                self.rto_head_deadline.map(|at|at.total_micros()),now.total_micros(),
+                matches_head,lost,sacked);
+            if escalate {
                 self.rto_head_end = None;
                 self.rto_head_deadline = None;
                 self.rto_head_escalations += 1;
@@ -1111,7 +1113,7 @@ impl Engine {
                 }
             } else {
                 self.mature_at = self.rto_head_deadline;
-                self.lost = self.tx.front().is_some_and(|x| x.hi == end && x.lost && !x.sacked);
+                self.lost = head_lost;
                 return;
             }
         }
@@ -1135,9 +1137,11 @@ impl Engine {
                 // A window-full sender has no later packet with which RACK
                 // can prove loss of the first repair. Allow one paced retry,
                 // accounting for the recently observed RTT and its floor.
-                if head.retries == 1 && !head.lost && !head.sacked {
-                    let at = head.sent + (min + min / 2).max(srtt.max(recent))
-                        + (min / 8).max(Duration::from_millis(1));
+                if head.retries == 1 && !head.lost && !head.sacked
+                    && let Some(at)=rack_timing::head_rescue_deadline(head.sent.total_micros(),
+                        min.total_micros(),srtt.total_micros(),recent.total_micros())
+                        .map(Instant::from_micros)
+                {
                     if at <= now {
                         if let Some(trace) = self.loss_trace.as_mut() { trace.record(now, head, 4); }
                         head.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
@@ -1290,7 +1294,7 @@ impl Engine {
             // Like the first repair after an RTO, replace the timed-out head
             // even when the old flight fills cwnd. Never send past rwnd.
             return self.tx.front().filter(|x| {
-                x.lo == ack && x.hi == end && x.lost && !x.sacked && ack.rack_window(x.lo,x.len(),win)
+                rack_timing::rto_first_allowed(x.lo==ack,x.hi==end,x.lost,x.sacked,ack.rack_window(x.lo,x.len(),win))
             }).map(|x| (x.lo, x.len()));
         }
         if credit == 0 || !self.lost {
@@ -2310,6 +2314,96 @@ mod tests {
         e.acknowledge(start + 100, start, ms(1100), &board, reports, 100);
         assert!(!e.waiting_for_rto_head());
         assert_eq!(e.next_with_credit(start + 100, 300, 100), Some((start + 100, 100)));
+    }
+
+    #[test]
+    fn head_rescue_cannot_wrap_a_future_deadline() {
+        let head=TcpSeqNumber(100);
+        let high=head+100;
+        let mut e=Engine {head_rescue:true,..Engine::default()};
+        e.sent(head,high,head,ms(0),head);
+        e.enter_model_window(high);
+        let near=Instant::from_micros(i64::MAX-1000);
+        e.sent(head,high,high,near,head);
+        e.min_rtt=Some(Duration::from_millis(100));
+        e.srtt=Some(Duration::from_millis(170));
+        e.latest=Some((ms(20),high,Duration::from_millis(180)));
+        e.rwnd_stall=true;
+        e.mark(Instant::from_micros(i64::MAX));
+        assert_eq!(e.due(),None);
+        assert_eq!(e.head_rescues,0);
+        assert!(!e.tx[0].lost);
+    }
+
+    #[test]
+    fn rack_rto_fallback_cannot_replace_known_high_with_stale_endpoint() {
+        for ack in [TcpSeqNumber(5),TcpSeqNumber(i32::MAX-40)] {
+            let high=ack+200;
+            let mut e=Engine::default();
+            e.sent(ack,ack+100,ack,ms(0),ack);
+            e.sent(ack+100,high,ack+100,ms(1),ack);
+            let stale=TcpSeqNumber(ack.0.wrapping_sub(i32::MAX));
+            // An inconsistent completion falls through the journal's repair
+            // lookup. It cannot erase the known, outstanding emitted prefix.
+            e.sent(stale-100,stale,high,ms(300),ack);
+            assert!(e.tx.is_empty());
+            assert_eq!(e.until,Some(high));
+            // A later valid append remains tracked while the prefix drains.
+            e.sent(high,high+100,high,ms(301),ack);
+            assert_eq!(e.tx.front().unwrap().lo,high);
+            e.acknowledge(high,ack,ms(600),&LabSackBoard::default(),[None;3],100);
+            assert_eq!(e.until,None);
+            assert!(e.has_head(high));
+        }
+    }
+
+    #[test]
+    fn rack_rto_never_ages_a_segment_from_the_future() {
+        let head=TcpSeqNumber(100);
+        let high=head+300;
+        let mut e=Engine { preserve_on_rto:true, rack_rto_age:true, ..Engine::default() };
+        e.enable_cached_pipe();
+        for (i,t) in [0,100,1500].into_iter().enumerate() {
+            let lo=head+i*100;
+            e.sent(lo,lo+100,lo,ms(t),head);
+        }
+        assert!(e.preserve_rto(head,high,300,false,ms(1000),Some(Duration::from_millis(300))));
+        assert_eq!(e.tx.iter().map(|x|x.lost).collect::<Vec<_>>(),[true,true,false]);
+        assert_eq!(e.pipe(),100);
+    }
+
+    #[test]
+    fn rack_rto_age_handles_full_signed_clock_domain() {
+        let head=TcpSeqNumber(100);
+        let high=head+200;
+        let mut e=Engine { preserve_on_rto:true, rack_rto_age:true, ..Engine::default() };
+        let start=Instant::from_micros(i64::MIN);
+        e.sent(head,head+100,head,start,head);
+        e.sent(head+100,high,head+100,start,head);
+        assert!(e.preserve_rto(head,high,200,false,Instant::from_micros(i64::MAX),
+            Some(Duration::from_micros(u64::MAX))));
+        // RTT + REO exceeds even the largest representable elapsed time.
+        assert!(e.tx[0].lost && !e.tx[1].lost);
+    }
+
+    #[test]
+    fn rack_rto_bounded_head_deadline_cannot_wrap_early() {
+        let head=TcpSeqNumber(100);
+        let high=head+200;
+        let mut e=Engine { preserve_on_rto:true, rto_head_only:true,
+            rto_head_bounded:true, srtt:Some(Duration::from_millis(300)), ..Engine::default() };
+        e.sent(head,head+100,head,ms(0),head);
+        e.sent(head+100,high,head+100,ms(1),head);
+        assert!(e.preserve_rto(head,high,200,false,ms(400),None));
+        let near=Instant::from_micros(i64::MAX-1000);
+        e.sent(head,head+100,high,near,head);
+        assert_eq!(e.due(),None);
+        e.mark(Instant::from_micros(i64::MAX));
+        assert!(e.waiting_for_rto_head());
+        assert_eq!(e.rto_head_escalations,0);
+        assert!(!e.tx[1].lost);
+        e.acknowledge(high,head,Instant::from_micros(i64::MAX),&LabSackBoard::default(),[None;3],100);
+        assert!(!e.waiting_for_rto_head());
     }
 
     #[test]

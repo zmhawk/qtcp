@@ -80,6 +80,115 @@ pub fn reorder_window(min_rtt:u64,srtt:u64,gain:u32)->u64 {
     (scaled.min(srtt as u128) as u64).max(1000)
 }
 
+/// Preserved RTO intentionally has no 1ms REO floor. Select the existing
+/// zero-REO mode only before observed reordering, otherwise cap by SRTT.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result as int ==
+        if zero_reo && !reo_seen { 0int } else {
+            let scaled = (min_rtt as int / 4) * (if gain == 0 {1int} else {gain as int});
+            if scaled < srtt {scaled} else {srtt as int}
+        },
+))]
+pub fn rto_reo(min_rtt:u64,srtt:u64,gain:u32,zero_reo:bool,reo_seen:bool)->u64 {
+    if zero_reo && !reo_seen {return 0;}
+    let base=(min_rtt/4) as u128;
+    let multiplier=gain.max(1) as u128;
+    #[cfg(qtcp_verus)]
+    proof! {
+        assert(base as int*multiplier as int <= u128::MAX) by(nonlinear_arith)
+            requires base <= u64::MAX,multiplier <= u32::MAX;
+    }
+    (base*multiplier).min(srtt as u128) as u64
+}
+
+/// Separate an RTO's forced head repair from other loss declarations.
+/// A received record is never repaired, and an existing non-head loss is
+/// neither reclassified nor counted again. Without a valid RTT age bound,
+/// only the head is forced. Use the actual signed-time direction.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result as int == if sacked {0int} else if head {1int} else if lost {0int}
+        else if match rtt {
+            Some(r) => now as int >= sent as int + r as int + reo as int,
+            None => false,
+        } {2int} else {3int},
+))]
+pub fn rto_age_action(sacked:bool,head:bool,lost:bool,now:i64,sent:i64,
+    rtt:Option<u64>,reo:u64)->u8 {
+    if sacked {return 0;}
+    if head {return 1;}
+    if lost {return 0;}
+    if let Some(rtt)=rtt {
+        if let Some(age)=elapsed(now,sent) {
+            if age as u128 >= rtt as u128+reo as u128 {return 2;}
+        }
+    }
+    3
+}
+
+/// Start the bounded head wait only at the exact successful retransmission.
+/// The existing minimum wait is retained; a deadline beyond the signed
+/// clock domain cannot be polled early.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match result {
+        Some(at) => at as int == now as int + if rtt >= 1000 {rtt as int} else {1000int},
+        None => now as int + (if rtt >= 1000 {rtt as int} else {1000int}) > i64::MAX,
+    },
+))]
+pub fn rto_head_deadline(now:i64,rtt:u64)->Option<i64> {
+    deadline(now,rtt.max(1000),0)
+}
+
+#[cfg(qtcp_verus)]
+verus! {
+pub open spec fn rescue_at(sent:i64,min_rtt:u64,srtt:u64,recent:u64)->int {
+    let base=min_rtt as int + min_rtt as int/2;
+    let measured=if srtt>=recent {srtt as int} else {recent as int};
+    sent as int + (if base>=measured {base} else {measured})
+        + (if min_rtt as int/8>=1000 {min_rtt as int/8} else {1000int})
+}
+}
+
+/// The existing window-full head rescue deadline is computed in a wide
+/// domain, including both the RTT-based delay and the extra REO allowance.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match result {
+        Some(at)=>at as int==rescue_at(sent,min_rtt,srtt,recent),
+        None=>rescue_at(sent,min_rtt,srtt,recent)>i64::MAX,
+    },
+))]
+pub fn head_rescue_deadline(sent:i64,min_rtt:u64,srtt:u64,recent:u64)->Option<i64> {
+    let base=min_rtt as i128+(min_rtt/2) as i128;
+    let delay=base.max(srtt.max(recent) as i128);
+    let at=sent as i128+delay+(min_rtt/8).max(1000) as i128;
+    if at>i64::MAX as i128 {None} else {Some(at as i64)}
+}
+
+/// Head-only wait state: no deadline (not emitted yet or unrepresentably
+/// distant) cannot escalate. While waiting, only the matching lost head
+/// can be returned to ordinary repair.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result.0 <==> match at {Some(t)=>now>=t,None=>false},
+        result.1 <==> !result.0 && matches_head && lost && !sacked,
+))]
+pub fn rto_head_state(at:Option<i64>,now:i64,matches_head:bool,lost:bool,sacked:bool)->(bool,bool) {
+    let escalate=match at {Some(t)=>now>=t,None=>false};
+    (escalate,!escalate && matches_head && lost && !sacked)
+}
+
+/// The credit exception is reserved for the exact lost cumulative head.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> at_ack && same_end && lost && !sacked && in_window,
+))]
+pub fn rto_first_allowed(at_ack:bool,same_end:bool,lost:bool,sacked:bool,in_window:bool)->bool {
+    at_ack && same_end && lost && !sacked && in_window
+}
+
 /// Apply the existing three-later-SACK fast-loss threshold only in its
 /// existing enabled, no-recent-reordering mode.
 #[inline]
@@ -280,6 +389,57 @@ mod tests {
                 for split in [0,len/2,len] {
                     let(a,b)=times.split_at(split);
                     assert_eq!(frontier_split(a.len(),b.len(),|i|a[i]<=cutoff,|i|b[i]<=cutoff),expected);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preserved_rto_timing_matches_wide_clock_oracle() {
+    let times=[i64::MIN,-1000,0,1000,i64::MAX-1,i64::MAX];
+    let durations=[0,1,999,1000,300_000,u64::MAX/2,u64::MAX];
+    for now in times {
+        for sent in times {
+            for rtt in durations {
+                let wanted=i128::from(now)+i128::from(rtt.max(1000));
+                assert_eq!(rto_head_deadline(now,rtt),i64::try_from(wanted).ok());
+                for reo in durations {
+                    for flags in 0..8 {
+                        let sacked=flags&1!=0;
+                        let head=flags&2!=0;
+                        let lost=flags&4!=0;
+                        for r in [None,Some(rtt)] {
+                            let expired=r.is_some_and(|r|i128::from(now)>=i128::from(sent)+i128::from(r)+i128::from(reo));
+                            let expected=if sacked {0} else if head {1} else if lost {0} else if expired {2} else {3};
+                            assert_eq!(rto_age_action(sacked,head,lost,now,sent,r,reo),expected);
+                        }
+                        for at in [None,Some(sent)] {
+                            let escalation=at.is_some_and(|t|now>=t);
+                            assert_eq!(rto_head_state(at,now,head,lost,sacked),(escalation,!escalation&&head&&lost&&!sacked));
+                        }
+                    }
+                    for recent in durations {
+                        let wanted=i128::from(sent)
+                            +(i128::from(rtt)+i128::from(rtt/2)).max(i128::from(reo.max(recent)))
+                            +i128::from((rtt/8).max(1000));
+                        assert_eq!(head_rescue_deadline(sent,rtt,reo,recent),i64::try_from(wanted).ok());
+                    }
+                }
+            }
+        }
+    }
+    for min in durations {
+        for srtt in durations {
+            for gain in [0,1,8,u32::MAX] {
+                for zero in [false,true] {
+                    for seen in [false,true] {
+                        let expected=if zero&&!seen {0} else {
+                            (u128::from(min/4)*u128::from(gain.max(1))).min(u128::from(srtt)) as u64
+                        };
+                        assert_eq!(rto_reo(min,srtt,gain,zero,seen),expected);
+                    }
                 }
             }
         }

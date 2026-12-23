@@ -74,6 +74,18 @@ impl SeqNumber {
 
     #[cfg(feature = "socket-tcp")]
     #[inline]
+    pub(crate) fn rack_fallback_frontier(self, old: Option<Self>, high: Self) -> Option<Self> {
+        tcp_sequence::rack_fallback_frontier(self.0,old.map(|end|end.0),high.0).map(Self)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn rack_endpoint_reached(self, end: Self) -> bool {
+        tcp_sequence::rack_endpoint_reached(self.0,end.0)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
     pub(crate) fn rack_window(self, lo: Self, len: usize, win: usize) -> bool {
         tcp_sequence::rack_window(self.0, lo.0, len, win)
     }

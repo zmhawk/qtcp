@@ -566,6 +566,45 @@ fn shared_receipt_filter_preserves_only_valid_payload_and_separates_dsack() {
     }
 }
 
+/// Fallback remembers only the farthest *valid* emitted frontier relative
+/// to the cumulative ACK. Comparing arbitrary endpoints to one another
+/// before checking their offsets can discard a known valid flight.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures match result {
+        Some(end) => 0<(end as int-ack as int)%4294967296<2147483648
+            && (end==high || old==Some(end))
+            && (0<(high as int-ack as int)%4294967296<2147483648 ==>
+                (end as int-ack as int)%4294967296 >= (high as int-ack as int)%4294967296)
+            && match old {
+                Some(o) => 0<(o as int-ack as int)%4294967296<2147483648 ==>
+                    (end as int-ack as int)%4294967296 >= (o as int-ack as int)%4294967296,
+                None => true,
+            },
+        None => ! (0<(high as int-ack as int)%4294967296<2147483648)
+            && match old {Some(o)=>!(0<(o as int-ack as int)%4294967296<2147483648),None=>true},
+    },
+))]
+pub fn rack_fallback_frontier(ack:i32,old:Option<i32>,high:i32)->Option<i32> {
+    let offset=seq_distance(high,ack);
+    if let Some(o)=old {
+        let prior=seq_distance(o,ack);
+        if prior>0 && prior>=offset { return Some(o); }
+    }
+    if offset>0 {Some(high)} else {None}
+}
+
+/// An unambiguous cumulative ACK at or beyond a tracked endpoint retires
+/// the head wait / recovery marker. Exactly half a sequence space is not
+/// forward progress.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> (ack as int-end as int)%4294967296<2147483648,
+))]
+pub fn rack_endpoint_reached(ack:i32,end:i32)->bool {
+    seq_distance(ack,end)>=0
+}
+
 /// A recovery range is wholly inside the current unambiguous send window.
 /// Test the distance before adding the length: stale probe coordinates must
 /// never construct an ambiguous half-space endpoint or panic on subtraction.
@@ -689,5 +728,23 @@ fn rack_geometry_matches_small_linear_window_across_wrap() {
         assert!(!rack_window(base,seq_sub(base,1),1,usize::MAX));
         assert!(!rack_whole_ack(base,base.wrapping_add(i32::MIN),base));
         assert_eq!(rack_partial_ack(base,base.wrapping_add(i32::MIN),seq_add(base,1)),None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rack_fallback_is_maximum_of_positive_offsets_across_wrap() {
+    let offsets=[i32::MIN,i32::MIN+1,-100,-1,0,1,100,i32::MAX];
+    for ack in [0i32,i32::MAX-9,-3,i32::MIN+9] {
+        for old in offsets {
+            for high in offsets {
+                let a=ack.wrapping_add(old);
+                let b=ack.wrapping_add(high);
+                let max=old.max(high);
+                assert_eq!(rack_fallback_frontier(ack,Some(a),b),(max>0).then(||ack.wrapping_add(max)));
+                assert_eq!(rack_fallback_frontier(ack,None,b),(high>0).then_some(b));
+                assert_eq!(rack_endpoint_reached(a,ack),old>=0);
+            }
+        }
     }
 }
