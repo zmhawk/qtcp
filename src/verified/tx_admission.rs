@@ -54,6 +54,28 @@ pub fn receipt_interval(base:u64,end:u64,lo:u32,hi:u32)->Option<(u64,u64)> {
     if lo>=hi {None} else {Some((base+lo,base+hi))}
 }
 
+/// A selective-release board must use the same cumulative wire origin as
+/// the independently advanced send cache. A complete range must lie inside
+/// both the remaining logical queue and the actual emitted frontier.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> 0 < lo < hi && hi as int <= queued
+        && hi as int <= (high as int-ack as int)%4294967296
+        && (high as int-ack as int)%4294967296 < 2147483648,
+))]
+pub fn receipt_within_emitted(ack:i32,high:i32,queued:usize,lo:u32,hi:u32)->bool {
+    let flight=high.wrapping_sub(ack);
+    lo>0 && lo<hi && hi as usize<=queued && flight>=0 && hi<=flight as u32
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result == (cache_ack==Some(ack) && board_ack==Some(ack)),
+))]
+pub fn same_receipt_origin(cache_ack:Option<i32>,board_ack:Option<i32>,ack:i32)->bool {
+    cache_ack==Some(ack) && board_ack==Some(ack)
+}
+
 /// Validate the external Arc's source range before any TX ledger changes.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>
@@ -90,6 +112,26 @@ pub fn owned_slice(data:&[u8],start:usize,end:usize,seq:u64,pos:u64,limit:usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_origin_and_emitted_bounds_match_unsigned_oracle() {
+        for ack in [i32::MIN,-2,-1,0,1,i32::MAX-2,i32::MAX] {
+            for flight in [0,1,7,64,0x7fffffff,0x80000000,0xffffffffu32] {
+                let high=(ack as u32).wrapping_add(flight) as i32;
+                for queued in [0,1,7,64,usize::MAX] {
+                    for lo in [0,1,3,63,64,u32::MAX] {
+                        for hi in [0,1,4,63,64,65,u32::MAX] {
+                            let expected=lo>0&&lo<hi&&hi as usize<=queued&&hi<=flight&&flight<0x80000000;
+                            assert_eq!(receipt_within_emitted(ack,high,queued,lo,hi),expected);
+                        }
+                    }
+                }
+            }
+            assert!(same_receipt_origin(Some(ack),Some(ack),ack));
+            assert!(!same_receipt_origin(Some(ack.wrapping_add(1)),Some(ack),ack));
+            assert!(!same_receipt_origin(Some(ack),None,ack));
+        }
+    }
 
     #[test]
     fn tx_admission_clips_to_exact_coordinate_room() {

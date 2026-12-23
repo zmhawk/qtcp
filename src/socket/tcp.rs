@@ -2204,7 +2204,12 @@ impl<'a> Socket<'a> {
         if self.lab_confirm_irrevocable_sack(self.tx_buffer.capacity(),span,true) {
             let mss = self.remote_mss.min(cx.ip_mtu().saturating_sub(ip.header_len() + TCP_HEADER_LEN))
                 .saturating_sub(if self.tsval_generator.is_some() { 12 } else { 0 });
-            if let Some(q) = self.lab_sparse_tx.as_mut() { q.set_block_size(mss); }
+            if let Some(q) = self.lab_sparse_tx.as_mut() {
+                q.set_block_size(mss);
+                // Activation occurs before the SYN acknowledgment advances
+                // SND.UNA. Payload starts one coordinate after that SYN.
+                q.bind_receipt_base(self.local_seq_no+1);
+            }
             #[cfg(feature = "segmentation-offload")]
             {
                 let caps = cx.segmentation_caps();
@@ -2254,6 +2259,7 @@ impl<'a> Socket<'a> {
         }
         let mut q = lab_sparse_tx::Queue::new(budget, span_limit);
         q.enabled = reclaim;
+        q.bind_receipt_base(self.local_seq_no);
         self.tx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
         self.lab_sparse_tx = Some(q);
         true
@@ -4282,6 +4288,14 @@ impl<'a> Socket<'a> {
             }
         }
 
+        #[cfg(feature="alloc")]
+        if ack_len>0 && self.lab_sparse_tx.as_ref().is_some_and(|q|
+            !q.cumulative_origin_matches(self.local_seq_no))
+        {
+            self.abort();
+            return None;
+        }
+
         let window_start = self.remote_seq_no + self.rx_buffer.len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
@@ -4513,6 +4527,8 @@ impl<'a> Socket<'a> {
         // when this ACK changes FIN-WAIT-1 to FIN-WAIT-2 or CLOSING to TIME-WAIT.
         let payload_tx = was_payload_tx || self.state.payload_tx();
         let payload_end = self.remote_last_seq.min(self.local_seq_no + self.tx_queued());
+        #[cfg(feature="alloc")]
+        let emitted_payload_end=self.tx_sent_frontier().min(self.local_seq_no+self.tx_queued());
         // Share a single bounded receipt admission decision. Use the
         // retransmit cursor's payload edge (conservative across non-preserving
         // RTO, where the recovery journal may have been discarded). A
@@ -4705,6 +4721,15 @@ impl<'a> Socket<'a> {
                 let data_ack = ack_number - usize::from(ack_of_fin);
                 self.lab_board
                     .observe_offsets(data_ack, payload_end, receipt_offsets);
+                #[cfg(feature="alloc")]
+                if self.lab_sparse_tx.as_ref().is_some_and(|q|
+                    !q.receipt_board_matches(&self.lab_board,data_ack,emitted_payload_end))
+                {
+                    // An inconsistent origin cannot authorize release or
+                    // recovery evidence. Fail this connection, not another.
+                    self.abort();
+                    return None;
+                }
                 #[cfg(feature = "alloc")]
                 if let Some(m) = self.lab_mature.as_mut() {
                     if m.head_rescue {
@@ -9810,6 +9835,62 @@ mod test {
             seq_number: base + 1, ack_number: Some(REMOTE_SEQ + 1),
             payload: b"bc", ..RECV_TEMPL
         }]);
+    }
+
+    #[cfg(feature="alloc")]
+    #[test]
+    fn sparse_release_does_not_accept_mismatched_board_ack_coordinate() {
+        let mut s=socket_established();
+        let base=s.local_seq_no;
+        s.state=State::Closed;
+        s.set_lab_brutal(80_000_000,15);
+        s.set_lab_brutal_rack_rto(true);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        let cap=s.send_capacity();
+        assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+        s.lab_sparse_tx.as_mut().unwrap().set_block_size(4);
+        assert_eq!(s.send_slice(b"abcdefghijkl"),Ok(12));
+        for i in 0..3 {
+            recv(&mut s,Instant::from_millis(i),|r|assert_eq!(r.unwrap().payload.len(),4));
+        }
+        // Inject a stale/mismatched caller invariant; no claim that a peer can
+        // ordinarily produce this state by sending valid wire reports.
+        s.lab_board.ack=Some(base+4);
+        s.lab_board.spans[0]=(4,8);
+        s.lab_board.len=1;
+        let _=send(&mut s,Instant::from_millis(10),&TcpRepr{
+            seq_number:REMOTE_SEQ+1,ack_number:Some(base),..SEND_TEMPL
+        });
+        assert_eq!(lab_tx_payload!(s,4,4),b"efgh");
+        assert_eq!(s.lab_sparse_summary().unwrap().2,0);
+        assert_eq!(s.state,State::Closed);
+    }
+
+    #[cfg(feature="alloc")]
+    #[test]
+    fn sparse_cumulative_ack_does_not_retire_mismatched_cache_origin() {
+        let mut s=socket_established();
+        let base=s.local_seq_no;
+        s.state=State::Closed;
+        s.set_lab_brutal(80_000_000,15);
+        s.set_lab_brutal_rack_rto(true);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        let cap=s.send_capacity();
+        assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+        // Fault-inject the independent cache origin before any enqueue.
+        s.lab_sparse_tx.as_mut().unwrap().bind_receipt_base(base+1);
+        assert_eq!(s.send_slice(b"abcd"),Ok(4));
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().payload,b"abcd"));
+        let _=send(&mut s,Instant::from_millis(1),&TcpRepr{
+            seq_number:REMOTE_SEQ+1,ack_number:Some(base+4),..SEND_TEMPL
+        });
+        assert_eq!(s.state,State::Closed);
+        assert_eq!(s.send_queue(),4);
+        assert_eq!(lab_tx_payload!(s,0,4),b"abcd");
     }
 
     #[cfg(feature = "alloc")]

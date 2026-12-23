@@ -1,6 +1,6 @@
 // Payload backing for an explicitly configured irrevocable receipt.
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
-use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard,tx_admission};
+use super::{LAB_SACK_RANGE_CAPACITY, LabSackBoard, TcpSeqNumber, tx_admission};
 
 #[path = "../verified/sparse_ranges.rs"]
 mod sparse_ranges;
@@ -60,6 +60,8 @@ pub(super) struct Queue {
     span_limit: usize,
     pub(super) enabled: bool,
     base: u64,
+    /// Cumulative wire coordinate independent of the local absolute epoch.
+    receipt_base: Option<TcpSeqNumber>,
     end: u64,
     freed_end: u64,
     resident: usize,
@@ -69,8 +71,25 @@ pub(super) struct Queue {
 
 impl Queue {
     pub(super) fn new(budget: usize, span_limit: usize) -> Self {
-        Self { runs: BTreeMap::new(), recycled: Vec::new(), recycle_budget: 0, release_cursors: Box::new(Default::default()), budget, block_size: BLOCK_BYTES, span_limit, enabled: false, base: 0,
+        Self { runs: BTreeMap::new(), recycled: Vec::new(), recycle_budget: 0, release_cursors: Box::new(Default::default()), budget, block_size: BLOCK_BYTES, span_limit, enabled: false, base: 0, receipt_base:None,
             end: 0, freed_end: 0, resident: 0, peak: 0, early: 0 }
+    }
+
+    pub(super) fn bind_receipt_base(&mut self,ack:TcpSeqNumber) {
+        debug_assert_eq!(self.len(),0);
+        self.receipt_base=Some(ack);
+    }
+
+    pub(super) fn cumulative_origin_matches(&self,ack:TcpSeqNumber)->bool {
+        !self.enabled || self.receipt_base==Some(ack)
+    }
+
+    /// Check before a recovery journal or cache consumes the board.
+    pub(super) fn receipt_board_matches(&self,board:&LabSackBoard,ack:TcpSeqNumber,high:TcpSeqNumber)->bool {
+        if !self.enabled {return true;}
+        tx_admission::same_receipt_origin(self.receipt_base.map(|a|a.0),board.ack.map(|a|a.0),ack.0)
+            && board.spans[..board.len].iter().all(|&(lo,hi)|
+                tx_admission::receipt_within_emitted(ack.0,high.0,self.len(),lo,hi))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -194,6 +213,7 @@ impl Queue {
 
     pub(super) fn release(&mut self, n: usize) {
         self.base = retirement_base(self.base, self.end, n).expect("invalid cumulative TX retirement");
+        self.receipt_base=self.receipt_base.map(|base|base+n);
         let size = self.block_size;
         while let Some((&start, _)) = self.runs.first_key_value() {
             if start >= self.base { break; }
