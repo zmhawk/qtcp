@@ -4927,6 +4927,22 @@ impl<'a> Socket<'a> {
 
         let assembler_was_empty = self.assembler.is_empty();
 
+        // The controlled receipt contract preserves the actual accepted
+        // bytes, not merely their sequence positions. Write only old holes
+        // before committing the updated assembler; a rejected new range
+        // never becomes readable or SACKed even if its free slots were written.
+        #[cfg(feature="alloc")]
+        let preserve_receipts=self.controlled_peer_sack_active()&&!assembler_was_empty;
+        #[cfg(not(feature="alloc"))]
+        let preserve_receipts=false;
+        if preserve_receipts {
+            let rx=&mut self.rx_buffer;
+            self.assembler.visit_missing(payload_offset,payload_offset+payload_len,|lo,hi| {
+                let written=rx.write_unallocated(lo,&payload[lo-payload_offset..hi-payload_offset]);
+                debug_assert_eq!(written,hi-lo);
+            });
+        }
+
         // Try adding payload octets to the assembler.
         let Ok(contig_len) = self
             .assembler
@@ -4947,8 +4963,10 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
-        debug_assert!(len_written == payload_len);
+        if !preserve_receipts {
+            let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+            debug_assert!(len_written == payload_len);
+        }
 
         if contig_len != 0 {
             // Enqueue the contiguous data octets in front of the buffer.
@@ -9835,6 +9853,35 @@ mod test {
             seq_number: base + 1, ack_number: Some(REMOTE_SEQ + 1),
             payload: b"bc", ..RECV_TEMPL
         }]);
+    }
+
+    #[cfg(feature="alloc")]
+    #[test]
+    fn controlled_receipts_cannot_be_overwritten_by_overlapping_payload() {
+        for base in [REMOTE_SEQ+1,TcpSeqNumber(-3),TcpSeqNumber(i32::MAX-3)] {
+            let mut s=socket_established();
+            s.state=State::Closed;
+            assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+            s.state=State::Established;
+            s.remote_has_sack=true;
+            let cap=s.send_capacity();
+            assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+            s.remote_seq_no=base;
+            s.remote_last_ack=Some(base);
+            let ack=s.local_seq_no;
+            let reply=send(&mut s,Instant::ZERO,&TcpRepr{
+                seq_number:base+4,ack_number:Some(ack),payload:b"efgh",..SEND_TEMPL
+            }).unwrap();
+            assert_eq!(reply.sack_ranges[0],Some(((base+4).0 as u32,(base+8).0 as u32)));
+            // Conflicting retransmission includes both the hole and the
+            // already acknowledged block; the earlier receipt must survive.
+            let _=send(&mut s,Instant::from_millis(1),&TcpRepr{
+                seq_number:base,ack_number:Some(ack),payload:b"abcdWXYZ",..SEND_TEMPL
+            });
+            let mut bytes=[0u8;8];
+            assert_eq!(s.recv_slice(&mut bytes),Ok(8));
+            assert_eq!(&bytes,b"abcdefgh");
+        }
     }
 
     #[cfg(feature="alloc")]

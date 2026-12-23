@@ -828,3 +828,112 @@ pub(crate) fn has_data_after(spans:&[Contig],offset:usize)->bool {
     }
     false
 }
+
+// Walk only the previously unreceived portions of an incoming interval.
+// The normal receive path uses these exact ranges when writing into the
+// receive ring before committing newly admitted receipt metadata.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(
+    requires valid(spans@),left<=right,
+        forall |lo:usize,hi:usize| left<=lo<hi<=right ==> cb.requires((lo,hi)),
+))]
+#[cfg_attr(qtcp_verus, verifier::rlimit(100))]
+pub fn visit_missing<F:FnMut(usize,usize)>(spans:&[Contig],left:usize,right:usize,mut cb:F) {
+    let mut i=0;
+    let mut pos=0;
+    let mut cursor=left;
+    #[cfg(qtcp_verus)] proof_decl! {
+        let ghost mut written:ISet<int>=ISet::empty();
+    }
+    #[cfg_attr(qtcp_verus,verus_spec(
+        invariant valid(spans@),left<=cursor<=right,i<=spans.len(),
+            pos as int==prefix(spans@,i as nat),
+            cursor as int==if pos<left {left as int}else if pos>right {right as int}else{pos as int},
+            forall |lo:usize,hi:usize| left<=lo<hi<=right ==> cb.requires((lo,hi)),
+            forall |x:int| #[trigger] written.contains(x) <==>
+                left<=x<cursor && !covered(spans@,0,i as int,x),
+        decreases spans.len()-i,
+    ))]
+    while i<spans.len() && cursor<right {
+        let start=range_start(spans,i,pos);
+        let end=pos+range_size(spans,i);
+        let gap_end=cursor.max(right.min(start));
+        let next=gap_end.max(right.min(end));
+        #[cfg(qtcp_verus)] proof! {
+            assert(cursor as int==if pos<left {left as int}else{pos as int});
+            assert(end as int==bounds(spans@,i as int).1);
+            assert(start as int==bounds(spans@,i as int).0);
+            assert forall |x:int| cursor<=x<gap_end implies !covered(spans@,0,spans.len() as int,x) by {
+                if covered(spans@,0,spans.len() as int,x) {
+                    let k=choose |k:int| 0<=k<spans.len() && #[trigger] inside(bounds(spans@,k),x);
+                    if k<i {separated(spans@,k,i as int);prefix_monotone(spans@,(k+1) as int,i as int);}
+                    else if k>i {separated(spans@,i as int,k);}
+                    assert(false);
+                }
+            }
+        }
+        if gap_end>cursor {
+            cb(cursor,gap_end);
+            #[cfg(qtcp_verus)] proof! {
+                written=written.union(ISet::new(|x:int| cursor<=x<gap_end));
+            }
+        }
+        #[cfg(qtcp_verus)] proof! {
+            assert forall |x:int| #[trigger] written.contains(x) <==>
+                left<=x<next && !covered(spans@,0,i as int+1,x) by {
+                covered_append(spans@,0,i as int,x);
+                if x<cursor {
+                    if x>=left {
+                        assert(cursor==pos);
+                        assert(x<start);
+                    }
+                } else if cursor<=x<gap_end {
+                    assert(!covered(spans@,0,i as int,x)) by {
+                        if covered(spans@,0,i as int,x) {
+                            let k=choose |k:int| 0<=k<i && #[trigger] inside(bounds(spans@,k),x);
+                            prefix_monotone(spans@,k+1,i as int);
+                            assert(false);
+                        }
+                    }
+                } else if gap_end<=x<next {
+                    assert(inside(bounds(spans@,i as int),x));
+                }
+            }
+        }
+        cursor=next;
+        pos=end;
+        i+=1;
+    }
+    if cursor<right {
+        #[cfg(qtcp_verus)] proof! {
+            assert(i==spans.len());
+            assert(cursor>=pos);
+            assert forall |x:int| cursor<=x<right implies !covered(spans@,0,spans.len() as int,x) by {
+                if covered(spans@,0,spans.len() as int,x) {
+                    let k=choose |k:int| 0<=k<spans.len() && #[trigger] inside(bounds(spans@,k),x);
+                    prefix_monotone(spans@,k+1,i as int);
+                    assert(false);
+                }
+            }
+        }
+        cb(cursor,right);
+        #[cfg(qtcp_verus)] proof! {written=written.union(ISet::new(|x:int|cursor<=x<right));}
+        cursor=right;
+    }
+    #[cfg(qtcp_verus)] proof! {
+        assert forall |x:int| #[trigger] written.contains(x) <==>
+            left<=x<right && !covered(spans@,0,spans.len() as int,x) by {
+            if i<spans.len() {
+                assert(cursor==right);
+                if left<=x<right && covered(spans@,0,spans.len() as int,x)&&!covered(spans@,0,i as int,x) {
+                    assert(left<right);
+                    assert(pos>=right);
+                    let k=choose |k:int| 0<=k<spans.len() && #[trigger] inside(bounds(spans@,k),x);
+                    assert(k>=i);
+                    prefix_monotone(spans@,i as int,k);
+                    assert(false);
+                }
+            }
+        }
+    }
+}

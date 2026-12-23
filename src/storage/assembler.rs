@@ -153,6 +153,13 @@ impl Assembler {
         Ok(count)
     }
 
+    /// Visit the exact unreceived portions of a bounded incoming interval
+    /// without changing any existing receipt metadata.
+    #[cfg(feature="socket-tcp")]
+    pub(crate) fn visit_missing(&self,left:usize,right:usize,visit:impl FnMut(usize,usize)) {
+        rx_assembly::visit_missing(&self.contigs[..self.used],left,right,visit)
+    }
+
     /// Report a complete admitted block using the current cumulative ACK.
     #[cfg(feature = "socket-tcp")]
     pub(crate) fn sack_report(&self, ack: u32, last: Option<u32>, window: usize) -> Option<(u32,u32)> {
@@ -208,6 +215,29 @@ mod test {
         [$( $x:expr ),*] => ({
             Assembler::from(vec![$( $x ),*])
         })
+    }
+
+    #[cfg(feature="socket-tcp")]
+    #[test]
+    fn missing_interval_walk_matches_every_small_receipt_map() {
+        for mask in 0u16..256 {
+            let mut a=Assembler::new();
+            for i in 0..8 {
+                if mask&(1<<i)!=0 {a.add(i,1).unwrap();}
+            }
+            for lo in 0..=8 {
+                for hi in lo..=8 {
+                    let mut writes=[0u8;8];
+                    a.visit_missing(lo,hi,|a,b| {
+                        assert!(lo<=a&&a<b&&b<=hi);
+                        for i in a..b {writes[i]+=1;}
+                    });
+                    for i in 0..8 {
+                        assert_eq!(writes[i],u8::from(lo<=i&&i<hi&&mask&(1<<i)==0));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
