@@ -3,7 +3,9 @@ use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode, Version, uri::Authority};
 use super::{socks5, services::{self, Egress, Routing}};
-use std::{future::poll_fn, io, time::Duration};
+use std::{future::{poll_fn,Future}, io, time::Duration};
+#[path="../../src/verified/h2_flow.rs"]
+mod flow;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -22,7 +24,15 @@ async fn upload(mut src: impl AsyncRead + Unpin, mut dst: SendStream<Bytes>) -> 
     let mut buf = BytesMut::with_capacity(READ_BATCH);
     loop {
         if buf.capacity() == 0 { buf.reserve(READ_BATCH); }
-        let n = src.read_buf(&mut buf).await?;
+        // A remote RST_STREAM must interrupt an idle local read, even
+        // after the reverse direction has already seen END_STREAM.
+        let n = tokio::select! {
+            biased;
+            reset=poll_fn(|cx|dst.poll_reset(cx))=>{
+                return Err(match reset {Ok(reason)=>h2::Error::from(reason),Err(e)=>e}.into());
+            }
+            result=src.read_buf(&mut buf)=>result?,
+        };
         if n == 0 {
             dst.send_data(Bytes::new(), true)?;
             return Ok(());
@@ -36,7 +46,7 @@ async fn upload(mut src: impl AsyncRead + Unpin, mut dst: SendStream<Bytes>) -> 
                 Some(Err(e)) => return Err(e.into()),
                 None => return Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
             };
-            let chunk = rest.split_to(granted.min(rest.len()));
+            let chunk = rest.split_to(flow::granted_prefix(rest.len(),granted));
             dst.send_data(chunk, false)?;
         }
     }
@@ -45,8 +55,17 @@ async fn upload(mut src: impl AsyncRead + Unpin, mut dst: SendStream<Bytes>) -> 
 async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin) -> Result<(), Error> {
     while let Some(chunk) = src.data().await {
         let chunk = chunk?;
-        dst.write_all(&chunk).await?;
-        src.flow_control().release_capacity(chunk.len())?;
+        let mut offset=0;
+        while offset<chunk.len() {
+            let written=dst.write(&chunk[offset..]).await?;
+            let Some((next,credit))=flow::commit_written(chunk.len(),offset,written) else {
+                return Err(io::Error::from(if written==0 {io::ErrorKind::WriteZero} else {io::ErrorKind::InvalidData}).into());
+            };
+            // Release the exact accepted prefix immediately, not a whole
+            // frame after an arbitrarily slow remaining local write.
+            src.flow_control().release_capacity(credit)?;
+            offset=next;
+        }
     }
     dst.shutdown().await?;
     Ok(())
@@ -141,6 +160,24 @@ fn requested_target(authority: &Authority) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
+/// Rejection is a stream-local operation. A concurrent RST can make the
+/// response unsendable; only the connection driver decides session failure.
+fn reject(reply:&mut h2::server::SendResponse<Bytes>,status:StatusCode) {
+    let mut response=Response::new(());
+    *response.status_mut()=status;
+    let _=reply.send_response(response,true);
+}
+
+/// Do not start or continue backend setup after this CONNECT was canceled.
+async fn until_reset<T>(reply:&mut h2::server::SendResponse<Bytes>,work:impl Future<Output=T>)->Option<T> {
+    tokio::select! {
+        biased;
+        _=poll_fn(|cx|reply.poll_reset(cx))=>None,
+        result=work=>Some(result),
+    }
+}
+
+
 pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     io: T,
     routing: Routing,
@@ -170,20 +207,18 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
         };
         let (req, mut reply) = request?;
         if req.method() != Method::CONNECT {
-            reply.send_response(
-                Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(())?, true,
-            )?;
+            reject(&mut reply,StatusCode::METHOD_NOT_ALLOWED);
             continue;
         }
         let mut headers = req.headers().get_all(services::HEADER).iter();
         let name = match headers.next() {
             Some(value) => {
                 let Ok(name) = std::str::from_utf8(value.as_bytes()) else {
-                    reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+                    reject(&mut reply,StatusCode::BAD_REQUEST);
                     continue;
                 };
                 if headers.next().is_some() || services::validate_name(name).is_err() {
-                    reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+                    reject(&mut reply,StatusCode::BAD_REQUEST);
                     continue;
                 }
                 Some(name)
@@ -195,13 +230,13 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             (None, None) => false,
             (Some(value), None) if value.as_bytes() == b"reverse" => true,
             _ => {
-                reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+                reject(&mut reply,StatusCode::BAD_REQUEST);
                 continue;
             }
         };
         let Some(egress) = routing.select(name, reverse) else {
             let status = if routing.is_forbidden(name, reverse) { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
-            reply.send_response(Response::builder().status(status).body(())?, true)?;
+            reject(&mut reply,status);
             continue;
         };
         let egress = match egress {
@@ -225,12 +260,12 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
             Egress::Reverse(_) => {
-                reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+                reject(&mut reply,StatusCode::BAD_REQUEST);
                 continue;
             }
             route if !reverse => route,
             _ => {
-                reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+                reject(&mut reply,StatusCode::BAD_REQUEST);
                 continue;
             }
         };
@@ -242,15 +277,15 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             _ => None,
         };
         let Some((host, port)) = target else {
-            reply.send_response(Response::builder().status(StatusCode::BAD_REQUEST).body(())?, true)?;
+            reject(&mut reply,StatusCode::BAD_REQUEST);
             continue;
         };
         tokio::spawn(async move {
             let result: Result<(), Error> = async {
-                let Ok(Ok(mut upstream)) = timeout(SETUP, TcpStream::connect((host.as_str(), port))).await else {
-                    reply.send_response(
-                        Response::builder().status(StatusCode::BAD_GATEWAY).body(())?, true,
-                    )?;
+                let Some(connected)=until_reset(&mut reply,timeout(SETUP,TcpStream::connect((host.as_str(),port)))).await
+                    else {return Ok(())};
+                let Ok(Ok(mut upstream))=connected else {
+                    reject(&mut reply,StatusCode::BAD_GATEWAY);
                     return Ok(());
                 };
                 upstream.set_nodelay(true)?;
@@ -266,6 +301,149 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    type Incoming=(Request<RecvStream>,h2::server::SendResponse<Bytes>);
+
+    async fn pair()->(h2::client::SendRequest<Bytes>,tokio::sync::mpsc::UnboundedReceiver<Incoming>) {
+        let (client_io,server_io)=tokio::io::duplex(128*1024);
+        let (incoming,rx)=tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut server=h2::server::handshake(server_io).await.unwrap();
+            while let Some(req)=server.accept().await {
+                let Ok(req)=req else {break};
+                if incoming.send(req).is_err() {break;}
+            }
+        });
+        let (client,conn)=h2::client::handshake(client_io).await.unwrap();
+        tokio::spawn(async move {let _=conn.await;});
+        (client,rx)
+    }
+
+    #[tokio::test]
+    async fn h2_regression_idle_upload_wakes_on_peer_reset_after_end_stream() {
+        let (client,mut incoming)=pair().await;
+        let mut client=client.ready().await.unwrap();
+        let (response,send)=open_request(&mut client,None,None,false).unwrap();
+        let (_request,mut reply)=incoming.recv().await.unwrap();
+        let mut remote=reply.send_response(Response::new(()),false).unwrap();
+        let mut recv=response.await.unwrap().into_body();
+        remote.send_data(Bytes::new(),true).unwrap();
+        while let Some(data)=recv.data().await {assert!(data.unwrap().is_empty());}
+        let (_local,local_read)=tokio::io::duplex(16);
+        let mut task=tokio::spawn(upload(local_read,send));
+        tokio::task::yield_now().await;
+        remote.send_reset(h2::Reason::CANCEL);
+        let result=tokio::time::timeout(Duration::from_millis(300),&mut task).await;
+        if result.is_err() {task.abort();}
+        assert!(result.expect("idle H2 upload remained pending after RST_STREAM").unwrap().is_err());
+    }
+
+    struct PartialSink {
+        accepted:bool,
+        progress:std::sync::Arc<tokio::sync::Notify>,
+    }
+    impl AsyncWrite for PartialSink {
+        fn poll_write(mut self:std::pin::Pin<&mut Self>,_:&mut std::task::Context<'_>,buf:&[u8])
+            ->std::task::Poll<io::Result<usize>> {
+            if self.accepted {return std::task::Poll::Pending;}
+            self.accepted=true;
+            self.progress.notify_one();
+            std::task::Poll::Ready(Ok(buf.len().min(4096)))
+        }
+        fn poll_flush(self:std::pin::Pin<&mut Self>,_:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>> {std::task::Poll::Ready(Ok(()))}
+        fn poll_shutdown(self:std::pin::Pin<&mut Self>,_:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>> {std::task::Poll::Ready(Ok(()))}
+    }
+
+    #[tokio::test]
+    async fn h2_regression_download_returns_capacity_for_written_prefix() {
+        let (client,mut incoming)=pair().await;
+        let mut client=client.ready().await.unwrap();
+        let (response,_send)=open_request(&mut client,None,None,false).unwrap();
+        let (_request,mut reply)=incoming.recv().await.unwrap();
+        let mut remote=reply.send_response(Response::new(()),false).unwrap();
+        let mut recv=response.await.unwrap().into_body();
+        let flow=recv.flow_control().clone();
+        let progress=std::sync::Arc::new(tokio::sync::Notify::new());
+        let task=tokio::spawn(download(recv,PartialSink{accepted:false,progress:progress.clone()}));
+        remote.send_data(Bytes::from(vec![7;8192]),false).unwrap();
+        tokio::time::timeout(Duration::from_secs(1),progress.notified()).await.unwrap();
+        let held=flow.used_capacity();
+        task.abort();
+        assert_eq!(held,4096,"written prefix still occupied H2 connection credit");
+    }
+
+    #[tokio::test]
+    async fn h2_regression_rejected_canceled_stream_does_not_abort_session() {
+        let (client,mut incoming)=pair().await;
+        let mut client=client.ready().await.unwrap();
+        let (_response,mut send)=client.send_request(Request::builder().method(Method::GET).uri("https://tunnel.invalid/").body(()).unwrap(),false).unwrap();
+        let (_req,mut reply)=incoming.recv().await.unwrap();
+        send.send_reset(h2::Reason::CANCEL);
+        assert_eq!(poll_fn(|cx|reply.poll_reset(cx)).await.unwrap(),h2::Reason::CANCEL);
+        // This is the same helper used by the accept loop before "continue".
+        reject(&mut reply,StatusCode::METHOD_NOT_ALLOWED);
+        let (next,_send)=open_request(&mut client,None,None,false).unwrap();
+        let (_req,mut reply)=incoming.recv().await.unwrap();
+        reply.send_response(Response::new(()),true).unwrap();
+        assert_eq!(next.await.unwrap().status(),StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn h2_half_close_keeps_reverse_upload_and_exact_credit() {
+        let (client,mut incoming)=pair().await;
+        let mut client=client.ready().await.unwrap();
+        let (response,send)=open_request(&mut client,None,None,false).unwrap();
+        let (request,mut reply)=incoming.recv().await.unwrap();
+        let mut remote=reply.send_response(Response::new(()),false).unwrap();
+        remote.send_data(Bytes::from_static(b"reverse done"),true).unwrap();
+        let mut recv=response.await.unwrap().into_body();
+        let mut reverse=Vec::new();
+        while let Some(chunk)=recv.data().await {
+            let chunk=chunk.unwrap();
+            reverse.extend_from_slice(&chunk);
+            recv.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        assert_eq!(reverse,b"reverse done");
+
+        // Large compared with the default H2 window; force multiple
+        // capacity grants without changing the tunnel's configured sizes.
+        let payload:Vec<u8>=(0..200_000).map(|i|(i%251) as u8).collect();
+        let (mut local,reader)=tokio::io::duplex(8192);
+        let write_local=async {
+            local.write_all(&payload).await.unwrap();
+            local.shutdown().await.unwrap();
+        };
+        let receive=async {
+            let mut body=request.into_body();
+            let mut got=Vec::new();
+            while let Some(chunk)=body.data().await {
+                let chunk=chunk.unwrap();
+                got.extend_from_slice(&chunk);
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+            }
+            assert_eq!(body.flow_control().used_capacity(),0);
+            got
+        };
+        let ((),sent,got)=tokio::time::timeout(Duration::from_secs(2),async {
+            tokio::join!(write_local,upload(reader,send),receive)
+        }).await.unwrap();
+        sent.unwrap();
+        assert_eq!(got,payload);
+    }
+
+    #[tokio::test]
+    async fn h2_reset_prevents_backend_setup_from_even_being_polled() {
+        let (client,mut incoming)=pair().await;
+        let mut client=client.ready().await.unwrap();
+        let (_response,mut send)=open_request(&mut client,None,None,false).unwrap();
+        let (_req,mut reply)=incoming.recv().await.unwrap();
+        send.send_reset(h2::Reason::CANCEL);
+        poll_fn(|cx|reply.poll_reset(cx)).await.unwrap();
+        let started=std::cell::Cell::new(false);
+        let result=until_reset(&mut reply,async {started.set(true);7usize}).await;
+        assert_eq!(result,None);
+        assert!(!started.get());
+    }
+
     #[test]
     fn authorities_support_dns_and_both_address_families() {
         for (authority, host, port) in [
