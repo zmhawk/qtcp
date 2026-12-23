@@ -229,7 +229,7 @@ impl Socket<'static> {
     }
 }
 
-pub use rx_lifecycle::{State,StreamReadAction,StreamWriteAction,StreamShutdownAction};
+pub use rx_lifecycle::{State,StreamReadAction,StreamWriteAction,StreamShutdownAction,DialAction};
 
 impl State {
     // Application write shutdown is not a data acknowledgement. These states
@@ -2070,6 +2070,17 @@ impl<'a> Socket<'a> {
     /// Readiness for a fresh write-half shutdown, independent of send room.
     pub fn stream_shutdown_action(&self)->StreamShutdownAction {
         rx_lifecycle::stream_shutdown_action(self.state)
+    }
+
+    /// A pending dial must wait for the TCP handshake unless canceled or failed.
+    pub fn stream_dial_action(&self,canceled:bool)->DialAction {
+        rx_lifecycle::dial_action(self.state,canceled)
+    }
+
+    /// True only when the CLOSED transport has no pending reset to dispatch.
+    /// An owning reactor may now retire the socket and recycle its source port.
+    pub fn transport_reclaimable(&self)->bool {
+        rx_lifecycle::transport_reclaimable(self.state,self.tuple.is_some())
     }
 
     fn tx_queued(&self) -> usize {

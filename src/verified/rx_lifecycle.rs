@@ -253,6 +253,43 @@ pub fn stream_shutdown_action(state:State)->StreamShutdownAction {
     else {StreamShutdownAction::Done}
 }
 
+/// A connection attempt belongs to the waiting dialer until the transport
+/// is established; a canceled reply must never publish a live stream.
+#[cfg_attr(qtcp_verus, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialAction {
+    Wait,
+    Connected,
+    Failed,
+    Cancel,
+}
+
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures
+        (result is Cancel) <==> canceled,
+        (result is Connected) <==> !canceled && (state is Established || state is CloseWait),
+        (result is Wait) <==> !canceled && (state is SynSent || state is SynReceived),
+        (result is Failed) <==> !canceled && !(state is Established || state is CloseWait || state is SynSent || state is SynReceived),
+))]
+pub fn dial_action(state:State,canceled:bool)->DialAction {
+    if canceled {DialAction::Cancel}
+    else if may_send(state) {DialAction::Connected}
+    else if connecting(state) {DialAction::Wait}
+    else {DialAction::Failed}
+}
+
+/// CLOSED still has a pending wire reset when a tuple remains. Removing
+/// such a socket before a successful dispatch loses that reset and releases
+/// its source port prematurely.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> state is Closed && !has_tuple,
+))]
+pub fn transport_reclaimable(state:State,has_tuple:bool)->bool {
+    matches!(state,State::Closed) && !has_tuple
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +316,21 @@ mod tests {
                     assert_eq!(status == ReadStatus::Finished, !handshake && !buffered && finished);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dial_and_reclamation_decisions_cover_every_state() {
+        for state in [State::Closed,State::Listen,State::SynSent,State::SynReceived,State::Established,
+            State::FinWait1,State::FinWait2,State::CloseWait,State::Closing,State::LastAck,State::TimeWait] {
+            assert_eq!(dial_action(state,true),DialAction::Cancel);
+            assert_eq!(dial_action(state,false),match state {
+                State::Established|State::CloseWait=>DialAction::Connected,
+                State::SynSent|State::SynReceived=>DialAction::Wait,
+                _=>DialAction::Failed,
+            });
+            assert!(!transport_reclaimable(state,true));
+            assert_eq!(transport_reclaimable(state,false),state==State::Closed);
         }
     }
 

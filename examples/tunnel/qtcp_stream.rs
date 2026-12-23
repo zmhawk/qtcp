@@ -4,7 +4,7 @@
 use smoltcp::{
     iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     phy::{LinuxTcpDevice, LinuxTcpPorts},
-    socket::tcp::{Socket, State, StreamReadAction, StreamWriteAction, StreamShutdownAction},
+    socket::tcp::{Socket, State, StreamReadAction, StreamWriteAction, StreamShutdownAction, DialAction},
     time::{Instant},
     wire::{HardwareAddress, IpAddress, IpCidr},
 };
@@ -27,12 +27,16 @@ use tokio::{
     sync::{mpsc as async_mpsc, oneshot},
 };
 
+#[path="../../src/verified/connection_admission.rs"]
+mod connection_admission;
+
 const MTU: usize = 1400;
 pub const FIRST: u16 = 24000;
 pub const LAST: u16 = 24999;
 
 #[derive(Default)]
 struct Record {
+    dial_reply: Option<Reply>,
     read: Option<Waker>,
     write: Option<Waker>,
     shutdown: Option<Waker>,
@@ -59,6 +63,32 @@ impl Record {
     fn notify_failure(&mut self) {
         for waiter in [&mut self.read,&mut self.write,&mut self.shutdown,&mut self.upload_stop,&mut self.egress_failure] {
             if let Some(w)=waiter.take() {w.wake();}
+        }
+    }
+
+    fn reclaimable(&self,s:&Socket<'_>)->bool {
+        self.dropped && s.transport_reclaimable()
+    }
+
+    fn poll_dial(&mut self,s:&mut Socket<'_>,handle:SocketHandle,
+        shared:&Arc<Mutex<Shared>>,notify:&Arc<Notify>)->Option<DialDelivery> {
+        let canceled=self.dial_reply.as_ref()?.is_closed();
+        match s.stream_dial_action(canceled) {
+            DialAction::Wait=>None,
+            DialAction::Connected=>Some((self.dial_reply.take().unwrap(),Ok(QStream::new(shared,notify,handle)))),
+            DialAction::Cancel=>{
+                self.dial_reply.take();
+                self.dropped=true;
+                self.cancel_waiters();
+                if s.state()!=State::Closed {s.abort();}
+                None
+            }
+            DialAction::Failed=>{
+                self.dropped=true;
+                self.cancel_waiters();
+                if s.state()!=State::Closed {s.abort();}
+                Some((self.dial_reply.take().unwrap(),Err(reset())))
+            }
         }
     }
 
@@ -116,6 +146,21 @@ impl Notify {
 
 type Reply = oneshot::Sender<io::Result<QStream>>;
 
+/// When an application cancels its pending connect, close the reply
+/// receiver *before* waking the reactor to abort the unclaimed attempt.
+struct DialWait {
+    receiver:Option<oneshot::Receiver<io::Result<QStream>>>,
+    notify:Arc<Notify>,
+}
+impl Drop for DialWait {
+    fn drop(&mut self) {
+        if let Some(rx)=self.receiver.take() {
+            drop(rx);
+            self.notify.wake();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Dialer {
     requests: mpsc::Sender<(Tuning, Reply)>,
@@ -126,9 +171,25 @@ impl Dialer {
         let (tx, rx) = oneshot::channel();
         self.requests.send((tuning, tx)).map_err(|_| dead())?;
         self.notify.wake();
-        rx.await.map_err(|_| dead())?
+        let mut waiting=DialWait {receiver:Some(rx),notify:self.notify.clone()};
+        let result=waiting.receiver.as_mut().unwrap().await;
+        waiting.receiver=None;
+        result.map_err(|_| dead())?
     }
 }
+
+type DialDelivery=(Reply,io::Result<QStream>);
+
+fn register_dial(active:&mut BTreeMap<SocketHandle,Record>,handle:SocketHandle,reply:Reply) {
+    active.insert(handle,Record {dial_reply:Some(reply),..Record::default()});
+}
+
+fn publish_reply(reply:Reply,value:io::Result<QStream>) {
+    if let Err(Ok(stream))=reply.send(value) {
+        stream.cancel_unclaimed();
+    }
+}
+
 
 pub struct QStream {
     shared: Arc<Mutex<Shared>>,
@@ -145,6 +206,18 @@ impl QStream {
         drop(shared);
         self.notify.wake();
         Ok(())
+    }
+
+    /// A channel rejected delivery before an application owned the stream.
+    /// There is no accepted application prefix to preserve with a FIN.
+    fn cancel_unclaimed(self) {
+        if let Ok(mut shared)=self.lock_shared()
+            && let Some(rec)=shared.active.get_mut(&self.handle) {
+            rec.dropped=true;
+            rec.cancel_waiters();
+            shared.sockets.get_mut::<Socket>(self.handle).abort();
+        }
+        self.notify.wake();
     }
 
     fn lock_shared(&self) -> io::Result<MutexGuard<'_, Shared>> {
@@ -435,7 +508,8 @@ impl AsyncWrite for QStream {
 impl Drop for QStream {
     fn drop(&mut self) {
         if let Ok(mut shared) = self.lock_shared() {
-            if let Some(rec) = shared.active.get_mut(&self.handle) {
+            if let Some(rec) = shared.active.get_mut(&self.handle)
+                && !rec.dropped {
                 rec.dropped = true;
                 rec.cancel_waiters();
                 // Preserve any queued bytes, including TLS alerts/close_notify.
@@ -570,12 +644,15 @@ pub fn start(
             if let Err(e) = result {
                 eprintln!("qtcp device: {e}");
             }
+            let mut failed_dials=Vec::new();
             if let Ok(mut shared) = shared.lock() {
                 shared.failed = true;
                 for rec in shared.active.values_mut() {
+                    if let Some(reply)=rec.dial_reply.take() {failed_dials.push(reply);}
                     rec.notify_failure();
                 }
             }
+            for reply in failed_dials {publish_reply(reply,Err(dead()));}
         })?;
     Ok((dialer, accept_rx))
 }
@@ -617,10 +694,8 @@ impl Reactor {
                 // connections retain their TCP TIME_WAIT until the stack expires it.
                 let live = active.values().filter(|r| !r.dropped).count();
                 // Example-level connection bound, not a congestion-control limit.
-                let total_limit = self.limit * 4;
                 while !self.dial
-                    && live + awaiting.len() < self.limit
-                    && active.len() + awaiting.len() < total_limit
+                    && connection_admission::has_room(active.len(),live,awaiting.len(),self.limit)
                 {
                     let mut s = self.tuning.socket();
                     s.listen(self.port).map_err(io::Error::other)?;
@@ -632,8 +707,8 @@ impl Reactor {
                         if reply.is_closed() {
                             continue;
                         }
-                        if active.len() >= total_limit
-                            || active.values().filter(|r| !r.dropped).count() >= self.limit
+                        if !connection_admission::has_room(active.len(),
+                            active.values().filter(|r|!r.dropped).count(),0,self.limit)
                         {
                             replies.push((
                                 reply,
@@ -643,7 +718,7 @@ impl Reactor {
                         }
                         let port = (FIRST..=LAST).find_map(|_| {
                             let p = self.next_port;
-                            self.next_port = if p == LAST { FIRST } else { p + 1 };
+                            self.next_port = connection_admission::next_port(FIRST,LAST,p);
                             (!active.keys().any(|&h| {
                                 sockets
                                     .get::<Socket>(h)
@@ -663,11 +738,7 @@ impl Reactor {
                         match s.connect(self.iface.context(), (IpAddress::from(self.peer.expect("dial peer validated")), self.port), port) {
                             Ok(()) => {
                                 let handle = sockets.add(s);
-                                active.insert(handle, Record::default());
-                                replies.push((
-                                    reply,
-                                    Ok(QStream::new(&self.shared, &self.notify, handle)),
-                                ));
+                                register_dial(active,handle,reply);
                             }
                             Err(e) => replies.push((reply, Err(io::Error::other(e)))),
                         }
@@ -687,7 +758,7 @@ impl Reactor {
                             active.insert(h, Record::default());
                             new_inbound.push(QStream::new(&self.shared, &self.notify, h));
                         }
-                        State::Closed => {
+                        State::Closed if sockets.get::<Socket>(h).transport_reclaimable() => {
                             awaiting.swap_remove(i);
                             sockets.remove(h);
                         }
@@ -697,14 +768,12 @@ impl Reactor {
                 let mut retired = Vec::new();
                 for (&h, rec) in active.iter_mut() {
                     let s = sockets.get_mut::<Socket>(h);
-                    let state = s.state();
+                    if let Some(delivery)=rec.poll_dial(s,h,&self.shared,&self.notify) {replies.push(delivery);}
                     if rec.dropped {
                         if s.can_recv() {
                             let _ = s.recv(|data| (data.len(), ()));
                         }
-                        if state == State::Closed {
-                            retired.push(h);
-                        }
+                        if rec.reclaimable(s) {retired.push(h);}
                         continue;
                     }
                     rec.notify_socket(s);
@@ -756,10 +825,10 @@ impl Reactor {
             }
             // Deliver outside the lock: a canceled receiver can drop a stream.
             for (reply, value) in replies {
-                let _ = reply.send(value);
+                publish_reply(reply,value);
             }
             for stream in new_inbound {
-                let _ = self.accepted.send(stream);
+                if let Err(e)=self.accepted.send(stream) {e.0.cancel_unclaimed();}
             }
 
             // Do not sleep through an already-due send after a pass
@@ -855,6 +924,127 @@ mod stream_tests {
         fn with_socket(&mut self,h:SocketHandle,f:impl FnOnce(&mut Socket<'_>)) {
             f(self.shared.lock().unwrap().sockets.get_mut::<Socket>(h));
         }
+    }
+
+    #[test]
+    fn dial_regression_success_must_wait_for_handshake() {
+        let mut dev=Loopback::new(Medium::Ip);
+        let mut iface=Interface::new(Config::new(HardwareAddress::Ip),&mut dev,Instant::ZERO);
+        let addr=IpAddress::v4(192,0,2,1);
+        iface.update_ip_addrs(|a|a.push(IpCidr::new(addr,24)).unwrap());
+        let mut sockets=SocketSet::new(vec![]);
+        let mut socket=Socket::new(SocketBuffer::new(vec![0;128]),SocketBuffer::new(vec![0;128]));
+        socket.connect(iface.context(),(addr,4321),5432).unwrap();
+        assert_eq!(socket.state(),State::SynSent);
+        let handle=sockets.add(socket);
+        let shared=Arc::new(Mutex::new(Shared{sockets,active:BTreeMap::new(),failed:false}));
+        let notify=Arc::new(Notify::new().unwrap());
+        let (reply,mut rx)=oneshot::channel();
+        register_dial(&mut shared.lock().unwrap().active,handle,reply);
+        assert!(matches!(rx.try_recv(),Err(oneshot::error::TryRecvError::Empty)),"dial exposed a SYN-SENT socket as connected");
+        {
+            let mut guard=shared.lock().unwrap();
+            let Shared{sockets,active,..}=&mut *guard;
+            let mut listener=Socket::new(SocketBuffer::new(vec![0;128]),SocketBuffer::new(vec![0;128]));
+            listener.listen(4321).unwrap();
+            sockets.add(listener);
+            for t in 0..10 {iface.poll(Instant::from_millis(t*10),&mut dev,sockets);}
+            let socket=sockets.get_mut::<Socket>(handle);
+            assert_eq!(socket.state(),State::Established);
+            let delivery=active.get_mut(&handle).unwrap().poll_dial(socket,handle,&shared,&notify).unwrap();
+            drop(guard);
+            publish_reply(delivery.0,delivery.1);
+        }
+        let connected=rx.try_recv().unwrap().unwrap();
+        assert_eq!(connected.handle,handle);
+    }
+
+    #[test]
+    fn dial_wait_drop_closes_reply_and_wakes_device() {
+        let notify=Arc::new(Notify::new().unwrap());
+        let (reply,rx)=oneshot::channel();
+        let waiting=DialWait {receiver:Some(rx),notify:notify.clone()};
+        drop(waiting);
+        assert!(reply.is_closed());
+        assert!(notify.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pending_dial_cancellation_and_refusal_reclaim_only_after_transport() {
+        for canceled in [true,false] {
+            let mut dev=Loopback::new(Medium::Ip);
+            let mut iface=Interface::new(Config::new(HardwareAddress::Ip),&mut dev,Instant::ZERO);
+            let addr=IpAddress::v4(192,0,2,1);
+            iface.update_ip_addrs(|a|a.push(IpCidr::new(addr,24)).unwrap());
+            let mut sockets=SocketSet::new(vec![]);
+            let mut socket=Socket::new(SocketBuffer::new(vec![0;128]),SocketBuffer::new(vec![0;128]));
+            socket.connect(iface.context(),(addr,4321),5432).unwrap();
+            let handle=sockets.add(socket);
+            let shared=Arc::new(Mutex::new(Shared{sockets,active:BTreeMap::new(),failed:false}));
+            let notify=Arc::new(Notify::new().unwrap());
+            let (reply,rx)=oneshot::channel();
+            register_dial(&mut shared.lock().unwrap().active,handle,reply);
+            let mut rx=Some(rx);
+            if canceled {drop(rx.take());}
+            let mut guard=shared.lock().unwrap();
+            let Shared{sockets,active,..}=&mut *guard;
+            if !canceled {
+                // No listener on the target port: the actual loopback TCP
+                // stack sends RST in response to the SYN.
+                for t in 0..10 {iface.poll(Instant::from_millis(t*10),&mut dev,sockets);}
+                assert_eq!(sockets.get::<Socket>(handle).state(),State::Closed);
+            }
+            let rec=active.get_mut(&handle).unwrap();
+            let socket=sockets.get_mut::<Socket>(handle);
+            let delivery=rec.poll_dial(socket,handle,&shared,&notify);
+            assert!(rec.dropped);
+            assert!(rec.dial_reply.is_none());
+            assert_eq!(socket.state(),State::Closed);
+            if canceled {
+                assert!(delivery.is_none());
+                assert!(!rec.reclaimable(socket));
+                for t in 0..10 {iface.poll(Instant::from_millis(t*10),&mut dev,sockets);}
+                assert!(rec.reclaimable(sockets.get::<Socket>(handle)));
+            } else {
+                assert!(rec.reclaimable(socket));
+                let (reply,value)=delivery.unwrap();
+                drop(guard);
+                publish_reply(reply,value);
+                let result=rx.as_mut().unwrap().try_recv().unwrap();
+                assert!(matches!(result,Err(e) if e.kind()==io::ErrorKind::ConnectionReset));
+            }
+        }
+    }
+
+    #[test]
+    fn dial_regression_dropped_socket_retains_pending_reset() {
+        let (mut f,_wire)=Fixture::new();
+        f.with_socket(f.client,|s|s.abort());
+        {
+            let mut shared=f.shared.lock().unwrap();
+            let Shared{sockets,active,..}=&mut *shared;
+            let rec=active.get_mut(&f.client).unwrap();
+            rec.dropped=true;
+            let socket=sockets.get::<Socket>(f.client);
+            assert_eq!(socket.state(),State::Closed);
+            assert!(socket.local_endpoint().is_some());
+            assert!(!rec.reclaimable(socket),"reaped the connection before its Reset was emitted");
+        }
+        f.pump(false);
+        let shared=f.shared.lock().unwrap();
+        assert!(shared.active.get(&f.client).unwrap().reclaimable(shared.sockets.get::<Socket>(f.client)));
+    }
+
+    #[test]
+    fn dial_regression_canceled_published_connection_is_aborted() {
+        let (f,wire)=Fixture::new();
+        let (reply,rx)=oneshot::channel();
+        drop(rx);
+        publish_reply(reply,Ok(wire));
+        let shared=f.shared.lock().unwrap();
+        assert!(shared.active.get(&f.client).unwrap().dropped);
+        assert_eq!(shared.sockets.get::<Socket>(f.client).state(),State::Closed);
+        assert!(shared.sockets.get::<Socket>(f.client).local_endpoint().is_some());
     }
 
     #[tokio::test]

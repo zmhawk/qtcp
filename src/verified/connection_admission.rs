@@ -1,0 +1,55 @@
+//! Connection-count bounds used directly by the example tunnel reactor.
+#[cfg(qtcp_verus)]
+use vstd::prelude::*;
+
+/// Preserve both original limits: live connections (including waiting
+/// handshakes) and four times that total allowance including retired ones.
+/// Wide arithmetic ensures an arbitrary valid configured count cannot wrap.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> live as int+(awaiting as int)<limit
+        && active as int+(awaiting as int)<4*limit as int,
+))]
+pub fn has_room(active:usize,live:usize,awaiting:usize,limit:usize)->bool {
+    (live as u128+awaiting as u128)<limit as u128
+        && (active as u128+awaiting as u128)<4*limit as u128
+}
+
+/// Advance the existing cyclic source-port cursor exactly one position.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires first<=current<=last,
+    ensures first<=result<=last,
+        result as int==if current==last {first as int} else {current as int+1},
+))]
+pub fn next_port(first:u16,last:u16,current:u16)->u16 {
+    if current==last {first} else {current+1}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn logical_connection_limits_do_not_overflow() {
+        let values=[0,1,3,4,5,1000,usize::MAX/4,usize::MAX/4+1,usize::MAX];
+        for (first,last) in [(0,0),(24000,24999),(65534,u16::MAX)] {
+            let mut visited=first;
+            for expected in first..=last {
+                assert_eq!(visited,expected);
+                visited=next_port(first,last,visited);
+            }
+            assert_eq!(visited,first);
+        }
+        for active in values {
+            for live in values {
+                for awaiting in values {
+                    for limit in values {
+                        assert_eq!(has_room(active,live,awaiting,limit),
+                            (live as u128+awaiting as u128)<limit as u128
+                            && (active as u128+awaiting as u128)<limit as u128*4);
+                    }
+                }
+            }
+        }
+    }
+}
