@@ -4748,11 +4748,24 @@ impl<'a> Socket<'a> {
                     );
                 }
                 #[cfg(feature = "alloc")]
-                if let Some(q) = self.lab_sparse_tx.as_mut()
-                    && q.selective_release(&self.lab_board)
-                {
-                    #[cfg(feature = "async")]
-                    self.tx_waker.wake();
+                if let Some(q) = self.lab_sparse_tx.as_mut().filter(|q|q.enabled) {
+                    let action=self.lab_mature.as_ref().map_or(
+                        if q.has_freed_holes() {lab_mature::ReceiptRecovery::Abort}
+                        else {lab_mature::ReceiptRecovery::Keep},
+                        |m|m.receipt_recovery(data_ack,emitted_payload_end,q.has_freed_holes()));
+                    match action {
+                        lab_mature::ReceiptRecovery::Abort=>{
+                            self.abort();
+                            return None;
+                        }
+                        lab_mature::ReceiptRecovery::Keep=>(),
+                        lab_mature::ReceiptRecovery::Reclaim=>{
+                            if q.selective_release(&self.lab_board) {
+                                #[cfg(feature = "async")]
+                                self.tx_waker.wake();
+                            }
+                        }
+                    }
                 }
                 if self.lab_rack_enabled {
                     self.lab_rack.ack(
@@ -6056,6 +6069,10 @@ impl<'a> Socket<'a> {
                         m.next_exact_retransmit_number(lo, part.len())
                     } else { None };
                     m.sent(lo, lo + part.len(), frontier, cx.now(), self.local_seq_no);
+                    if m.recovery_identity_lost(self.lab_sparse_tx.as_ref().is_some_and(|q|q.has_freed_holes())) {
+                        self.abort();
+                        return Ok(());
+                    }
                     if let (Some(q), Some(attempt)) = (q, prior) {
                         let feedback = if attempt >= 2 && q.feedback_target.is_some() {
                             m.copy_loss_feedback.as_ref().and_then(|f| f.snapshot(cx.now()).0)
@@ -9938,6 +9955,69 @@ mod test {
         assert_eq!(s.state,State::Closed);
         assert_eq!(s.send_queue(),4);
         assert_eq!(lab_tx_payload!(s,0,4),b"abcd");
+    }
+
+    #[cfg(feature="alloc")]
+    #[test]
+    fn sparse_cache_does_not_release_while_rack_prefix_is_unknown() {
+        for already_released in [false,true] {
+            let mut s=socket_established();
+            let base=s.local_seq_no;
+            s.state=State::Closed;
+            s.set_lab_brutal(80_000_000,15);
+            s.set_lab_brutal_rack_rto(true);
+            s.set_lab_pacing(LabPacing::Disabled);
+            s.state=State::Established;
+            s.remote_has_sack=true;
+            let cap=s.send_capacity();
+            assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+            s.lab_sparse_tx.as_mut().unwrap().set_block_size(4);
+            assert_eq!(s.send_slice(b"abcdefghijkl"),Ok(12));
+            for t in 0..3 {recv(&mut s,Instant::from_millis(t),|r|assert_eq!(r.unwrap().payload.len(),4));}
+            let sack=TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(base),
+                sack_ranges:[Some(((base+4).0 as u32,(base+8).0 as u32)),None,None],..SEND_TEMPL};
+            if already_released {
+                let _=send(&mut s,Instant::from_millis(9),&sack);
+                assert!(s.lab_sparse_tx.as_ref().unwrap().has_freed_holes());
+            }
+            // Inject the actual recovery-fallback transition while the
+            // cumulative head is outstanding. Ordinary wire reachability
+            // of this exact timing is not assumed.
+            s.lab_mature.as_mut().unwrap().rto(base,base+12);
+            let _=send(&mut s,Instant::from_millis(10),&sack);
+            if !already_released {
+                assert_eq!(lab_tx_payload!(s,4,4),b"efgh");
+                assert_eq!(s.state,State::Established);
+            } else {
+                assert_eq!(s.state,State::Closed);
+            }
+        }
+    }
+
+    #[cfg(feature="alloc")]
+    #[test]
+    fn sparse_send_does_not_continue_after_losing_released_record_identity() {
+        let mut s=socket_established();
+        let base=s.local_seq_no;
+        s.state=State::Closed;
+        s.set_lab_brutal(80_000_000,15);
+        s.set_lab_brutal_rack_rto(true);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        let cap=s.send_capacity();
+        assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+        s.lab_sparse_tx.as_mut().unwrap().set_block_size(4);
+        assert_eq!(s.send_slice(b"abcdefghijkl"),Ok(12));
+        for t in 0..3 {recv(&mut s,Instant::from_millis(t),|r|assert_eq!(r.unwrap().payload.len(),4));}
+        let _=send(&mut s,Instant::from_millis(9),&TcpRepr{
+            seq_number:REMOTE_SEQ+1,ack_number:Some(base),
+            sack_ranges:[Some(((base+4).0 as u32,(base+8).0 as u32)),None,None],..SEND_TEMPL});
+        assert!(s.lab_sparse_tx.as_ref().unwrap().has_freed_holes());
+        s.lab_mature.as_mut().unwrap().rto(base,base+12);
+        assert_eq!(s.send_slice(b"mnop"),Ok(4));
+        recv(&mut s,Instant::from_millis(10),|r|assert_eq!(r.unwrap().payload,b"mnop"));
+        assert_eq!(s.state,State::Closed);
     }
 
     #[cfg(feature = "alloc")]

@@ -11,6 +11,39 @@ use vstd::prelude::*;
 ))]
 pub fn next_retry(old:u8)->u8 { old.saturating_add(1) }
 
+/// Under the journal's contiguous-record invariant, matching both endpoints
+/// and absence of a discarded prefix establishes complete flight coverage.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result==(!fallback && if ack==high {head.is_none()&&tail.is_none()} else {
+        head==Some(ack)&&tail==Some(high)
+    }),
+))]
+pub fn journal_covers(fallback:bool,ack:i32,high:i32,head:Option<i32>,tail:Option<i32>)->bool {
+    !fallback && if ack==high {head.is_none()&&tail.is_none()}
+        else {head==Some(ack)&&tail==Some(high)}
+}
+
+#[cfg_attr(qtcp_verus,verus_verify)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReceiptRecovery { Keep, Reclaim, Abort }
+
+/// Never discard payload when the recovery journal cannot represent the
+/// flight. Once any payload has been released, losing its recovery identity
+/// must fail the connection rather than attempting standard fallback.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures
+        (result is Reclaim)==complete,
+        (result is Keep)==(!complete&&!freed_holes),
+        (result is Abort)==(!complete&&freed_holes),
+))]
+pub fn receipt_recovery(complete:bool,freed_holes:bool)->ReceiptRecovery {
+    if complete {ReceiptRecovery::Reclaim}
+    else if freed_holes {ReceiptRecovery::Abort}
+    else {ReceiptRecovery::Keep}
+}
+
 /// Exact unreceived record, including the length after partial ACK.
 #[inline]
 #[cfg_attr(qtcp_verus, verus_spec(result =>

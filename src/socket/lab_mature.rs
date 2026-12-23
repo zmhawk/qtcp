@@ -16,6 +16,7 @@ mod sack_delta;
 
 #[path = "../verified/rack_record.rs"]
 mod rack_record;
+pub(super) use rack_record::ReceiptRecovery;
 
 #[path = "../verified/copy_feedback.rs"]
 mod copy_feedback;
@@ -396,6 +397,16 @@ impl Engine {
         }
         self.copy_stall_counts[1] += 1;
         Some(expires)
+    }
+
+    pub(super) fn receipt_recovery(&self,ack:TcpSeqNumber,high:TcpSeqNumber,freed_holes:bool)->ReceiptRecovery {
+        let complete=rack_record::journal_covers(self.until.is_some(),ack.0,high.0,
+            self.tx.front().map(|x|x.lo.0),self.tx.back().map(|x|x.hi.0));
+        rack_record::receipt_recovery(complete,freed_holes)
+    }
+
+    pub(super) fn recovery_identity_lost(&self,freed_holes:bool)->bool {
+        self.until.is_some() && rack_record::receipt_recovery(false,freed_holes)==ReceiptRecovery::Abort
     }
 
     pub(super) fn has_head(&self, ack: TcpSeqNumber) -> bool {
