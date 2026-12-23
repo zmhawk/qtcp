@@ -19,6 +19,8 @@ use crate::wire::{
 };
 
 mod congestion;
+#[path = "../verified/rx_lifecycle.rs"]
+mod rx_lifecycle;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -223,24 +225,7 @@ impl Socket<'static> {
     }
 }
 
-/// The state of a TCP socket, according to [RFC 793].
-///
-/// [RFC 793]: https://tools.ietf.org/html/rfc793
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum State {
-    Closed,
-    Listen,
-    SynSent,
-    SynReceived,
-    Established,
-    FinWait1,
-    FinWait2,
-    CloseWait,
-    Closing,
-    LastAck,
-    TimeWait,
-}
+pub use rx_lifecycle::State;
 
 impl State {
     // Application write shutdown is not a data acknowledgement. These states
@@ -1091,7 +1076,7 @@ pub struct Socket<'a> {
     assembler: Assembler,
     lab_rx_assembler_drops: u64,
     rx_buffer: SocketBuffer<'a>,
-    rx_fin_received: bool,
+    rx_lifetime: rx_lifecycle::Lifecycle,
     tx_buffer: SocketBuffer<'a>,
     #[cfg(feature = "alloc")]
     lab_owned_tx: Option<LabOwnedTx>,
@@ -1266,7 +1251,7 @@ impl<'a> Socket<'a> {
             #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
             lab_sparse_train_scratch: alloc::vec::Vec::new(),
             rx_buffer,
-            rx_fin_received: false,
+            rx_lifetime: rx_lifecycle::new(),
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -1693,7 +1678,7 @@ impl<'a> Socket<'a> {
             self.lab_bbr_head_credit_sends = 0;
         }
         self.rx_buffer.clear();
-        self.rx_fin_received = false;
+        self.rx_lifetime = rx_lifecycle::new();
         self.local_rx_last_seq = None;
         self.lab_recovery_end = None;
         self.lab_pending_repair = 0;
@@ -1811,6 +1796,7 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
+        self.remote_has_sack = false;
         #[cfg(feature = "alloc")]
         { self.qtcp_sack_peer_offer = false; }
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
@@ -2089,15 +2075,12 @@ impl<'a> Socket<'a> {
     /// `FIN-WAIT-1`, or `FIN-WAIT-2` state, or have data in the receive buffer instead.
     #[inline]
     pub fn may_recv(&self) -> bool {
-        match self.state {
-            State::Established => true,
-            // In FIN-WAIT-1/2, we have closed our transmit half of the connection but
-            // we still can receive indefinitely.
-            State::FinWait1 | State::FinWait2 => true,
-            // If we have something in the receive buffer, we can receive that.
-            _ if self.can_recv() => true,
-            _ => false,
-        }
+        self.receive_status() == rx_lifecycle::ReadStatus::Ready
+    }
+
+    #[inline]
+    fn receive_status(&self) -> rx_lifecycle::ReadStatus {
+        rx_lifecycle::read_status(&self.rx_lifetime, self.state, self.can_recv())
     }
 
     fn tx_queued(&self) -> usize {
@@ -2468,17 +2451,11 @@ impl<'a> Socket<'a> {
     }
 
     fn recv_error_check(&mut self) -> Result<(), RecvError> {
-        // We may have received some data inside the initial SYN, but until the connection
-        // is fully open we must not dequeue any data, as it may be overwritten by e.g.
-        // another (stale) SYN. (We do not support TCP Fast Open.)
-        if !self.may_recv() {
-            if self.rx_fin_received {
-                return Err(RecvError::Finished);
-            }
-            return Err(RecvError::InvalidState);
+        match self.receive_status() {
+            rx_lifecycle::ReadStatus::Ready => Ok(()),
+            rx_lifecycle::ReadStatus::Finished => Err(RecvError::Finished),
+            rx_lifecycle::ReadStatus::InvalidState => Err(RecvError::InvalidState),
         }
-
-        Ok(())
     }
 
     fn recv_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
@@ -2559,6 +2536,7 @@ impl<'a> Socket<'a> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        self.recv_error_check()?;
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
@@ -3061,6 +3039,20 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// End wire processing without throwing away already accepted data or
+    /// its EOF indication. The explicit listen/connect reset starts a new
+    /// stream; expiry of TIME-WAIT is not such a reset.
+    fn retire_transport(&mut self) {
+        self.tuple = None;
+        self.timer = Timer::new();
+        self.set_state(State::Closed);
+    }
+
+    #[inline]
+    fn finish_receive(&mut self) {
+        self.remote_seq_no.0 = rx_lifecycle::finish(&mut self.rx_lifetime, self.remote_seq_no.0);
+    }
+
     pub(crate) fn reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
         let reply_repr = TcpRepr {
             src_port: repr.dst_port,
@@ -3125,7 +3117,7 @@ impl<'a> Socket<'a> {
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
-        if self.remote_has_sack && !self.rx_fin_received {
+        if self.remote_has_sack && !self.rx_lifetime.finished {
             net_debug!("sending SACK option with current assembler ranges");
             // The first report describes the half-open interval containing
             // the triggering sequence byte, or the earliest admitted block.
@@ -4374,22 +4366,19 @@ impl<'a> Socket<'a> {
         let mut control = repr.control;
         control = control.quash_psh();
 
-        // A FIN is eligible only after every preceding payload octet is
-        // contiguous, and its entire admitted payload fits actual storage.
-        // In particular, do not advance the ACK or close the socket before
-        // the later storage guard would reject the data.
-        if control == TcpControl::Fin
-            && (!fin_eligible || !receive_fits(self.rx_buffer.window(), payload_offset, payload.len()))
-        {
-            tcp_trace!("ignoring FIN without complete in-window payload");
-            control = TcpControl::None;
-        }
-
-        // A FIN claiming an end before already admitted receive bytes is
-        // inconsistent with that receipt. Advancing the cumulative sequence
-        // by one here would also shift every outstanding SACK range by one.
-        // Keep those receipts and treat this packet only as ordinary data.
-        if control == TcpControl::Fin && self.assembler.has_data_after(payload.len()) {
+        // Capture the receive admission decision BEFORE a FIN changes the
+        // state. Its own payload may complete the stream, but later packets
+        // must never extend it. Keep processing the incoming ACK independently
+        // so the reverse direction can continue after a half-close.
+        let requested_fin = control == TcpControl::Fin;
+        let eligible_fin = requested_fin
+            && fin_eligible
+            && receive_fits(self.rx_buffer.window(), payload_offset, payload.len())
+            && !self.assembler.has_data_after(payload.len());
+        let (admit_payload, accept_fin) =
+            rx_lifecycle::plan(&self.rx_lifetime, requested_fin, eligible_fin);
+        if requested_fin && !accept_fin {
+            tcp_trace!("ignoring FIN without complete in-window payload, or after EOF");
             control = TcpControl::None;
         }
 
@@ -4412,8 +4401,7 @@ impl<'a> Socket<'a> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
-                self.set_state(State::Closed);
-                self.tuple = None;
+                self.retire_transport();
                 return None;
             }
 
@@ -4463,15 +4451,6 @@ impl<'a> Socket<'a> {
                 self.activate_controlled_peer_sack(cx, ip_repr);
             }
 
-            // FIN packets in the SYN-RECEIVED state change it to CLOSE-WAIT.
-            // It's not obvious from RFC 793 that this is permitted, but
-            // 7th and 8th steps in the "SEGMENT ARRIVES" event describe this behavior.
-            (State::SynReceived, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                self.set_state(State::CloseWait);
-            }
-
             // SYN|ACK packets in the SYN-SENT state change it to ESTABLISHED.
             // SYN packets in the SYN-SENT state change it to SYN-RECEIVED.
             (State::SynSent, TcpControl::Syn) => {
@@ -4518,11 +4497,17 @@ impl<'a> Socket<'a> {
 
             (State::Established, TcpControl::None) => {}
 
-            // FIN packets in ESTABLISHED state indicate the remote side has closed.
-            (State::Established, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                self.set_state(State::CloseWait);
+            // These are the four receive-open states in which a FIN can
+            // complete the incoming stream. The executable transition table
+            // also distinguishes simultaneous close with or without ACK of
+            // our own FIN.
+            (state @ (State::SynReceived | State::Established | State::FinWait1 | State::FinWait2), TcpControl::Fin) => {
+                let next = rx_lifecycle::fin_transition(state, ack_of_fin);
+                self.finish_receive();
+                self.set_state(next);
+                if next == State::TimeWait {
+                    self.timer.set_for_close(cx.now());
+                }
             }
 
             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
@@ -4533,28 +4518,7 @@ impl<'a> Socket<'a> {
                 }
             }
 
-            // FIN packets in FIN-WAIT-1 state change it to CLOSING, or to TIME-WAIT
-            // if they also acknowledge our FIN.
-            (State::FinWait1, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                if ack_of_fin {
-                    self.set_state(State::TimeWait);
-                    self.timer.set_for_close(cx.now());
-                } else {
-                    self.set_state(State::Closing);
-                }
-            }
-
             (State::FinWait2, TcpControl::None) => {}
-
-            // FIN packets in FIN-WAIT-2 state change it to TIME-WAIT.
-            (State::FinWait2, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                self.set_state(State::TimeWait);
-                self.timer.set_for_close(cx.now());
-            }
 
             // ACK packets in CLOSING state change it to TIME-WAIT.
             (State::Closing, TcpControl::None) => {
@@ -4565,6 +4529,12 @@ impl<'a> Socket<'a> {
             }
 
             (State::CloseWait, TcpControl::None) => {}
+
+            (State::TimeWait, TcpControl::None) if !admit_payload
+                && (!repr.payload.is_empty() || requested_fin) =>
+            {
+                return Some(self.ack_reply(ip_repr, repr));
+            }
 
             // ACK packets in LAST-ACK state change it to CLOSED.
             (State::LastAck, TcpControl::None) => {
@@ -4939,6 +4909,16 @@ impl<'a> Socket<'a> {
             self.timer.set_for_idle(cx.now(), self.keep_alive);
         }
 
+        if !admit_payload {
+            // ACK any discarded sequence-consuming input without giving it
+            // receipt credit. A pure ACK needs no reply, and a LAST-ACK that
+            // just retired the connection no longer has a peer to reply to.
+            if self.tuple.is_some() && (!repr.payload.is_empty() || requested_fin) {
+                return Some(self.ack_reply(ip_repr, repr));
+            }
+            return None;
+        }
+
         let payload_len = payload.len();
         if payload_len == 0 {
             return None;
@@ -5253,12 +5233,12 @@ impl<'a> Socket<'a> {
         let tuple = self.tuple.unwrap();
 
         // Check if the interface still has our source IP address.
-        // If not (e.g. the interface's IP changed), reset the socket.
-        // We use reset() instead of set_state(Closed) to avoid sending
-        // an RST packet with the now-invalid source IP.
+        // If not (e.g. the interface's IP changed), retire the transport
+        // without sending a reset using the invalid source IP. Preserve
+        // the readable prefix just as for a received RST.
         if !cx.has_ip_addr(tuple.local.addr) {
             net_debug!("source IP address no longer available, closing socket");
-            self.reset();
+            self.retire_transport();
             return Ok(());
         }
 
@@ -5551,7 +5531,7 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
             tcp_trace!("TIME-WAIT timer expired");
-            self.reset();
+            self.retire_transport();
             return Ok(());
         } else {
             return Ok(());
@@ -14702,6 +14682,224 @@ mod test {
     // =========================================================================================//
     // Tests for graceful vs ungraceful rx close
     // =========================================================================================//
+
+    #[test]
+    fn rx_lifecycle_no_bytes_after_fin_and_reverse_ack_still_works() {
+        for base in [TcpSeqNumber(-2), TcpSeqNumber(i32::MAX - 1)] {
+            let mut s = socket_established();
+            s.remote_seq_no = base;
+            s.remote_last_ack = Some(base);
+            s.remote_has_sack = true;
+            send!(s, TcpRepr {
+                seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
+                control: TcpControl::Fin, payload: b"abc", ..SEND_TEMPL
+            });
+            assert_eq!(s.state(), State::CloseWait);
+            s.send_slice(b"reply").unwrap();
+            recv!(s, [TcpRepr {
+                seq_number: LOCAL_SEQ + 1, ack_number: Some(base + 4),
+                payload: b"reply", window_len: 61, ..RECV_TEMPL
+            }]);
+            let response = send(&mut s, Instant::from_millis(1), &TcpRepr {
+                seq_number: base + 4, ack_number: Some(LOCAL_SEQ + 6),
+                payload: b"bad", ..SEND_TEMPL
+            });
+            // ACK of reverse-direction data remains meaningful. The new
+            // payload, however, cannot extend a finished receive stream.
+            assert_eq!(s.send_queue(), 0);
+            assert_eq!(s.recv_queue(), 3);
+            assert_eq!(s.remote_seq_no + s.rx_buffer.len(), base + 4);
+            assert_eq!(response.unwrap().ack_number, Some(base + 4));
+            let mut got = [0; 8];
+            assert_eq!(s.recv_slice(&mut got).unwrap(), 3);
+            assert_eq!(&got[..3], b"abc");
+            assert_eq!(s.recv_slice(&mut got), Err(RecvError::Finished));
+            // EOF remains stable even if another segment arrives at ACK.
+            send(&mut s, Instant::from_millis(2), &TcpRepr {
+                seq_number: base + 4, ack_number: Some(LOCAL_SEQ + 6),
+                control: TcpControl::Fin, payload: b"x", ..SEND_TEMPL
+            });
+            assert_eq!(s.recv_slice(&mut got), Err(RecvError::Finished));
+            assert_eq!(s.peek_slice(&mut got), Err(RecvError::Finished));
+            assert_eq!(s.remote_seq_no + s.rx_buffer.len(), base + 4);
+            assert!(s.assembler.is_empty());
+        }
+    }
+
+    #[test]
+    fn rx_lifecycle_time_wait_expiration_keeps_unread_data_and_eof() {
+        let mut s = socket_fin_wait_2();
+        let base = REMOTE_SEQ + 1;
+        send!(s, TcpRepr {
+            seq_number: base, ack_number: Some(LOCAL_SEQ + 2),
+            control: TcpControl::Fin, payload: b"last", ..SEND_TEMPL
+        });
+        assert_eq!(s.state(), State::TimeWait);
+        recv!(s, [TcpRepr {
+            seq_number: LOCAL_SEQ + 2, ack_number: Some(base + 5),
+            window_len: 60, ..RECV_TEMPL
+        }]);
+        recv_nothing!(s, time 60_000);
+        assert_eq!(s.state(), State::Closed);
+        assert_eq!(s.tuple, None);
+        let mut got = [0; 8];
+        assert_eq!(s.peek_slice(&mut got).unwrap(), 4);
+        assert_eq!(&got[..4], b"last");
+        assert_eq!(s.recv_slice(&mut got).unwrap(), 4);
+        assert_eq!(&got[..4], b"last");
+        assert_eq!(s.recv_slice(&mut got), Err(RecvError::Finished));
+        assert_eq!(s.peek_slice(&mut got), Err(RecvError::Finished));
+        // Explicit socket reuse, unlike transport retirement, creates
+        // a different stream and clears the old EOF.
+        s.listen(LISTEN_END).unwrap();
+        assert_eq!(s.recv_queue(), 0);
+        assert_eq!(s.recv_slice(&mut got), Err(RecvError::InvalidState));
+        assert_eq!(s.peek_slice(&mut got), Err(RecvError::InvalidState));
+    }
+
+    #[test]
+    fn rx_lifecycle_last_ack_can_retire_without_appending_text() {
+        let mut s = socket_established();
+        let base = REMOTE_SEQ + 1;
+        send!(s, TcpRepr {
+            seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
+            control: TcpControl::Fin, payload: b"end", ..SEND_TEMPL
+        });
+        s.close();
+        assert_eq!(s.state(), State::LastAck);
+        recv!(s, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1, ack_number: Some(base + 4),
+            control: TcpControl::Fin, window_len: 61, ..RECV_TEMPL
+        }]);
+        // A valid ACK of our FIN is processed even when the sender
+        // improperly attaches new text after its own FIN.
+        send!(s, time 1, TcpRepr {
+            seq_number: base + 4, ack_number: Some(LOCAL_SEQ + 2),
+            payload: b"extra", ..SEND_TEMPL
+        });
+        assert_eq!(s.state(), State::Closed);
+        assert_eq!(s.tuple, None);
+        let mut got = [0; 8];
+        assert_eq!(s.recv_slice(&mut got).unwrap(), 3);
+        assert_eq!(&got[..3], b"end");
+        assert_eq!(s.recv_slice(&mut got), Err(RecvError::Finished));
+    }
+
+    #[test]
+    fn rx_lifecycle_simultaneous_close_rejects_text_in_closing_and_time_wait() {
+        let mut s = socket_fin_wait_1();
+        let base = REMOTE_SEQ + 1;
+        recv!(s, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1, ack_number: Some(base),
+            control: TcpControl::Fin, ..RECV_TEMPL
+        }]);
+        send!(s, time 1, TcpRepr {
+            seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
+            control: TcpControl::Fin, payload: b"end", ..SEND_TEMPL
+        });
+        assert_eq!(s.state(), State::Closing);
+        let ack = send(&mut s, Instant::from_millis(2), &TcpRepr {
+            seq_number: base + 4, ack_number: Some(LOCAL_SEQ + 2),
+            payload: b"bad", ..SEND_TEMPL
+        }).unwrap();
+        assert_eq!(s.state(), State::TimeWait);
+        assert_eq!(ack.ack_number, Some(base + 4));
+        assert_eq!(s.recv_queue(), 3);
+        let ack = send(&mut s, Instant::from_millis(3), &TcpRepr {
+            seq_number: base + 4, ack_number: Some(LOCAL_SEQ + 2),
+            payload: b"bad", ..SEND_TEMPL
+        }).unwrap();
+        assert_eq!(ack.ack_number, Some(base + 4));
+        let mut got = [0; 8];
+        assert_eq!(s.recv_slice(&mut got).unwrap(), 3);
+        assert_eq!(&got[..3], b"end");
+        assert_eq!(s.recv_slice(&mut got), Err(RecvError::Finished));
+    }
+
+    #[test]
+    fn rx_lifecycle_address_loss_keeps_readable_prefix() {
+        let mut s = socket_established();
+        let base = REMOTE_SEQ + 1;
+        send!(s, TcpRepr {
+            seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
+            payload: b"prefix", ..SEND_TEMPL
+        });
+        let mut new_addrs = heapless::Vec::<IpCidr, IFACE_MAX_ADDR_COUNT>::new();
+        new_addrs.push(IpCidr::new(OTHER_ADDR.into(), 24)).unwrap();
+        s.cx.set_ip_addrs(new_addrs);
+        recv_nothing!(s);
+        assert_eq!(s.state(), State::Closed);
+        assert_eq!(s.tuple, None);
+        let mut got = [0; 8];
+        assert_eq!(s.recv_slice(&mut got).unwrap(), 6);
+        assert_eq!(&got[..6], b"prefix");
+        assert_eq!(s.recv_slice(&mut got), Err(RecvError::InvalidState));
+    }
+
+    #[test]
+    fn rx_lifecycle_reuse_clears_old_receipts_and_negotiation() {
+        let mut s = socket_established();
+        let base = REMOTE_SEQ + 1;
+        s.remote_has_sack = true;
+        send!(s, TcpRepr {
+            seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
+            payload: b"abc", ..SEND_TEMPL
+        });
+        let reply = send(&mut s, Instant::from_millis(1), &TcpRepr {
+            seq_number: base + 6, ack_number: Some(LOCAL_SEQ + 1),
+            payload: b"ghi", ..SEND_TEMPL
+        }).unwrap();
+        assert!(reply.sack_ranges[0].is_some());
+        assert!(!s.assembler.is_empty());
+        send!(s, time 2, TcpRepr {
+            seq_number: base + 3, ack_number: None,
+            control: TcpControl::Rst, ..SEND_TEMPL
+        });
+        let mut got = [0; 8];
+        assert_eq!(s.recv_slice(&mut got).unwrap(), 3);
+        assert_eq!(&got[..3], b"abc");
+        assert_eq!(s.recv_slice(&mut got), Err(RecvError::InvalidState));
+        s.listen(LISTEN_END).unwrap();
+        assert_eq!(s.recv_queue(), 0);
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.local_rx_last_seq, None);
+        assert_eq!(s.remote_last_ack, None);
+        assert!(!s.remote_has_sack);
+        assert!(!s.rx_lifetime.finished);
+        assert_eq!(s.peek_slice(&mut got), Err(RecvError::InvalidState));
+        // A different SYN consumes a new sequence number and must not
+        // recover or report any of the previous stream's stored ranges.
+        let new_base = base + 200;
+        send!(s, time 3, TcpRepr {
+            seq_number: new_base, ack_number: None, control: TcpControl::Syn,
+            sack_permitted: true, ..SEND_TEMPL
+        });
+        assert_eq!(s.state(), State::SynReceived);
+        let local = s.local_seq_no;
+        recv!(s, time 3, [TcpRepr {
+            seq_number: local, ack_number: Some(new_base + 1),
+            control: TcpControl::Syn, max_seg_size: Some(BASE_MSS),
+            sack_permitted: true, ..RECV_TEMPL
+        }]);
+        send!(s, time 4, TcpRepr {
+            seq_number: new_base + 1, ack_number: Some(local + 1),
+            payload: b"new", ..SEND_TEMPL
+        });
+        assert_eq!(s.state(), State::Established);
+        assert_eq!(s.recv_slice(&mut got).unwrap(), 3);
+        assert_eq!(&got[..3], b"new");
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.remote_seq_no + s.rx_buffer.len(), new_base + 4);
+    }
+
+    #[test]
+    fn rx_lifecycle_peek_reports_abort_instead_of_empty_success() {
+        let mut s = socket_established();
+        s.abort();
+        let mut got = [0; 1];
+        assert_eq!(s.peek_slice(&mut got), Err(RecvError::InvalidState));
+        assert_eq!(s.recv_slice(&mut got), Err(RecvError::InvalidState));
+    }
 
     #[test]
     fn test_rx_close_fin() {
