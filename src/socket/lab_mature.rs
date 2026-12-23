@@ -23,6 +23,9 @@ pub(super) use rack_record::ReceiptRecovery;
 #[path = "../verified/copy_feedback.rs"]
 mod copy_feedback;
 
+#[path = "rack_queue.rs"]
+mod rack_queue;
+
 const TRACKED: usize = 8192;
 
 #[derive(Debug)]
@@ -336,6 +339,7 @@ pub(super) struct Engine {
     // must not permanently disable them after the prefix is gone.
     rto_scan_until: Option<TcpSeqNumber>,
     rto_time_index: Option<Box<RtoTimeIndex>>,
+    send_queue: Option<Box<rack_queue::SendQueue>>,
     pub(super) preserved_rtos: u64,
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
@@ -653,6 +657,7 @@ impl Engine {
         self.head_rescue_probe = None;
         self.repair_floor = 0;
         self.lost = true;
+        self.send_queue = None;
         self.rto_scan_until = Some(high);
         self.rebuild_rto_time_index();
         self.preserved_rtos += 1;
@@ -668,6 +673,7 @@ impl Engine {
         self.repair_floor = 0;
         self.rto_scan_until = None;
         self.rto_time_index = None;
+        self.send_queue = None;
         self.tx.clear();
         self.scan_time_invalid = false;
         if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
@@ -767,6 +773,11 @@ impl Engine {
                 lost: false,
                 sacked: false,
             });
+            if let Some(queue) = &mut self.send_queue
+                && !queue.append(self.tx.len() - 1, now, self.tx.len())
+            {
+                self.send_queue = None;
+            }
             if identity==0 { self.rto_time_index=None; }
             if let Some(index) = self.rto_time_index.as_mut() { index.insert(self.tx.back().unwrap()); }
         } else if let Some(i) = (!is_new)
@@ -817,6 +828,11 @@ impl Engine {
             tx.retries = rack_record::next_retry(tx.retries);
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             if let Some(index)=self.rto_time_index.as_mut() { index.insert(tx); }
+            if let Some(queue) = &mut self.send_queue
+                && !queue.append(i, now, self.tx.len())
+            {
+                self.send_queue = None;
+            }
             self.counts[1] += 1;
         } else {
             self.note_fallback(if is_new {1} else {4},lo,hi,frontier,ack,now);
@@ -940,6 +956,9 @@ impl Engine {
         let mut feedback_sample = [0; 4];
         while self.tx.front().is_some_and(|x| x.lo.rack_whole_ack(x.hi,ack)) {
             let mut x = self.tx.pop_front().unwrap();
+            if let Some(queue) = &mut self.send_queue {
+                queue.front += 1;
+            }
             if let Some(index)=self.rto_time_index.as_mut() { index.remove(&x); }
             self.repair_floor = self.repair_floor.saturating_sub(1);
             if tracking_feedback && !x.sacked {
@@ -1213,7 +1232,21 @@ impl Engine {
         }
         let head = self.tx.front().map(|x| x.lo);
         let len = self.tx.len();
-        let scan_end = if self.unsacked_bits.is_some() && !self.scan_time_invalid
+        if self.defer_ack_marks
+            && self.unsacked_bits.is_some()
+            && self.rto_scan_until.is_none()
+            && !self.rack_sack_threshold
+            && !self.head_rescue
+            && self.loss_trace.is_none()
+        {
+            self.send_queue
+                .get_or_insert_with(|| Box::new(rack_queue::SendQueue::build(&self.tx)));
+        } else {
+            self.send_queue = None;
+        }
+        let scan_end = if self.send_queue.is_none()
+            && self.unsacked_bits.is_some()
+            && !self.scan_time_invalid
             && self.rto_scan_until.is_none()
         {
             // A segment first sent strictly after the latest delivered send
@@ -1262,6 +1295,13 @@ impl Engine {
                 earliest = earliest.min(i);
             }
         };
+        if let Some(queue) = &mut self.send_queue {
+            let (floor, future) = queue.mark(&mut self.tx, evidence, now, mark_one);
+            self.mature_at = future;
+            self.lost = floor.is_some();
+            self.repair_floor = floor.unwrap_or(0);
+            return newly_declared;
+        }
         if let Some(index) = self.rto_time_index.as_mut() {
             // Uniform REO in the time-only mode: among ordered pending keys,
             // deadlines are monotone. A future or unreachable deadline
@@ -1344,6 +1384,9 @@ impl Engine {
             if let Some(index)=self.rto_time_index.as_mut() { index.remove(x); }
             x.mark_lost(&mut self.pipe_bytes, self.cache_pipe);
             if let Some(index)=self.rto_time_index.as_mut() { index.insert(x); }
+            if let Some(queue) = &mut self.send_queue {
+                queue.note_loss(0);
+            }
             self.lost = true;
             self.repair_floor = 0;
             self.declared_loss_bytes=prr_accounting::charge_loss(self.declared_loss_bytes,x.len()).0;
