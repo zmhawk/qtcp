@@ -16,6 +16,9 @@ use crate::time::Instant;
 
 #[cfg(all(feature = "std", feature = "socket-tcp"))]
 pub mod brutal_history;
+#[cfg(all(feature = "alloc",feature = "socket-tcp"))]
+#[path = "../verified/path_history.rs"]
+pub(crate) mod path_history;
 #[cfg(feature = "socket-dhcpv4")]
 pub mod dhcpv4;
 #[cfg(feature = "socket-dns")]

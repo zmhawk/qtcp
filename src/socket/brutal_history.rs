@@ -12,8 +12,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const SLOT_SECONDS: i64 = 4 * 3600;
-const SLOTS: i64 = 6;
+use super::path_history;
+
+#[cfg(test)]
+const SLOT_SECONDS: i64 = path_history::SLOT_SECONDS;
+const SLOTS: i64 = path_history::SLOTS as i64;
 const LIMIT_PER_SLOT: usize = 96;
 const MAX_HISTORY_FILE_BYTES: u64 = 64 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -56,9 +59,7 @@ fn clock() -> io::Result<(i64, String)> {
 }
 
 fn bucket(at: i64, offset: i64) -> i64 {
-    (at + offset * 60)
-        .div_euclid(SLOT_SECONDS)
-        .rem_euclid(SLOTS)
+    path_history::local_slot(at,offset) as i64
 }
 
 pub(crate) fn ip_key(ip: std::net::IpAddr) -> String {
@@ -75,12 +76,7 @@ fn parse_ip_key(s: &str) -> Option<std::net::IpAddr> {
     s.parse::<std::net::Ipv4Addr>().ok().map(Into::into)
 }
 fn path_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 160
-        && key.as_bytes()[0].is_ascii_alphanumeric()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    path_history::valid_key(key.as_bytes())
 }
 
 fn options() -> OpenOptions {
@@ -164,7 +160,7 @@ fn prune(rows: &mut Vec<Row>, offset: i64) {
 
 impl History {
     /// Read the starting prior for a new connection. The directory must be
-    /// application-controlled; a path key is a 1–80 byte label containing
+    /// application-controlled; a path key is a 1–160 byte label containing
     /// ASCII letters, digits, dots, hyphens or underscores, starting with a
     /// letter or digit. The timezone offset is in minutes from UTC.
     pub fn open(dir: &Path, key: &str, offset_minutes: i64) -> io::Result<Self> {
@@ -246,11 +242,11 @@ impl History {
 // Default hosted path memory. Six four-hour slots retain the highest
 // qualified rate indefinitely. This is intentionally separate from the
 // legacy session-sample format above; no TTL or percentile can erase a peak.
-pub(crate) const PEAK_SLOTS: usize = 6;
+pub(crate) const PEAK_SLOTS: usize = path_history::SLOTS;
 
 pub(crate) fn current_slot() -> usize {
     SystemTime::now().duration_since(UNIX_EPOCH)
-        .map(|t| ((t.as_secs() / SLOT_SECONDS as u64) % PEAK_SLOTS as u64) as usize)
+        .map(|t| path_history::utc_slot(t.as_secs()))
         .unwrap_or(0)
 }
 
@@ -298,9 +294,7 @@ fn write_peaks(dir: &Path, key: &str, pending: &[u64; PEAK_SLOTS]) -> io::Result
     let lock = dir.join(format!("{key}.peaks.lock"));
     let _guard = lock_file(&lock)?;
     let mut peaks = read_peaks(&path)?;
-    let before = peaks;
-    for (v, new) in peaks.iter_mut().zip(pending) { *v = (*v).max(*new); }
-    if peaks == before { return Ok(()); }
+    if !path_history::merge_peaks(&mut peaks,pending) { return Ok(()); }
     let (_, nonce) = clock()?;
     let temp = path.with_extension(format!("pending.{nonce}"));
     let mut file = options().write(true).create_new(true).open(&temp)?;
@@ -364,7 +358,7 @@ impl PersistentPeaks {
     }
 
     pub(crate) fn record(&mut self, slot: usize, bps: u64) {
-        if bps <= self.peaks[slot] { return; }
+        if !path_history::would_raise(&self.peaks,slot,bps) { return; }
         if self.writer.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel::<(usize,u64)>();
             let (dir, key, healthy) = (self.dir.clone(), self.key.clone(), self.healthy.clone());
@@ -372,11 +366,11 @@ impl PersistentPeaks {
                 let mut pending = [0u64;PEAK_SLOTS];
                 loop {
                     let disconnected = match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
-                        Ok((slot, rate)) => { pending[slot] = pending[slot].max(rate); false }
+                        Ok((slot, rate)) => { path_history::record_peak(&mut pending,slot,rate); false }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
                     };
-                    for (slot, rate) in receiver.try_iter() { pending[slot] = pending[slot].max(rate); }
+                    for (slot, rate) in receiver.try_iter() { path_history::record_peak(&mut pending,slot,rate); }
                     if pending.iter().any(|&v| v != 0) {
                         let result = write_peaks(&dir,&key,&pending);
                         healthy.store(result.is_ok(),Ordering::Relaxed);
@@ -392,7 +386,7 @@ impl PersistentPeaks {
             self.writer = Some(Writer { sender: Some(sender), thread: Some(thread) });
         }
         if self.writer.as_ref().unwrap().sender.as_ref().unwrap().send((slot,bps)).is_ok() {
-            self.peaks[slot] = bps;
+            path_history::record_peak(&mut self.peaks,slot,bps);
         } else {
             self.healthy.store(false,Ordering::Relaxed);
             self.writer.take();
@@ -421,7 +415,7 @@ impl PersistentMultiPeaks {
         Self::open(dir, prefix).map(Some)
     }
 
-    fn open(dir: PathBuf, prefix: &str) -> io::Result<Self> {
+    pub(crate) fn open(dir: PathBuf, prefix: &str) -> io::Result<Self> {
         if !path_key(&format!("{prefix}255.255.255.255")) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid qtcp path namespace"));
         }
@@ -436,7 +430,7 @@ impl PersistentMultiPeaks {
                     // A corrupt unrelated or peer-specific file cannot
                     // erase a different peer's history.
                     if let Ok(rates) = read_peaks(&entry.path()) {
-                        peaks.insert(peer, rates);
+                        path_history::merge_peaks(peaks.entry(peer).or_insert([0;PEAK_SLOTS]),&rates);
                     }
                 }
             }
@@ -455,7 +449,8 @@ impl PersistentMultiPeaks {
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Relaxed) }
 
     pub(crate) fn record(&mut self, peer: std::net::IpAddr, slot: usize, bps: u64) {
-        if bps <= self.peaks.get(&peer).map_or(0, |r| r[slot]) { return; }
+        let prior=self.peaks.get(&peer).copied().unwrap_or([0;PEAK_SLOTS]);
+        if !path_history::would_raise(&prior,slot,bps) { return; }
         if self.sender.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel::<(std::net::IpAddr, usize, u64)>();
             let (dir, prefix, healthy) = (self.dir.clone(), self.prefix.clone(), self.healthy.clone());
@@ -465,7 +460,7 @@ impl PersistentMultiPeaks {
                     let disconnected = match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
                         Ok((peer, slot, rate)) => {
                             let p = pending.entry(peer).or_default();
-                            p[slot] = p[slot].max(rate);
+                            path_history::record_peak(p,slot,rate);
                             false
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
@@ -473,7 +468,7 @@ impl PersistentMultiPeaks {
                     };
                     for (peer, slot, rate) in receiver.try_iter() {
                         let p = pending.entry(peer).or_default();
-                        p[slot] = p[slot].max(rate);
+                        path_history::record_peak(p,slot,rate);
                     }
                     if !pending.is_empty() {
                         pending.retain(|peer, rates| write_peaks(&dir, &format!("{prefix}{}", ip_key(*peer)), rates).is_err());
@@ -490,7 +485,7 @@ impl PersistentMultiPeaks {
             self.thread = Some(thread);
         }
         if self.sender.as_ref().unwrap().send((peer, slot, bps)).is_ok() {
-            self.peaks.entry(peer).or_default()[slot] = bps;
+            path_history::record_peak(self.peaks.entry(peer).or_default(),slot,bps);
         } else {
             self.healthy.store(false, Ordering::Relaxed);
             self.sender.take();
@@ -583,6 +578,85 @@ mod tests {
         assert_eq!(PersistentPeaks::open(dir.0.clone(), "other")?.peaks(), [0; PEAK_SLOTS]);
         // Peak format has no timestamp or age-based pruning.
         assert!(fs::read_to_string(dir.0.join("path.peaks"))?.starts_with("qtcp-peaks-v1\n"));
+        Ok(())
+    }
+
+    #[cfg(feature="proto-ipv4")]
+    #[test]
+    fn concurrent_fixed_and_listener_writers_merge_every_slot_on_the_same_directed_key() -> io::Result<()> {
+        let dir=Directory::unique()?;
+        let peer="192.0.2.10".parse::<std::net::IpAddr>().unwrap();
+        let other="192.0.2.11".parse::<std::net::IpAddr>().unwrap();
+        {
+            let mut fixed=PersistentPeaks::open(dir.0.clone(),"shared-192.0.2.10")?;
+            let mut listener=PersistentMultiPeaks::open(dir.0.clone(),"shared-")?;
+            std::thread::scope(|scope| {
+                let a=scope.spawn(|| {
+                    for slot in 0..PEAK_SLOTS {
+                        fixed.record(slot,((slot+1)*100) as u64);
+                        fixed.record(slot,1);
+                    }
+                });
+                let b=scope.spawn(|| {
+                    for slot in (0..PEAK_SLOTS).rev() {
+                        listener.record(peer,slot,((PEAK_SLOTS-slot)*100) as u64);
+                        listener.record(peer,slot,2);
+                        listener.record(other,slot,17);
+                    }
+                    listener.record(peer,PEAK_SLOTS,9999);
+                    listener.record(other,usize::MAX,9999);
+                });
+                a.join().unwrap();
+                b.join().unwrap();
+            });
+        }
+        let fixed=PersistentPeaks::open(dir.0.clone(),"shared-192.0.2.10")?;
+        let listener=PersistentMultiPeaks::open(dir.0.clone(),"shared-")?;
+        let expected=[600,500,400,400,500,600];
+        assert_eq!(fixed.peaks(),expected);
+        assert_eq!(listener.peaks()[&peer],expected);
+        assert_eq!(listener.peaks()[&other],[17;6]);
+        Ok(())
+    }
+
+    #[test]
+    fn history_extreme_legacy_timestamp_does_not_overflow_local_time() -> io::Result<()> {
+        let dir=Directory::unique()?;
+        let now=clock()?.0;
+        fs::create_dir_all(&dir.0)?;
+        // The legacy parser accepts signed seconds, including values very
+        // far in the past. The timezone arithmetic must not panic on them.
+        fs::write(dir.0.join("extreme.history"),format!("{} 7\n{} 100\n",i64::MIN,now))?;
+        assert_eq!(History::open(&dir.0,"extreme",-720)?.prior(),Some(100));
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_invalid_slot_cannot_poison_writer() -> io::Result<()> {
+        let dir=Directory::unique()?;
+        {
+            let mut p=PersistentPeaks::open(dir.0.clone(),"path")?;
+            p.record(PEAK_SLOTS,999);
+            assert_eq!(p.peaks(),[0;PEAK_SLOTS]);
+            p.record(0,100);
+        }
+        assert_eq!(PersistentPeaks::open(dir.0.clone(),"path")?.peaks()[0],100);
+        Ok(())
+    }
+
+    #[cfg(feature="proto-ipv4")]
+    #[test]
+    fn multi_history_merges_alias_files_for_same_parsed_peer() -> io::Result<()> {
+        let peer="2001:db8:abcd::1".parse::<std::net::IpAddr>().unwrap();
+        let canonical=format!("peer-{}",ip_key(peer));
+        let alias=format!("peer-v6{}",ip_key(peer)[2..].to_ascii_uppercase());
+        for (a,b) in [(500,200),(200,500)] {
+            let dir=Directory::unique()?;
+            write_peaks(&dir.0,&canonical,&[a,300,0,0,0,0])?;
+            write_peaks(&dir.0,&alias,&[b,0,400,0,0,0])?;
+            let store=PersistentMultiPeaks::open(dir.0.clone(),"peer-")?;
+            assert_eq!(store.peaks()[&peer],[500,300,400,0,0,0]);
+        }
         Ok(())
     }
 

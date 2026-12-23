@@ -318,7 +318,8 @@ impl Interface {
                         #[cfg(not(feature = "proto-ipv6"))]
                         std::net::IpAddr::V6(_) => continue,
                     };
-                    history.insert((*local, remote), peaks);
+                    crate::socket::path_history::merge_peaks(
+                        history.entry((*local,remote)).or_default(),&peaks);
                 }
             }
             history
@@ -978,9 +979,25 @@ impl Interface {
 
 impl InterfaceInner {
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    fn brutal_path_peaks(&self,local:IpAddress,remote:IpAddress)->Option<[u64;6]> {
+        let exact=self.brutal_path_history.get(&(local,remote)).copied();
+        #[cfg(all(feature="std",feature="proto-ipv4"))]
+        if let Some((src,_))=&self.brutal_multi_persistence {
+            if src.is_unspecified() && *src!=local {
+                // A listener explicitly bound to an unspecified source owns
+                // a per-remote namespace. A lower exact observation must
+                // not shadow its restored peak for the same remote.
+                let wildcard=self.brutal_path_history.get(&(*src,remote)).copied();
+                return crate::socket::path_history::combine(exact,wildcard);
+            }
+        }
+        exact
+    }
+
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
     pub(crate) fn brutal_path_bandwidth(&self, local: IpAddress, remote: IpAddress) -> Option<u64> {
-        self.brutal_path_history.get(&(local, remote))
-            .and_then(|peaks| peaks.iter().copied().max().filter(|&v| v != 0))
+        self.brutal_path_peaks(local,remote)
+            .and_then(|peaks|crate::socket::path_history::peak(&peaks))
     }
 
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
@@ -993,15 +1010,8 @@ impl InterfaceInner {
 
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
     pub(crate) fn brutal_path_starting_bandwidth(&self, local: IpAddress, remote: IpAddress) -> Option<u64> {
-        let peaks = self.brutal_path_history.get(&(local, remote)).or_else(|| {
-            #[cfg(all(feature = "std", feature = "proto-ipv4"))]
-            if let Some((src, _)) = &self.brutal_multi_persistence {
-                if src.is_unspecified() { return self.brutal_path_history.get(&(*src, remote)); }
-            }
-            None
-        })?;
-        let slot = peaks[Self::brutal_path_slot()];
-        if slot != 0 { Some(slot) } else { peaks.iter().copied().max().filter(|&v| v != 0) }
+        let peaks=self.brutal_path_peaks(local,remote)?;
+        crate::socket::path_history::starting_peak(&peaks,Self::brutal_path_slot())
     }
 
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
@@ -1009,25 +1019,25 @@ impl InterfaceInner {
         if bps == 0 { return; }
         let slot = Self::brutal_path_slot();
         let old = self.brutal_path_history.entry((local, remote)).or_default();
-        if bps > old[slot] {
-            old[slot] = bps;
-            #[cfg(feature = "std")]
-            if let Some((src, dst, store)) = self.brutal_path_persistence.as_mut() {
-                if *src == local && *dst == remote {
-                    store.record(slot, bps);
-                }
-            }
-            #[cfg(all(feature = "std", feature = "proto-ipv4"))]
-            if let Some((src, store)) = self.brutal_multi_persistence.as_mut() {
-                if *src == local || src.is_unspecified() {
-                    store.record(remote.into(), slot, bps);
-                    if src.is_unspecified() {
-                        let entry = self.brutal_path_history.entry((*src, remote)).or_default();
-                        entry[slot] = entry[slot].max(bps);
-                    }
-                }
+        let changed=crate::socket::path_history::record_peak(old,slot,bps);
+        #[cfg(feature="std")]
+        if changed {
+            if let Some((src,dst,store))=self.brutal_path_persistence.as_mut() {
+                if *src==local && *dst==remote {store.record(slot,bps);}
             }
         }
+        #[cfg(all(feature="std",feature="proto-ipv4"))]
+        if let Some((src,store))=self.brutal_multi_persistence.as_mut() {
+            if *src==local || src.is_unspecified() {
+                let wildcard_changed=if src.is_unspecified() {
+                    let entry=self.brutal_path_history.entry((*src,remote)).or_default();
+                    crate::socket::path_history::record_peak(entry,slot,bps)
+                } else {false};
+                if changed || wildcard_changed {store.record(remote.into(),slot,bps);}
+            }
+        }
+        #[cfg(not(feature="std"))]
+        let _=changed;
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled

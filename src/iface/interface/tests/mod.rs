@@ -356,3 +356,46 @@ fn cooperative_poll_yields_without_dropping_buffered_ingress() {
     iface.poll_cooperative(Instant::ZERO, &mut device, &mut sockets, || false);
     assert!(device.rx_queue.is_empty());
 }
+
+#[cfg(all(feature="std", feature="socket-tcp", feature="proto-ipv4", feature="medium-ip"))]
+#[test]
+fn brutal_wildcard_history_is_not_hidden_by_a_lower_exact_path_observation() {
+    use crate::socket::brutal_history::PersistentMultiPeaks;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    let temp=Cleanup(std::env::temp_dir().join(format!("qtcp-wildcard-test-{}-{}",std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
+    let (mut iface,_,_)=setup(Medium::Ip);
+    let wildcard=IpAddress::v4(0,0,0,0);
+    let local=IpAddress::v4(192,168,1,1);
+    let remote=IpAddress::v4(192,0,2,7);
+    let other=IpAddress::v4(192,0,2,8);
+    {
+        let mut store=PersistentMultiPeaks::open(temp.0.clone(),"test-").unwrap();
+        for slot in 0..6 {store.record(remote.into(),slot,200_000_000);}
+        // Drop flushes the real backing files before a new interface loads.
+    }
+    let store=PersistentMultiPeaks::open(temp.0.clone(),"test-").unwrap();
+    let restored=store.peaks()[&std::net::IpAddr::from(remote)];
+    let ctx=iface.context();
+    ctx.brutal_path_history.insert((wildcard,remote),restored);
+    // An ordinary directed path cannot use an unspecified source's history.
+    assert_eq!(ctx.brutal_path_starting_bandwidth(local,remote),None);
+    ctx.brutal_multi_persistence=Some((wildcard,store));
+    assert_eq!(ctx.brutal_path_starting_bandwidth(local,remote),Some(200_000_000));
+    ctx.remember_brutal_path_bandwidth(local,remote,20_000_000);
+    assert_eq!(ctx.brutal_path_starting_bandwidth(local,remote),Some(200_000_000));
+    assert_eq!(ctx.brutal_path_bandwidth(local,remote),Some(200_000_000));
+    assert_eq!(ctx.brutal_path_starting_bandwidth(local,other),None);
+    assert_eq!(ctx.brutal_path_bandwidth(remote,local),None);
+    // A higher exact measurement raises the corresponding wildcard slot.
+    ctx.remember_brutal_path_bandwidth(local,remote,300_000_000);
+    assert_eq!(ctx.brutal_path_starting_bandwidth(local,remote),Some(300_000_000));
+    assert_eq!(ctx.brutal_path_bandwidth(wildcard,remote),Some(300_000_000));
+    drop(iface);
+    let reopened=PersistentMultiPeaks::open(temp.0.clone(),"test-").unwrap();
+    let rates=reopened.peaks()[&std::net::IpAddr::from(remote)];
+    assert_eq!(rates.iter().copied().max(),Some(300_000_000));
+    assert!(rates.iter().all(|&r|r>=200_000_000));
+    assert!(!reopened.peaks().contains_key(&std::net::IpAddr::from(other)));
+}
