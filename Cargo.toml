@@ -48,6 +48,9 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dev-dependencies]
+tikv-jemallocator = { version = "0.8", default-features = false }
+
 [features]
 std = ["managed/std", "alloc"]
 alloc = ["managed/alloc", "defmt?/alloc"]

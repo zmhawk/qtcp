@@ -17,6 +17,8 @@
 cargo build --release --example qtcp_tunnel --features phy-linux-tcp
 ```
 
+Linux musl 版 `qtcp_tunnel` 使用 jemalloc 复用短期缓冲区的内存页。构建时需要 GNU make 和目标平台的 C 工具链。交叉编译时请确保 `AR` 和 `RANLIB` 能处理目标平台的对象文件。qtcp 库本身不指定全局分配器。分配器可能在流量停止后继续保留内存。按默认窗口做单连接 H2 + mTLS 长流测试时，千兆丢包组接收端平均峰值 RSS 从 438 MiB 增至 504 MiB，另一次传输结束后空闲 30 秒仍占用 389 MiB。部署时请为缓存复用留出余量。
+
 只需两份完整注释模板：[server.toml](tunnel/configs/server.toml) 和 [client.toml](tunnel/configs/client.toml)。修改网络地址、业务端口和证书路径后分别启动：
 
 ```sh

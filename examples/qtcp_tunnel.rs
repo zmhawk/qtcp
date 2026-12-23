@@ -1,4 +1,10 @@
 //! TCP or HTTP/2 CONNECT tunnel over one qtcp data plane.
+// Reuse the backing pages of short-lived H2 buffers on musl. Keep this
+// policy local to the tunnel binary, independent of the library allocator.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("qtcp_tunnel requires Linux and CAP_NET_RAW; see examples/TUNNELS.md");
