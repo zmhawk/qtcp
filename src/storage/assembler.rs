@@ -153,6 +153,18 @@ impl Assembler {
         Ok(count)
     }
 
+    /// Report a complete admitted block using the current cumulative ACK.
+    #[cfg(feature = "socket-tcp")]
+    pub(crate) fn sack_report(&self, ack: u32, last: Option<u32>, window: usize) -> Option<(u32,u32)> {
+        rx_assembly::sack_report(&self.contigs[..self.used], ack, last, window)
+    }
+
+    /// A proposed FIN cannot precede bytes we have already admitted.
+    #[cfg(feature = "socket-tcp")]
+    pub(crate) fn has_data_after(&self, offset: usize) -> bool {
+        rx_assembly::has_data_after(&self.contigs[..self.used], offset)
+    }
+
     /// Iterate over all of the contiguous data ranges.
     ///
     /// Returns half-open `(start, end)` tuples relative to the assembler head.
@@ -255,6 +267,31 @@ mod test {
         assert_eq!(a, old);
         assert_eq!(a.add_then_remove_front(usize::MAX,2), Err(TooManyHolesError));
         assert_eq!(a, old);
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[test]
+    fn sack_selection_uses_half_open_relative_ranges_and_bounded_window() {
+        let mut a = Assembler::new();
+        a.add(4,4).unwrap();
+        a.add(12,4).unwrap();
+        for ack in [0u32, 0xffff_fffa, 0x7fff_fffa, 0x8000_0000] {
+            let seq = |offset: u32| ack.wrapping_add(offset);
+            let first = Some((seq(4), seq(8)));
+            let second = Some((seq(12), seq(16)));
+            assert_eq!(a.sack_report(ack,None,64), first);
+            assert_eq!(a.sack_report(ack,Some(seq(12)),64), second);
+            assert_eq!(a.sack_report(ack,Some(seq(15)),64), second);
+            assert_eq!(a.sack_report(ack,Some(seq(16)),64), first);
+            assert_eq!(a.sack_report(ack,Some(seq(u32::MAX)),64), first);
+            assert_eq!(a.sack_report(ack,Some(seq(12)),15), first);
+            assert_eq!(a.sack_report(ack,None,7), None);
+        }
+        assert!(a.has_data_after(15));
+        assert!(!a.has_data_after(16));
+        let mut b = Assembler::new();
+        b.add(i32::MAX as usize,1).unwrap();
+        assert_eq!(b.sack_report(0,None,usize::MAX), None);
     }
 
     #[test]

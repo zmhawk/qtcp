@@ -1694,6 +1694,7 @@ impl<'a> Socket<'a> {
         }
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.local_rx_last_seq = None;
         self.lab_recovery_end = None;
         self.lab_pending_repair = 0;
         self.lab_recovery_counts = [0; 3];
@@ -3124,41 +3125,17 @@ impl<'a> Socket<'a> {
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
-        if self.remote_has_sack {
-            net_debug!("sending sACK option with current assembler ranges");
-
-            // RFC 2018: The first SACK block (i.e., the one immediately following the kind and
-            // length fields in the option) MUST specify the contiguous block of data containing
-            // the segment which triggered this ACK, unless that segment advanced the
-            // Acknowledgment Number field in the header.
-            reply_repr.sack_ranges[0] = None;
-
+        if self.remote_has_sack && !self.rx_fin_received {
+            net_debug!("sending SACK option with current assembler ranges");
+            // The first report describes the half-open interval containing
+            // the triggering sequence byte, or the earliest admitted block.
+            // Select in ACK-relative coordinates before encoding on the wire.
             let ack = reply_repr.ack_number.unwrap_or(TcpSeqNumber(0));
-
-            if let Some(last_seg_seq) = self.local_rx_last_seq {
-                reply_repr.sack_ranges[0] = self
-                    .assembler
-                    .iter_data()
-                    .map(|(left, right)| (ack + left, ack + right))
-                    .find(|&(left, right)| left <= last_seg_seq && right >= last_seg_seq)
-                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
-            }
-
-            if reply_repr.sack_ranges[0].is_none() {
-                // The matching segment was removed from the assembler, meaning the acknowledgement
-                // number has advanced, or there was no previous sACK.
-                //
-                // While the RFC says we SHOULD keep a list of reported sACK ranges, and iterate
-                // through those, that is currently infeasible. Instead, we offer the range with
-                // the lowest sequence number (if one exists) to hint at what segments would
-                // most quickly advance the acknowledgement number.
-                reply_repr.sack_ranges[0] = self
-                    .assembler
-                    .iter_data()
-                    .map(|(left, right)| (ack + left, ack + right))
-                    .next()
-                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
-            }
+            reply_repr.sack_ranges[0] = self.assembler.sack_report(
+                ack.0 as u32,
+                self.local_rx_last_seq.map(|seq| seq.0 as u32),
+                self.rx_buffer.window(),
+            );
         }
 
         // Since the sACK option may have changed the length of the payload, update that.
@@ -4464,6 +4441,14 @@ impl<'a> Socket<'a> {
                 window_start,
                 segment_start
             );
+            control = TcpControl::None;
+        }
+
+        // A FIN claiming an end before already admitted receive bytes is
+        // inconsistent with that receipt. Advancing the cumulative sequence
+        // by one here would also shift every outstanding SACK range by one.
+        // Keep those receipts and treat this packet only as ordinary data.
+        if control == TcpControl::Fin && self.assembler.has_data_after(payload.len()) {
             control = TcpControl::None;
         }
 
@@ -8671,6 +8656,42 @@ mod test {
                 })
             );
         }
+    }
+
+    #[test]
+    fn conflicting_fin_cannot_shift_irrevocable_receipt() {
+        let mut s = socket_established_with_buffer_sizes(64,64);
+        s.remote_has_sack = true;
+        let base = TcpSeqNumber(-5);
+        s.remote_seq_no = base;
+        s.remote_last_ack = Some(base);
+        let ack = Some(LOCAL_SEQ+1);
+        let saved = Some(((base+8).0 as u32,(base+10).0 as u32));
+        let out = send(&mut s,Instant::from_millis(1),&TcpRepr {
+            seq_number:base+8,ack_number:ack,payload:b"ij",..SEND_TEMPL
+        }).unwrap();
+        assert_eq!(out.sack_ranges[0],saved);
+        // An inconsistent peer claims its stream ended before the bytes it
+        // has already transmitted. Do not move the cumulative ACK past them.
+        send(&mut s,Instant::from_millis(2),&TcpRepr {
+            seq_number:base,ack_number:ack,control:TcpControl::Fin,..SEND_TEMPL
+        });
+        let report=send(&mut s,Instant::from_millis(3),&TcpRepr {
+            seq_number:base-2,ack_number:ack,payload:b"x",..SEND_TEMPL
+        }).unwrap();
+        assert_eq!(report.ack_number,Some(base));
+        assert_eq!(report.sack_ranges[0],saved);
+        assert_eq!(s.state(),State::Established);
+        send(&mut s,Instant::from_millis(4),&TcpRepr {
+            seq_number:base,ack_number:ack,payload:b"abcdefgh",..SEND_TEMPL
+        });
+        let mut got=[0;10];
+        assert_eq!(s.recv_slice(&mut got).unwrap(),10);
+        assert_eq!(&got,b"abcdefghij");
+        send(&mut s,Instant::from_millis(5),&TcpRepr {
+            seq_number:base+10,ack_number:ack,control:TcpControl::Fin,..SEND_TEMPL
+        });
+        assert_eq!(s.state(),State::CloseWait);
     }
 
     #[test]

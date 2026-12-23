@@ -3,6 +3,8 @@ use core::{cmp, fmt, ops};
 
 #[path = "../verified/tcp_sequence.rs"]
 mod tcp_sequence;
+#[path = "../verified/wire_sack.rs"]
+mod wire_sack;
 
 use super::{Error, Result};
 use crate::phy::ChecksumCapabilities;
@@ -724,24 +726,9 @@ impl<'a> TcpOption<'a> {
                             // maximum of 3 SACK blocks will be allowed in this case.
                             net_debug!("sACK with >3 blocks, truncating to 3");
                         }
-                        let mut sack_ranges: [Option<(u32, u32)>; 3] = [None; 3];
-
-                        // RFC 2018: Each contiguous block of data queued at the data receiver is
-                        // defined in the SACK option by two 32-bit unsigned integers in network
-                        // byte order[...]
-                        sack_ranges.iter_mut().enumerate().for_each(|(i, nmut)| {
-                            let left = i * 8;
-                            *nmut = if left < data.len() {
-                                let mid = left + 4;
-                                let right = mid + 4;
-                                let range_left = NetworkEndian::read_u32(&data[left..mid]);
-                                let range_right = NetworkEndian::read_u32(&data[mid..right]);
-                                Some((range_left, range_right))
-                            } else {
-                                None
-                            };
-                        });
-                        option = TcpOption::SackRange(sack_ranges);
+                        // Each range is exactly two 32-bit network-order
+                        // sequence positions, decoded by the verified path.
+                        option = TcpOption::SackRange(wire_sack::parse_sack(data));
                     }
                     (field::OPT_TSTAMP, 10) => {
                         let tsval = NetworkEndian::read_u32(&data[0..4]);
@@ -762,7 +749,7 @@ impl<'a> TcpOption<'a> {
             TcpOption::MaxSegmentSize(_) => 4,
             TcpOption::WindowScale(_) => 3,
             TcpOption::SackPermitted => 2,
-            TcpOption::SackRange(s) => s.iter().filter(|s| s.is_some()).count() * 8 + 2,
+            TcpOption::SackRange(s) => wire_sack::sack_option_len(&s),
             TcpOption::TimeStamp { tsval: _, tsecr: _ } => 10,
             TcpOption::Unknown { data, .. } => 2 + data.len(),
         }
@@ -799,17 +786,8 @@ impl<'a> TcpOption<'a> {
                         buffer[0] = field::OPT_SACKPERM;
                     }
                     &TcpOption::SackRange(slice) => {
-                        buffer[0] = field::OPT_SACKRNG;
-                        slice
-                            .iter()
-                            .filter(|s| s.is_some())
-                            .enumerate()
-                            .for_each(|(i, s)| {
-                                let (first, second) = *s.as_ref().unwrap();
-                                let pos = i * 8 + 2;
-                                NetworkEndian::write_u32(&mut buffer[pos..], first);
-                                NetworkEndian::write_u32(&mut buffer[pos + 4..], second);
-                            });
+                        let written = wire_sack::emit_sack(buffer, &slice);
+                        debug_assert_eq!(written,length);
                     }
                     &TcpOption::TimeStamp { tsval, tsecr } => {
                         buffer[0] = field::OPT_TSTAMP;
@@ -1039,13 +1017,9 @@ impl<'a> Repr<'a> {
         if self.emits_qtcp_sack_offer() {
             length += 2 + QTCP_SACK_V1.len();
         }
-        let sack_range_len: usize = self
-            .sack_ranges
-            .iter()
-            .map(|o| o.map(|_| 8).unwrap_or(0))
-            .sum();
-        if sack_range_len > 0 {
-            length += sack_range_len + 2;
+        let sack_option_len = wire_sack::sack_option_len(&self.sack_ranges);
+        if sack_option_len > 2 {
+            length += sack_option_len;
         }
         if !length.is_multiple_of(4) {
             length += 4 - length % 4;
@@ -1285,6 +1259,31 @@ mod test {
 
     #[cfg(feature = "proto-ipv4")]
     static PAYLOAD_BYTES: [u8; 4] = [0xaa, 0x00, 0x00, 0xff];
+
+    #[test]
+    fn sack_wire_preserves_order_wrap_and_unwritten_padding() {
+        let original=[(0xffff_fffdu32,2u32),(0x7fff_ffff,0x8000_0001),(0,0xffff_ffff)];
+        for mask in 1..8 {
+            let ranges=core::array::from_fn(|i| if mask & (1<<i)!=0 {Some(original[i])}else{None});
+            let option=TcpOption::SackRange(ranges);
+            let mut buffer=[0xabu8;40];
+            let n=option.buffer_len();
+            assert_eq!(option.emit(&mut buffer).len(),40-n);
+            assert_eq!(buffer[0],field::OPT_SACKRNG);
+            assert_eq!(buffer[1] as usize,n);
+            assert!(buffer[n..].iter().all(|&x| x==0xab));
+            let mut expected=[None;3];
+            for (i,r) in ranges.iter().flatten().enumerate() {
+                expected[i]=Some(*r);
+                let pos=2+i*8;
+                assert_eq!(&buffer[pos..pos+4],&r.0.to_be_bytes());
+                assert_eq!(&buffer[pos+4..pos+8],&r.1.to_be_bytes());
+            }
+            let (rest,parsed)=TcpOption::parse(&buffer).unwrap();
+            assert_eq!(rest.len(),40-n);
+            assert_eq!(parsed,TcpOption::SackRange(expected));
+        }
+    }
 
     #[test]
     #[cfg(feature = "proto-ipv4")]

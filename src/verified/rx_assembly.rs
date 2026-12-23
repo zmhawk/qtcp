@@ -633,3 +633,198 @@ pub(crate) fn insert_then_pop(slots:&mut [Contig],used:usize,offset:usize,size:u
     }
     Some(result)
 }
+
+#[cfg(qtcp_verus)]
+verus! {
+    pub open spec fn reportable(r:(int,int),limit:int)->bool {
+        0<r.0<r.1<=limit && r.1<=i32::MAX
+    }
+    pub open spec fn preferred(r:(int,int),hint:Option<u32>)->bool {
+        match hint {Some(h)=>inside(r,h as int),None=>false}
+    }
+    pub open spec fn available(s:Seq<Contig>,i:int,limit:int)->bool {
+        reportable(bounds(s,i),limit)
+    }
+    pub open spec fn wanted(s:Seq<Contig>,i:int,limit:int,hint:Option<u32>)->bool {
+        available(s,i,limit) && preferred(bounds(s,i),hint)
+    }
+}
+
+/// First reportable block. A zero-offset range cannot be reported; all
+/// following ranges have positive gaps. If the first eligible candidate
+/// exceeds the upper bound, every later interval exceeds it as well.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires valid(spans@),
+    ensures match result {
+        Some((i,a,b))=>i<spans.len() && bounds(spans@,i as int)==(a as int,b as int)
+            && available(spans@,i as int,limit as int)
+            && (forall |j:int| 0<=j<i ==> !#[trigger] available(spans@,j,limit as int)),
+        None=>forall |j:int| 0<=j<spans.len() ==> !#[trigger] available(spans@,j,limit as int),
+    },
+))]
+fn first_report(spans:&[Contig],limit:usize)->Option<(usize,usize,usize)> {
+    if spans.is_empty(){return None;}
+    let (i,base)=if spans[0].hole_size==0 {(1,spans[0].data_size)}else{(0,0)};
+    #[cfg(qtcp_verus)] proof! {
+        prefix_step(spans@,0);
+        assert(base as int==prefix(spans@,i as nat));
+        assert forall |j:int| 0<=j<i implies !#[trigger] available(spans@,j,limit as int) by {
+            assert(j==0);
+            assert(bounds(spans@,j).0==0);
+        }
+    }
+    if i==spans.len() {return None;}
+    let a=range_start(spans,i,base);
+    let b=a+spans[i].data_size;
+    #[cfg(qtcp_verus)] proof! {prefix_step(spans@,i as int);assert(a>0);}
+    if b>limit || b>i32::MAX as usize {
+        #[cfg(qtcp_verus)] proof! {
+            assert forall |j:int| 0<=j<spans.len() implies !#[trigger] available(spans@,j,limit as int) by {
+                if j>=i {
+                    if j>i {separated(spans@,i as int,j);prefix_step(spans@,j);}
+                }
+            }
+        }
+        return None;
+    }
+    Some((i,a,b))
+}
+
+/// Use one relative scan to locate the triggering byte. The hot search
+/// subtracts complete ranges, and checks/report bounds only at the result.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires valid(spans@),
+    ensures match result {
+        Some((i,a,b))=>
+            i<spans.len() && bounds(spans@,i as int)==(a as int,b as int)
+            && reportable((a as int,b as int),limit as int)
+            && (preferred((a as int,b as int),hint) ||
+                (forall |j:int| 0<=j<spans.len() ==> !#[trigger] wanted(spans@,j,limit as int,hint)))
+            && (!preferred((a as int,b as int),hint) ==>
+                (forall |j:int| 0<=j<i ==> !#[trigger] available(spans@,j,limit as int))),
+        None=>forall |j:int| 0<=j<spans.len() ==> !#[trigger] available(spans@,j,limit as int),
+    },
+))]
+#[cfg_attr(qtcp_verus, verifier::rlimit(40))]
+fn select_offsets(spans:&[Contig],hint:Option<u32>,limit:usize)->Option<(usize,usize,usize)> {
+    let Some(fallback)=first_report(spans,limit) else {return None;};
+    let Some(h)=hint else {return Some(fallback);};
+    let h=h as usize;
+    if h>=limit || h>i32::MAX as usize || h<fallback.1 {
+        #[cfg(qtcp_verus)] proof! {
+            assert forall |j:int| 0<=j<spans.len() implies !#[trigger] wanted(spans@,j,limit as int,hint) by {
+                if h<fallback.1 {
+                    if j<fallback.0 {assert(!available(spans@,j,limit as int));}
+                    else if j>fallback.0 {separated(spans@,fallback.0 as int,j);}
+                }
+            }
+        }
+        return Some(fallback);
+    }
+    if h<fallback.2 {
+        return Some(fallback);
+    }
+    let mut i=fallback.0+1;
+    let mut remaining=h-fallback.2;
+    #[cfg(qtcp_verus)] proof! {
+        assert forall |j:int| 0<=j<i implies !#[trigger] wanted(spans@,j,limit as int,hint) by {
+            if j<fallback.0 {assert(!available(spans@,j,limit as int));}
+        }
+    }
+    #[cfg_attr(qtcp_verus, verus_spec(
+        invariant valid(spans@),i<=spans.len(),remaining<=h,
+            h as int-remaining==prefix(spans@,i as nat),
+            forall |j:int| 0<=j<i ==> !#[trigger] wanted(spans@,j,limit as int,hint),
+            fallback.0<spans.len(),bounds(spans@,fallback.0 as int)==(fallback.1 as int,fallback.2 as int),
+            available(spans@,fallback.0 as int,limit as int),
+            forall |j:int| 0<=j<fallback.0 ==> !#[trigger] available(spans@,j,limit as int),
+            hint==Some(h as u32),h<=u32::MAX as usize,
+        decreases spans.len()-i,
+    ))]
+    while i<spans.len() && range_size(spans,i)<=remaining {
+        #[cfg(qtcp_verus)] proof! {
+            prefix_step(spans@,i as int);
+            assert(bounds(spans@,i as int).1<=h);
+            assert(!wanted(spans@,i as int,limit as int,hint));
+        }
+        remaining-=range_size(spans,i);
+        i+=1;
+    }
+    if i<spans.len() {
+        let base=h-remaining;
+        let a=range_start(spans,i,base);
+        let b=a+spans[i].data_size;
+        #[cfg(qtcp_verus)] proof! {prefix_step(spans@,i as int);}
+        if a>0 && a<=h && b<=limit && b<=i32::MAX as usize {
+            return Some((i,a,b));
+        }
+        #[cfg(qtcp_verus)] proof! {
+            assert(!wanted(spans@,i as int,limit as int,hint));
+            assert forall |j:int| i<j<spans.len() implies !#[trigger] wanted(spans@,j,limit as int,hint) by {
+                separated(spans@,i as int,j);
+                assert(bounds(spans@,i as int).1>h);
+            }
+        }
+    }
+    #[cfg(qtcp_verus)] proof! {
+        assert forall |j:int| 0<=j<spans.len() implies !#[trigger] wanted(spans@,j,limit as int,hint) by {}
+    }
+    Some(fallback)
+}
+
+/// Build the actual wire range from the receiver's cumulative ACK and one
+/// admitted assembler block. Sequence positions are relative to the ACK,
+/// never ordered as unsigned absolute wire numbers.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires valid(spans@),
+    ensures match result {
+        Some((a,b))=>exists |i:int| 0<=i<spans.len()
+            && reportable(#[trigger] bounds(spans@,i),limit as int)
+            && (a as int-ack as int)%4294967296==bounds(spans@,i).0
+            && (b as int-ack as int)%4294967296==bounds(spans@,i).1,
+        None=>forall |i:int| 0<=i<spans.len() ==> !#[trigger] available(spans@,i,limit as int),
+    },
+))]
+pub(crate) fn sack_report(spans:&[Contig],ack:u32,last:Option<u32>,limit:usize)->Option<(u32,u32)> {
+    let hint=match last {Some(last)=>Some(last.wrapping_sub(ack)),None=>None};
+    let Some((i,a,b))=select_offsets(spans,hint,limit) else {return None;};
+    let left=ack.wrapping_add(a as u32);
+    let right=ack.wrapping_add(b as u32);
+    let _=i;
+    #[cfg(qtcp_verus)] proof! {
+        assert((left as int-ack as int)%4294967296==a);
+        assert((right as int-ack as int)%4294967296==b);
+        assert(reportable(bounds(spans@,i as int),limit as int));
+    }
+    Some((left,right))
+}
+
+/// Is there admitted data beyond the proposed end of the stream?
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    requires valid(spans@),
+    ensures result <==> prefix(spans@,spans.len() as nat)>offset,
+))]
+pub(crate) fn has_data_after(spans:&[Contig],offset:usize)->bool {
+    let mut i=0;
+    let mut remaining=offset;
+    #[cfg_attr(qtcp_verus, verus_spec(
+        invariant valid(spans@),i<=spans.len(),remaining<=offset,
+            offset as int-remaining==prefix(spans@,i as nat),
+        decreases spans.len()-i,
+    ))]
+    while i<spans.len() {
+        let n=range_size(spans,i);
+        #[cfg(qtcp_verus)] proof! {prefix_step(spans@,i as int);}
+        if n>remaining {
+            #[cfg(qtcp_verus)] proof! {prefix_monotone(spans@,i as int+1,spans.len() as int);}
+            return true;
+        }
+        remaining-=n;
+        i+=1;
+    }
+    false
+}
