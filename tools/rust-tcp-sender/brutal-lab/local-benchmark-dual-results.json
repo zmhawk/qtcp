@@ -1,0 +1,518 @@
+{
+  "kernel": "Linux local-test-host 7.3.10-070310-generic #202612191443 SMP PREEMPT_DYNAMIC Sat Dec 19 16:07:19 UTC 2026 x86_64 GNU/Linux",
+  "cpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           39 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  2\nOn-line CPU(s) list:                     0,1\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Core(TM) i3-8100 CPU @ 3.60GHz\nCPU family:                              6\nModel:                                   158\nThread(s) per core:                      1\nCore(s) per socket:                      2\nSocket(s):                               1\nStepping:                                11\nBogoMIPS:                                7199.99\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm arch_perfmon rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq vmx ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault pti ssbd ibrs ibpb stibp tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid mpx rdseed adx smap clflushopt xsaveopt xsavec xgetbv1 xsaves arat vnmi umip md_clear flush_l1d arch_capabilities\nVirtualization:                          VT-x\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               64 KiB (2 instances)\nL1i cache:                               64 KiB (2 instances)\nL2 cache:                                8 MiB (2 instances)\nL3 cache:                                16 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0,1\nVulnerability Gather data sampling:      Unknown: Dependent on hypervisor status\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Mitigation; PTE Inversion; VMX flush not necessary, SMT disabled\nVulnerability Mds:                       Mitigation; Clear CPU buffers; SMT Host state unknown\nVulnerability Meltdown:                  Mitigation; PTI\nVulnerability Mmio stale data:           Mitigation; Clear CPU buffers; SMT Host state unknown\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Mitigation; IBRS\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; IBRS; IBPB conditional; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI SW loop, KVM SW loop\nVulnerability Srbds:                     Unknown: Dependent on hypervisor status\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected",
+  "sender_sha256": "85de4f2f2aeee37ac9b2866ee12c09aded6034ef18fdb95a866afd3f23acf186",
+  "paired_seeds": [
+    "9271",
+    "9272",
+    "9273"
+  ],
+  "medians": {
+    "linux-bbr": {
+      "steady_mbps": 2.343,
+      "host_cpu_pct": 2.480173035328046,
+      "host_busy_cpu_seconds": 1.72,
+      "tx_cpu_seconds": 0.291692,
+      "rx_cpu_seconds": 0.062445,
+      "tx_cpu_pct_one_core": 0.8412170151405913,
+      "rx_cpu_pct_one_core": 0.1800865176640231,
+      "tx_peak_mib": 104.40625,
+      "rx_peak_mib": 16.046875
+    },
+    "qtcp-dual": {
+      "steady_mbps": 402.96542742857145,
+      "host_cpu_pct": 66.51129943502825,
+      "host_busy_cpu_seconds": 47.73,
+      "tx_cpu_seconds": 27.603305,
+      "rx_cpu_seconds": 16.481013,
+      "tx_cpu_pct_one_core": 77.97543785310735,
+      "rx_cpu_pct_one_core": 46.55653389830509,
+      "tx_peak_mib": 157.1875,
+      "rx_peak_mib": 129.55859375
+    }
+  },
+  "trials": [
+    {
+      "trial": "linux-bbr-10-9271",
+      "receiver_exit": 0,
+      "sender_exit": 0,
+      "host_cpu_pct": 3.081035453010692,
+      "trial_seconds": 35.54,
+      "host_busy_cpu_seconds": 2.19,
+      "tx_cpu_seconds": 0.52979,
+      "tx_cpu_pct_one_core": 1.4906865503657851,
+      "tx_peak_mib": 125.0,
+      "rx_cpu_seconds": 0.058027,
+      "rx_cpu_pct_one_core": 0.16327236916150817,
+      "rx_peak_mib": 16.046875,
+      "shaper_drops": 0,
+      "reverse_drops": 0,
+      "link": {
+        "shaper": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.13,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 3324084235325703434,
+          "ecn": false,
+          "gap": 0
+        },
+        "impairment": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0.005,
+            "correlation": 0
+          },
+          "loss-random": {
+            "loss": 0.1,
+            "correlation": 0
+          },
+          "reorder": {
+            "reorder": 0.01,
+            "correlation": 0
+          },
+          "seed": 9271,
+          "ecn": false,
+          "gap": 1
+        },
+        "reverse": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.15,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "seed": 10048888441059668927,
+          "ecn": false,
+          "gap": 0
+        }
+      },
+      "impairment_drops": 9440,
+      "impairment_drop_pct": 10.064609676525151,
+      "steady_mbps": 2.095,
+      "checked_bytes": 7687432,
+      "rx_window_clamp_bytes": 134217728,
+      "rx_socket_buffer_bytes": 268435456,
+      "tx_buffer_bytes": 134217728,
+      "packet_socket_drops": 0,
+      "qtcp_irrevocable": false,
+      "delivery_gaps": {
+        "max_ms": 1996.2,
+        "ge_300ms": 31,
+        "ge_600ms": 14
+      }
+    },
+    {
+      "trial": "linux-bbr-10-9272",
+      "receiver_exit": 0,
+      "sender_exit": 0,
+      "host_cpu_pct": 2.443582003737243,
+      "trial_seconds": 34.785,
+      "host_busy_cpu_seconds": 1.7,
+      "tx_cpu_seconds": 0.276232,
+      "tx_cpu_pct_one_core": 0.7941124047721719,
+      "tx_peak_mib": 104.40625,
+      "rx_cpu_seconds": 0.075268,
+      "rx_cpu_pct_one_core": 0.21638062383211157,
+      "rx_peak_mib": 16.08984375,
+      "shaper_drops": 0,
+      "reverse_drops": 0,
+      "link": {
+        "shaper": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.13,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 290817335712980453,
+          "ecn": false,
+          "gap": 0
+        },
+        "impairment": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0.005,
+            "correlation": 0
+          },
+          "loss-random": {
+            "loss": 0.1,
+            "correlation": 0
+          },
+          "reorder": {
+            "reorder": 0.01,
+            "correlation": 0
+          },
+          "seed": 9272,
+          "ecn": false,
+          "gap": 1
+        },
+        "reverse": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.15,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "seed": 8609933237805133523,
+          "ecn": false,
+          "gap": 0
+        }
+      },
+      "impairment_drops": 7920,
+      "impairment_drop_pct": 10.007834415830574,
+      "steady_mbps": 2.343,
+      "checked_bytes": 8670624,
+      "rx_window_clamp_bytes": 160432128,
+      "rx_socket_buffer_bytes": 268435456,
+      "tx_buffer_bytes": 134217728,
+      "packet_socket_drops": 0,
+      "qtcp_irrevocable": false,
+      "delivery_gaps": {
+        "max_ms": 11411.0,
+        "ge_300ms": 26,
+        "ge_600ms": 11
+      }
+    },
+    {
+      "trial": "linux-bbr-10-9273",
+      "receiver_exit": 0,
+      "sender_exit": 0,
+      "host_cpu_pct": 2.480173035328046,
+      "trial_seconds": 34.675,
+      "host_busy_cpu_seconds": 1.72,
+      "tx_cpu_seconds": 0.291692,
+      "tx_cpu_pct_one_core": 0.8412170151405913,
+      "tx_peak_mib": 28.72265625,
+      "rx_cpu_seconds": 0.062445,
+      "rx_cpu_pct_one_core": 0.1800865176640231,
+      "rx_peak_mib": 15.90625,
+      "shaper_drops": 0,
+      "reverse_drops": 0,
+      "link": {
+        "shaper": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.13,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 15064982780032822882,
+          "ecn": false,
+          "gap": 0
+        },
+        "impairment": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0.005,
+            "correlation": 0
+          },
+          "loss-random": {
+            "loss": 0.1,
+            "correlation": 0
+          },
+          "reorder": {
+            "reorder": 0.01,
+            "correlation": 0
+          },
+          "seed": 9273,
+          "ecn": false,
+          "gap": 1
+        },
+        "reverse": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.15,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "seed": 941406440917441744,
+          "ecn": false,
+          "gap": 0
+        }
+      },
+      "impairment_drops": 3705,
+      "impairment_drop_pct": 10.015679065743944,
+      "steady_mbps": 3.19,
+      "checked_bytes": 11388520,
+      "rx_window_clamp_bytes": 160432128,
+      "rx_socket_buffer_bytes": 268435456,
+      "tx_buffer_bytes": 134217728,
+      "packet_socket_drops": 0,
+      "qtcp_irrevocable": false,
+      "delivery_gaps": {
+        "max_ms": 2732.8,
+        "ge_300ms": 25,
+        "ge_600ms": 14
+      }
+    },
+    {
+      "trial": "qtcp-dual-10-9271",
+      "receiver_exit": 0,
+      "sender_exit": 0,
+      "host_cpu_pct": 66.51129943502825,
+      "trial_seconds": 35.4,
+      "host_busy_cpu_seconds": 47.09,
+      "tx_cpu_seconds": 27.603305,
+      "tx_cpu_pct_one_core": 77.97543785310735,
+      "tx_peak_mib": 157.08203125,
+      "rx_cpu_seconds": 16.481013,
+      "rx_cpu_pct_one_core": 46.55653389830509,
+      "rx_peak_mib": 129.55859375,
+      "shaper_drops": 0,
+      "reverse_drops": 0,
+      "link": {
+        "shaper": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.13,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 16580769899960879977,
+          "ecn": false,
+          "gap": 0
+        },
+        "impairment": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0.005,
+            "correlation": 0
+          },
+          "loss-random": {
+            "loss": 0.1,
+            "correlation": 0
+          },
+          "reorder": {
+            "reorder": 0.01,
+            "correlation": 0
+          },
+          "seed": 9271,
+          "ecn": false,
+          "gap": 1
+        },
+        "reverse": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.15,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "seed": 7074387807446866641,
+          "ecn": false,
+          "gap": 0
+        }
+      },
+      "impairment_drops": 123284,
+      "impairment_drop_pct": 10.020800126150043,
+      "steady_mbps": 402.462536,
+      "checked_bytes": 1426542324,
+      "rx_window_clamp_bytes": 134217728,
+      "rx_socket_buffer_bytes": 134217728,
+      "tx_buffer_bytes": 134217728,
+      "packet_socket_drops": 0,
+      "qtcp_irrevocable": true,
+      "delivery_gaps": {
+        "ge_300ms": 16,
+        "ge_500ms": 0,
+        "ge_600ms": 0,
+        "max_ms": 487.88411199999996
+      }
+    },
+    {
+      "trial": "qtcp-dual-10-9272",
+      "receiver_exit": 0,
+      "sender_exit": 0,
+      "host_cpu_pct": 66.22727903427223,
+      "trial_seconds": 36.035,
+      "host_busy_cpu_seconds": 47.73,
+      "tx_cpu_seconds": 27.592398,
+      "tx_cpu_pct_one_core": 76.57110586929375,
+      "tx_peak_mib": 157.3984375,
+      "rx_cpu_seconds": 16.457477,
+      "rx_cpu_pct_one_core": 45.670811710836695,
+      "rx_peak_mib": 129.546875,
+      "shaper_drops": 0,
+      "reverse_drops": 0,
+      "link": {
+        "shaper": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.13,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 2175799067174442602,
+          "ecn": false,
+          "gap": 0
+        },
+        "impairment": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0.005,
+            "correlation": 0
+          },
+          "loss-random": {
+            "loss": 0.1,
+            "correlation": 0
+          },
+          "reorder": {
+            "reorder": 0.01,
+            "correlation": 0
+          },
+          "seed": 9272,
+          "ecn": false,
+          "gap": 1
+        },
+        "reverse": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.15,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "seed": 5035396109837651280,
+          "ecn": false,
+          "gap": 0
+        }
+      },
+      "impairment_drops": 124370,
+      "impairment_drop_pct": 9.988058018594797,
+      "steady_mbps": 402.96542742857145,
+      "checked_bytes": 1418428408,
+      "rx_window_clamp_bytes": 134217728,
+      "rx_socket_buffer_bytes": 134217728,
+      "tx_buffer_bytes": 134217728,
+      "packet_socket_drops": 0,
+      "qtcp_irrevocable": true,
+      "delivery_gaps": {
+        "ge_300ms": 20,
+        "ge_500ms": 1,
+        "ge_600ms": 0,
+        "max_ms": 504.83579599999996
+      }
+    },
+    {
+      "trial": "qtcp-dual-10-9273",
+      "receiver_exit": 0,
+      "sender_exit": 0,
+      "host_cpu_pct": 68.38983050847457,
+      "trial_seconds": 35.4,
+      "host_busy_cpu_seconds": 48.42,
+      "tx_cpu_seconds": 27.785228,
+      "tx_cpu_pct_one_core": 78.48934463276836,
+      "tx_peak_mib": 157.1875,
+      "rx_cpu_seconds": 16.737903,
+      "rx_cpu_pct_one_core": 47.282211864406776,
+      "rx_peak_mib": 129.640625,
+      "shaper_drops": 0,
+      "reverse_drops": 0,
+      "link": {
+        "shaper": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.13,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 12048648233093497150,
+          "ecn": false,
+          "gap": 0
+        },
+        "impairment": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0.005,
+            "correlation": 0
+          },
+          "loss-random": {
+            "loss": 0.1,
+            "correlation": 0
+          },
+          "reorder": {
+            "reorder": 0.01,
+            "correlation": 0
+          },
+          "seed": 9273,
+          "ecn": false,
+          "gap": 1
+        },
+        "reverse": {
+          "limit": 100000,
+          "delay": {
+            "delay": 0.15,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "seed": 14652838498694638496,
+          "ecn": false,
+          "gap": 0
+        }
+      },
+      "impairment_drops": 127947,
+      "impairment_drop_pct": 10.03831832453832,
+      "steady_mbps": 416.104832,
+      "checked_bytes": 1474543744,
+      "rx_window_clamp_bytes": 134217728,
+      "rx_socket_buffer_bytes": 134217728,
+      "tx_buffer_bytes": 134217728,
+      "packet_socket_drops": 0,
+      "qtcp_irrevocable": true,
+      "delivery_gaps": {
+        "ge_300ms": 21,
+        "ge_500ms": 1,
+        "ge_600ms": 0,
+        "max_ms": 503.74239099999994
+      }
+    }
+  ],
+  "source_commit": "d418b1ce1bddfc18da64b772500b5028efcd421d",
+  "lab_source_change": "dual-end production SYN negotiation and raw benchmarking harness, explicit 128 MiB send and receive-window budgets; no legacy application marker",
+  "measurement_seconds": 30,
+  "warmup_seconds": 2,
+  "qtcp_endpoints": "Smart Brutal automatic sender and qtcp receiver, both production SYN irrevocable-SACK negotiation"
+}

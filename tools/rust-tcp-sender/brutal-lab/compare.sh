@@ -24,7 +24,7 @@ forward_delay=$((rtt_ms / 2))
 reverse_delay=$forward_delay
 if (( jitter && forward_delay < 20 )); then echo 'jitter path requires RTT >=40 ms' >&2; exit 2; fi
 if [[ -n "${BBR_TEST_MEASURE_SECS:-}" ]]; then
-    [[ "$BBR_TEST_MEASURE_SECS" =~ ^[4-8]$ ]]
+    [[ "$BBR_TEST_MEASURE_SECS" =~ ^([4-9]|[1-3][0-9]|4[0-8])$ ]]
     export BBR_TEST_MEASURE_SECS
 fi
 duplicate_pct=${BBR_TEST_FORWARD_DUPLICATE_PCT:-0}
@@ -41,6 +41,22 @@ drop_initial_syn=${BBR_TEST_DROP_INITIAL_SYN:-0}
 [[ "$drop_initial_syn" =~ ^[01]$ ]]
 [[ "$drop_data_ordinal" =~ ^(0|[1-9]|1[0-9]|20)$ && "$drop_data_repair" =~ ^[01]$ ]]
 [[ "$drop_data_ordinal" != 0 || "$drop_data_repair" == 0 ]]
+measure=${BBR_TEST_MEASURE_SECS:-8}
+rx_timeout=$((measure + 14))
+tx_timeout=$((measure + 10))
+resource_root=${BENCH_RESOURCE_ROOT:-}
+run_endpoint() {
+    local side=$1 ns=$2
+    shift 2
+    if [[ -n "$resource_root" ]]; then
+        local group="$resource_root/$tag-$side"
+        mkdir -- "$group"
+        # exec is required so the measured command and its children enter the cgroup.
+        bash -ec 'echo "$$" > "$1/cgroup.procs"; shift; exec "$@"' _ "$group" ip netns exec "$ns" "$@"
+    else
+        ip netns exec "$ns" "$@"
+    fi
+}
 made=()
 cleanup() {
     for n in "${made[@]}"; do
@@ -89,7 +105,7 @@ for n in "$a" "$b"; do
     ip netns exec "$n" tc qdisc add dev eth0 root fq
 done
 mac=$(ip -n "$a" -o link show eth0 | sed -n 's/.*link\/ether \([^ ]*\).*/\1/p')
-ip netns exec "$r" tc qdisc add dev af root netem limit 6000 delay "${reverse_delay}ms"
+ip netns exec "$r" tc qdisc add dev af root netem limit "${BENCH_REVERSE_QUEUE_PACKETS:-6000}" delay "${reverse_delay}ms"
 
 # Don't load or install a kernel module. Include kernel Brutal only when available.
 for loss in ${LOSSES:-0 2 10}; do
@@ -120,7 +136,15 @@ for loss in ${LOSSES:-0 2 10}; do
             [[ "$loss" == 10 && -z "${BURST_MS:-}" ]]
             drop=(gemodel 0.04% 0.36% 100% 0%)
         fi
-        ip netns exec "$r" tc qdisc replace dev bf root netem limit "$queue" delay "${forward_delay}ms" rate "${link_rate}mbit" loss "${drop[@]}" seed "$seed" "${duplicate[@]}"
+        if [[ "${BENCH_POST_SHAPER_LOSS:-0}" == 1 ]]; then
+            ((jitter))
+            ip netns exec "$j" tc qdisc del dev jb root 2>/dev/null || :
+            ip netns exec "$r" tc qdisc del dev af root
+            ip netns exec "$r" tc qdisc add dev af root netem limit "${BENCH_REVERSE_QUEUE_PACKETS:-6000}" delay "${reverse_delay}ms"
+            ip netns exec "$r" tc qdisc replace dev bf root netem limit "$queue" delay "${forward_delay}ms" rate "${link_rate}mbit"
+        else
+            ip netns exec "$r" tc qdisc replace dev bf root netem limit "$queue" delay "${forward_delay}ms" rate "${link_rate}mbit" loss "${drop[@]}" seed "$seed" "${duplicate[@]}"
+        fi
         if ((jitter)); then
             if [[ -n "$slow_first_seq" && "$mode" != linux-* ]]; then
                 # Keep the link shaper ahead of this bridge. Delay the
@@ -134,7 +158,13 @@ for loss in ${LOSSES:-0 2 10}; do
                     match ip protocol 6 0xff match ip dport 39325 0xffff \
                     match u16 0x0400 0xfc00 at 2 match u32 "$slow_first_seq" 0xffffffff at 24 flowid 1:1
             else
-                ip netns exec "$j" tc qdisc replace dev jb root netem limit 6000 delay 20ms "${jitter}ms" seed "$seed"
+                impairment=()
+                jitter_queue=6000
+                if [[ "${BENCH_POST_SHAPER_LOSS:-0}" == 1 ]]; then
+                    impairment=(loss "${drop[@]}" reorder "${BENCH_REORDER_PCT:-1}%" 0%)
+                    jitter_queue=$queue
+                fi
+                ip netns exec "$j" tc qdisc replace dev jb root netem limit "$jitter_queue" delay 20ms "${jitter}ms" seed "$seed" "${impairment[@]}"
             fi
         fi
         if ((drop_data_ordinal || drop_initial_syn)); then
@@ -180,7 +210,12 @@ EOF
             sleep .25
             for pid in "${captures[@]}"; do kill -0 "$pid"; done
         fi
-        if [[ ( "$mode" == linux-bbr && "${BBR_CONTROLLED_BASELINE:-0}" == 1 ) || "$mode" == bbr-controlled-* || ( "$mode" == rust-brutal-sparse-* && "$mode" != rust-brutal-sparse-stock ) ]]; then
+        if [[ "$mode" == qtcp-dual ]]; then
+            ip -n "$b" addr flush scope global dev eth0
+            rx_mac=$(ip -n "$b" -o link show eth0 | sed -n 's/.*link\/ether \([^ ]*\).*/\1/p')
+            run_endpoint rx "$b" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 SMOL_PC_RECEIVER=qtcp SMOL_PC_RX_MIB="${RX_WINDOW_MIB:-128}" \
+                timeout "$rx_timeout" "$sender" eth0 "$rx_mac" "rx-$tag" 0 > "$out/$tag.rx" &
+        elif [[ ( "$mode" == linux-bbr && "${BBR_CONTROLLED_BASELINE:-0}" == 1 ) || "$mode" == bbr-controlled-* || ( "$mode" == rust-brutal-sparse-* && "$mode" != rust-brutal-sparse-stock ) ]]; then
             ip -n "$b" addr flush scope global dev eth0
             rx_mac=$(ip -n "$b" -o link show eth0 | sed -n 's/.*link\/ether \([^ ]*\).*/\1/p')
             offer=standard
@@ -188,17 +223,20 @@ EOF
             if [[ "$mode" == bbr-controlled-next-clock-negotiated || "$mode" == bbr-controlled-next-clock-combined ]]; then offer=irrevocable; fi
             pattern=(); if [[ "$mode" != linux-bbr ]]; then pattern+=(SMOL_PC_CHECK_PATTERN=1); fi
             ip netns exec "$b" env SMOL_PC_RECEIVER="$offer" "${pattern[@]}" SMOL_PC_RX_MIB="${PC_RX_MIB-}" \
-                timeout 22 "$sender" eth0 "$rx_mac" "rx-$tag" 0 > "$out/$tag.rx" &
+                timeout "$rx_timeout" "$sender" eth0 "$rx_mac" "rx-$tag" 0 > "$out/$tag.rx" &
         else
             ip -n "$b" addr replace 198.18.136.2/30 dev eth0
             ip -n "$b" route replace 198.18.135.0/30 via 198.18.136.1
-            ip netns exec "$b" env RX_SOCKET_MIB="${RX_SOCKET_MIB:-0}" timeout 22 python3 "$d/probe.py" receive > "$out/$tag.rx" &
+            run_endpoint rx "$b" env RX_SOCKET_MIB="${RX_SOCKET_MIB:-0}" timeout "$rx_timeout" python3 "$d/probe.py" receive > "$out/$tag.rx" &
         fi
         rx=$!
         sleep .25
+        if [[ -n "$resource_root" ]]; then
+            cat /proc/stat > "$out/$tag.cpu-before"
+        fi
         case "$mode" in
           linux-bbr|linux-brutal)
-            ip netns exec "$a" timeout 18 python3 "$d/probe.py" "${mode#linux-}" "$rate" "$gain" > "$out/$tag.tx" &
+            run_endpoint tx "$a" timeout "$tx_timeout" python3 "$d/probe.py" "${mode#linux-}" "$rate" "$gain" > "$out/$tag.tx" &
             ;;
           bbr-controlled-*)
             extra=()
@@ -248,12 +286,22 @@ EOF
             ip netns exec "$a" env -u SMOL_PC_ALLOW_IRREVOCABLE -u SMOL_PC_EXPECT_IRREVOCABLE -u SMOL_LAB_FRESH_CLOCK -u SMOL_LAB_BOUNDED_POLL -u SMOL_BBR_REPAIR_SPARE_ONLY -u SMOL_BBR_REPAIR_FEEDBACK -u SMOL_BBR_STARTUP_RECHECK_BUDGET -u SMOL_BBR_STARTUP_DELIVERY_WATERMARK -u SMOL_BBR_CONSERVE -u SMOL_BBR_HEAD_CREDIT -u SMOL_RACK_RETRANS_EVIDENCE -u SMOL_RACK_KEEP_REO -u SMOL_BBR_RACK_ONLY_FAST_HEAD -u SMOL_LAB_FLOW_SEED -u SMOL_BBR_ACK_RETIME "${extra[@]}" SMOL_PC_CHECK_PATTERN=1 SMOL_LAB_TX_MIB="$tx_mib" SMOL_PC_TX_SPAN_MIB=24 \
                 SMOL_RACK_SACK_THRESHOLD=1 SMOL_BBR_RACK_RTO_TEST=1 SMOL_BBR_MULTI=1 SMOL_TLP=1 SMOL_BBR_WIRE_RATE=1 \
                 SMOL_RING=1 SMOL_PACE_PHASE="$phase" SMOL_PACE_QUANTUM_US="$quantum" \
-                timeout 18 "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
+                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
+            ;;
+          qtcp-dual)
+            run_endpoint tx "$a" env SMOL_QTCP_DUAL=1 SMOL_LAB_RX_INGRESS_ONLY=1 SMOL_BRUTAL_AUTO=1 SMOL_PC_EXPECT_IRREVOCABLE=1 \
+                SMOL_RING=1 SMOL_LAB_FRESH_CLOCK=1 \
+                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
+            ;;
+          qtcp-auto)
+            run_endpoint tx "$a" env SMOL_BRUTAL_AUTO=1 SMOL_BRUTAL_CONTROLLED_SACK=0 \
+                SMOL_RING=1 SMOL_LAB_FRESH_CLOCK=1 \
+                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
             ;;
           rust-bbr)
             ip netns exec "$a" env SMOL_BBR_V1=1 SMOL_BBR_MULTI=1 SMOL_TLP=1 SMOL_BBR_WIRE_RATE=1 \
                 SMOL_RING=1 SMOL_PACE_PHASE=1 SMOL_PACE_QUANTUM_US=400 \
-                timeout 18 "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
+                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
             ;;
           rust-brutal|rust-brutal-rack|rust-brutal-rack-copy|rust-brutal-rack-preserve|rust-brutal-rack-head|rust-brutal-rack-bounded|rust-brutal-rack-rto-age|rust-brutal-rack-rto-age-copy|rust-brutal-rack-rto-age-zero-reo|rust-brutal-rack-rto-age-zero-reo-stall-copy|rust-brutal-rack-rto-age-zero-reo-stall-copy-first-send|rust-brutal-profile-base|rust-brutal-profile-pc-4|rust-brutal-profile-pc-8|rust-brutal-profile-pc-16|rust-brutal-sparse-control|rust-brutal-sparse-enabled|rust-brutal-sparse-stock|rust-brutal-sparse-retain|rust-brutal-sparse-pipe-cache)
             extra=()
@@ -284,7 +332,7 @@ EOF
             if [[ "$mode" == rust-brutal-sparse-pipe-cache ]]; then extra+=(SMOL_RACK_CACHE_PIPE=1); fi
             ip netns exec "$a" env "${extra[@]}" SMOL_BRUTAL_MBPS="$rate" SMOL_BRUTAL_GAIN="$gain" \
                 SMOL_RING=1 SMOL_PACE_PHASE=1 SMOL_PACE_QUANTUM_US="${BRUTAL_PACE_QUANTUM_US:-400}" \
-                timeout 18 "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
+                timeout "$tx_timeout" "$sender" eth0 "$mac" "$tag" 0 > "$out/$tag.tx" &
             ;;
           *) exit 2 ;;
         esac
@@ -317,6 +365,15 @@ EOF
         rx_status=0; tx_status=0
         wait "$rx" || rx_status=$?
         wait "$tx" || tx_status=$?
+        if [[ -n "$resource_root" ]]; then
+            cat /proc/stat > "$out/$tag.cpu-after"
+            for side in tx rx; do
+                group="$resource_root/$tag-$side"
+                cat "$group/cpu.stat" > "$out/$tag.$side.cpu"
+                cat "$group/memory.peak" > "$out/$tag.$side.memory-peak"
+                rmdir "$group"
+            done
+        fi
         if [[ -n "$burst_pid" ]]; then wait "$burst_pid"; fi
         for pid in "${captures[@]}"; do kill -INT "$pid" 2>/dev/null || :; done
         for pid in "${captures[@]}"; do wait "$pid" || :; done
@@ -326,6 +383,9 @@ EOF
             if [[ "${KEEP_FAILED:-0}" != 1 ]]; then exit 1; fi
         fi
         ip netns exec "$r" tc -j -s qdisc show dev bf > "$out/$tag.tc"
+        if [[ "${BENCH_POST_SHAPER_LOSS:-0}" == 1 ]]; then
+            ip netns exec "$r" tc -j -s qdisc show dev af > "$out/$tag.reverse.tc"
+        fi
         if ((jitter)); then
             ip netns exec "$j" tc -j -s qdisc show dev jb > "$out/$tag.jitter.tc"
         fi

@@ -212,7 +212,7 @@ fn pc_pattern(offset: usize) -> u8 {
 // the smoltcp TCP receive window or the sender's ACK socket policy.
 const DATA_PACKET_RX_QUEUE_KIB: usize = 2048;
 
-fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool) {
+fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool, production: bool) {
     let fd = dev.as_raw_fd();
     let packet_rx_kib = std::env::var("SMOL_LAB_PACKET_RX_KIB").ok()
         .map_or(DATA_PACKET_RX_QUEUE_KIB, |s| s.parse::<usize>().expect("packet receive queue KiB"));
@@ -235,9 +235,12 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool) {
     let rx_mib = std::env::var("SMOL_PC_RX_MIB")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(if request { 64 } else { 10 })
-        .clamp(1, if request { 64 } else { 32 });
+        .unwrap_or(if production { 128 } else if request { 64 } else { 10 })
+        .clamp(1, if production { 1024 } else if request { 64 } else { 32 });
     let mut sock = Socket::new(SocketBuffer::new(vec![0; rx_mib << 20]), SocketBuffer::new(vec![0; 1024]));
+    if production {
+        assert!(sock.set_smart_brutal(tcp::SmartBrutalConfig::default()));
+    }
     sock.set_nagle_enabled(false);
     if let Some((_, _, peer, port)) = routed {
         let source = std::env::var("SMOL_TEST_SOURCE_PORT").ok()
@@ -262,16 +265,23 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool) {
     let mut steady_cpu_end = None;
     let mut max_gap = 0f64;
     let mut long_gaps = 0u64;
+    let mut gaps_300=0u64;
+    let mut gaps_600=0u64;
+    let mut negotiated=false;
     let mut offset = 0usize;
     let patterned = std::env::var_os("SMOL_PC_CHECK_PATTERN").is_some();
     let exact = std::env::var("BBR_TEST_EXACT_BYTES").ok()
         .map(|n| n.parse::<usize>().expect("BBR_TEST_EXACT_BYTES must be nonnegative"))
         .unwrap_or(0);
     while start.elapsed() < Duration::from_secs(configured_measure.map_or(20, |n| (n as u64 + 11).max(20))) {
-        service(&mut dev, &mut iface, &mut sockets, PollStyle::Drain);
+        service(&mut dev, &mut iface, &mut sockets, if production { PollStyle::BoundedFresh { ingress:64 } } else { PollStyle::Drain });
         let sock = sockets.get_mut::<Socket>(h);
         if sock.state() == State::Established && established_at.is_none() {
             established_at = Some(Instant::now());
+            if production {
+                negotiated=sock.controlled_peer_sack_active();
+                assert!(negotiated,"production receiver must negotiate irrevocable SACK");
+            }
         }
         // On a routed test the network can deliver the application preface
         // before the pure ACK of the SYN/ACK. Keep this fixture preface apart
@@ -298,6 +308,8 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool) {
                             let gap = now.duration_since(earlier);
                             max_gap = max_gap.max(gap.as_secs_f64() * 1000.0);
                             long_gaps += u64::from(gap >= Duration::from_millis(500));
+                            gaps_300 += u64::from(gap >= Duration::from_millis(300));
+                            gaps_600 += u64::from(gap >= Duration::from_millis(600));
                         }
                     }
                     last = Some(now);
@@ -326,14 +338,25 @@ fn receive_pc<D: LabDevice>(mut dev: D, mac: [u8; 6], request: bool) {
     }
     if exact != 0 { assert_eq!(offset, exact, "incomplete finite receive"); }
     let measured = began.is_some_and(|t| t.elapsed() >= Duration::from_secs(measure as u64));
+    if production {
+        assert!(negotiated);
+        if measured {
+            if let (Some(first),Some(last))=(began,last) {
+                let gap=(first+Duration::from_secs(measure as u64)).saturating_duration_since(last.max(first+Duration::from_secs(2)));
+                max_gap=max_gap.max(gap.as_secs_f64()*1000.);
+                gaps_300+=u64::from(gap>=Duration::from_millis(300));
+                gaps_600+=u64::from(gap>=Duration::from_millis(600));
+            }
+        }
+    }
     let [packet_socket_rx, packet_socket_drops] = packet_socket_statistics(fd);
     let receiver_cpu_pct = steady_cpu_start.zip(steady_cpu_end).and_then(|((a, x), (b, y))| {
         (b > a).then(|| 100e-9 * (y - x) as f64 / (b - a).as_secs_f64())
     });
-    println!("{}", json!({"offered_irrevocable":offered, "packet_rcvbuf_bytes":packet_rx_bytes,"receiver_cpu_pct":receiver_cpu_pct,"packet_socket_rx":packet_socket_rx,"packet_socket_drops":packet_socket_drops, "receiver_buffer_mib":rx_mib,"io":dev.stats(),"complete_sample":measured,
+    println!("{}", json!({"offered_irrevocable":offered, "negotiated_irrevocable":negotiated, "rx_socket_buffer_bytes":rx_mib << 20, "rx_window_clamp_bytes":rx_mib << 20, "packet_rcvbuf_bytes":packet_rx_bytes,"receiver_cpu_pct":receiver_cpu_pct,"packet_socket_rx":packet_socket_rx,"packet_socket_drops":packet_socket_drops, "receiver_buffer_mib":rx_mib,"io":dev.stats(),"complete_sample":measured,
         "assembler_max_segment_count": smoltcp::config::ASSEMBLER_MAX_SEGMENT_COUNT,
         "checked_bytes":bins.iter().sum::<usize>(), "verified_total_bytes":offset, "steady_mbps": bins[2..].iter().sum::<usize>() as f64 * 8.0 / ((measure - 2) as f64 * 1e6),
-        "bins_mbps":bins.iter().map(|n| *n as f64 * 8.0 / 1e6).collect::<Vec<_>>(), "delivery_gaps":{"max_ms":max_gap, "ge_500ms":long_gaps}}));
+        "bins_mbps":bins.iter().map(|n| *n as f64 * 8.0 / 1e6).collect::<Vec<_>>(), "delivery_gaps":{"max_ms":max_gap, "ge_500ms":long_gaps, "ge_300ms":gaps_300, "ge_600ms":gaps_600}}));
     assert!(exact != 0 || measured, "connection ended before measurement completed");
 }
 
@@ -359,8 +382,11 @@ fn main() {
     let app_rate: u64 = args[4].parse().unwrap();
     let dev = RawSocket::new(iface_name, Medium::Ethernet).unwrap();
     let fd = dev.as_raw_fd();
-    if std::env::var_os("SMOL_ACK_RCVBUF").is_some() {
-        let bytes: libc::c_int = 4 * 1024 * 1024;
+    let production_dual = std::env::var_os("SMOL_QTCP_DUAL").is_some();
+    if production_dual || std::env::var_os("SMOL_ACK_RCVBUF").is_some() {
+        // Match the hosted LinuxTcpDevice receive queue for the dual-end
+        // raw benchmark; this is separate from TCP payload windows.
+        let bytes: libc::c_int = if production_dual {32} else {4} * 1024 * 1024;
         let rc = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, (&bytes as *const libc::c_int).cast(), std::mem::size_of_val(&bytes) as _) };
         assert_eq!(rc, 0, "setting per-socket ACK receive buffer: {}", std::io::Error::last_os_error());
     }
@@ -380,8 +406,8 @@ fn main() {
     );
     let mac: [u8; 6] = mac.try_into().unwrap();
     if let Ok(mode) = std::env::var("SMOL_PC_RECEIVER") {
-        assert!(matches!(mode.as_str(), "standard" | "irrevocable"));
-        receive_pc(ring::Ring::new(dev, iface_name), mac, mode == "irrevocable");
+        assert!(matches!(mode.as_str(), "standard" | "irrevocable" | "qtcp"));
+        receive_pc(ring::Ring::new(dev, iface_name), mac, mode == "irrevocable", mode == "qtcp");
     } else if std::env::var_os("SMOL_RING").is_some() {
         run(ring::Ring::new(dev, iface_name), mac, tag, app_rate);
     } else if let Ok(size) = std::env::var("SMOL_BATCH") {
@@ -414,7 +440,10 @@ fn run<D: LabDevice>(mut dev: D, mac: [u8; 6], tag: &str, app_rate: u64) {
     iface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(local), 30)).unwrap());
     iface.routes_mut().add_default_ipv4_route(gateway).unwrap();
     let mut sockets = SocketSet::new(vec![]);
-    let tx_mib = std::env::var("SMOL_LAB_TX_MIB").ok().map(|v| v.parse::<usize>().unwrap().clamp(1,16)).unwrap_or(16);
+    let tx_mib = std::env::var("SMOL_LAB_TX_MIB")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap().clamp(1, 256))
+        .unwrap_or(16);
     let mut sock = Socket::new(
         SocketBuffer::new(vec![0; 1 << 20]),
         SocketBuffer::new(vec![0; tx_mib << 20]),
