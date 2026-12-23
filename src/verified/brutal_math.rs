@@ -256,6 +256,22 @@ pub fn wire_target(configured:u64,automatic:Option<u64>)->u64 {
     match automatic {Some(a)=>a,None=>configured}
 }
 
+/// Select window RTT from available unambiguous evidence. The independent
+/// RACK clock remains usable when Karn's cumulative-ACK sampler has never
+/// delivered a positive sample. A previously measured positive SRTT keeps
+/// its original priority; this does not change the transport RTO estimator.
+#[inline]
+#[cfg_attr(qtcp_verus,verus_spec(result =>
+    ensures result as int==if srtt_ms>0 {srtt_ms as int*1000}
+        else if let Some(t)=transport_min {
+            if t>0 {t as int}else{match rack {Some(r)=>r as int,None=>0int}}
+        } else {match rack {Some(r)=>r as int,None=>0int}},
+))]
+pub fn window_rtt_us(srtt_ms:u32,transport_min:Option<u64>,rack:Option<u64>)->u64 {
+    if srtt_ms!=0 {u64::from(srtt_ms)*1000}
+    else {match transport_min {Some(t) if t!=0=>t,_=>rack.unwrap_or(0)}}
+}
+
 /// Exact existing BDP/gain/MSS calculation, including the original 1ms RTT
 /// floor, four-segment minimum, whole-MSS rounding and final usize clamp.
 #[inline]
@@ -311,6 +327,19 @@ pub fn window(rate:u64,rtt:u64,mss:usize,gain:u16)->usize {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+
+    #[test]
+    fn window_rtt_evidence_priorities_preserve_positive_transport_samples() {
+        for srtt in [0,1,300,u32::MAX] {
+            for min in [None,Some(0),Some(10),Some(299_560),Some(u64::MAX)] {
+                for rack in [None,Some(0),Some(300_000),Some(u64::MAX)] {
+                    let expected=if srtt>0 {srtt as u64*1000}
+                        else {min.filter(|t|*t>0).or(rack).unwrap_or(0)};
+                    assert_eq!(window_rtt_us(srtt,min,rack),expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn brutal_window_exactly_matches_original_arithmetic_and_is_monotone() {

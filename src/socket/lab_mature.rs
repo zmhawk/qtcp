@@ -485,6 +485,16 @@ impl Engine {
             .is_some_and(|(_,current)|rack_record::identity_matches(current,id))
     }
 
+    /// Independent delivery RTT derived from the RACK journal's valid
+    /// transmission evidence. It survives a loss of cumulative ACK samples.
+    pub(super) fn model_rtt(&self) -> Option<u64> {
+        self.srtt.map(|rtt|rtt.total_micros()).filter(|us|*us!=0)
+    }
+
+    pub(super) fn model_min_rtt(&self) -> Option<u64> {
+        self.min_rtt.map(|rtt|rtt.total_micros()).filter(|us|*us!=0)
+    }
+
     pub(super) fn repair_rtt(&self) -> Option<u64> {
         self.in_recovery().then(|| self.srtt.map(|rtt| rtt.total_micros())).flatten()
     }

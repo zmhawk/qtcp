@@ -427,6 +427,12 @@ impl Brutal {
         self.target()
     }
 
+    pub(super) fn window_from_rtt_evidence(&self,mss:usize,srtt_ms:u32,
+        transport_min:Option<u64>,rack:Option<u64>)->usize {
+        let us=brutal_math::window_rtt_us(srtt_ms,transport_min,rack);
+        self.window(mss,Duration::from_micros(us))
+    }
+
     pub(super) fn window(&self, mss: usize, srtt: Duration) -> usize {
         brutal_math::window(self.rate(),srtt.total_micros(),mss,self.gain_tenths)
     }

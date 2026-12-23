@@ -3872,7 +3872,8 @@ impl<'a> Socket<'a> {
             Some(b.window(self.remote_mss).saturating_sub(self.lab_bbr_copies.as_ref().map_or(0, |q| q.cached_outstanding())))
         } else {
             self.lab_brutal.as_ref().map(|b| {
-                b.window(self.remote_mss, Duration::from_millis(self.rtte.srtt as u64))
+                b.window_from_rtt_evidence(self.remote_mss,self.rtte.srtt,self.rtte.min_sample_us,
+                    self.lab_mature.as_ref().and_then(|m|m.model_rtt()))
                     .saturating_sub(b.head_copy.outstanding(self.local_seq_no))
             })
         }
@@ -4813,7 +4814,7 @@ impl<'a> Socket<'a> {
                         sampled_flight
                     };
                     let before = auto.history_state();
-                    let auto_rtt = self.rtte.min_sample_us.unwrap_or(0);
+                    let auto_rtt=self.rtte.min_sample_us.or_else(||m.model_min_rtt()).unwrap_or(0);
                     if let Some(sample) = sample {
                         auto.observe(cx.now(), lab_brutal_auto::Feedback {
                             delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,
@@ -12308,6 +12309,48 @@ mod test {
                 assert!(s.lab_model_mature_fast_head());
                 assert_eq!(s.lab_mature.as_ref().unwrap().has_loss(),enabled);
             }
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn brutal_window_uses_rack_rtt_when_cumulative_measurement_missing() {
+        for fixed in [true,false] {
+            let mut s=socket_established_with_buffer_sizes(4096,4096);
+            s.state=State::Closed;
+            assert!(if fixed {s.set_fixed_brutal(40_000_000,SmartBrutalConfig::default())}
+                else{s.set_smart_brutal(SmartBrutalConfig::default())});
+            s.state=State::Established;
+            s.remote_has_sack=true;
+            s.remote_mss=8;
+            s.set_lab_pacing(LabPacing::Disabled);
+            s.set_lab_tlp(false);
+            s.set_nagle_enabled(false);
+            s.rtte=RttEstimator::default();
+            let base=s.local_seq_no;
+            let peer=REMOTE_SEQ+1;
+            send!(s,time 0,TcpRepr{seq_number:peer,ack_number:Some(base),..SEND_TEMPL});
+            s.send_slice(b"aaaaaaaaBBBBBBBBCCCCCCCC").unwrap();
+            for (i,payload) in [b"aaaaaaaa",b"BBBBBBBB",b"CCCCCCCC"].into_iter().enumerate() {
+                recv!(s,time 100+i as i64,Ok(TcpRepr {seq_number:base+i*8,ack_number:Some(peer),window_len:4096,payload,..RECV_TEMPL}));
+            }
+            // Karn cancels the cumulative probe; a later originally emitted
+            // packet can still provide valid RACK evidence via its SACK.
+            s.rtte.on_retransmit();
+            let wire=|n:usize|(base+n).0 as u32;
+            send!(s,time 402,TcpRepr{seq_number:peer,ack_number:Some(base),
+                sack_ranges:[Some((wire(8),wire(24))),None,None],..SEND_TEMPL});
+            assert!(!s.rtte.have_measurement);
+            assert_eq!(s.rtte.min_sample_us,None);
+            let rack=s.lab_mature.as_ref().unwrap().model_rtt().unwrap();
+            assert!(rack>=299_000);
+            let expected=s.lab_brutal.as_ref().unwrap().window(8,Duration::from_micros(rack));
+            assert!(expected>500_000);
+            assert_eq!(s.lab_recovery_window(),Some(expected));
+            // Once the transport has its own sample it remains authoritative.
+            s.rtte.sample(100);
+            let ordinary=s.lab_brutal.as_ref().unwrap().window(8,Duration::from_millis(100));
+            assert_eq!(s.lab_recovery_window(),Some(ordinary));
         }
     }
 
