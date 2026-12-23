@@ -636,6 +636,33 @@ pub fn rack_endpoint_reached(ack:i32,end:i32)->bool {
     seq_distance(ack,end)>=0
 }
 
+#[cfg(qtcp_verus)]
+verus! {
+    /// If the RTO sweep ended at a bounded sent frontier, an admitted
+    /// cumulative ACK reaching that frontier removes every complete record
+    /// in the exceptional prefix, even when the wire sequence wraps.
+    /// The caller supplies the common unambiguous flight coordinates.
+    pub proof fn rto_sweep_prefix_retired(base:i32,lo:i32,hi:i32,end:i32,ack:i32)
+        requires
+            0<=lo.wrapping_sub(base),
+            lo.wrapping_sub(base)<hi.wrapping_sub(base),
+            hi.wrapping_sub(base)<=end.wrapping_sub(base),
+            0<=ack.wrapping_sub(base),
+            ack.wrapping_sub(end)>=0,
+        ensures
+            hi.wrapping_sub(lo)>0,
+            ack.wrapping_sub(lo)>=hi.wrapping_sub(lo),
+    {
+        assert(hi.wrapping_sub(lo)>0 && ack.wrapping_sub(lo)>=hi.wrapping_sub(lo))
+            by(bit_vector) requires
+                0<=lo.wrapping_sub(base),
+                lo.wrapping_sub(base)<hi.wrapping_sub(base),
+                hi.wrapping_sub(base)<=end.wrapping_sub(base),
+                0<=ack.wrapping_sub(base),
+                ack.wrapping_sub(end)>=0;
+    }
+}
+
 /// A recovery range is wholly inside the current unambiguous send window.
 /// Test the distance before adding the length: stale probe coordinates must
 /// never construct an ambiguous half-space endpoint or panic on subtraction.

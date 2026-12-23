@@ -305,6 +305,11 @@ pub(super) struct Engine {
     pub(super) rwnd_stall: bool,
     pub(super) head_rescues: u64,
     pub(super) head_rescue_probe: Option<TcpSeqNumber>,
+    // RTO may declare records beyond the current RACK evidence. Until
+    // that exceptional sequence prefix retires, pruning and ACK coalescing
+    // use their old conservative paths. The lifetime telemetry counter
+    // must not permanently disable them after the prefix is gone.
+    rto_scan_until: Option<TcpSeqNumber>,
     pub(super) preserved_rtos: u64,
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
@@ -612,6 +617,7 @@ impl Engine {
         self.head_rescue_probe = None;
         self.repair_floor = 0;
         self.lost = true;
+        self.rto_scan_until = Some(high);
         self.preserved_rtos += 1;
         self.enter_model_window(high);
         true
@@ -623,6 +629,7 @@ impl Engine {
         self.rto_head_deadline = None;
         self.rto_first_repair = None;
         self.repair_floor = 0;
+        self.rto_scan_until = None;
         self.tx.clear();
         self.scan_time_invalid = false;
         if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
@@ -814,6 +821,9 @@ impl Engine {
     ) {
         if ack < prev_ack {
             return;
+        }
+        if self.rto_scan_until.is_some_and(|end| ack.rack_endpoint_reached(end)) {
+            self.rto_scan_until = None;
         }
         if self.rto_head_end.is_some_and(|end| ack.rack_endpoint_reached(end)) {
             self.rto_head_end = None;
@@ -1026,7 +1036,7 @@ impl Engine {
             || reports.iter().any(Option::is_some)
         {
             if self.defer_ack_marks
-                && self.preserved_rtos == 0 && self.rto_head_end.is_none() && !self.head_rescue
+                && self.rto_scan_until.is_none() && self.rto_head_end.is_none() && !self.head_rescue
                 && self.episode.as_ref().is_none_or(|p| !p.prr)
             {
                 self.ack_mark_counts[0] += 1;
@@ -1099,6 +1109,9 @@ impl Engine {
                 self.rto_head_end = None;
                 self.rto_head_deadline = None;
                 self.rto_head_escalations += 1;
+                // The head escalation can force additional records beyond
+                // the original prefix if the journal has since grown.
+                self.rto_scan_until = self.tx.back().map(|x|x.hi);
                 // Retry the head and up to three more unsacked segments.
                 // These are not new loss declarations for Brutal's rate estimator.
                 for x in self.tx.iter_mut().filter(|x| !x.sacked).take(4) {
@@ -1153,7 +1166,7 @@ impl Engine {
         let head = self.tx.front().map(|x| x.lo);
         let len = self.tx.len();
         let scan_end = if self.unsacked_bits.is_some() && !self.scan_time_invalid
-            && self.preserved_rtos == 0
+            && self.rto_scan_until.is_none()
         {
             // A segment first sent strictly after the latest delivered send
             // cannot be declared lost by this or any earlier RACK evidence.
@@ -1595,6 +1608,88 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_rto_does_not_permanently_disable_ack_mark_batching() {
+        let start=TcpSeqNumber(i32::MAX-80);
+        let high=start+100;
+        let mut e=Engine{defer_ack_marks:true,preserve_on_rto:true,..Engine::default()};
+        e.sent(start,high,start,ms(0),start);
+        assert!(e.preserve_rto(start,high,1000,false,ms(400),None));
+        e.sent(start,high,high,ms(400),start);
+        e.acknowledge(high,start,ms(700),&LabSackBoard::default(),[None;3],100);
+        assert_eq!(e.preserved_rtos,1);
+        let new_high=high+300;
+        for k in 0..3 {
+            let lo=high+k*100;
+            e.sent(lo,lo+100,lo,ms(710+k as i64),high);
+        }
+        let mut board=LabSackBoard::default();
+        let reports=[Some(((high+200).0 as u32,new_high.0 as u32)),None,None];
+        board.observe(high,new_high,reports);
+        e.acknowledge(high,high,ms(1050),&board,reports,100);
+        assert!(e.ack_mark_pending(),"completed RTO must not disable ordinary batching forever");
+    }
+
+    #[test]
+    fn retiring_preserved_rto_prefix_restores_ack_coalescing_and_safe_frontier() {
+        for start in [TcpSeqNumber(i32::MAX-180),TcpSeqNumber(-180)] {
+            for age in [false,true] {
+                let make = |bitmap:bool| Engine { defer_ack_marks:true,cache_pipe:true,
+                    unsacked_bits:bitmap.then(Box::default),preserve_on_rto:true,
+                    rack_rto_age:age,..Engine::default() };
+                let mut fast=make(true);
+                let mut full=make(false);
+                let old_high=start+400;
+                let new_high=start+800;
+                for e in [&mut fast,&mut full] {
+                    for k in 0..4 {
+                        let lo=start+k*100;
+                        e.sent(lo,lo+100,lo,ms(k as i64),start);
+                    }
+                    assert!(e.preserve_rto(start,old_high,2000,false,ms(400),
+                        Some(Duration::from_millis(300))));
+                    assert_eq!(e.rto_scan_until,Some(old_high));
+                    for k in 4..8 {
+                        let lo=start+k*100;
+                        e.sent(lo,lo+100,lo,ms(410+k as i64),start);
+                    }
+                    let partial=start+200;
+                    e.acknowledge(partial,start,ms(450),&LabSackBoard::default(),[None;3],100);
+                    assert_eq!(e.rto_scan_until,Some(old_high));
+                    assert_eq!(e.ack_mark_counts,[0,0]);
+                    assert!(e.tx.iter().take(2).any(|x|x.lost));
+                    let mut board=LabSackBoard::default();
+                    let reports=[Some(((start+600).0 as u32,(start+700).0 as u32)),None,None];
+                    board.observe(old_high,new_high,reports);
+                    e.acknowledge(old_high,partial,ms(730),&board,reports,100);
+                    assert_eq!(e.rto_scan_until,None);
+                    assert_eq!(e.preserved_rtos,1);
+                    assert!(e.ack_mark_pending());
+                    assert_eq!(e.ack_mark_counts,[1,0]);
+                    e.flush_ack_mark(ms(731));
+                    assert_eq!(e.ack_mark_counts,[1,1]);
+                }
+                for time in [732,800,900] {
+                    fast.mark(ms(time));
+                    full.mark(ms(time));
+                    assert_eq!(fast.pipe(),full.pipe());
+                    assert_eq!(fast.lost,full.lost);
+                    assert_eq!(fast.repair_floor,full.repair_floor);
+                    assert_eq!(fast.due(),full.due());
+                    assert_eq!(fast.declared_loss_bytes,full.declared_loss_bytes);
+                    assert!(fast.tx.iter().zip(&full.tx).all(|(a,b)|a.lost==b.lost));
+                }
+                // Non-preserving fallback discards the journal and marker,
+                // but does not rewrite historical RTO statistics.
+                assert!(fast.preserve_rto(old_high,new_high,2000,false,ms(1000),None));
+                assert_eq!(fast.rto_scan_until,Some(new_high));
+                fast.rto(old_high,new_high);
+                assert_eq!(fast.rto_scan_until,None);
+                assert_eq!(fast.preserved_rtos,2);
+            }
+        }
+    }
+
+    #[test]
     fn bitmap_rack_keeps_later_sack_threshold_when_skipping_newer_transmissions() {
         let seq = TcpSeqNumber(i32::MAX - 180);
         for preserved in [false, true] {
@@ -1623,6 +1718,7 @@ mod tests {
                 e.srtt = e.min_rtt;
                 if preserved {
                     e.preserved_rtos = 1;
+                    e.rto_scan_until = e.tx.back().map(|x|x.hi);
                     e.tx[141].lost = true;
                     e.pipe_bytes -= e.tx[141].len();
                 }
