@@ -8,6 +8,9 @@ mod receipt_bitmap;
 mod delivery_sample;
 #[path = "../verified/delivery_ranges.rs"]
 mod delivery_ranges;
+#[path = "../verified/delivery_journal.rs"]
+mod delivery_journal;
+use delivery_journal::Packet;
 
 const MAX_RECORDS: usize = 32_768;
 const MAX_RANGES: usize = 1024;
@@ -18,19 +21,6 @@ pub(super) struct RateSample {
     pub prior: u64,
     pub rtt_us: u64,
     pub app_limited: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Packet {
-    end: u64,
-    sent_us: i64,
-    first_send_us: i64,
-    delivered_us: i64,
-    delivered: u64,
-    app_limited: bool,
-    ambiguous: bool,
-    used: bool,
-    stride: u16,
 }
 
 // Byte coverage is attached to the already outstanding send record.
@@ -49,7 +39,8 @@ impl Packet {
             return (0, false);
         }
         if a == start && b == self.end {
-            let fresh = len - partial.remove(&start).map_or(0, |state| state.covered);
+            let fresh = delivery_journal::retire_credit(start, *self,
+                partial.remove(&start).map_or(0, |state| state.covered));
             return (fresh, true);
         }
         let part = partial.entry(start).or_insert_with(|| PartialCoverage {
@@ -135,6 +126,7 @@ impl Sampler {
         self.disabled = true;
         self.records.clear();
         self.fifo = None;
+        self.fifo_units = 0;
         self.partial_receipts.clear();
         self.selectively_delivered.clear();
     }
@@ -181,7 +173,7 @@ impl Sampler {
     }
 
     pub(super) fn sent_train(&mut self, seq: TcpSeqNumber, len: usize, mss: usize, now: Instant) -> bool {
-        if !self.lab_fifo_train || self.fifo.is_none() || len <= mss || mss > u16::MAX as usize
+        if !self.lab_fifo_train || self.fifo.is_none() || mss == 0 || len <= mss || mss > u16::MAX as usize
             || self.offset(seq) != Some(self.high) { return false; }
         self.sent_record(seq, len, mss as u16, now, false);
         self.fifo_trains += 1;
@@ -217,32 +209,29 @@ impl Sampler {
             self.fail_closed(2);
             return;
         }
-        let new_start = start.max(self.high);
-        if new_start > start {
+        let (upper, new_start) = delivery_journal::split_send(start, end, self.high);
+        if upper > start {
             self.materialize_fifo();
-            self.retrans += new_start.min(end) - start;
+            self.retrans += upper - start;
             self.counters[2] = self.retrans;
-            let upper = new_start.min(end);
+            // Retain the standard library's optimized VecDeque search; the
+            // verified reverse traversal consumes its ordered partition.
             let count = self.records.partition_point(|(lo, _)| *lo < upper);
-            for (_, p) in self.records.range_mut(..count).rev()
-                .take_while(|(_, p)| p.end > start)
-            {
-                p.ambiguous = true;
-            }
+            delivery_journal::mark_retries(&mut self.records, start, upper, count);
         }
         if end <= self.high {
             return;
         }
         let stride = if new_start == start { stride } else { 0 };
-        let units = if stride == 0 { 1 } else { len.div_ceil(stride as usize) };
+        let units = delivery_journal::wire_units(end - new_start, stride) as usize;
         let used = if self.lab_fifo_train && self.fifo.is_some() { self.fifo_units }
             else { self.fifo.as_ref().map_or(self.records.len(), VecDeque::len) };
         let limit = self.journal_budget.unwrap_or(MAX_RECORDS)
             .max(self.payload_span_budget.unwrap_or(0));
-        if used.saturating_add(units) > limit {
+        let Some(new_used) = delivery_journal::admit_units(used, units, limit) else {
             self.fail_closed(3);
             return;
-        }
+        };
         let at = now.total_micros();
         if self.delivered == self.high {
             self.first_send_us = at;
@@ -261,7 +250,7 @@ impl Sampler {
         };
         if let Some(fifo) = self.fifo.as_mut() {
             fifo.push_back((new_start, packet));
-            if self.lab_fifo_train { self.fifo_units += units; }
+            if self.lab_fifo_train { self.fifo_units = new_used; }
         } else {
             debug_assert!(self.records.back().is_none_or(|(_, p)| p.end <= new_start));
             self.records.push_back((new_start, packet));
@@ -332,8 +321,18 @@ impl Sampler {
         // Only switch representation while there are no outstanding records.
         if enable && self.high == self.cum && self.records.is_empty() && self.journal_budget.is_some() {
             self.fifo = Some(VecDeque::new());
+            self.fifo_units = 0;
         } else if !enable {
             self.materialize_fifo();
+        }
+    }
+
+    pub(super) fn enable_fifo_train(&mut self) {
+        if !self.lab_fifo_train {
+            // Prior to enabling train compression, each existing FIFO
+            // entry is one original wire record.
+            self.fifo_units = self.fifo.as_ref().map_or(0, delivery_journal::fifo_enable_units);
+            self.lab_fifo_train = true;
         }
     }
 
@@ -342,19 +341,14 @@ impl Sampler {
     fn materialize_fifo(&mut self) {
         if let Some(fifo) = self.fifo.take() {
             if self.lab_fifo_train {
-                for (mut start, packet) in fifo {
-                    if packet.stride == 0 { self.records.push_back((start, packet)); continue; }
-                    while start < packet.end {
-                        let end = start + (packet.end - start).min(u64::from(packet.stride));
-                        self.records.push_back((start, Packet { end, stride: 0, ..packet }));
-                        start = end;
-                    }
+                for (start, packet) in fifo {
+                    delivery_journal::materialize_train(&mut self.records, start, packet);
                 }
-                self.fifo_units = 0;
             } else {
                 debug_assert!(self.records.is_empty());
                 self.records = fifo;
             }
+            self.fifo_units = 0;
         }
     }
 
@@ -363,26 +357,14 @@ impl Sampler {
         if ack == self.cum {
             return true;
         }
-        let (whole, tail) = match fifo.binary_search_by_key(&ack, |(_, p)| p.end) {
-            Ok(end) => (end + 1, None),
-            Err(i) if self.lab_fifo_train => {
-                let Some(&(start, p)) = fifo.get(i) else { return false; };
-                if p.stride == 0 || ack <= start || (ack - start) % u64::from(p.stride) != 0 { return false; }
-                (i, Some((start, Packet { end: ack, ..p })))
-            }
-            _ => return false,
-        };
+        let Some((whole, tail)) = delivery_journal::fifo_cut(fifo, ack, self.lab_fifo_train)
+            else { return false; };
         let at = now.total_micros();
         let mut chosen: Option<Packet> = None;
-        let count_units = self.lab_fifo_train;
-        let mut drained = 0;
-        for (start, p) in fifo.drain(..whole).chain(tail) {
-            if count_units {
-                drained += if p.stride == 0 { 1 } else { (p.end - start).div_ceil(u64::from(p.stride)) as usize };
-            }
+        let drained = delivery_journal::drain_fifo(fifo, whole, tail, self.lab_fifo_train, |_, p| {
             if p.ambiguous {
                 self.counters[7] += 1;
-                continue;
+                return;
             }
             if let Some(rtt) = delivery_sample::elapsed(at, p.sent_us).filter(|rtt| *rtt != 0) {
                 self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |min| min.min(rtt)));
@@ -390,10 +372,7 @@ impl Sampler {
             if chosen.as_ref().is_none_or(|q| (p.sent_us, p.end) > (q.sent_us, q.end)) {
                 chosen = Some(p);
             }
-        }
-        if tail.is_some() {
-            fifo.front_mut().unwrap().0 = ack;
-        }
+        });
         self.fifo_units -= drained;
         self.delivered += ack - self.cum;
         self.counters[1] = self.delivered;
@@ -471,12 +450,11 @@ impl Sampler {
         let mut chosen = None;
         let mut cursor = self.cum;
         let mut unique = 0;
-        while self.records.front().is_some_and(|(_, p)| p.end <= ack) {
-            let (start, p) = self.records.pop_front().unwrap();
+        while let Some((start, p)) = delivery_journal::pop_acknowledged(&mut self.records, ack) {
             cursor = cursor.max(p.end);
             let partial = self.partial_receipts.remove(&start).map_or(0, |p| p.covered);
+            unique += delivery_journal::retire_credit(start, p, partial);
             if !p.used {
-                unique += p.end - start - partial;
                 if p.ambiguous {
                     self.counters[7] += 1;
                     continue;
@@ -707,13 +685,7 @@ impl Sampler {
     }
 
     fn retire(&mut self, ack: u64) {
-        while self
-            .records
-            .front()
-            .is_some_and(|(_, p)| p.end <= ack)
-        {
-            self.records.pop_front();
-        }
+        while delivery_journal::pop_acknowledged(&mut self.records, ack).is_some() {}
     }
 }
 
@@ -931,6 +903,101 @@ mod tests {
             s.ack(base+600,[None;3],us(1700));
         }
         check(&mut fifo,&mut tree);
+    }
+
+    #[test]
+    fn fifo_late_train_enable_preserves_outstanding_unit_count() {
+        let mut s = Sampler::default();
+        s.configure_journal(1 << 20);
+        s.select_fifo(true);
+        let base = TcpSeqNumber(i32::MAX - 40);
+        s.sent(base, 50, us(100));
+        s.sent(base + 50, 50, us(110));
+        // The socket's public set_lab_delivery_train may be called after
+        // the FIFO has already accumulated ordinary (non-train) records.
+        s.enable_fifo_train();
+        s.ack(base + 50, [None; 3], us(500));
+        assert_eq!(s.fifo_units, 1);
+        assert_eq!(s.feedback().0, 50);
+        assert!(s.sent_train(base + 100, 125, 50, us(510)));
+        s.ack(base + 200, [None; 3], us(900));
+        assert_eq!(s.fifo_units, 1);
+        s.sent(base + 200, 25, us(910)); // materialize on retry
+        assert!(s.fifo.is_none());
+        assert_eq!(s.records.len(), 1);
+        assert!(s.records[0].1.ambiguous);
+        s.ack(base + 225, [None; 3], us(1300));
+        assert_eq!(s.feedback().0, 225);
+        assert_eq!(s.feedback().1, 0);
+    }
+
+    #[test]
+    fn compressed_fifo_matches_segmented_journal_at_every_small_ack_boundary() {
+        let compare = |a: &mut Sampler, b: &mut Sampler| {
+            let (x, y) = (a.feedback(), b.feedback());
+            let fields = |s: RateSample| (s.bps, s.prior, s.rtt_us, s.app_limited);
+            assert_eq!((x.0, x.1, x.2.map(fields)), (y.0, y.1, y.2.map(fields)));
+            assert_eq!(a.report(), b.report());
+            assert_eq!(a.guard_snap(), b.guard_snap());
+        };
+        for base in [TcpSeqNumber(i32::MAX - 8), TcpSeqNumber(-8)] {
+            for stride in 2..=5 {
+                for len in stride+1..=stride*3+1 {
+                    let high = len + 3;
+                    for ack in 1..=high {
+                        for retry in [false, true] {
+                            let mut fifo = Sampler::default();
+                            let mut tree = Sampler::default();
+                            for s in [&mut fifo, &mut tree] { s.configure_journal(1 << 20); }
+                            fifo.select_fifo(true);
+                            fifo.enable_fifo_train();
+                            for s in [&mut fifo, &mut tree] { s.sent(base, 1, us(100)); }
+                            assert!(fifo.sent_train(base + 1, len, stride, us(110)));
+                            let mut pos = 1;
+                            while pos < len+1 {
+                                let n = stride.min(len+1-pos);
+                                tree.sent(base + pos, n, us(110));
+                                pos += n;
+                            }
+                            for s in [&mut fifo, &mut tree] {
+                                s.sent(base + len+1, 2, us(120));
+                                s.ack(base + ack, [None; 3], us(500));
+                                s.ack(base + ack, [None; 3], us(510));
+                            }
+                            assert_eq!(fifo.feedback().0, ack as u64);
+                            compare(&mut fifo, &mut tree);
+                            // A resegmented retry can intersect several original
+                            // records or straddle the high-water mark.
+                            if ack < high && retry {
+                                for s in [&mut fifo, &mut tree] {
+                                    s.sent(base + ack, high-ack+2, us(520));
+                                    s.ack(base + high+2, [None; 3], us(1000));
+                                }
+                                assert_eq!(fifo.feedback().0, (high+2) as u64);
+                            } else {
+                                if ack+1<high {
+                                    let report = [Some(((base+ack+1).0 as u32,(base+high).0 as u32)),None,None];
+                                    for s in [&mut fifo, &mut tree] {
+                                        s.ack(base + ack, report, us(600));
+                                        s.ack(base + ack, report, us(610));
+                                    }
+                                    assert_eq!(fifo.feedback().0, (high-1) as u64);
+                                    compare(&mut fifo, &mut tree);
+                                }
+                                for s in [&mut fifo, &mut tree] {
+                                    s.ack(base + high, [None; 3], us(1000));
+                                }
+                                assert_eq!(fifo.feedback().0, high as u64);
+                            }
+                            compare(&mut fifo, &mut tree);
+                            assert!(fifo.records.is_empty() && fifo.fifo.as_ref().is_none_or(VecDeque::is_empty));
+                            assert_eq!(fifo.fifo_units, 0);
+                            assert!(fifo.partial_receipts.is_empty());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1763,7 +1763,7 @@ impl<'a> Socket<'a> {
             if provisioned_span { obs.provision_send_span(self.tx_buffer.capacity()); }
             obs.journal_budget = budget;
             obs.select_fifo(fifo);
-            obs.lab_fifo_train = train;
+            if train { obs.enable_fifo_train(); }
             obs.large_sack = large;
             obs.skip_full_sack = skip;
         }
@@ -2873,7 +2873,7 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn set_lab_delivery_train(&mut self) {
-        if let Some(obs) = self.lab_delivery.as_mut() { obs.lab_fifo_train = true; }
+        if let Some(obs) = self.lab_delivery.as_mut() { obs.enable_fifo_train(); }
     }
 
     #[cfg(feature = "alloc")]
