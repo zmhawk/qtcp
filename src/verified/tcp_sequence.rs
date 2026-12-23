@@ -565,3 +565,129 @@ fn shared_receipt_filter_preserves_only_valid_payload_and_separates_dsack() {
             [Some((base as u32,base.wrapping_add(1) as u32)),None,None]),([None;3],[None;3]));
     }
 }
+
+/// A recovery range is wholly inside the current unambiguous send window.
+/// Test the distance before adding the length: stale probe coordinates must
+/// never construct an ambiguous half-space endpoint or panic on subtraction.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> (
+        (lo as int-ack as int)%4294967296 < 2147483648
+        && 0<len
+        && (lo as int-ack as int)%4294967296+len < 2147483648
+        && (lo as int-ack as int)%4294967296+len <= win),
+))]
+pub fn rack_window(ack:i32,lo:i32,len:usize,win:usize)->bool {
+    let offset=seq_distance(lo,ack);
+    if offset<0 || len==0 { return false; }
+    let offset=offset as usize;
+    len<=i32::MAX as usize-offset && offset<=win && len<=win-offset
+}
+
+/// Only a positive, contiguous emitted range may enter the RACK journal.
+/// The optional preceding endpoint prevents inventing a record across a gap.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> (
+        0<(hi as int-lo as int)%4294967296<2147483648
+        && (lo as int-ack as int)%4294967296
+            +(hi as int-lo as int)%4294967296 < 2147483648
+        && match prior {Some(end)=>end==lo,None=>true}),
+        result ==> (hi as int-ack as int)%4294967296
+            ==(lo as int-ack as int)%4294967296+(hi as int-lo as int)%4294967296,
+))]
+pub fn rack_append(ack:i32,lo:i32,hi:i32,prior:Option<i32>)->bool {
+    let len=seq_distance(hi,lo);
+    let valid=len>0 && rack_window(ack,lo,len as usize,i32::MAX as usize)
+        && match prior {Some(end)=>end==lo,None=>true};
+    #[cfg(qtcp_verus)]
+    if valid {
+        let offset=seq_distance(lo,ack);
+        let end=seq_distance(hi,ack);
+        proof! {
+            assert(end==offset.wrapping_add(len)) by(bit_vector)
+                requires end==hi.wrapping_sub(ack),offset==lo.wrapping_sub(ack),len==hi.wrapping_sub(lo);
+            assert(0<=offset && offset as int+len<=i32::MAX);
+            assert(end as int==offset as int+len);
+        }
+    }
+    valid
+}
+
+/// A complete record can retire only after the cumulative ACK reaches its
+/// positive endpoint in the same serial half-space.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result <==> (
+        0<(hi as int-lo as int)%4294967296
+        <=(ack as int-lo as int)%4294967296
+        <2147483648),
+))]
+pub fn rack_whole_ack(lo:i32,hi:i32,ack:i32)->bool {
+    let len=seq_distance(hi,lo);
+    len>0 && seq_distance(ack,lo)>=len
+}
+
+/// A partial cumulative ACK removes exactly the confirmed prefix, leaving
+/// the same record's positive suffix. Full, stale and ambiguous cuts do not
+/// manufacture an amount or an endpoint.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(result =>
+    ensures result.is_some() <==> (
+        0<(ack as int-lo as int)%4294967296
+        <(hi as int-lo as int)%4294967296
+        <2147483648),
+        match result {
+            Some(n) => 0<n && n as int==(ack as int-lo as int)%4294967296
+                && (hi as int-lo as int)%4294967296 ==
+                    n as int+(hi as int-ack as int)%4294967296
+                && 0<(hi as int-ack as int)%4294967296<2147483648,
+            None=>true,
+        },
+))]
+pub fn rack_partial_ack(lo:i32,hi:i32,ack:i32)->Option<usize> {
+    let len=seq_distance(hi,lo);
+    let n=seq_distance(ack,lo);
+    if n>0 && n<len {
+        #[cfg(qtcp_verus)]
+        let suffix=seq_distance(hi,ack);
+        #[cfg(qtcp_verus)]
+        proof! {
+            assert(hi.wrapping_sub(ack)==len.wrapping_sub(n)) by(bit_vector)
+                requires len==hi.wrapping_sub(lo),n==ack.wrapping_sub(lo);
+            assert(suffix==len-n);
+            assert(0<suffix<2147483648);
+        }
+        Some(n as usize)
+    } else {None}
+}
+
+#[cfg(test)]
+#[test]
+fn rack_geometry_matches_small_linear_window_across_wrap() {
+    for base in [0i32,i32::MAX-7,-7,i32::MIN+7] {
+        for start in 0..=16usize {
+            let lo=seq_add(base,start);
+            for len in 0..=16usize {
+                let hi=seq_add(lo,len);
+                for win in 0..=32usize {
+                    assert_eq!(rack_window(base,lo,len,win),len>0 && start+len<=win);
+                }
+                assert_eq!(rack_append(base,lo,hi,None),len>0);
+                assert_eq!(rack_append(base,lo,hi,Some(lo)),len>0);
+                assert!(!rack_append(base,lo,hi,Some(lo.wrapping_add(1))));
+                for advance in 0..=33usize {
+                    let ack=seq_add(base,advance);
+                    assert_eq!(rack_whole_ack(lo,hi,ack),len>0 && advance>=start+len);
+                    assert_eq!(rack_partial_ack(lo,hi,ack),
+                        (start<advance && advance<start+len).then(||advance-start));
+                }
+            }
+        }
+        assert!(!rack_window(base,seq_add(base,i32::MAX as usize),1,usize::MAX));
+        assert!(!rack_window(base,base,usize::MAX,usize::MAX));
+        assert!(!rack_window(base,seq_sub(base,1),1,usize::MAX));
+        assert!(!rack_whole_ack(base,base.wrapping_add(i32::MIN),base));
+        assert_eq!(rack_partial_ack(base,base.wrapping_add(i32::MIN),seq_add(base,1)),None);
+    }
+}

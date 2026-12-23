@@ -14,6 +14,9 @@ mod pipe_accounting;
 #[path = "../verified/sack_delta.rs"]
 mod sack_delta;
 
+#[path = "../verified/rack_record.rs"]
+mod rack_record;
+
 const TRACKED: usize = 8192;
 
 #[derive(Debug)]
@@ -35,6 +38,7 @@ pub(super) struct RecoveryTailProbe {
     pub(super) len: usize,
     pub(super) sent: Instant,
     pub(super) due: Instant,
+    retries: u8,
 }
 
 impl Segment {
@@ -67,13 +71,7 @@ impl Segment {
     // attempts have no proactive duplicates, so no copy can masquerade as
     // their first successful receipt. Later retries are deliberately excluded.
     fn sample_feedback(&mut self, totals: &mut [u64; 4], missed: Option<bool>) {
-        if self.retries > 1 { return; }
-        let mask = 1 << self.retries;
-        if self.feedback_sampled & mask != 0 { return; }
-        self.feedback_sampled |= mask;
-        if let Some(missed) = missed {
-            totals[usize::from(self.retries) * 2 + usize::from(missed)] += 1;
-        }
+        rack_record::sample_feedback(self.retries, &mut self.feedback_sampled, totals, missed);
     }
 }
 
@@ -436,7 +434,7 @@ impl Engine {
         // An episode may already have ended at its earlier recovery boundary
         // even though a later retransmission is still missing.
         let in_recovery = self.in_recovery();
-        self.tx.front().filter(|x| !x.sacked && !x.lost && x.len() <= win
+        self.tx.front().filter(|x| !x.sacked && !x.lost && ack.rack_window(x.lo, x.len(), win)
             && !x.tail_probed && (in_recovery || x.retries != 0))
             .map(|x| (x.lo, x.len(), x.sent))
     }
@@ -451,33 +449,37 @@ impl Engine {
         }
         let in_recovery = self.in_recovery();
         let mut candidates: Vec<_> = self.tx.iter().filter(|x| !x.sacked && !x.lost
-            && !x.tail_probed && x.hi - ack <= win
+            && !x.tail_probed && ack.rack_window(x.lo, x.len(), win)
             && (x.retries != 0 || (in_recovery && x.lo == ack)))
-            .map(|x| RecoveryTailProbe {seq:x.lo, len:x.len(), sent:x.sent, due:x.sent + delay})
+            .map(|x| RecoveryTailProbe {seq:x.lo, len:x.len(), sent:x.sent, due:x.sent + delay,retries:x.retries})
             .collect();
         candidates.sort_unstable_by_key(|p| (p.due, p.seq - ack));
         candidates.into()
     }
 
     pub(super) fn recovery_tail_candidate_valid(&self, p: RecoveryTailProbe, ack: TcpSeqNumber, win: usize) -> bool {
-        if self.until.is_some() || p.seq < ack || p.seq + p.len - ack > win {
+        if self.until.is_some() || !ack.rack_window(p.seq, p.len, win) {
             return false;
         }
         self.tx.binary_search_by(|x| if x.lo == p.seq { core::cmp::Ordering::Equal } else if x.lo < p.seq { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }).ok().is_some_and(|i| {
             let x = &self.tx[i];
-            !x.sacked && !x.lost && !x.tail_probed && x.len() == p.len && x.sent == p.sent
+            rack_record::probe_matches(x.lo==p.seq,x.len(),p.len,x.sent.total_micros(),
+                p.sent.total_micros(),x.retries,p.retries,x.sacked,x.lost,x.tail_probed)
         })
     }
 
     pub(super) fn recovery_tail_probe_sent(&mut self, p: RecoveryTailProbe) {
         if let Ok(i) = self.tx.binary_search_by(|x| if x.lo == p.seq { core::cmp::Ordering::Equal } else if x.lo < p.seq { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }) {
-            self.tx[i].tail_probed = true;
+            let x=&mut self.tx[i];
+            let len=x.len();
+            rack_record::consume_probe(x.lo==p.seq,len,p.len,x.sent.total_micros(),
+                p.sent.total_micros(),x.retries,p.retries,x.sacked,x.lost,&mut x.tail_probed);
         }
     }
 
     pub(super) fn next_head_retransmit_number(&self, ack: TcpSeqNumber) -> Option<u8> {
         self.tx.front().filter(|s| s.lo == ack && !s.sacked)
-            .map(|s| s.retries.saturating_add(1))
+            .map(|s| rack_record::next_retry(s.retries))
     }
     /// Exact, currently missing range in the ordinary retransmission journal.
     pub(super) fn next_exact_retransmit_number(
@@ -490,7 +492,7 @@ impl Engine {
             else { core::cmp::Ordering::Greater }
         }).ok()?;
         let r = &self.tx[i];
-        (!r.sacked && r.len() == len).then(|| r.retries.saturating_add(1))
+        rack_record::retry_number(r.lo==lo,r.len(),len,r.sacked,r.retries)
     }
 
     pub(super) fn repair_rtt(&self) -> Option<u64> {
@@ -695,6 +697,16 @@ impl Engine {
             }
         }
         let is_new = lo == frontier;
+        if is_new && !ack.rack_append(lo, hi, self.tx.back().map(|x| x.hi)) {
+            // Never create a zero-length, ambiguous, or discontinuous record.
+            // If the range itself is legal, it was emitted but cannot be
+            // represented by this journal. Otherwise keep the known frontier.
+            self.note_fallback(5,lo,hi,frontier,ack,now);
+            let high=if ack.rack_append(lo,hi,None) {hi} else {frontier};
+            self.rto(ack, high);
+            self.counts[6] += 1;
+            return;
+        }
         if is_new && self.record_room() != 0 {
             self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
                 self.tx.back().map(|seg| seg.first_sent.total_micros()), now.total_micros());
@@ -755,7 +767,7 @@ impl Engine {
             self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
                 Some(tx.first_sent.total_micros()), now.total_micros());
             tx.sent = now;
-            tx.retries = tx.retries.saturating_add(1);
+            tx.retries = rack_record::next_retry(tx.retries);
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             self.counts[1] += 1;
         } else {
@@ -876,7 +888,7 @@ impl Engine {
         };
         let tracking_feedback = self.copy_loss_feedback.is_some();
         let mut feedback_sample = [0; 4];
-        while self.tx.front().is_some_and(|x| x.hi <= ack) {
+        while self.tx.front().is_some_and(|x| x.lo.rack_whole_ack(x.hi,ack)) {
             let mut x = self.tx.pop_front().unwrap();
             self.repair_floor = self.repair_floor.saturating_sub(1);
             if tracking_feedback && !x.sacked {
@@ -893,10 +905,12 @@ impl Engine {
                 consider(&x);
             }
         }
-        if let Some(x) = self.tx.front_mut().filter(|x| x.lo < ack) {
-            x.retire(&mut self.pipe_bytes, self.cache_pipe, ack - x.lo);
+        if let Some(x) = self.tx.front_mut()
+            && let Some(prefix)=x.lo.rack_partial_ack(x.hi,ack)
+        {
+            x.retire(&mut self.pipe_bytes, self.cache_pipe, prefix);
             if !x.sacked {
-                bytes += ack - x.lo;
+                bytes += prefix;
             }
             x.lo = ack;
         }
@@ -1261,7 +1275,7 @@ impl Engine {
     ) -> Option<(TcpSeqNumber, usize)> {
         self.episode.as_ref()?;
         self.tx.front().filter(|x| {
-            x.lo == ack && x.lost && !x.sacked && x.len() <= win && x.len() <= credit
+            x.lo == ack && x.lost && !x.sacked && ack.rack_window(x.lo,x.len(),win) && x.len() <= credit
         }).map(|x| (x.lo, x.len()))
     }
 
@@ -1276,14 +1290,14 @@ impl Engine {
             // Like the first repair after an RTO, replace the timed-out head
             // even when the old flight fills cwnd. Never send past rwnd.
             return self.tx.front().filter(|x| {
-                x.lo == ack && x.hi == end && x.lost && !x.sacked && x.len() <= win
+                x.lo == ack && x.hi == end && x.lost && !x.sacked && ack.rack_window(x.lo,x.len(),win)
             }).map(|x| (x.lo, x.len()));
         }
         if credit == 0 || !self.lost {
             return None;
         }
         let x = self.tx.range(self.repair_floor..).find(|x| x.lost && !x.sacked)?;
-        (x.hi - ack <= win && x.len() <= credit).then_some((x.lo, x.len()))
+        (ack.rack_window(x.lo,x.len(),win) && x.len() <= credit).then_some((x.lo, x.len()))
     }
 }
 
@@ -1317,6 +1331,69 @@ mod tests {
         assert!(!e.recovery_tail_candidate_valid(q[0],lo,300));
         assert!(e.recovery_tail_candidate_valid(q[1],lo,300));
         assert_eq!(e.recovery_tail_candidates(lo,300,Duration::from_millis(600)).len(),1);
+    }
+
+    #[test]
+    fn stale_tail_probe_rejected_when_normal_retry_has_same_clock_tick() {
+        let mut e = Engine::default();
+        let lo = TcpSeqNumber(i32::MAX-40);
+        e.sent(lo,lo+100,lo,ms(0),lo);
+        e.sent(lo,lo+100,lo+100,ms(300),lo);
+        let p=e.recovery_tail_candidates(lo,100,Duration::from_millis(600))[0];
+        assert!(e.recovery_tail_candidate_valid(p,lo,100));
+        // Two successful emissions can have the same polling timestamp.
+        // A queued probe belongs to the older ordinary attempt.
+        e.sent(lo,lo+100,lo+100,ms(300),lo);
+        assert!(!e.recovery_tail_candidate_valid(p,lo,100));
+        e.recovery_tail_probe_sent(p);
+        // A stale completion must not suppress the current record's probe.
+        assert!(e.recovery_tail_head(lo,100).is_some());
+    }
+
+    #[test]
+    fn stale_tail_probe_beyond_serial_half_space_is_rejected() {
+        let mut e=Engine::default();
+        let ack=TcpSeqNumber(5);
+        e.sent(ack,ack+100,ack,ms(0),ack);
+        let p=RecoveryTailProbe {seq:ack+i32::MAX as usize,len:1,sent:ms(0),due:ms(1),retries:0};
+        assert!(!e.recovery_tail_candidate_valid(p,ack,100));
+    }
+
+    #[test]
+    fn rack_admission_rejects_unrepresentable_and_discontinuous_records() {
+        let base=TcpSeqNumber(i32::MAX-40);
+        for (lo,hi) in [(base+100,base+100),(base+200,base+300),(base+100,TcpSeqNumber(base.0.wrapping_add(i32::MIN)))] {
+            let mut e=Engine::default();
+            e.enable_cached_pipe();
+            e.sent(base,base+100,base,ms(0),base);
+            assert_eq!(e.pipe(),100);
+            e.sent(lo,hi,lo,ms(1),base);
+            assert_eq!(e.first_fallback.unwrap()[0],5);
+            assert!(e.tx.is_empty());
+            assert_eq!(e.pipe(),0);
+        }
+    }
+
+    #[test]
+    fn rack_partial_ack_keeps_exact_suffix_and_retry_identity_across_wrap() {
+        for base in [TcpSeqNumber(i32::MAX-30),TcpSeqNumber(-30)] {
+            let mut e=Engine::default();
+            e.enable_cached_pipe();
+            e.sent(base,base+100,base,ms(0),base);
+            e.sent(base,base+100,base+100,ms(300),base);
+            let probe=e.recovery_tail_candidates(base,100,Duration::from_millis(600))[0];
+            e.acknowledge(base+40,base,ms(400),&LabSackBoard::default(),[None;3],100);
+            assert_eq!(e.pipe(),60);
+            assert_eq!(e.tx.front().unwrap().lo,base+40);
+            assert_eq!(e.tx.front().unwrap().hi,base+100);
+            assert_eq!(e.tx.front().unwrap().sent,ms(300));
+            assert_eq!(e.next_exact_retransmit_number(base+40,60),Some(2));
+            assert_eq!(e.next_exact_retransmit_number(base,100),None);
+            assert!(!e.recovery_tail_candidate_valid(probe,base+40,60));
+            e.acknowledge(base+100,base+40,ms(500),&LabSackBoard::default(),[None;3],100);
+            assert!(e.tx.is_empty());
+            assert_eq!(e.pipe(),0);
+        }
     }
 
     #[test]

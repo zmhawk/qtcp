@@ -74,6 +74,30 @@ impl SeqNumber {
 
     #[cfg(feature = "socket-tcp")]
     #[inline]
+    pub(crate) fn rack_window(self, lo: Self, len: usize, win: usize) -> bool {
+        tcp_sequence::rack_window(self.0, lo.0, len, win)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn rack_append(self, lo: Self, hi: Self, prior: Option<Self>) -> bool {
+        tcp_sequence::rack_append(self.0, lo.0, hi.0, prior.map(|end| end.0))
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn rack_whole_ack(self, hi: Self, ack: Self) -> bool {
+        tcp_sequence::rack_whole_ack(self.0, hi.0, ack.0)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
+    pub(crate) fn rack_partial_ack(self, hi: Self, ack: Self) -> Option<usize> {
+        tcp_sequence::rack_partial_ack(self.0, hi.0, ack.0)
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    #[inline]
     pub(crate) fn duplicate_offsets(self, a: u32, b: u32) -> Option<(i32, i32)> {
         tcp_sequence::duplicate_offsets(self.0, a as i32, b as i32)
     }
