@@ -6474,7 +6474,9 @@ impl<'a> Socket<'a> {
         let fin_probe = self.lab_fin_probe_deadline().is_some_and(|at| at <= cx.now())
             && !self.timer.should_retransmit(cx.now());
         #[cfg(feature = "repair-fec-experiment")]
-        let fec_allowed = !storage_special_blocked
+        let fec_allowed = (!storage_special_blocked
+                || (storage_async && self.fec_storage_idle_enabled()
+                    && !self.lab_pending_rto_first() && !self.lab_waiting_rto_head()))
             && !storage_wait
             && !pace_hold
             && !fin_probe

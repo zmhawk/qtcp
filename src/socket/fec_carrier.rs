@@ -149,6 +149,7 @@ pub(super) struct Carrier {
     // emitted packets, plan-to-emit sum/max us, parity rows not credited
     // because the geometry changed before wire dispatch
     pending_stats: [u64; 4],
+    storage_idle: bool,
 }
 impl core::fmt::Debug for Carrier {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -185,6 +186,7 @@ impl Carrier {
             source_lookups: [0; 5],
             recent_gaps: None,
             pending_stats: [0; 4],
+            storage_idle: false,
         }
     }
     pub(super) fn reset(&mut self) {
@@ -304,6 +306,18 @@ impl Socket<'_> {
         }
         c.scheduling_counts[reason] = c.scheduling_counts[reason].saturating_add(1);
         c.last_scheduling = Some((now, reason));
+    }
+    /// Experimental only: optional repair may use a slot where cold
+    /// ordinary payload is not available. No disk read is initiated by
+    /// optional packets; all selectable resident recovery keeps priority.
+    pub fn set_lab_fec_storage_idle(&mut self, enabled: bool) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(c) = self.fec_carrier.as_mut() else { return false; };
+        c.storage_idle = enabled;
+        true
+    }
+    pub(super) fn fec_storage_idle_enabled(&self) -> bool {
+        self.fec_carrier.as_ref().is_some_and(|c| c.storage_idle)
     }
     pub fn lab_fec_pending_stats(&self) -> Option<[u64; 4]> {
         self.fec_carrier.as_ref().map(|c| c.pending_stats)
