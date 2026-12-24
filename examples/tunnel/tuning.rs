@@ -140,7 +140,9 @@ impl Tuning {
         });
         #[cfg(feature = "repair-fec-experiment")]
         let brutal = SmartBrutalConfig {
-            repair_copies: key.is_none() && brutal.repair_copies,
+            // Evaluate retaining the already-proven retry-copy safety net
+            // separately from an FEC-only replacement. Default unchanged.
+            repair_copies: (key.is_none() || std::env::var("QTCP_LAB_FEC_KEEP_REPAIR_COPIES").as_deref() == Ok("1")) && brutal.repair_copies,
             ..brutal
         };
         assert!(match self.fixed_bps {
