@@ -53,6 +53,64 @@ line-rate traffic.
   write error must not silently lose ACKed bytes; fail the connection explicitly
   when recovery is impossible.
 
+## Unified storage abstraction and common policy
+
+Use one payload extent store for both send and receive and for both kinds of
+SACK. The TCP state machine owns sequence coordinates, receipt state, timing and
+recovery metadata; it never depends on the medium storing the payload. The
+storage engine owns the bytes, extent allocation, lifetime, capacity and I/O
+completion. The same API must support an in-memory backend, and a bounded
+file-backed backend whose configured directory can be on SSD or an OS RAM disk
+(e.g. tmpfs). RAM disk and SSD are the same file-backed mode, not distinct
+protocol implementations.
+
+The conceptual operations are reserve / submit write / complete and publish /
+request range read / complete read / release. They use opaque, generation-safe
+extent IDs and relative offsets rather than permanent borrowed slices. An
+asynchronous submission is not storage completion; never release the preceding
+valid copy on a failed or partial write. The RAM backend can complete operations
+immediately; the file backend can complete asynchronously outside the protocol
+lock. Reads must return the precise bytes for the requested sequence range.
+Expose logical, resident, pending-I/O and backend usage independently; reserve
+quota before acknowledging a transfer of storage responsibility.
+
+The common policy selects extents using three orthogonal parameters:
+- Backend and its capacity budget; RAM/file directory is independent of
+  protocol policy and can be exchanged for A/B testing.
+- Delay threshold in milliseconds; on transmit, measured RTT eligibility
+  determines whether emitted bytes are likely cold long enough to justify
+  spilling (or an optional age debounce). On receive, the actual elapsed
+  unconsumed time determines eligibility. Unmeasured short-lived connections
+  and ready-to-consume/retransmit bytes stay hot. Both use the same
+  configurable threshold mechanism, with separate optional TX/RX overrides.
+- Minimum eligible contiguous extent size; contiguous runs smaller than this
+  remain in RAM and adjacent valid runs can coalesce. Never bridge an
+  unreceived/unsent hole just to make a larger extent. Tail fragments,
+  out-of-order I/O completion, and generation/sequence wrap are handled
+  without padding application data or changing wire packet size.
+
+Proposed experiment configuration shape (illustrative, not implemented and
+not performance-tuned defaults):
+
+```toml
+[storage]
+backend = "file"            # "ram" or "file"; file directory can be SSD or RAM disk
+directory = "/path/to/cache" # required for file only
+delay_threshold_ms = 10     # candidate; compare 5 / 10 / 20 etc.
+min_block_kib = 256         # candidate; compare 256KiB / 1MiB / 4MiB
+# tx_delay_threshold_ms = 10 # optional RTT eligibility override
+# rx_delay_threshold_ms = 5 # optional unread-age override
+# resident_mib = ...        # hot + pending RAM quota
+# capacity_mib = ...        # bounded backend quota
+```
+
+Repeat A/B/C with identical logical capacity and separately vary RAM, file on
+SSD and file on RAM disk. This separates bookkeeping cost from disk latency and
+allows small-RAM VPS and large-RAM NAS deployments to use the same transport
+logic. A lower delay threshold or smaller extent is not necessarily faster;
+measure cold residency, read amplification, write amplification, I/O wait,
+peak resident memory (including kernel page cache) and retransmission latency.
+
 ## Evaluation gates
 
 1. Restore traditional renegable SACK semantics on the latest main code and
