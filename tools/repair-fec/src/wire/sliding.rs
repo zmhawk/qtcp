@@ -8,7 +8,7 @@ use crate::Gf8Codec;
 use fec_classic::FieldOps;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 #[derive(Debug)]
 struct Group {
@@ -42,7 +42,7 @@ fn solve_peel(mut job:PeelJob) -> PeelResult {
 #[derive(Debug)]
 struct PeelWorker {
     submit:mpsc::SyncSender<PeelJob>, complete:mpsc::Receiver<PeelResult>,
-    cancel:Arc<AtomicBool>, limit:usize, inflight:usize, nonce:u64,
+    cancel:Arc<AtomicBool>, ready:Arc<AtomicUsize>, limit:usize, inflight:usize, nonce:u64,
     // submitted, completed, full, stale result, peak in flight;
     // queue, solve, completion-to-drain sum/max ns
     stats:[u64;11],
@@ -54,14 +54,17 @@ impl PeelWorker {
         let (submit,rx)=mpsc::sync_channel::<PeelJob>(limit);
         let (tx,complete)=mpsc::channel();
         let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
+        let ready=Arc::new(AtomicUsize::new(0));let signal=ready.clone();
         std::thread::Builder::new().name("qtcp-fec-decode".into()).spawn(move||{
             while let Ok(job)=rx.recv(){
                 if stop.load(Ordering::Acquire){break;}
                 let result=solve_peel(job);
-                if stop.load(Ordering::Acquire)||tx.send(result).is_err(){break;}
+                if stop.load(Ordering::Acquire){break;}
+                signal.fetch_add(1,Ordering::Release);
+                if tx.send(result).is_err(){signal.fetch_sub(1,Ordering::AcqRel);break;}
             }
         }).ok()?;
-        Some(Self{submit,complete,cancel,limit,inflight:0,nonce:0,stats:[0;11],turnaround:[0;6]})
+        Some(Self{submit,complete,cancel,ready,limit,inflight:0,nonce:0,stats:[0;11],turnaround:[0;6]})
     }
     fn room(&self)->bool{ self.inflight<self.limit }
     fn try_submit(&mut self,mut job:PeelJob)->Option<u64>{
@@ -71,7 +74,7 @@ impl PeelWorker {
         self.nonce=nonce;self.inflight+=1;self.stats[0]+=1;self.stats[4]=self.stats[4].max(self.inflight as u64);Some(nonce)
     }
     fn try_complete(&mut self)->Option<PeelResult>{
-        let r=self.complete.try_recv().ok()?;self.inflight=self.inflight.saturating_sub(1);self.stats[1]+=1;
+        let r=self.complete.try_recv().ok()?;self.ready.fetch_sub(1,Ordering::AcqRel);self.inflight=self.inflight.saturating_sub(1);self.stats[1]+=1;
         let now=std::time::Instant::now();
         for (i,d) in [r.begin.duration_since(r.enqueued),r.finished.duration_since(r.begin),now.duration_since(r.finished)].into_iter().enumerate(){
             let ns=d.as_nanos().min(u128::from(u64::MAX)) as u64;self.stats[5+2*i]=self.stats[5+2*i].saturating_add(ns);self.stats[6+2*i]=self.stats[6+2*i].max(ns);
@@ -159,6 +162,7 @@ impl OnlineReceiver {
         if !self.groups.is_empty()||!self.peeling{return false;}
         self.peel_worker=PeelWorker::new(limit);self.peel_worker.is_some()
     }
+    pub fn async_result_ready(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.ready.load(Ordering::Acquire)!=0)}
     pub fn async_pending(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.inflight!=0||!self.peel_waiting.is_empty())}
     pub fn async_stats(&self)->Option<([u64;11],[u64;6],usize,usize)>{let w=self.peel_worker.as_ref()?;Some((w.stats,w.turnaround,w.inflight,self.peel_waiting.len()))}
     pub fn pending_rows(&self) -> usize {
@@ -435,7 +439,8 @@ impl OnlineReceiver {
         }
         Ok(out)
     }
-    pub fn service_async_peeling(&mut self,now:u64)->Result<Vec<Recovered>,WireError>{
+    pub fn service_async_peeling(&mut self,now:u64)->Result<Vec<Recovered>,WireError>{self.service_async_peeling_budget(now,200)}
+    pub fn service_async_peeling_budget(&mut self,now:u64,budget_us:u64)->Result<Vec<Recovered>,WireError>{
         self.expire(now);
         if self.peel_worker.is_none(){return Ok(vec![]);}
         let result=(|| {
@@ -447,7 +452,7 @@ impl OnlineReceiver {
                     self.groups.get_mut(&result.id).unwrap().peel_job=None;
                     self.merge_peel(result.id,result.solved?,&mut work,&mut out)?;
                 } else {self.peel_worker.as_mut().unwrap().stats[3]+=1;}
-                if begin.elapsed().as_micros()>=200 {break;}
+                if begin.elapsed().as_micros()>=u128::from(budget_us) {break;}
             }
             out.extend(self.peel_solve(work)?);Ok(out)
         })();

@@ -579,7 +579,9 @@ impl Socket<'_> {
         let result = (|| {
             let Some(frame) = c.verify(repr.payload) else { c.rx_errors[0] += 1; return None; };
             if let Some(q)=&mut c.deferred_rx { q.enqueue(cx.now(),frame); return None; }
-            self.fec_decode_frame(&mut c,cx.now(),ip,repr,frame)?.then(||self.ack_reply(ip,repr))
+            let mut admitted=self.fec_decode_frame(&mut c,cx.now(),ip,repr,frame).unwrap_or(false);
+            admitted |= self.fec_drain_ready(&mut c,cx.now(),ip,repr);
+            admitted.then(||self.ack_reply(ip,repr))
         })();
         self.fec_carrier = Some(c);
         result
@@ -615,6 +617,20 @@ impl Socket<'_> {
             // generate intermediate phantom ACKs or re-advertise window.
             Some(admitted)
     }
+    /// Drain already completed solves after ordinary receive admission.
+    /// Cheap ready flag avoids polling an empty worker on each packet.
+    /// Never wait for a worker and use the same real receipt/window checks.
+    fn fec_drain_ready(&mut self,c:&mut Carrier,now:Instant,ip:&IpRepr,repr:&TcpRepr)->bool {
+        if !c.rx.async_result_ready() {return false;}
+        let Some((_,origin))=c.origin else{return false;};
+        let got=match c.rx.service_async_peeling_budget(now.total_micros().max(0) as u64,50){Ok(v)=>v,Err(e)=>{c.note_rx_error(e);return false;}};
+        let mut admitted=false;
+        for r in got {
+            let seq=TcpSeqNumber(origin.0.wrapping_add(r.offset as u32 as i32));
+            if let Some(bytes)=self.admit_fec_recovered_range(now,ip,repr,seq,&r.bytes){c.stats[4]+=bytes as u64;admitted=true;}
+        }
+        admitted
+    }
     pub(super) fn fec_refresh(
         &mut self,
         cx: &mut Context,
@@ -630,7 +646,7 @@ impl Socket<'_> {
         let result = (|| {
             let (_, origin) = c.origin?;
             if c.rx.pending_rows() == 0 {
-                return None;
+                return self.fec_drain_ready(&mut c,cx.now(),ip,repr).then(||self.ack_reply(ip,repr));
             }
             let consumed = c.rx_read;
             let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
@@ -651,6 +667,7 @@ impl Socket<'_> {
             }
             // The interface can send only one reply for this input. Do not
             // generate intermediate phantom ACKs or re-advertise window.
+            admitted |= self.fec_drain_ready(&mut c,cx.now(),ip,repr);
             admitted.then(|| self.ack_reply(ip, repr))
         })();
         self.fec_carrier = Some(c);
