@@ -27,6 +27,7 @@ pub struct TuningSpec {
     pub h2_receive_mib: Option<usize>,
     pub controlled_span_mib: Option<usize>,
     pub phase_pacing: Option<bool>,
+    pub experimental_traditional_sack: Option<bool>,
     pub repair_copies: Option<bool>,
     pub rack_packet_shortcuts: Option<bool>,
     pub repair_target_ppm: Option<u32>,
@@ -42,6 +43,7 @@ pub struct Tuning {
     pub buffers: HostedBufferConfig,
     pub h2_receive_bytes: Option<u32>,
     pub brutal: SmartBrutalConfig,
+    pub experimental_traditional_sack: bool,
     pub repair_target_ppm: u32,
     pub repair_spacing_ms: u64,
     pub repair_max_extra: u8,
@@ -51,6 +53,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self { fixed_bps: None, buffers: HostedBufferConfig::default(), h2_receive_bytes: None, brutal: SmartBrutalConfig::default(),
+            experimental_traditional_sack: false,
             repair_target_ppm: SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM,
             repair_spacing_ms: SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS,
             repair_max_extra: SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA, nagle: None, timeout_secs: 60 }
@@ -87,6 +90,7 @@ impl TuningSpec {
         }
         if let Some(n) = self.controlled_span_mib { base.brutal.controlled_send_span = Some(mib(n)?); }
         if let Some(v) = self.phase_pacing { base.brutal.phase_pacing = v; }
+        if let Some(v) = self.experimental_traditional_sack { base.experimental_traditional_sack = v; }
         if let Some(v) = self.repair_copies { base.brutal.repair_copies = v; }
         if let Some(v) = self.rack_packet_shortcuts { base.brutal.rack_packet_shortcuts = v; }
         if let Some(v) = self.repair_target_ppm { base.repair_target_ppm = v; }
@@ -123,6 +127,9 @@ impl Tuning {
             Some(rate) => s.set_fixed_brutal(rate, self.brutal),
             None => s.set_smart_brutal(self.brutal),
         });
+        if self.experimental_traditional_sack {
+            assert!(s.set_experimental_traditional_sack());
+        }
         // Leave the standard path unchanged when defaults are used.
         if self.brutal.repair_copies && (self.repair_target_ppm != SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM
             || self.repair_spacing_ms != SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS
@@ -144,6 +151,18 @@ impl Tuning {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traditional_sack_is_an_explicit_experiment() {
+        assert!(!Tuning::default().experimental_traditional_sack);
+        let spec: TuningSpec = toml::from_str("experimental_traditional_sack = true").unwrap();
+        let tuning = spec.resolve(Tuning::default()).unwrap();
+        assert!(tuning.experimental_traditional_sack);
+        assert!(TuningSpec::default().resolve(tuning).unwrap().experimental_traditional_sack);
+        let spec: TuningSpec = toml::from_str("experimental_traditional_sack = false").unwrap();
+        assert!(!spec.resolve(tuning).unwrap().experimental_traditional_sack);
+    }
+
     #[test]
     fn packet_shortcuts_are_off_by_default_and_explicitly_inheritable() {
         let default = Tuning::default();

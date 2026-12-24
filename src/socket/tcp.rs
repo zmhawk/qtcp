@@ -2176,6 +2176,24 @@ impl<'a> Socket<'a> {
         true
     }
 
+    /// Experimental storage comparison: retain transmitted payload until the
+    /// cumulative ACK, and negotiate ordinary SACK. Call after configuring
+    /// Smart/fixed Brutal and before opening the socket. A renegable SACK
+    /// scoreboard must be discarded on an RTO, even when its head was not
+    /// selectively acknowledged. No private wire option is introduced.
+    #[cfg(feature = "alloc")]
+    pub fn set_experimental_traditional_sack(&mut self) -> bool {
+        if self.state != State::Closed || self.qtcp_sack_span.is_none()
+            || self.lab_brutal.is_none() || self.tx_queued() != 0
+        {
+            return false;
+        }
+        let Some(recovery) = self.lab_mature.as_mut() else { return false; };
+        self.qtcp_sack_span = None;
+        recovery.preserve_on_rto = false;
+        true
+    }
+
     /// Whether early SACK-based send-cache reclamation is active on this connection.
     #[cfg(feature = "alloc")]
     pub fn controlled_peer_sack_active(&self) -> bool {
@@ -12144,6 +12162,73 @@ mod test {
             payload:    &b"ABCDEF"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn experimental_traditional_sack_retains_and_replays_reneged_payload() {
+        for fixed in [false, true] {
+            let mut s = socket_established();
+            s.state = State::Closed;
+            assert!(if fixed {
+                s.set_fixed_brutal(80_000_000, SmartBrutalConfig::default())
+            } else {
+                s.set_smart_brutal(SmartBrutalConfig::default())
+            });
+            assert!(s.set_experimental_traditional_sack());
+            s.listen(LISTEN_END).unwrap(); // exercises reset
+            assert!(s.qtcp_sack_span.is_none());
+            assert!(!s.lab_mature.as_ref().unwrap().preserve_on_rto);
+            send!(s,TcpRepr {control:TcpControl::Syn,seq_number:REMOTE_SEQ,
+                ack_number:None,sack_permitted:true,..SEND_TEMPL});
+            recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+            send!(s,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+            assert_eq!(s.state(),State::Established);
+            assert!(!s.set_experimental_traditional_sack());
+            assert!(s.remote_has_sack);
+            s.remote_mss = 8;
+            s.set_lab_tlp(false);
+            s.set_lab_pacing(LabPacing::Disabled);
+            s.set_nagle_enabled(false);
+            s.rtte.sample(300);
+            let start = LOCAL_SEQ + 1;
+            let peer = REMOTE_SEQ + 1;
+            assert_eq!(s.send_slice(b"12345678abcdefgh").unwrap(),16);
+            recv!(s,time 1,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+            recv!(s,time 2,Ok(TcpRepr{seq_number:start+8,ack_number:Some(peer),payload:b"abcdefgh",..RECV_TEMPL}));
+            send!(s,time 302,TcpRepr{seq_number:peer,ack_number:Some(start),
+                sack_ranges:[Some(((start+8).0 as u32,(start+16).0 as u32)),None,None],..SEND_TEMPL});
+            assert_eq!(s.send_queue(),16);
+            assert_eq!(lab_tx_payload!(s,8,8),b"abcdefgh");
+            assert!(s.lab_sparse_summary().is_none());
+            // The peer may have discarded its SACKed tail. The ordinary
+            // retransmission timer must clear that old receipt evidence.
+            let expiry = match s.timer {
+                Timer::Retransmit{expires_at:Some(at)} => at,
+                _ => panic!("retransmission timer not armed"),
+            };
+            recv(&mut s, expiry, |packet| {
+                let packet = packet.expect("first retransmission");
+                assert_eq!(packet.seq_number,start);
+                assert_eq!(packet.payload,b"12345678");
+            });
+            assert_eq!(s.lab_preserved_rtos(),0);
+            assert_eq!(s.lab_board.len,0);
+            // The head is now cumulatively acknowledged but the tail was
+            // lost at the receiver after its advisory SACK.
+            let ack_time = expiry + Duration::from_millis(300);
+            send!(s,time ack_time.total_millis(),TcpRepr{seq_number:peer,ack_number:Some(start+8),..SEND_TEMPL});
+            assert_eq!(s.send_queue(),8);
+            recv(&mut s, ack_time + Duration::from_millis(1), |packet| {
+                let packet = packet.expect("retransmission of reneged data");
+                assert_eq!(packet.seq_number,start+8);
+                assert_eq!(packet.payload,b"abcdefgh");
+            });
+            let final_ack_ms = (ack_time+Duration::from_millis(301)).total_millis();
+            send!(s,time final_ack_ms,TcpRepr{seq_number:peer,ack_number:Some(start+16),..SEND_TEMPL});
+            assert_eq!(s.state(),State::Established);
+            assert_eq!(s.send_queue(),0);
+        }
     }
 
     #[cfg(feature = "alloc")]

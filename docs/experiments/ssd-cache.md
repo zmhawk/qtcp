@@ -137,3 +137,17 @@ peak resident memory (including kernel page cache) and retransmission latency.
 RFC 2018 sections 5 and 8 describe traditional SACK receiver reneging and sender
 retention until cumulative acknowledgement:
 https://datatracker.ietf.org/doc/html/rfc2018#section-8
+
+## Traditional-SACK baseline implementation
+
+On this experiment branch only, configure both controlled endpoints with
+`experimental_traditional_sack = true` in their tuning section. The default
+remains irrevocable SACK. The baseline uses the ordinary RAM send ring and
+negotiated standard SACK; it disables journal-preserving RTO so stale advisory
+receipts cannot suppress replay of reneged bytes. All uncumulatively
+acknowledged bytes remain in the send queue. Tests cover actual SYN/ACK
+establishment, RTO replay of a formerly SACKed tail for both Brutal profiles,
+and end-to-end byte integrity after synthetic loss. This is experiment B's
+first correctness baseline, not a complete standards-compatibility claim or
+a file-backed implementation. For A/B, match the logical send span and the
+ordinary ring capacity explicitly.

@@ -145,3 +145,38 @@ fn stripped_sack_permitted_does_not_disable_early_receipt_reclamation() {
     assert_eq!(out,data);
     assert_eq!(sockets.get::<Socket>(c).send_queue(),0);
 }
+
+#[test]
+fn traditional_sack_experiment_delivers_after_initial_data_loss() {
+    for fixed in [false, true] {
+        let mut device=Link {drop_first_data:true,..Default::default()};
+        let mut iface=Interface::new(Config::new(HardwareAddress::Ip),&mut device,Instant::ZERO);
+        let ip=IpAddress::v4(127,0,0,1);
+        iface.update_ip_addrs(|a|a.push(IpCidr::new(ip,8)).unwrap());
+        let mut client=controlled(fixed);
+        let mut server=controlled(fixed);
+        assert!(client.set_experimental_traditional_sack());
+        assert!(server.set_experimental_traditional_sack());
+        server.listen(9000).unwrap();
+        client.connect(iface.context(),(ip,9000),49152).unwrap();
+        let mut sockets=SocketSet::new(vec![]);
+        let c=sockets.add(client);
+        let s=sockets.add(server);
+        for ms in 0..20 {iface.poll(Instant::from_millis(ms),&mut device,&mut sockets);}
+        for h in [c,s] {
+            let socket=sockets.get::<Socket>(h);
+            assert_eq!(socket.state(),State::Established);
+            assert!(!socket.controlled_peer_sack_active());
+        }
+        let data:Vec<u8>=(0..4096).map(|i|(i%251) as u8).collect();
+        assert_eq!(sockets.get_mut::<Socket>(c).send_slice(&data).unwrap(),data.len());
+        for ms in 20..3000 {iface.poll(Instant::from_millis(ms),&mut device,&mut sockets);}
+        assert!(device.dropped);
+        let sender=sockets.get::<Socket>(c);
+        assert!(sender.lab_sparse_summary().is_none());
+        assert_eq!(sender.send_queue(),0);
+        let mut out=vec![0;4096];
+        assert_eq!(sockets.get_mut::<Socket>(s).recv_slice(&mut out).unwrap(),data.len());
+        assert_eq!(out,data);
+    }
+}
