@@ -17,16 +17,64 @@ struct Group {
     parity_fingerprints: Vec<Option<u32>>,
     peel_parity: Option<Vec<Option<Vec<u8>>>>,
     peel_job: Option<u64>,
+    joint_stamp: Option<u64>,
+}
+struct JointInput {
+    groups:Vec<(u64,Geometry,Vec<Option<Vec<u8>>>)>,
+    known:BTreeMap<Source,Vec<u8>>,
 }
 struct PeelJob {
     id:u64, nonce:u64, geometry:Geometry, missing:Vec<usize>, shards:Vec<Option<Vec<u8>>>, enqueued:std::time::Instant,
+    joint:Option<JointInput>,
 }
-struct PeelResult { id:u64, nonce:u64, solved:Result<Vec<(Source,Vec<u8>)>,WireError>, enqueued:std::time::Instant, begin:std::time::Instant, finished:std::time::Instant }
-fn solve_peel(mut job:PeelJob) -> PeelResult {
+struct PeelResult { id:u64, nonce:u64, joint_ids:Vec<u64>, solved:Result<Vec<(Source,Vec<u8>)>,WireError>, enqueued:std::time::Instant, begin:std::time::Instant, finished:std::time::Instant }
+#[derive(Default)]
+struct CodecProfiles { profiles:BTreeMap<(usize,usize,usize),Gf8Codec> }
+impl std::fmt::Debug for CodecProfiles {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("CodecProfiles").field("len",&self.profiles.len()).finish()}}
+impl CodecProfiles {
+    fn get(&mut self,k:usize,r:usize,width:usize)->Result<&Gf8Codec,WireError>{
+        let key=(k,r,width);
+        if !self.profiles.contains_key(&key){
+            if self.profiles.len()>=32{self.profiles.pop_first();}
+            self.profiles.insert(key,Gf8Codec::new(k,r,width)?);
+        }
+        Ok(&self.profiles[&key])
+    }
+}
+fn solve_joint(input:JointInput,profiles:&mut CodecProfiles)->Result<Vec<(Source,Vec<u8>)>,WireError>{
+    // Temporary, bounded exact solver for one connected component. All
+    // coefficients are from the same classical systematic RS matrices;
+    // no virtual row credit and no independent-erasure approximation.
+    let mut rx=OnlineReceiver::new(Limits{max_groups:1,max_sources:2,ttl_ticks:1,max_frame:65535});
+    let initial:BTreeSet<_>=input.known.keys().cloned().collect();rx.known=input.known;
+    let mut rows=BTreeMap::<(usize,usize),Vec<Vec<u8>>>::new();
+    for (_,geometry,parity) in input.groups {
+        let k=geometry.sources.len();let r=usize::from(geometry.r);
+        if !rows.contains_key(&(k,r)){
+            let codec=profiles.get(k,r,1)?;
+            rows.insert((k,r),(0..r).map(|i|codec.parity_coefficients(i).unwrap().to_vec()).collect());
+        }
+        for (index,payload) in parity.into_iter().enumerate(){
+            let Some(payload)=payload else{continue;};
+            let mut row=Row{coeff:BTreeMap::new(),rhs:payload};
+            for (source,&c) in geometry.sources.iter().zip(&rows[&(k,r)][index]) {
+                if c==0{continue;}
+                if let Some(bytes)=rx.known.get(source){rx.field.mul_add(c,bytes,&mut row.rhs[..bytes.len()])?;}
+                else{row.coeff.insert(source.clone(),c);}
+            }
+            rx.eliminate(row)?;
+        }
+    }
+    Ok(rx.known.into_iter().filter(|(source,_)|!initial.contains(source)).collect())
+}
+fn solve_peel(mut job:PeelJob,profiles:&mut CodecProfiles) -> PeelResult {
     let begin=std::time::Instant::now();
-    let result=(|| {
+    let mut joint_ids=vec![];
+    let result=if let Some(joint)=job.joint.take(){
+        joint_ids=joint.groups.iter().map(|(id,_,_)|*id).collect();solve_joint(joint,profiles)
+    } else {(|| {
         let k=job.geometry.sources.len(); let r=usize::from(job.geometry.r); let width=usize::from(job.geometry.width);
-        Gf8Codec::new(k,r,width)?.recover_data(&mut job.shards)?;
+        profiles.get(k,r,width)?.recover_data(&mut job.shards)?;
         let mut solved=Vec::with_capacity(job.missing.len());
         for i in job.missing {
             let source=job.geometry.sources[i].clone();
@@ -36,8 +84,8 @@ fn solve_peel(mut job:PeelJob) -> PeelResult {
             solved.push((source,data[..n].to_vec()));
         }
         Ok(solved)
-    })();
-    PeelResult{id:job.id,nonce:job.nonce,solved:result,enqueued:job.enqueued,begin,finished:std::time::Instant::now()}
+    })()};
+    PeelResult{id:job.id,nonce:job.nonce,joint_ids,solved:result,enqueued:job.enqueued,begin,finished:std::time::Instant::now()}
 }
 #[derive(Debug)]
 struct PeelWorker {
@@ -56,9 +104,10 @@ impl PeelWorker {
         let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
         let ready=Arc::new(AtomicUsize::new(0));let signal=ready.clone();
         std::thread::Builder::new().name("qtcp-fec-decode".into()).spawn(move||{
+            let mut profiles=CodecProfiles::default();
             while let Ok(job)=rx.recv(){
                 if stop.load(Ordering::Acquire){break;}
-                let result=solve_peel(job);
+                let result=solve_peel(job,&mut profiles);
                 if stop.load(Ordering::Acquire){break;}
                 signal.fetch_add(1,Ordering::Release);
                 if tx.send(result).is_err(){signal.fetch_sub(1,Ordering::AcqRel);break;}
@@ -124,6 +173,10 @@ pub struct OnlineReceiver {
     peel_pending: usize,
     peel_worker: Option<PeelWorker>,
     peel_waiting: BTreeSet<u64>,
+    joint_limit: usize,
+    joint_waiting: BTreeSet<u64>,
+    sync_profiles: CodecProfiles,
+    joint_stats:[u64;4], // submitted/completed/recovered sources/oversize skipped
     highest_group: Option<u64>,
     // RS row coefficients depend on K/R, not payload width or group ID.
     row_cache: BTreeMap<(usize, usize), Vec<Vec<u8>>>,
@@ -148,6 +201,10 @@ impl OnlineReceiver {
             peel_pending: 0,
             peel_worker: None,
             peel_waiting: BTreeSet::new(),
+            joint_limit:0,
+            joint_waiting:BTreeSet::new(),
+            sync_profiles:CodecProfiles::default(),
+            joint_stats:[0;4],
             highest_group: None,
             row_cache: BTreeMap::new(),
             stats: [0; 8],
@@ -163,7 +220,12 @@ impl OnlineReceiver {
         self.peel_worker=PeelWorker::new(limit);self.peel_worker.is_some()
     }
     pub fn async_result_ready(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.ready.load(Ordering::Acquire)!=0)}
-    pub fn async_pending(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.inflight!=0||!self.peel_waiting.is_empty())}
+    pub fn enable_joint_rescue(&mut self,limit:usize)->bool {
+        if !self.groups.is_empty()||self.peel_worker.is_none()||limit<2{return false;}
+        self.joint_limit=limit;true
+    }
+    pub fn joint_stats(&self)->[u64;4]{self.joint_stats}
+    pub fn async_pending(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.inflight!=0||!self.peel_waiting.is_empty()||!self.joint_waiting.is_empty())}
     pub fn async_stats(&self)->Option<([u64;11],[u64;6],usize,usize)>{let w=self.peel_worker.as_ref()?;Some((w.stats,w.turnaround,w.inflight,self.peel_waiting.len()))}
     pub fn pending_rows(&self) -> usize {
         if self.peeling { self.peel_pending } else { self.basis.len() }
@@ -178,6 +240,7 @@ impl OnlineReceiver {
         let Some(g) = self.groups.remove(&id) else { return false; };
         self.expiry.remove(&(g.first_seen, id));
         self.peel_waiting.remove(&id);
+        self.joint_waiting.remove(&id);
         if g.peel_parity.is_some() {self.peel_pending-=1;}
         let mut lost_source = false;
         for s in &g.geometry.sources {
@@ -241,6 +304,7 @@ impl OnlineReceiver {
         self.peel_groups.clear();
         self.peel_pending=0;
         self.peel_waiting.clear();
+        self.joint_waiting.clear();
         self.max_source_len = 0;
         // Preserve highest group for bounded stale/replay filtering.
     }
@@ -300,6 +364,7 @@ impl OnlineReceiver {
                 parity_fingerprints,
                 peel_parity: self.peeling.then(||vec![None;usize::from(frame.geometry.r)]),
                 peel_job: None,
+                joint_stamp: None,
             },
         );
         let mut trimmed = false;
@@ -402,6 +467,7 @@ impl OnlineReceiver {
         self.known.insert(source,bytes);
     }
     fn peel_done(&mut self,id:u64) {
+        self.joint_waiting.remove(&id);
         if let Some(g)=self.groups.get_mut(&id) && g.peel_parity.take().is_some(){self.peel_pending-=1;}
     }
     fn merge_peel(&mut self,id:u64,solved:Vec<(Source,Vec<u8>)>,work:&mut BTreeSet<u64>,out:&mut Vec<Recovered>)->Result<(),WireError>{
@@ -416,27 +482,65 @@ impl OnlineReceiver {
         }
         Ok(())
     }
+    fn try_joint_rescue(&mut self,seed:u64) {
+        if self.joint_limit==0||self.peel_worker.as_ref().is_none_or(|w|!w.room()){return;}
+        let mut queue=std::collections::VecDeque::from([seed]);
+        let mut seen=BTreeSet::new();let mut ids=BTreeSet::new();let mut unknown=BTreeSet::new();let mut all_sources=BTreeSet::new();let mut rows=0usize;
+        let mut stamp=0x9e3779b97f4a7c15u64;
+        while let Some(id)=queue.pop_front(){
+            if !seen.insert(id){continue;}
+            let Some(g)=self.groups.get(&id) else{continue;};let Some(parity)=g.peel_parity.as_ref()else{continue;};
+            // Leave components with an ordinary fast solve already in flight
+            // to that job. Do not enqueue duplicate work on the same sources.
+            if g.peel_job.is_some(){return;}
+            let missing:Vec<_>=g.geometry.sources.iter().filter(|s|!self.known.contains_key(*s)).cloned().collect();
+            if missing.is_empty(){continue;}
+            if ids.len()>=self.joint_limit||all_sources.len()+g.geometry.sources.iter().filter(|s|!all_sources.contains(*s)).count()>self.joint_limit {
+                self.joint_stats[3]+=1;continue;
+            }
+            let n=parity.iter().flatten().count();if n==0{continue;}
+            ids.insert(id);rows+=n;all_sources.extend(g.geometry.sources.iter().cloned());
+            stamp=stamp.wrapping_mul(0x100000001b3)^id.wrapping_mul(131).wrapping_add(n as u64).wrapping_add((missing.len() as u64)<<32);
+            for s in missing {
+                if unknown.insert(s.clone()) {if let Some(groups)=self.peel_groups.get(&s){queue.extend(groups.iter().copied());}}
+            }
+        }
+        if ids.len()<2||rows<unknown.len()||ids.iter().all(|id|self.groups[id].joint_stamp==Some(stamp)){return;}
+        let mut groups=vec![];let mut known=BTreeMap::new();
+        for &id in &ids {
+            let g=&self.groups[&id];let parity=g.peel_parity.as_ref().unwrap().clone();
+            for s in &g.geometry.sources {if let Some(bytes)=self.known.get(s){known.entry(s.clone()).or_insert_with(||bytes.clone());}}
+            groups.push((id,g.geometry.clone(),parity));
+        }
+        let geometry=groups[0].1.clone();
+        let job=PeelJob{id:seed,nonce:0,geometry,missing:vec![],shards:vec![],enqueued:std::time::Instant::now(),joint:Some(JointInput{groups,known})};
+        if let Some(nonce)=self.peel_worker.as_mut().unwrap().try_submit(job){
+            self.joint_stats[0]+=1;
+            for id in ids {let g=self.groups.get_mut(&id).unwrap();g.peel_job=Some(nonce);g.joint_stamp=Some(stamp);}
+        }
+    }
     fn peel_solve(&mut self,mut work:BTreeSet<u64>) -> Result<Vec<Recovered>,WireError> {
-        let mut out=vec![];
+        let mut out=vec![];let mut joint_candidates=BTreeSet::new();
         while let Some(id)=work.pop_first() {
             let Some(g)=self.groups.get(&id) else {continue;};
             let Some(parity)=g.peel_parity.as_ref() else {continue;};
             if g.peel_job.is_some(){continue;}
             let missing:Vec<_>=g.geometry.sources.iter().enumerate().filter_map(|(i,s)|(!self.known.contains_key(s)).then_some(i)).collect();
             if missing.is_empty(){self.peel_done(id);self.peel_waiting.remove(&id);continue;}
-            if parity.iter().flatten().count()<missing.len(){continue;}
+            if parity.iter().flatten().count()<missing.len(){if self.joint_limit!=0{joint_candidates.insert(id);}continue;}
             if self.peel_worker.as_ref().is_some_and(|w|!w.room()) {self.peel_waiting.insert(id);continue;}
             let width=usize::from(g.geometry.width);
             let mut shards:Vec<_>=g.geometry.sources.iter().map(|s|self.known.get(s).map(|b|{let mut b=b.clone();b.resize(width,0);b})).collect();
             shards.extend(parity.iter().cloned());
-            let job=PeelJob{id,nonce:0,geometry:g.geometry.clone(),missing,shards,enqueued:std::time::Instant::now()};
+            let job=PeelJob{id,nonce:0,geometry:g.geometry.clone(),missing,shards,enqueued:std::time::Instant::now(),joint:None};
             if let Some(w)=self.peel_worker.as_mut(){
                 if let Some(nonce)=w.try_submit(job){self.groups.get_mut(&id).unwrap().peel_job=Some(nonce);self.peel_waiting.remove(&id);}
                 else{self.peel_waiting.insert(id);}
             }else{
-                let solved=solve_peel(job).solved?;self.merge_peel(id,solved,&mut work,&mut out)?;
+                let solved=solve_peel(job,&mut self.sync_profiles).solved?;self.merge_peel(id,solved,&mut work,&mut out)?;
             }
         }
+        self.joint_waiting.extend(joint_candidates);
         Ok(out)
     }
     pub fn service_async_peeling(&mut self,now:u64)->Result<Vec<Recovered>,WireError>{self.service_async_peeling_budget(now,200)}
@@ -447,14 +551,35 @@ impl OnlineReceiver {
             let begin=std::time::Instant::now();
             let mut work=std::mem::take(&mut self.peel_waiting);let mut out=vec![];
             while let Some(result)=self.peel_worker.as_mut().unwrap().try_complete(){
-                let current=self.groups.get(&result.id).is_some_and(|g|g.peel_job==Some(result.nonce)&&g.peel_parity.is_some());
-                if current {
-                    self.groups.get_mut(&result.id).unwrap().peel_job=None;
-                    self.merge_peel(result.id,result.solved?,&mut work,&mut out)?;
-                } else {self.peel_worker.as_mut().unwrap().stats[3]+=1;}
+                if result.joint_ids.is_empty(){
+                    let current=self.groups.get(&result.id).is_some_and(|g|g.peel_job==Some(result.nonce)&&g.peel_parity.is_some());
+                    if current {self.groups.get_mut(&result.id).unwrap().peel_job=None;self.merge_peel(result.id,result.solved?,&mut work,&mut out)?;}
+                    else{self.peel_worker.as_mut().unwrap().stats[3]+=1;}
+                }else{
+                    let mut current=false;
+                    for id in result.joint_ids {
+                        if let Some(g)=self.groups.get_mut(&id) && g.peel_job==Some(result.nonce){g.peel_job=None;current=true;work.insert(id);}
+                    }
+                    if current {
+                        self.joint_stats[1]+=1;
+                        let solved=result.solved?;
+                        for (source,data) in &solved{if !source.matches(data)||self.known.get(source).is_some_and(|old|old!=data){return Err(WireError::Integrity);}}
+                        for (source,data) in solved {
+                            if self.source_refs.get(&(source.offset,source.len)).is_some_and(|&(crc,_)|crc==source.checksum)&&!self.known.contains_key(&source){
+                                self.joint_stats[2]+=1;out.push(Recovered{offset:source.offset,bytes:data.clone()});self.peel_mark_known(source,data,&mut work);
+                            }
+                        }
+                    }else{self.peel_worker.as_mut().unwrap().stats[3]+=1;}
+                }
                 if begin.elapsed().as_micros()>=u128::from(budget_us) {break;}
             }
-            out.extend(self.peel_solve(work)?);Ok(out)
+            out.extend(self.peel_solve(work)?);
+            // Graph discovery also stays out of the ordinary receive hot
+            // path. Only the idle/egress service runs one bounded search.
+            if budget_us>=200 && self.peel_worker.as_ref().is_some_and(|w|w.room()) {
+                if let Some(id)=self.joint_waiting.pop_first(){self.try_joint_rescue(id);}
+            }
+            Ok(out)
         })();
         if result.is_err(){self.discard_optional_state();}
         result
@@ -642,6 +767,21 @@ mod tests {
         }
         rx.expire(102); check(&rx);
         rx.expire(200); check(&rx); assert!(rx.source_refs.is_empty());
+    }
+    #[test]
+    fn asynchronous_joint_rescue_solves_individually_underdetermined_windows() {
+        let data=fixture();
+        let a=encode_group(10,&refs(&data,0,4),3,1444).unwrap();
+        let b=encode_group(11,&refs(&data,1,5),3,1444).unwrap();
+        let ca=Gf8Codec::new(4,3,960).unwrap();let cb=Gf8Codec::new(4,3,1000).unwrap();let f=FieldOps::default();
+        let (i,j)=(0..3).flat_map(|i|(0..3).map(move|j|(i,j))).find(|&(i,j)|{let x=ca.parity_coefficients(i).unwrap();let y=cb.parity_coefficients(j).unwrap();f.multiply(x[1],y[1])^f.multiply(x[2],y[0])!=0}).unwrap();
+        let lookup=|s:&Source|{let i=(s.offset/1500) as usize;(![1,2].contains(&i)).then(||data[i].clone())};
+        let mut rx=OnlineReceiver::new(limits()); assert!(rx.enable_peeling());assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));
+        assert!(rx.accept(1,&a[i], |_|true,lookup).unwrap().is_empty());assert!(rx.accept(2,&b[j], |_|true,lookup).unwrap().is_empty());
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);let mut out=vec![];
+        while rx.async_pending(){out.extend(rx.service_async_peeling(3).unwrap());assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+        out.sort_by_key(|r|r.offset);assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()}]);
+        assert_eq!(rx.joint_stats()[0],1);assert_eq!(rx.joint_stats()[1],1);assert_eq!(rx.joint_stats()[2],2);
     }
     #[test]
     fn async_peeling_propagates_decoding_without_blocking_parity_accept() {
