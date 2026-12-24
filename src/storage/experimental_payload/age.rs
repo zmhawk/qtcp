@@ -125,7 +125,7 @@ impl AgeRanges {
     /// buckets, but never across a missing byte or a not-yet-cold range.
     /// If the tracker ever diverged from actual buffer occupancy, report
     /// unavailable rather than an optimistic cold estimate.
-    pub fn snapshot(&self, now_us: i64, actual_unread: usize) -> Option<[[u64; 3]; 3]> {
+    pub fn snapshot(&self, now_us: i64, actual_unread: usize) -> Option<[[u64; 5]; 3]> {
         if self.invalid {
             return None;
         }
@@ -137,16 +137,22 @@ impl AgeRanges {
             return None;
         }
         let now_ms = now_us.div_euclid(1000);
-        let mut result = [[0u64; 3]; 3];
+        let mut result = [[0u64; 5]; 3];
         for (i, delay) in [5i64, 10, 20].into_iter().enumerate() {
             let cutoff = now_ms.saturating_sub(delay);
             let mut run_start = 0;
             let mut run_end = 0;
             let mut active = false;
-            let add = |row: &mut [u64; 3], len: u64| {
-                for (j, min) in [256 * 1024u64, 1024 * 1024, 4 * 1024 * 1024]
-                    .into_iter()
-                    .enumerate()
+            let add = |row: &mut [u64; 5], len: u64| {
+                for (j, min) in [
+                    16 * 1024u64,
+                    64 * 1024,
+                    256 * 1024,
+                    1024 * 1024,
+                    4 * 1024 * 1024,
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     if len >= min {
                         row[j] += len;
@@ -182,22 +188,40 @@ mod tests {
         let b = 256 * 1024;
         let mut t = AgeRanges::default();
         t.admit(b, b, 1); // age rounds up to 1ms
-        assert_eq!(t.snapshot(5_999, b).unwrap(), [[0; 3]; 3]);
-        assert_eq!(t.snapshot(6_000, b).unwrap()[0], [b as u64, 0, 0]);
+        assert_eq!(t.snapshot(5_999, b).unwrap(), [[0; 5]; 3]);
+        assert_eq!(
+            t.snapshot(6_000, b).unwrap()[0],
+            [b as u64, b as u64, b as u64, 0, 0]
+        );
         t.admit(0, b, 6_000);
         t.admit(b, b, 9_000); // duplicate must not restart age
-        assert_eq!(t.snapshot(10_000, 2 * b).unwrap()[0], [b as u64, 0, 0]);
-        assert_eq!(t.snapshot(11_000, 2 * b).unwrap()[0], [2 * b as u64, 0, 0]);
+        assert_eq!(
+            t.snapshot(10_000, 2 * b).unwrap()[0],
+            [b as u64, b as u64, b as u64, 0, 0]
+        );
+        assert_eq!(
+            t.snapshot(11_000, 2 * b).unwrap()[0],
+            [2 * b as u64, 2 * b as u64, 2 * b as u64, 0, 0]
+        );
         t.consume(b);
-        assert_eq!(t.snapshot(11_000, b).unwrap()[0], [b as u64, 0, 0]);
+        assert_eq!(
+            t.snapshot(11_000, b).unwrap()[0],
+            [b as u64, b as u64, b as u64, 0, 0]
+        );
         assert!(t.snapshot(11_000, b + 1).is_none());
         t.admit(b / 2, b, 12_000); // partial overlap with old data
         assert_eq!(
             t.snapshot(21_000, b + b / 2).unwrap()[0],
-            [(b + b / 2) as u64, 0, 0]
+            [
+                (b + b / 2) as u64,
+                (b + b / 2) as u64,
+                (b + b / 2) as u64,
+                0,
+                0
+            ]
         );
         t.consume(b + b / 2);
-        assert_eq!(t.snapshot(23_000, 0), Some([[0; 3]; 3]));
+        assert_eq!(t.snapshot(23_000, 0), Some([[0; 5]; 3]));
     }
 
     #[test]
@@ -206,11 +230,23 @@ mod tests {
         let mut t = AgeRanges::default();
         t.admit(0, b, 0);
         t.admit(2 * b, b, 0);
-        assert_eq!(t.snapshot(10_000, 2 * b).unwrap()[0], [0; 3]);
+        assert_eq!(
+            t.snapshot(10_000, 2 * b).unwrap()[0],
+            [2 * b as u64, 2 * b as u64, 0, 0, 0]
+        );
         t.admit(b, b, 10_000);
-        assert_eq!(t.snapshot(14_000, 3 * b).unwrap()[0], [0; 3]);
-        assert_eq!(t.snapshot(15_000, 3 * b).unwrap()[0], [3 * b as u64, 0, 0]);
-        assert_eq!(t.snapshot(15_000, 3 * b).unwrap()[1], [0; 3]);
+        assert_eq!(
+            t.snapshot(14_000, 3 * b).unwrap()[0],
+            [2 * b as u64, 2 * b as u64, 0, 0, 0]
+        );
+        assert_eq!(
+            t.snapshot(15_000, 3 * b).unwrap()[0],
+            [3 * b as u64, 3 * b as u64, 3 * b as u64, 0, 0]
+        );
+        assert_eq!(
+            t.snapshot(15_000, 3 * b).unwrap()[1],
+            [2 * b as u64, 2 * b as u64, 0, 0, 0]
+        );
         t.consume(4 * b); // invalid telemetry input, never hide a gap
         assert!(t.snapshot(40_000, 0).is_none());
     }

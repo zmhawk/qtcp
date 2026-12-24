@@ -3031,10 +3031,10 @@ impl<'a> Socket<'a> {
 
     /// Logical TX emitted span (not physical RAM under irrevocable SACK),
     /// measured RTT, actual contiguous/OOO RX bytes, and age-qualified
-    /// receive bytes by delay [5,10,20]ms and min [256KiB,1MiB,4MiB].
+    /// receive bytes by delay [5,10,20]ms and min [16KiB,64KiB,256KiB,1MiB,4MiB].
     #[cfg(feature = "std")]
     pub fn experimental_storage_snapshot(&self, now: Instant)
-        -> (usize, Option<u32>, usize, usize, usize, Option<[[u64;3];3]>) {
+        -> (usize, Option<u32>, usize, usize, usize, Option<[[u64;5];3]>) {
         let emitted = (self.tx_sent_frontier()-self.local_seq_no).min(self.tx_queued());
         let mut ranges=0;
         let mut ooo=0;
