@@ -5763,7 +5763,7 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "std")]
         if tiered_rx {
             let q = self.experimental_tiered_rx.as_mut().unwrap();
-            for (lo, hi) in tiered_holes {
+            for &(lo, hi) in &tiered_holes {
                 if !q.write_missing(
                     lo,
                     &payload[lo - payload_offset..hi - payload_offset],
@@ -5773,6 +5773,10 @@ impl<'a> Socket<'a> {
                     return Err(());
                 }
             }
+        }
+        #[cfg(all(feature = "std", feature = "repair-fec-experiment"))]
+        if tiered_rx {
+            self.fec_note_tiered_admission(now, payload_offset, payload, &tiered_holes);
         }
         if !tiered_rx && !preserve_receipts {
             let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);

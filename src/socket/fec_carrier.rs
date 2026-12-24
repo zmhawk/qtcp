@@ -3,7 +3,7 @@
 //! A production key must come from the authenticated tunnel/session, not an
 //! implicit default PSK. The lab key is supplied by the caller.
 use super::*;
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, vec::Vec};
 use qtcp_repair_fec_experiment::{
     Budget,
     sender::{
@@ -39,6 +39,75 @@ impl Retry {
     }
 }
 
+/// Opt-in RX cache of *admitted gap fills* only. Offsets are the live
+/// absolute stream coordinate, not wrapping TCP sequence numbers. Never
+/// cache an overlapping or unadmitted byte from the incoming packet.
+struct RecentGapCache {
+    limit: usize,
+    age_us: u64,
+    high: u64,
+    bytes: usize,
+    entries: BTreeMap<u64, Vec<u8>>,
+    order: VecDeque<(u64, u64)>,
+    // inserted bytes, peak bytes, consumed hits, cold hits, removed bytes
+    stats: [u64; 5],
+}
+impl RecentGapCache {
+    fn new(limit: usize, age_us: u64) -> Self {
+        Self { limit, age_us, high: 0, bytes: 0, entries: BTreeMap::new(), order: VecDeque::new(), stats: [0; 5] }
+    }
+    fn clear(&mut self) { *self = Self::new(self.limit, self.age_us); }
+    fn evict_one(&mut self) {
+        if let Some((_, offset)) = self.order.pop_front() {
+            if let Some(bytes) = self.entries.remove(&offset) {
+                self.bytes -= bytes.len();
+                self.stats[4] += bytes.len() as u64;
+            }
+        }
+    }
+    fn expire(&mut self, now: u64) {
+        while self.order.front().is_some_and(|&(t, _)| now.saturating_sub(t) > self.age_us) { self.evict_one(); }
+    }
+    fn note(&mut self, now: u64, start: u64, payload_offset: usize, payload: &[u8], holes: &[(usize, usize)]) {
+        self.expire(now);
+        let Some(end) = start.checked_add(payload.len() as u64) else { return; };
+        // Only bytes filling an earlier hole are candidates; the usual
+        // forward-growing stream is still written/consumed normally.
+        let previous_high = self.high;
+        self.high = previous_high.max(end);
+        for &(lo, hi) in holes {
+            let Some(offset) = start.checked_add((lo - payload_offset) as u64) else { continue; };
+            let len = (hi - lo).min(previous_high.saturating_sub(offset) as usize);
+            if len == 0 || len > self.limit { continue; }
+            let end = offset + len as u64;
+            if self.entries.range(..end).next_back().is_some_and(|(&k, v)| k + v.len() as u64 > offset) { continue; }
+            while self.bytes > self.limit - len { self.evict_one(); }
+            let data = payload[lo-payload_offset..lo-payload_offset+len].to_vec();
+            self.entries.insert(offset, data);
+            self.order.push_back((now, offset));
+            self.bytes += len;
+            self.stats[0] += len as u64;
+            self.stats[1] = self.stats[1].max(self.bytes as u64);
+        }
+    }
+    fn lookup(&mut self, now: u64, offset: u64, len: usize, consumed: bool) -> Option<Vec<u8>> {
+        self.expire(now);
+        let end = offset.checked_add(len as u64)?;
+        let mut at = offset;
+        let mut out = Vec::with_capacity(len);
+        while at < end {
+            let (&base, bytes) = self.entries.range(..=at).next_back()?;
+            let lo = usize::try_from(at - base).ok()?;
+            if lo >= bytes.len() { return None; }
+            let n = (bytes.len()-lo).min((end-at) as usize);
+            out.extend_from_slice(&bytes[lo..lo+n]);
+            at += n as u64;
+        }
+        self.stats[if consumed { 2 } else { 3 }] += 1;
+        Some(out)
+    }
+}
+
 pub(super) struct Carrier {
     key: hmac::Key,
     loss: f64,
@@ -58,6 +127,7 @@ pub(super) struct Carrier {
     // Attempt counts, repeated lookups can reference the same source.
     // available, consumed, missing gap, known nonresident, invalid
     source_lookups: [u64; 5],
+    recent_gaps: Option<RecentGapCache>,
 }
 impl core::fmt::Debug for Carrier {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -92,6 +162,7 @@ impl Carrier {
             scheduling_us: [0; 9],
             last_scheduling: None,
             source_lookups: [0; 5],
+            recent_gaps: None,
         }
     }
     pub(super) fn reset(&mut self) {
@@ -107,6 +178,7 @@ impl Carrier {
         self.scheduling_us = [0; 9];
         self.last_scheduling = None;
         self.source_lookups = [0; 5];
+        if let Some(cache) = &mut self.recent_gaps { cache.clear(); }
     }
     pub(super) fn start(&mut self, tx: TcpSeqNumber, rx: TcpSeqNumber) {
         self.reset();
@@ -212,14 +284,37 @@ impl Socket<'_> {
     pub fn lab_fec_source_stats(&self) -> Option<[u64; 5]> {
         self.fec_carrier.as_ref().map(|c| c.source_lookups)
     }
-    fn fec_lookup_source(&mut self, consumed: u64, offset: u64, seq: TcpSeqNumber, len: usize, stats: &mut [u64; 5]) -> Option<Vec<u8>> {
-        if offset < consumed { stats[1] += 1; return None; }
+    pub fn set_lab_fec_recent_gap_cache(&mut self, limit: usize, age_us: u64) -> bool {
+        if self.state != State::Closed || limit == 0 || age_us == 0 { return false; }
+        let Some(c) = &mut self.fec_carrier else { return false; };
+        c.recent_gaps = Some(RecentGapCache::new(limit, age_us));
+        true
+    }
+    pub fn lab_fec_recent_gap_stats(&self) -> Option<([u64; 5], usize)> {
+        let cache = self.fec_carrier.as_ref()?.recent_gaps.as_ref()?;
+        Some((cache.stats, cache.bytes))
+    }
+    pub(super) fn fec_note_tiered_admission(&mut self, now: Instant, payload_offset: usize, payload: &[u8], holes: &[(usize, usize)]) {
+        let queued = self.rx_len();
+        let Some(c) = &mut self.fec_carrier else { return; };
+        let Some(cache) = &mut c.recent_gaps else { return; };
+        if c.origin.is_none() { return; }
+        let Some(start) = c.rx_read.checked_add(queued as u64).and_then(|v| v.checked_add(payload_offset as u64)) else { return; };
+        cache.note(now.total_micros().max(0) as u64, start, payload_offset, payload, holes);
+    }
+    fn fec_lookup_source(&mut self, consumed: u64, offset: u64, seq: TcpSeqNumber, len: usize, stats: &mut [u64; 5], recent: &mut Option<RecentGapCache>, now: u64) -> Option<Vec<u8>> {
+        if offset < consumed {
+            stats[1] += 1;
+            return recent.as_mut()?.lookup(now, offset, len, true);
+        }
         match self.fec_rx_source_detailed(seq, len) {
             Ok(bytes) => { stats[0] += 1; Some(bytes) },
             Err(miss) => {
                 let index = match miss { FecSourceMiss::Gap => 2, FecSourceMiss::Nonresident => 3, FecSourceMiss::Invalid => 4 };
                 stats[index] += 1;
-                None
+                if matches!(miss, FecSourceMiss::Nonresident) {
+                    recent.as_mut()?.lookup(now, offset, len, false)
+                } else { None }
             }
         }
     }
@@ -266,7 +361,7 @@ impl Socket<'_> {
             let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
             let got =
                 c.rx.accept(cx.now().total_micros().max(0) as u64, frame, valid, |d| {
-                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups)
+                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, cx.now().total_micros().max(0) as u64)
                 })
                 .ok()?;
             c.stats[3] += 1;
@@ -307,7 +402,7 @@ impl Socket<'_> {
             let end = start.checked_add(len as u64)?;
             let got =
                 c.rx.refresh_range(cx.now().total_micros().max(0) as u64, start..end, |d| {
-                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups)
+                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, cx.now().total_micros().max(0) as u64)
                 })
                 .ok()?;
             let mut reply = None;
@@ -549,6 +644,19 @@ impl Socket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_gap_cache_only_copies_admitted_earlier_holes_and_expires() {
+        let mut cache = RecentGapCache::new(8, 20);
+        cache.note(1, 8, 8, b"abcd", &[(8, 12)]); // new high water: no cache
+        assert_eq!(cache.bytes, 0);
+        cache.note(2, 0, 0, b"ABCDEFGH", &[(0, 4), (6, 8)]);
+        assert_eq!(cache.lookup(3, 0, 4, false), Some(b"ABCD".to_vec()));
+        assert_eq!(cache.lookup(3, 0, 8, false), None); // unadmitted overlap not cached
+        cache.note(4, 4, 4, b"EF", &[(4, 6)]);
+        assert_eq!(cache.lookup(5, 0, 8, true), Some(b"ABCDEFGH".to_vec()));
+        assert_eq!(cache.lookup(25, 0, 4, true), None);
+        assert_eq!(cache.bytes, 0);
+    }
     #[test]
     fn credit_wait_ends_when_ack_opens_room_but_pacing_is_independent() {
         let t = Instant::from_millis(300);
