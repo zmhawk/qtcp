@@ -5936,14 +5936,14 @@ impl<'a> Socket<'a> {
 
     /// Accept only the still-missing part of an authenticated repair.
     #[cfg(feature = "repair-fec-experiment")]
-    fn admit_fec_recovered(
+    fn admit_fec_recovered_range(
         &mut self,
         now: Instant,
         ip: &IpRepr,
         control: &TcpRepr,
         seq: TcpSeqNumber,
         bytes: &[u8],
-    ) -> Option<(IpRepr, TcpRepr<'static>, usize)> {
+    ) -> Option<usize> {
         if !matches!(
             self.state,
             State::Established | State::FinWait1 | State::FinWait2
@@ -5981,10 +5981,18 @@ impl<'a> Socket<'a> {
         self.admit_clipped_payload(now, offset, payload, true)
             .ok()?;
         self.local_rx_last_seq = Some(seq + lo);
-        // Immediately report only the actual admitted ranges, using existing
-        // cumulative ACK/SACK construction. Do not process the parity ACK.
-        let (ip, ack) = self.ack_reply(ip, control);
-        Some((ip, ack, missing))
+        // Do not advance the last advertised ACK/window until the single
+        // actual reply is constructed. Other recovered ranges from the same
+        // parity remain clipped against the same advertised right edge.
+        Some(missing)
+    }
+
+    #[cfg(all(feature = "repair-fec-experiment", test))]
+    fn admit_fec_recovered(&mut self, now: Instant, ip: &IpRepr, control: &TcpRepr,
+        seq: TcpSeqNumber, bytes: &[u8]) -> Option<(IpRepr,TcpRepr<'static>,usize)> {
+        let missing = self.admit_fec_recovered_range(now,ip,control,seq,bytes)?;
+        let (ip,ack) = self.ack_reply(ip,control);
+        Some((ip,ack,missing))
     }
 
     fn timeout_deadline(&self) -> Option<i64> {
@@ -14176,6 +14184,23 @@ mod test {
         assert!(s.lab_second_copy_probability_inputs().is_none());
         assert!(s.lab_mature.as_ref().unwrap().copy_loss_feedback.is_none());
         assert_eq!(s.lab_brutal_snap().unwrap()[0], 35_000_000);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn recovered_batch_cannot_advance_unemitted_advertised_window() {
+        let mut s = socket_established(); s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state=State::Established; s.remote_has_sack=true;
+        let cap=s.send_capacity(); assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+        let base=REMOTE_SEQ+1; s.remote_seq_no=base; s.remote_last_ack=Some(base); s.remote_last_win=8; s.remote_win_shift=0;
+        let control=TcpRepr{seq_number:base+1000,ack_number:None,..SEND_TEMPL};
+        let ip=IpReprIpvX(IpvXRepr {src_addr:REMOTE_ADDR,dst_addr:LOCAL_ADDR,next_header:IpProtocol::Tcp,payload_len:control.buffer_len(),hop_limit:64});
+        assert_eq!(s.admit_fec_recovered_range(Instant::ZERO,&ip,&control,base,b"abcd"),Some(4));
+        assert_eq!(s.remote_last_ack,Some(base)); assert_eq!(s.remote_last_win,8);
+        assert_eq!(s.admit_fec_recovered_range(Instant::ZERO,&ip,&control,base+8,b"ijkl"),None);
+        assert_eq!(s.ack_reply(&ip,&control).1.ack_number,Some(base+4));
+        assert_eq!(s.admit_fec_recovered_range(Instant::ZERO,&ip,&control,base+8,b"ijkl"),Some(4));
     }
 
     #[cfg(feature = "repair-fec-experiment")]

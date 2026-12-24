@@ -474,16 +474,16 @@ impl Socket<'_> {
                 ;
             let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
             c.stats[3] += 1;
-            let mut reply = None;
+            let mut admitted = false;
             for r in got {
-                if let Some((ip, ack, missing)) =
-                    self.admit_fec_recovered(cx.now(), ip, repr, seq(r.offset), &r.bytes)
-                {
+                if let Some(missing) = self.admit_fec_recovered_range(cx.now(), ip, repr, seq(r.offset), &r.bytes) {
                     c.stats[4] += missing as u64;
-                    reply = Some((ip, ack));
+                    admitted = true;
                 }
             }
-            reply
+            // The interface can send only one reply for this input. Do not
+            // generate intermediate phantom ACKs or re-advertise window.
+            admitted.then(|| self.ack_reply(ip, repr))
         })();
         self.fec_carrier = Some(c);
         result
@@ -515,16 +515,16 @@ impl Socket<'_> {
                 })
                 ;
             let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
-            let mut reply = None;
+            let mut admitted = false;
             for r in got {
-                if let Some((ip, ack, missing)) =
-                    self.admit_fec_recovered(cx.now(), ip, repr, seq(r.offset), &r.bytes)
-                {
+                if let Some(missing) = self.admit_fec_recovered_range(cx.now(), ip, repr, seq(r.offset), &r.bytes) {
                     c.stats[4] += missing as u64;
-                    reply = Some((ip, ack));
+                    admitted = true;
                 }
             }
-            reply
+            // The interface can send only one reply for this input. Do not
+            // generate intermediate phantom ACKs or re-advertise window.
+            admitted.then(|| self.ack_reply(ip, repr))
         })();
         self.fec_carrier = Some(c);
         result
