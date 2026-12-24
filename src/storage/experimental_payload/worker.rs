@@ -13,6 +13,10 @@ pub enum Operation {
     Reserve {
         len: usize,
     },
+    /// One worker request atomically reserves and publishes a new extent.
+    Spill {
+        data: Arc<[u8]>,
+    },
     Write {
         extent: ExtentId,
         data: Arc<[u8]>,
@@ -29,7 +33,7 @@ pub enum Operation {
 impl Operation {
     fn charge(&self) -> usize {
         match self {
-            Self::Write { data, .. } => data.len(),
+            Self::Write { data, .. } | Self::Spill { data } => data.len(),
             Self::Read { len, .. } => *len,
             _ => 0,
         }
@@ -39,6 +43,10 @@ impl Operation {
 #[derive(Debug)]
 pub enum Outcome {
     Reserved(io::Result<ExtentId>),
+    Spilled {
+        data: Arc<[u8]>,
+        result: io::Result<ExtentId>,
+    },
     Written {
         extent: ExtentId,
         data: Arc<[u8]>,
@@ -112,6 +120,23 @@ impl Worker {
                 while let Ok(Request { id, op, charge }) = rx.recv() {
                     let outcome = match op {
                         Operation::Reserve { len } => Outcome::Reserved(store.reserve(len)),
+                        Operation::Spill { data } => {
+                            // Reserve and publish as a single ordered request.
+                            // A failed write rolls back its reservation before
+                            // returning the untouched original to the reactor.
+                            let result = store.reserve(data.len()).and_then(|extent| {
+                                match store.write(extent, &data) {
+                                    Ok(()) => Ok(extent),
+                                    Err(error) => {
+                                        store.release(extent).expect(
+                                            "unpublished reservation still owned by worker",
+                                        );
+                                        Err(error)
+                                    }
+                                }
+                            });
+                            Outcome::Spilled { data, result }
+                        }
                         Operation::Write { extent, data } => {
                             let result = store.write(extent, &data);
                             // The data comes back on failures too; do not make a
@@ -295,6 +320,73 @@ mod tests {
             Outcome::Released { result: Ok(()), .. }
         ));
         assert_eq!(w.pending(), Pending { ops: 0, bytes: 0 });
+    }
+
+    #[test]
+    fn one_step_spill_releases_quota_on_failure_and_reuses_storage() {
+        struct FailOnce {
+            ram: RamBackend,
+            fail: bool,
+        }
+        impl Backend for FailOnce {
+            fn capacity(&self) -> u64 {
+                self.ram.capacity()
+            }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+                if self.fail {
+                    self.fail = false;
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                self.ram.write_at(offset, data)
+            }
+            fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+                self.ram.read_at(offset, out)
+            }
+        }
+        let mut w = Worker::spawn(
+            Store::new(FailOnce {
+                ram: RamBackend::new(8).unwrap(),
+                fail: true,
+            }),
+            Pending { ops: 1, bytes: 8 },
+        )
+        .unwrap();
+        let original: Arc<[u8]> = Arc::from(&b"abcdefgh"[..]);
+        w.try_submit(Operation::Spill {
+            data: original.clone(),
+        })
+        .unwrap();
+        let Outcome::Spilled {
+            data,
+            result: Err(_),
+        } = complete(&mut w).outcome
+        else {
+            panic!("failure");
+        };
+        assert_eq!(&*data, &*original);
+        assert_eq!(w.pending(), Pending { ops: 0, bytes: 0 });
+        w.try_submit(Operation::Spill { data }).unwrap();
+        let Outcome::Spilled {
+            data,
+            result: Ok(extent),
+        } = complete(&mut w).outcome
+        else {
+            panic!("retry");
+        };
+        assert_eq!(&*data, &*original);
+        w.try_submit(Operation::Read {
+            extent,
+            offset: 0,
+            len: 8,
+        })
+        .unwrap();
+        let Outcome::Read {
+            result: Ok(out), ..
+        } = complete(&mut w).outcome
+        else {
+            panic!("read");
+        };
+        assert_eq!(&out, &*original);
     }
 
     #[test]
