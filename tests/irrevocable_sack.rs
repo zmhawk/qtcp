@@ -80,8 +80,25 @@ impl Device for Link {
     }
 }
 
+// Hosted sockets inline 8192 assembler slots. In debug builds several
+// by-value moves of both endpoints coexist on the fixture's stack.
+fn on_hosted_stack(run: fn()) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn both_profiles_force_local_receipt_contract_without_wire_offer_or_stream_preface() {
+    on_hosted_stack(
+        run_both_profiles_force_local_receipt_contract_without_wire_offer_or_stream_preface,
+    );
+}
+
+fn run_both_profiles_force_local_receipt_contract_without_wire_offer_or_stream_preface() {
     for strip in [false,true] {
         for fixed in [false,true] {
             let mut device=Link {strip_sack:strip,..Default::default()};
@@ -123,6 +140,10 @@ fn both_profiles_force_local_receipt_contract_without_wire_offer_or_stream_prefa
 
 #[test]
 fn stripped_sack_permitted_does_not_disable_early_receipt_reclamation() {
+    on_hosted_stack(run_stripped_sack_permitted_does_not_disable_early_receipt_reclamation);
+}
+
+fn run_stripped_sack_permitted_does_not_disable_early_receipt_reclamation() {
     let mut device=Link {strip_sack:true,drop_first_data:true,..Default::default()};
     let mut iface=Interface::new(Config::new(HardwareAddress::Ip),&mut device,Instant::ZERO);
     let ip=IpAddress::v4(127,0,0,1);
@@ -148,6 +169,10 @@ fn stripped_sack_permitted_does_not_disable_early_receipt_reclamation() {
 
 #[test]
 fn traditional_sack_experiment_delivers_after_initial_data_loss() {
+    on_hosted_stack(run_traditional_sack_experiment_delivers_after_initial_data_loss);
+}
+
+fn run_traditional_sack_experiment_delivers_after_initial_data_loss() {
     for fixed in [false, true] {
         let mut device=Link {drop_first_data:true,..Default::default()};
         let mut iface=Interface::new(Config::new(HardwareAddress::Ip),&mut device,Instant::ZERO);
