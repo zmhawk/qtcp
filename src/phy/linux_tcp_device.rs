@@ -1413,6 +1413,12 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
     fn poll_tx(&mut self) -> bool {
         self.tx.flush_pending(self.fd.as_raw_fd())
     }
+    fn poll_rx_ready(&self) -> bool {
+        if self.rx_buffered() { return true; }
+        let mut fd = libc::pollfd { fd: self.rx_fd(), events: libc::POLLIN, revents: 0 };
+        // Non-consuming probe only; errors never disable regular ingress.
+        (unsafe { libc::poll(&mut fd, 1, 0) > 0 }) && fd.revents & libc::POLLIN != 0
+    }
     fn poll_clock(&self) -> Option<fn() -> Instant> {
         Some(|| Instant::from(std::time::Instant::now()))
     }

@@ -375,6 +375,40 @@ fn ingress_first_policy_does_not_start_egress_when_receive_yields() {
     assert!(device.0.rx_queue.is_empty());assert!(device.1>0);
 }
 
+#[cfg(all(feature = "medium-ip", feature = "proto-ipv4", feature = "socket-udp"))]
+#[test]
+fn egress_probe_yields_only_when_device_reports_ingress() {
+    use crate::socket::udp;
+    struct ProbeDevice(crate::tests::TestingDevice, bool);
+    impl Device for ProbeDevice {
+        type RxToken<'a> = <crate::tests::TestingDevice as Device>::RxToken<'a>;
+        type TxToken<'a> = <crate::tests::TestingDevice as Device>::TxToken<'a>;
+        fn receive(&mut self, t: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> { self.0.receive(t) }
+        fn transmit(&mut self, t: Instant) -> Option<Self::TxToken<'_>> { self.0.transmit(t) }
+        fn capabilities(&self) -> DeviceCapabilities { self.0.capabilities() }
+        fn poll_rx_ready(&self) -> bool { self.1 && !self.0.tx_queue.is_empty() }
+    }
+    let (mut iface, mut sockets, device) = setup(Medium::Ip);
+    let mut device = ProbeDevice(device, true);
+    let mut udp = udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 32]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 3], vec![0; 32]),
+    );
+    udp.bind(4321).unwrap();
+    for _ in 0..3 { udp.send_slice(b"x", (IpAddress::v4(192,168,1,2), 5432)).unwrap(); }
+    sockets.add(udp);
+    let (result, ready) = iface.poll_cooperative_egress_probe(
+        Instant::ZERO, &mut device, &mut sockets, || false, false, Some(Duration::ZERO));
+    assert_eq!(result, PollResult::SocketStateChanged);
+    assert!(ready);
+    assert_eq!(device.0.tx_queue.len(), 1);
+    device.1 = false;
+    let (_, ready) = iface.poll_cooperative_egress_probe(
+        Instant::ZERO, &mut device, &mut sockets, || false, false, Some(Duration::ZERO));
+    assert!(!ready);
+    assert_eq!(device.0.tx_queue.len(), 3);
+}
+
 #[cfg(all(feature="std", feature="socket-tcp", feature="proto-ipv4", feature="medium-ip"))]
 #[test]
 fn brutal_wildcard_history_is_not_hidden_by_a_lower_exact_path_observation() {

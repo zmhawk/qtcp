@@ -922,6 +922,9 @@ impl Reactor {
         let poll_quantum_us = std::env::var("QTCP_LAB_POLL_QUANTUM_US").ok()
             .map(|v| v.parse::<u64>().expect("invalid cooperative poll quantum")).unwrap_or(0);
         let poll_quantum = (poll_quantum_us != 0).then(|| std::time::Duration::from_micros(poll_quantum_us));
+        let egress_probe_us = std::env::var("QTCP_LAB_EGRESS_RX_PROBE_US").ok()
+            .map(|v| v.parse::<u64>().expect("invalid egress receive probe interval")).unwrap_or(0);
+        let egress_probe = (egress_probe_us != 0).then(|| smoltcp::time::Duration::from_micros(egress_probe_us));
         let storage_stats = std::env::var("QTCP_LAB_STORAGE_STATS").as_deref() == Ok("1");
         let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
@@ -1020,11 +1023,11 @@ impl Reactor {
                 if batch_ingress_acks { self.dev.begin_ingress_ack_syscall_batch(); }
                 let poll_started = poll_quantum.map(|_| std::time::Instant::now());
                 let quantum_elapsed = || poll_started.zip(poll_quantum).is_some_and(|(started, duration)| started.elapsed() >= duration);
-                let progressed = matches!(
-                    self.iface.poll_cooperative_ingress_policy(qtcp_now(), &mut self.dev, sockets,
-                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready() || self.notify.socket_read_ready() || quantum_elapsed(), ingress_first),
-                    PollResult::SocketStateChanged
-                );
+                let (poll_result, ingress_ready) =
+                    self.iface.poll_cooperative_egress_probe(qtcp_now(), &mut self.dev, sockets,
+                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready() || self.notify.socket_read_ready() || quantum_elapsed(),
+                        ingress_first, egress_probe);
+                let progressed = matches!(poll_result, PollResult::SocketStateChanged);
                 if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
                 trace.mark("rx_service");
                 for i in (0..awaiting.len()).rev() {
@@ -1080,7 +1083,7 @@ impl Reactor {
                 trace.mark("egress");
                 let app_waiting = self.notify.app_waiters.load(Ordering::Acquire) != 0;
                 let readable = self.notify.socket_read_ready();
-                let flushed = !app_waiting && !readable && !quantum_elapsed() && matches!(
+                let flushed = !app_waiting && !readable && !ingress_ready && !quantum_elapsed() && matches!(
                     self.iface
                         .poll_egress(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
@@ -1096,7 +1099,7 @@ impl Reactor {
                     self.dev.tx_pending()) {
                     return Ok(());
                 }
-                if app_waiting || readable || quantum_elapsed() {
+                if app_waiting || readable || ingress_ready || quantum_elapsed() {
                     0
                 } else if self.dev.tx_pending() {
                     self.dev

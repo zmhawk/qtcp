@@ -617,9 +617,26 @@ impl Interface {
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
-        mut should_yield: impl FnMut() -> bool,
+        should_yield: impl FnMut() -> bool,
         ingress_yield_skips_egress: bool,
     ) -> PollResult {
+        self.poll_cooperative_egress_probe(timestamp, device, sockets, should_yield,
+            ingress_yield_skips_egress, None).0
+    }
+
+    /// Optional hosted readiness probe during a long transmit burst. This is
+    /// not a transmit quantum: keep transmitting when no ingress is ready.
+    /// Preserve the frozen pacing epoch. A true second result tells the
+    /// caller to resume ingress before selecting more egress.
+    pub fn poll_cooperative_egress_probe(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_>,
+        mut should_yield: impl FnMut() -> bool,
+        ingress_yield_skips_egress: bool,
+        probe_interval: Option<Duration>,
+    ) -> (PollResult, bool) {
         let clock = PollClock::new(timestamp, device.poll_clock());
         self.inner.now = timestamp;
 
@@ -635,22 +652,30 @@ impl Interface {
                 PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
             if should_yield() {
-                if ingress_yield_skips_egress {return res;}
+                if ingress_yield_skips_egress {return (res, false);}
                 break;
             }
         }
 
         // Process egress using a fresh epoch rather than the old RX entry time.
         let timestamp = clock.now().max(self.inner.now);
+        let mut last_probe = timestamp;
         loop {
             match self.poll_egress(timestamp, device, sockets) {
                 PollResult::None => break,
                 PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
             if should_yield() { break; }
+            if let Some(interval) = probe_interval {
+                let now = clock.now().max(last_probe);
+                if now - last_probe >= interval {
+                    last_probe = now;
+                    if device.poll_rx_ready() { return (res, true); }
+                }
+            }
         }
 
-        res
+        (res, false)
     }
 
     /// Transmit packets queued in the sockets.
