@@ -96,3 +96,11 @@ done
 - `3456aa3` 增加可配置 `QTCP_LAB_FEC_READY_BATCHES`、`QTCP_LAB_FEC_READY_AGE_US` 和队列年龄统计，默认 4 个批（32 个源）无 age 上限不变。独立 1GiB 2-seed A/B：默认 body 328.69/308.00，32批+30ms 新鲜度 305.97/311.26；steady 353.77/321.70 vs 314.64/337.63；双端 CPU s/GiB 39.98/42.51 vs 42.19/41.78。默认进入规划 8.68/9.47MB，平均年龄 31.1/27.5ms，最大 368.84/347.12ms；新鲜度试验 35.04/30.08MB，平均 11.2/11.4ms，最大 <30ms，过期丢弃 16.36/19.25MB，队列满仍丢 90.92/92.65MB。接收恢复 1.63/1.69→4.13/3.14MB，但吞吐无稳定收益，**不改默认**。全部长度及 SHA 通过。
 - `4543772` 增加 `FEC-SOURCES`，按可用、已消费、真实缺口、已接收但非驻留、非法计数；同一源可能多次查询，不能当作独立丢包概率。真实 SSD 源非驻留被当作 erasure，当前不触发同步读取。新诊断先看此占比，再决定是否优化冷源供给；保留普通流和真实准入验证。不扩大默认冗余、不推送、不部署。
 - 复现日志：既有 Sandbox 路径下 `ssdfec25-mtu-dot-sched-*-16-10-fec-dot`、`ssdfec25-mtu-dot-observe-*-16-10-fec-obs`、`ssdfec25-mtu-dot-age-*-16-10-fec-age4`/`fec-age32`、`ssdfec25-mtu-dot-source-*-16-10-fec-src*`。新增的实验脚本 `mturun-dot-rx` 仅增加 RX_DELAY_MS 参数，默认10；其它配置不变。25 项 FEC crate 测试、2 联合消元实验、1125 核心测试通过。
+
+### 接收端 FEC 冷源验证和热缓存预研
+
+`4543772` 同拓扑源查询计数：9271/32批+30ms age，1GiB，resident=29201、consumed=293、gap=39658、known-cold=9289，恢复3.58MB，body300.09/steady304.50；9272/4批默认，resident6431、consumed901、gap19093、known-cold9520，恢复1.56MB，body308.17/steady333.68。已知但非驻留分别占 resident+cold 的24.1%和59.7%，查询非独立包数（不能解释为实际丢包）。用 `mturun-dot-rx` 仅 RX delay 10→30ms：body320.18/317.09、steady336.39/341.57、双端 CPU s/GiB 42.67/41.59（10ms 为44.22/42.57），恢复4.09/1.63MB；接收进程 VmHWM 85,252→103,744 KiB /90,460→105,268 KiB；未采纳默认。
+
+`f0f4251` 实验：只缓存已成功准入并写入存储的、此前高水位之前实际填洞的旧字节；绝对流偏移、限额4MiB/有效100ms，不缓存新高水位的初发，不碰 ACK/SACK/窗口、真实缺口不伪造、不发起同步 I/O。只在冷源或已消费的源查询时尝试缓存，源 CRC 和认证仍验证。默认关闭。实测 body322.72/325.31、steady337.17/343.66，恢复3.93/1.93MB；但 5ms 抖动使“早于当前最高”也覆盖接近全部1GiB，额外复制1.058/1.062GB，RX VmHWM108,604/97,280 KiB，不能直接采纳。`035e36f` 改以短期延迟高水位筛掉年轻乱序（1ms桶、保守时间戳），单独配置 `QTCP_LAB_FEC_RECENT_GAP_MIN_AGE_US=30000`；其它 knobs `QTCP_LAB_FEC_RECENT_GAP_KIB=4096 QTCP_LAB_FEC_RECENT_GAP_AGE_US=100000`。`cbe3925` `FEC-PENDING` 为实际发送包数/计划至发出累计微秒/最大微秒/已改变几何而未记入确认行数。该等待不等于 staging age，测完再考虑是否需要丢掉过龄 parity。
+
+日志 `ssdfec25-mtu-dot-source-*-16-10-fec-rx30-*`、`ssdfec25-mtu-dot-gapcache-*-16-10-fec-gap4m-*`、`ssdfec25-mtu-dot-maturegap-*-16-10-fec-mature4m-*`。所有运行均完整 SHA；本地1127核心测试3 skipped，25 FEC crate + 2例子。实验都在 SSD 分支、未推送。
