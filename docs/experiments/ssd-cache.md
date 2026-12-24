@@ -413,3 +413,23 @@ from roughly 1,266 (64 KiB) to 449 (256 KiB) to 112 (1 MiB); logical
 read bytes actually increased (~83, 118, 117 MB) rather than decreasing.
 Demand wait fell to ~0.41 s at 1 MiB. These are short one-seed screening
 results, not a performance gate; paired longer controls are required.
+
+Paired 128 MiB direct whole-cache block size results (200 Mbit/s target,
+300 ms RTT, 10% loss, same 4 MiB staging and 4 MiB repair cache):
+1 MiB 145.92/146.44 Mbit/s, 2 MiB 120.25/121.56, RAM 168.13/168.17.
+2 MiB whole thrashes the two-block cache (~960 MB read each trial);
+1 MiB read ~261–272 MB. Every leg verified full SHA.
+
+An optional middle ground `QTCP_LAB_TIERED_TX_CACHE_UNCONFIRMED=1`:
+when a block already needs an actual declared-loss read, retain its other
+currently unconfirmed payload too, instead of the entire block. Fully
+SACKed bytes need not take hot space. Only actually declared loss can
+trigger another block prefetch; all dispatch still rechecks current
+RACK decisions. The original file bytes stay until cumulative ACK.
+RTO clearing the advisory scoreboard can require a new read. In the
+one-seed 64 MiB direct smoke, 1 MiB unconfirmed/whole achieved
+145.85/147.58 Mbit/s, read ~65/117 MB, and sampled sender RSS ~27/30 MiB.
+2 MiB unconfirmed achieved 154.82 Mbit/s, ~124 MB logical reads;
+256 KiB unconfirmed 132.71 Mbit/s, ~63 MB reads. This is a testable
+tradeoff between strict selected-only and full-block caching; strict
+selected-only remains the default. Paired confirmation pending.

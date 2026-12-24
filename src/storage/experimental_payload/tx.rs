@@ -47,6 +47,7 @@ pub struct TxQueue {
     cache_bytes: usize,
     repair_budget: usize,
     whole_cache: bool,
+    cache_unconfirmed: bool,
     waiting: bool,
     failed: bool,
     spill_bytes: u64,
@@ -94,6 +95,7 @@ impl TxQueue {
             cache_bytes: 0,
             repair_budget: cfg.hot_bytes,
             whole_cache: false,
+            cache_unconfirmed: false,
             waiting: false,
             failed: false,
             spill_bytes: 0,
@@ -233,6 +235,9 @@ impl TxQueue {
         self.whole_cache = whole;
         Ok(())
     }
+    pub fn set_cache_unconfirmed(&mut self, enable: bool) {
+        self.cache_unconfirmed = enable;
+    }
     pub fn set_pressure_only(&mut self, enable: bool) {
         self.pressure_only = enable;
     }
@@ -364,7 +369,7 @@ impl TxQueue {
     }
     #[cfg(test)]
     pub fn request(&mut self, offset: usize, requested: usize, others: &[(usize, usize)]) {
-        self.request_batch(offset, requested, |_, _| others.to_vec())
+        self.request_batch(offset, requested, |_, _, _| others.to_vec())
     }
     /// Submit the demanded cold block immediately, followed by only
     /// currently declared loss in later cold blocks within the existing
@@ -373,7 +378,7 @@ impl TxQueue {
         &mut self,
         offset: usize,
         requested: usize,
-        mut losses: impl FnMut(usize, usize) -> Vec<(usize, usize)>,
+        mut losses: impl FnMut(usize, usize, bool) -> Vec<(usize, usize)>,
     ) {
         if self.bytes(offset, requested).is_some() {
             return;
@@ -396,7 +401,7 @@ impl TxQueue {
         }
         let lo = start.saturating_sub(self.base) as usize;
         let hi = (start + len as u64 - self.base) as usize;
-        let mut ranges = self.block_ranges(start, len, &losses(lo, hi));
+        let mut ranges = self.block_ranges(start, len, &losses(lo, hi, self.cache_unconfirmed));
         ranges.push((p, p + requested.min(len - p)));
         if !self.submit_block(start, ranges) {
             self.demand = None;
@@ -419,7 +424,7 @@ impl TxQueue {
             let len = b.len;
             let lo = next.saturating_sub(self.base) as usize;
             let hi = (next + len as u64 - self.base) as usize;
-            let parts = losses(lo, hi);
+            let parts = losses(lo, hi, false);
             if parts.is_empty()
                 || parts
                     .iter()
@@ -427,7 +432,11 @@ impl TxQueue {
             {
                 continue;
             }
-            let ranges = self.block_ranges(next, len, &parts);
+            let ranges = if self.cache_unconfirmed {
+                self.block_ranges(next, len, &losses(lo, hi, true))
+            } else {
+                self.block_ranges(next, len, &parts)
+            };
             if ranges.is_empty() {
                 continue;
             }
@@ -708,7 +717,7 @@ mod tests {
         .unwrap();
         assert_eq!(q.append(b"abcdefgh12345678"), 16);
         until(&mut q, |q| q.hot_blocks == 0);
-        q.request_batch(1, 1, |lo, hi| {
+        q.request_batch(1, 1, |lo, hi, _| {
             [(4, 6), (9, 11)]
                 .into_iter()
                 .filter(|&(a, b)| a < hi && b > lo)
@@ -770,7 +779,7 @@ mod tests {
         .unwrap();
         assert_eq!(q.append(b"abcdefgh12345678"), 16);
         until(&mut q, |q| q.hot_blocks == 0);
-        q.request_batch(0, 1, |lo, _| vec![(lo, lo + 1)]);
+        q.request_batch(0, 1, |lo, _, _| vec![(lo, lo + 1)]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !q.failed() {
             q.service(16, Some(300));
@@ -809,6 +818,37 @@ mod tests {
         until(&mut q, |q| q.stats()[3] == 16);
         assert!(q.bytes(8, 8).is_none());
         assert_eq!(q.bytes(16, 8), Some(&b"ABCDEFGH"[..]));
+    }
+    #[test]
+    fn unconfirmed_control_keeps_future_repair_bytes_without_prefetching_nonloss_blocks() {
+        let mut q = TxQueue::new(
+            Config {
+                logical_bytes: 32,
+                hot_bytes: 16,
+                block_bytes: 8,
+                delay_threshold_ms: 10,
+            },
+            Worker::spawn(
+                Store::new(RamBackend::new(40).unwrap()),
+                Pending { ops: 4, bytes: 32 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        q.set_cache_unconfirmed(true);
+        assert_eq!(q.append(b"abcdefgh12345678"), 16);
+        until(&mut q, |q| q.hot_blocks == 0);
+        q.request_batch(1, 1, |lo, _, unconfirmed| match (lo, unconfirmed) {
+            (0, true) => vec![(1, 2), (4, 6)],
+            (0, false) => vec![(1, 2)],
+            (8, true) => vec![(8, 16)],
+            _ => vec![],
+        });
+        assert_eq!(q.reads.len(), 1);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(4, 2), Some(&b"ef"[..]));
+        assert_eq!(q.bytes(0, 1), None);
+        assert_eq!(q.stats(), [16, 0, 3, 16, 8]);
     }
     #[test]
     fn whole_extent_control_uses_one_read_for_new_later_loss() {

@@ -528,11 +528,18 @@ impl Engine {
     /// selects again against the current RACK/SACK state.
     #[cfg(feature = "std")]
     pub(super) fn storage_repair_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize)->Vec<(usize,usize)>{
+        self.storage_read_ranges(ack,lo,hi,false)
+    }
+    /// Optional cache policy: when a block is already being read for a
+    /// declared loss, keep its other *unconfirmed* bytes too. This does not
+    /// authorize retransmission or schedule reads of other unconfirmed blocks.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_read_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize,unconfirmed:bool)->Vec<(usize,usize)>{
         if self.until.is_some() || lo>=hi{return Vec::new()}
         let left=ack+lo;let right=ack+hi;
         self.tx.iter().skip(self.tx.partition_point(|s|s.hi<=left))
             .take_while(|s|s.lo<right)
-            .filter(|s|s.lost&&!s.sacked)
+            .filter(|s|!s.sacked&&(unconfirmed||s.lost))
             .map(|s|(s.lo.max(left)-ack,s.hi.min(right)-ack)).collect()
     }
 
