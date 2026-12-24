@@ -162,6 +162,10 @@ impl Tuning {
                     .parse()
                     .expect("invalid FEC loss");
                 let mut config = qtcp_repair_fec_experiment::sender::sliding::SlidingConfig::default();
+                if let Ok(value)=std::env::var("QTCP_LAB_FEC_SUCCESS") {config.batch.repair_success_probability=value.parse().expect("invalid FEC success target");}
+                if let Ok(value)=std::env::var("QTCP_LAB_FEC_WINDOW_SOURCES") {config.window_sources=value.parse().expect("invalid FEC window");}
+                if let Ok(value)=std::env::var("QTCP_LAB_FEC_STRIDE_SOURCES") {config.batch.max_sources=value.parse().expect("invalid FEC stride");}
+                if let Ok(value)=std::env::var("QTCP_LAB_FEC_REFERENCE_SOURCES") {config.reference_sources=value.parse().expect("invalid FEC reference group");}
                 if let Ok(depth) = std::env::var("QTCP_LAB_FEC_READY_BATCHES") {
                     config.batch.max_ready_batches = depth.parse().expect("invalid FEC batch queue depth");
                 }
@@ -174,7 +178,8 @@ impl Tuning {
                     let delay=delay.parse().expect("invalid FEC RX deferral");
                     let age=std::env::var("QTCP_LAB_FEC_RX_DEFER_AGE_US").expect("FEC RX deferral age required").parse().expect("invalid FEC RX deferral age");
                     let kib=std::env::var("QTCP_LAB_FEC_RX_DEFER_KIB").expect("FEC RX deferral memory required").parse::<usize>().expect("invalid FEC RX deferral memory");
-                    assert!(s.set_lab_fec_rx_defer(delay,age,kib.checked_mul(1024).unwrap()));
+                    let work=std::env::var("QTCP_LAB_FEC_RX_DEFER_WORK_US").ok().map(|v|v.parse().expect("invalid FEC decode work quantum")).unwrap_or(200);
+                    assert!(s.set_lab_fec_rx_defer(delay,age,kib.checked_mul(1024).unwrap(),work));
                 }
                 if let Ok(groups) = std::env::var("QTCP_LAB_FEC_RX_GROUPS") {
                     let groups = groups.parse().expect("invalid FEC RX group limit");

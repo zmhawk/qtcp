@@ -130,17 +130,18 @@ struct DeferredRx {
     delay: Duration,
     age: Duration,
     budget: usize,
+    work_us: u64,
     queued: VecDeque<(Instant, Vec<u8>)>,
     bytes: usize,
     last_service: Option<Instant>,
-    // queued, full, expired, processed, peak bytes
-    stats: [u64; 5],
+    // queued, full, expired, processed, peak bytes, peak batch, peak work us
+    stats: [u64; 7],
 }
 impl DeferredRx {
-    fn new(delay: Duration, age: Duration, budget: usize) -> Self {
-        Self { delay, age, budget, queued: VecDeque::new(), bytes: 0, last_service: None, stats:[0;5] }
+    fn new(delay: Duration, age: Duration, budget: usize, work_us:u64) -> Self {
+        Self { delay, age, budget, work_us, queued: VecDeque::new(), bytes: 0, last_service: None, stats:[0;7] }
     }
-    fn reset(&mut self) { *self = Self::new(self.delay,self.age,self.budget); }
+    fn reset(&mut self) { *self = Self::new(self.delay,self.age,self.budget,self.work_us); }
     fn expire(&mut self, now: Instant) {
         while self.queued.front().is_some_and(|(t,_)| now >= *t + self.age) {
             let (_,v)=self.queued.pop_front().unwrap(); self.bytes-=v.len(); self.stats[2]+=1;
@@ -156,9 +157,10 @@ impl DeferredRx {
         let t=self.queued.front()?.0 + self.delay;
         Some(self.last_service.map_or(t,|last|t.max(last+Duration::from_micros(1))))
     }
-    fn take_due(&mut self, now: Instant) -> Option<Vec<u8>> {
+    fn take_due(&mut self, now: Instant, first: bool) -> Option<Vec<u8>> {
         self.expire(now);
-        if self.deadline()? > now {return None;}
+        if first { if self.deadline()? > now {return None;} }
+        else if self.queued.front()?.0+self.delay > now { return None; }
         let (_,v)=self.queued.pop_front()?; self.bytes-=v.len(); self.last_service=Some(now); self.stats[3]+=1; Some(v)
     }
 }
@@ -397,12 +399,12 @@ impl Socket<'_> {
         c.rx = OnlineReceiver::new(c.rx_limits);
         true
     }
-    pub fn set_lab_fec_rx_defer(&mut self, delay_us: u64, age_us: u64, bytes: usize) -> bool {
-        if self.state != State::Closed || delay_us == 0 || age_us <= delay_us || bytes == 0 { return false; }
+    pub fn set_lab_fec_rx_defer(&mut self, delay_us: u64, age_us: u64, bytes: usize, work_us:u64) -> bool {
+        if self.state != State::Closed || delay_us == 0 || age_us <= delay_us || bytes == 0 || work_us == 0 { return false; }
         let Some(c) = self.fec_carrier.as_mut() else { return false; };
-        c.deferred_rx=Some(DeferredRx::new(Duration::from_micros(delay_us),Duration::from_micros(age_us),bytes)); true
+        c.deferred_rx=Some(DeferredRx::new(Duration::from_micros(delay_us),Duration::from_micros(age_us),bytes,work_us)); true
     }
-    pub fn lab_fec_rx_defer_stats(&self) -> Option<([u64;5],usize)> {
+    pub fn lab_fec_rx_defer_stats(&self) -> Option<([u64;7],usize)> {
         let q=self.fec_carrier.as_ref()?.deferred_rx.as_ref()?; Some((q.stats,q.bytes))
     }
     pub(super) fn fec_rx_poll(&self, now: Instant) -> PollAt {
@@ -415,11 +417,26 @@ impl Socket<'_> {
         if self.state != State::Established {return None;}
         let mut c=self.fec_carrier.take()?;
         let result=(|| {
-            let frame=c.deferred_rx.as_mut()?.take_due(now)?;
             let tuple=self.tuple?;
             let ip=IpRepr::new(tuple.remote.addr,tuple.local.addr,IpProtocol::Tcp, TCP_HEADER_LEN, self.hop_limit.unwrap_or(64));
             let repr=TcpRepr{src_port:tuple.remote.port,dst_port:tuple.local.port,control:TcpControl::Fec,seq_number:TcpSeqNumber(0),ack_number:None,window_len:0,window_scale:None,max_seg_size:None,sack_permitted:false,sack_ranges:[None,None,None],timestamp:None,payload:&[]};
-            self.fec_decode_frame(&mut c,now,&ip,&repr,&frame)
+            let work_us=c.deferred_rx.as_ref()?.work_us;
+            let begin=std::time::Instant::now();
+            let mut count=0u64;
+            let mut admitted=false;
+            // At most one work quantum per cooperative poll epoch. Ordinary
+            // ingress/egress and the application regain the lock between
+            // quanta; a single decode may itself take longer than the budget.
+            loop {
+                let Some(frame)=c.deferred_rx.as_mut()?.take_due(now,count==0) else {break;};
+                count+=1;
+                admitted |= self.fec_decode_frame(&mut c,now,&ip,&repr,&frame).unwrap_or(false);
+                if begin.elapsed().as_micros() >= u128::from(work_us) {break;}
+            }
+            let q=c.deferred_rx.as_mut()?;
+            q.stats[5]=q.stats[5].max(count);
+            q.stats[6]=q.stats[6].max(begin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+            admitted.then(||self.ack_reply(&ip,&repr))
         })();
         self.fec_carrier=Some(c); result
     }
@@ -522,12 +539,12 @@ impl Socket<'_> {
         let result = (|| {
             let Some(frame) = c.verify(repr.payload) else { c.rx_errors[0] += 1; return None; };
             if let Some(q)=&mut c.deferred_rx { q.enqueue(cx.now(),frame); return None; }
-            self.fec_decode_frame(&mut c,cx.now(),ip,repr,frame)
+            self.fec_decode_frame(&mut c,cx.now(),ip,repr,frame)?.then(||self.ack_reply(ip,repr))
         })();
         self.fec_carrier = Some(c);
         result
     }
-    fn fec_decode_frame(&mut self,c:&mut Carrier,now:Instant,ip:&IpRepr,repr:&TcpRepr,frame:&[u8])->Option<(IpRepr,TcpRepr<'static>)> {
+    fn fec_decode_frame(&mut self,c:&mut Carrier,now:Instant,ip:&IpRepr,repr:&TcpRepr,frame:&[u8])->Option<bool> {
             let (_, origin) = c.origin?;
             let consumed = c.rx_read;
             let capacity = self.recv_capacity() as u64;
@@ -556,7 +573,7 @@ impl Socket<'_> {
             }
             // The interface can send only one reply for this input. Do not
             // generate intermediate phantom ACKs or re-advertise window.
-            admitted.then(|| self.ack_reply(ip, repr))
+            Some(admitted)
     }
     pub(super) fn fec_refresh(
         &mut self,
@@ -835,15 +852,15 @@ mod tests {
     use super::*;
     #[test]
     fn deferred_rx_respects_delay_budget_age_and_one_job_per_poll_epoch() {
-        let mut q=DeferredRx::new(Duration::from_millis(5),Duration::from_millis(30),8);
+        let mut q=DeferredRx::new(Duration::from_millis(5),Duration::from_millis(30),8,200);
         q.enqueue(Instant::ZERO,b"abcd"); q.enqueue(Instant::ZERO,b"efgh"); q.enqueue(Instant::ZERO,b"x");
-        assert!(q.take_due(Instant::from_millis(4)).is_none());
-        assert_eq!(q.take_due(Instant::from_millis(5)),Some(b"abcd".to_vec()));
-        assert!(q.take_due(Instant::from_millis(5)).is_none());
-        assert_eq!(q.take_due(Instant::from_millis(6)),Some(b"efgh".to_vec()));
+        assert!(q.take_due(Instant::from_millis(4),true).is_none());
+        assert_eq!(q.take_due(Instant::from_millis(5),true),Some(b"abcd".to_vec()));
+        assert!(q.take_due(Instant::from_millis(5),true).is_none());
+        assert_eq!(q.take_due(Instant::from_millis(6),true),Some(b"efgh".to_vec()));
         q.enqueue(Instant::from_millis(7),b"xyz");
-        assert!(q.take_due(Instant::from_millis(37)).is_none());
-        assert_eq!(q.stats,[3,1,1,2,8]);
+        assert!(q.take_due(Instant::from_millis(37),true).is_none());
+        assert_eq!(q.stats,[3,1,1,2,8,0,0]);
     }
     #[test]
     fn recent_gap_cache_only_copies_admitted_earlier_holes_and_expires() {
