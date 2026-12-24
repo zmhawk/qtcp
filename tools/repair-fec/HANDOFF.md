@@ -1,0 +1,90 @@
+# SSD Cache 上的 QTCP 重传 FEC
+
+- updated: 2026-12-25T00:51:44+08:00
+- updated_by: codex/gpt-6.2-sol
+
+## 基线与边界
+
+工作树 `~/Developer/homelab/smoltcp-ssd-repair-fec`，分支 `experiments/ssd-repair-fec` 从 `experiments/ssd-cache` 的 `8d82e07` 直接派生。旧树 `experiments/repair-fec` 的 `dec7edd:tools/repair-fec/HANDOFF.md` 仅作历史参考。保留传统可撤销 SACK，发送端未累计确认的字节仍可重读。磁盘读取挂起时仍允许有额度的驻留修复和新数据先行。接收端仅在真实数据已驻留且重组表确认覆盖时提供解码源，冷块按缺失处理，恢复和普通包共用接收存储与重组准入。
+
+实验特性 `repair-fec-experiment` 需双端显式启用。只有成功发出的普通重传能进入保护队列。固定经典 GF8、W32、步长 8、累计目标 0.9999、共享随机密钥 HMAC-SHA256、计入 pacing 和在途预算。实验替换原额外副本策略，保留普通恢复。未提高冗余或放大重组表。v2 帧采用 64 位基址和有溢出检查的 32 位相对偏移。MTU 1400 时原格式的有效 MSS 上限仅 866，旧版结果不能用于同 MSS 对照。
+
+## 先查接收路径
+
+移植前在 SSD 基线加入时间戳，种子 9272，128 MiB，TX/RX 窗口 128/256 MiB。以下为同一组短诊断，含旧 veth 路径和观测开销。网卡指 Sandbox 接收端 veth。时延只统计能唯一匹配的事件，末尾抓包块可能不完整。
+
+|重组槽|峰值区间|普通格式重复字节 / 新字节|网卡到 TCP P99 ms|TCP 到准入 P99 µs|ACK 构造到出接口 P99 ms|
+|---:|---:|---:|---:|---:|---:|
+|8192|3894|16.67%|96.26|35.72|1.43|
+|16384|4739|25.38%|262.29|66.96|1.60|
+|32768|4423|23.62%|162.90|59.51|1.66|
+
+三档均无表满、存储拒绝或部分裁剪，窗口外数据均在累计 ACK 之前。抓包中未观察到接收网卡已见但接收端尚未发出覆盖 ACK/SACK 就重发的字节。普通格式可能含原副本策略。最大可见等待在进入 TCP 处理之前，短跟踪无法进一步拆分内核排队、CPU 调度和 reactor 工作量。没有证据把旧树的 8192 槽瓶颈直接套用到这里。旧拓扑即使注入 0% 丢包也有额外 veth 丢弃，原始吞吐作废。
+
+## 无跟踪单流复测
+
+Sandbox 两个 vCPU 内运行隔离网络命名空间。固定 1000 Mbps，H2 + mTLS，正向 130 ms 加 20 ms、5 ms 抖动、1% 乱序，反向 150 ms 无损。中间链路 2000 Mbps。veth 启用 NAPI 路径并把 GRO 上限降至 64 字节，禁用 TSO/GSO。两端核对 RX-PEER-MSS 960。重组表 8192，H2 窗口 256 MiB。Sandbox 根盘非保留可用空间约 184 MiB，早期大窗口运行曾耗尽非保留空间，临时文件释放后恢复。正式对照统一使用 TX/RX 各 80 MiB。两端 direct I/O 各 4 路，TX 热区和修复缓存各 16 MiB、块 1 MiB，RX 块 64 KiB、预读 1 MiB。所有组保留同一 SSD 异步重传读取策略。
+
+每次 1 GiB，客户端校验完整长度及 SHA-256 `d43988f92a12c80b670168271244094059cd55f149b352930a519550c1136e2b`。base 使用传统副本，fec 配置固定丢包估计 0.1，包括 0% 对照。正文从首个 64 KiB 后计，稳态从首次满 10 秒的采样点至结束，CPU 是两个隧道进程整次传输的 CPU 秒之和除以实收 GiB。
+
+以下为 `e503e53` 的完整对照。每个种子和配置各一次，反转两组的执行次序。8 次均通过 SHA，未观察到链路额外丢弃、GRO 合包、套接字队列丢弃、重组表满或发送日志回退。
+
+|丢包|种子|组别|正文 Mbps|稳态 Mbps|CPU 秒/GiB|RX 冷队首等待 s|TX 读等待 s|
+|---:|---:|---|---:|---:|---:|---:|---:|
+|10%|9271|base|349.9|359.2|38.55|2.08|1.92|
+|10%|9271|fec|328.9|341.9|39.46|2.73|2.03|
+|10%|9272|base|341.8|359.9|38.84|2.33|2.33|
+|10%|9272|fec|321.9|343.3|39.77|2.10|2.17|
+|0%|9271|base|373.2|400.8|35.54|10.69|0.60|
+|0%|9271|fec|377.7|403.7|35.36|11.86|0.69|
+|0%|9272|base|372.0|399.1|35.76|11.00|0.76|
+|0%|9272|fec|378.3|406.5|35.49|9.58|0.69|
+
+10% 丢包时平均稳态从 359.55 降至 342.60 Mbps，降幅 4.7%。FEC-STAGING 周期快照显示两个种子分别捕获 135697429 和 127254460 字节普通重传，93.42% 和 92.82% 因可选队列满而放弃保护，进入规划的只有 8914310 和 9111978 字节。接收端分别报告恢复 1855797 和 1634902 字节。这些是最后可见累计值。可选队列满不丢普通重传，0.9999 只是规划目标。两组替换了副本策略，不能单独归因于编解码开销。
+
+零注入仍有抖动和乱序。RX 冷队首等待表示连续数据已经到齐、应用在等驻留的累计时间，可与传输及其他工作重叠。此前 `ssdfec25-mtu-v2-9272-16-0-fec/run.log` 出现 fallback 原因 2，随后每约 10 秒只交付 64 KiB，人工中止，未计入结果。独立回归测试证实延迟快速重传能从 3 字节头记录跨入后续 5 字节。修复按当前 RACK 记录截断，保留原校验和普通重传。原停滞日志不足以唯一确定触发路径，需继续长跑观察。
+
+## 修正 veth 后的接收路径复核
+
+`e503e53` 的 8192 槽基线另做两次 128 MiB 短跟踪，日志为 `ssdfec25-mtu-head-{9271,9272}-2-10-trace/run.log`，本机 `/tmp/ssd25/ssd-mtu-head-*-2-10-trace/` 保留双向元数据和 events，均完成 SHA，抓包环丢弃为零。按种子 9271、9272 顺序，峰值区间 3568、3541，表满及存储拒绝均为零，重复字节占新字节 14.15%、15.37%。网卡至 TCP 的 P99 为 224.09、174.55 ms，TCP 至准入为 40.05、40.95 µs，构造 ACK 至出接口为 1.62、1.07 ms。
+
+网卡已见且尚无接收端覆盖 ACK/SACK 的重发量为 0、320 字节。9272 的首包序号 2853587655，长度 960，接收窗口仅接纳前 640 字节，首个 SACK 右边界 2853588295。按抓包区间复核，重发的未确认部分恰为其后 320 字节，重传时整段获准入。这里不应提前确认被裁掉的后缀。跟踪会增加排队时延，不能把短跟踪的 P99 推广到无跟踪长传输。
+
+## CPU 对照与下一步
+
+同一网络条件、文件和种子，另做 4 次完整 1 GiB 校验。按正文实收匹配，QTCP + FEC 两组均为 198.4 Mbps，双端 CPU 为 56.27、57.72 秒/GiB。Hy2 为 201.1、196.8 Mbps，46.96、46.70 秒/GiB。QTCP 应用上限 200 Mbps，Hy2 下行配置 500 Mbps、应用上限 320 Mbps。两者的启动曲线、包格式、缓存路径和限速设置不同，只作相近正文吞吐下的进程 CPU 参考，不能推断纯 FEC 增量。
+
+先保留 SSD 基线。下一轮分开统计 FEC 因普通修复优先、pacer、在途额度、存储未完成及空计划退避而等待的时间，尤其核查 `fec_next` 在没有可发包时推迟一个 RTT 的分支。限速到约 200 Mbps 后可选队列满比例降到 25.69% 和 17.08%，说明需要结合调度余量分析。不要直接加冗余。基础路径优先把 RX 冷队首等待与各秒应用停顿、预读完成时间对齐，并复核快速重传修复在更长传输下的稳定性。
+
+## 复现与排障
+
+Sandbox 目录 `/var/tmp/qtcp-perf-78fc0f1-20261223/hy2cpu24`。网络命名空间必须空闲，串行执行。目录中的 `mturun` 和 `mtumeasure` 设置上述参数、临时证书和临时 SSD 文件，使用已有的 `qtcp-layer-long-http.py` 与 `qtcp-layer-long-profile-client.py`。后者仅在长度和完整 SHA-256 断言均通过后写入 verified_bytes。原始文件为 `/dev/shm/rxlab25/blob`，64 MiB 乘 16 次并带周期标记。如 tmpfs 已清理，需重新生成一次随机文件并在所有组复用，SHA 会变化。二进制位于 `/tmp/ssdfec25/ssdfec-head`。不要将这些实验参数用于部署。
+
+本机从仓库根目录运行以下检查。当前机器用 `bash /tmp/ssdtmpbuild 8192 head` 交叉编译 Linux musl 并复制到 Sandbox 的临时实验目录，依赖本机缓存。通用构建命令为 `SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT=8192 cargo build --offline --release --features repair-fec-experiment --example qtcp_tunnel`。
+
+```sh
+cargo test --offline --features repair-fec-experiment --lib --test hosted_release_defaults --test irrevocable_sack
+cargo test --offline --manifest-path tools/repair-fec/Cargo.toml --all-targets
+python3 -B tools/repair-fec/tools/trace_analysis.py --test
+python3 -B tools/repair-fec/tools/test_admission.py
+python3 -B tools/repair-fec/tools/admission.py /tmp/ssd25/*-9272-2-10-trace1
+```
+
+Sandbox 中以下示例使用新后缀以保留原始日志。先检查根盘余量和现有命名空间。若测试中断，检查子进程及实验空间清理情况。
+
+```sh
+cd /var/tmp/qtcp-perf-78fc0f1-20261223/hy2cpu24
+df -h .
+ip netns list
+for seed in 9271 9272; do
+  for loss in 10 0; do
+    sudo bash mturun head "$seed" 16 "$loss" base2
+    sudo bash mturun head "$seed" 16 "$loss" fec2
+  done
+  sudo bash mturun head "$seed" 2 10 trace2
+  sudo bash mturun head "$seed" 16 10 feccpu2 1000 200
+  sudo bash mturun hy2 "$seed" 16 10 cpu2 500 320
+done
+```
+
+原始日志相对路径为 `ssdfec25-mtu-head-{9271,9272}-16-{0,10}-{base,fec}/run.log`，另有 `ssdfec25-mtu-head-*-16-10-feccpu/run.log` 和 `ssdfec25-mtu-hy2-*-16-10-cpu/run.log`。移植前跟踪在 `ssdfec25-{8192,16384,32768}-9272-2-10-trace1/run.log`，本机 `/tmp/ssd25/` 下保留原始抓包、events 和 report.json。复查时分别检查两端 RX-PEER-MSS、链路丢弃、rx_queue、gro_records、rx_assembler_drops、fallback 和完整校验，勿把 netem 指定丢包与额外丢弃相加。

@@ -1,5 +1,7 @@
 # First real network evaluation of repair-only FEC
 
+> Historical non-SSD experiment. The old W32 layout caps FEC MSS at 866 for a 1400-byte tunnel MTU even when configured for 960. Do not use these figures as a matched-MSS comparison. See [HANDOFF.md](HANDOFF.md).
+
 Local experimental branch only, no remote publication or production
 configuration. All transfers used the user's isolated two-vCPU Sandbox,
 both endpoints on the same guest, veth/netns test topology, offloads off,

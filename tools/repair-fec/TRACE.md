@@ -1,14 +1,5 @@
 # Header-only repair trace diagnosis
 
-See HANDOFF.md for the current findings, exact trace locations, reproduction
-and next steps. The trace captures only header-derived metadata in isolated
-namespaces, not TCP payloads. Use the v3 capture with both receiver egress
-ACK/SACK and sender ingress ACK/SACK, not the superseded v1 ingress-only
-capture. The analyzer distinguishes data that has appeared on the receiver
-wire from data actually acknowledged; neither wire arrival nor a particular
-repeated IP ID proves the socket accepted a packet. This matters especially
-for controlled irreversible SACK. All traces in the 2026-12-25 diagnosis
-verified complete content. The capture tool itself reported zero ring drops;
-a few packets may remain in the final partially retired ring block. The
-additional observation load makes these diagnostic runs unsuitable for
-claiming steady-state throughput improvements.
+See [HANDOFF.md](HANDOFF.md) for SSD results and log paths. Run `python3 -B tools/repair-fec/tools/admission.py DIRECTORY` on a short no-GSO client capture containing `receiver.bin` and `events`. Use v3 captures on both endpoints to separate ACK emission from delivery. Wire arrival alone cannot establish admission. The SSD branch uses traditional renegable SACK.
+
+The timestamps distinguish reactor processing, receive admission, ACK construction, device handoff and completion of the send syscall. A packet can appear on the wire before the syscall returns. Ambiguous repeated tuples are omitted from latency percentiles. The final partially filled capture block can be missing even with zero reported ring drops. Keep instrumentation off for throughput runs.
