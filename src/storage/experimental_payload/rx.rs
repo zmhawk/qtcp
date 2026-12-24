@@ -42,7 +42,10 @@ pub struct RxQueue {
     cold: usize,
     releases: VecDeque<ExtentId>,
     writing: Option<(RequestId, u64)>,
-    reading: Option<(RequestId, u64, ExtentId)>,
+    reads: Vec<(RequestId, u64, ExtentId)>,
+    cold_index: BTreeSet<u64>,
+    loaded: usize,
+    read_ahead_bytes: usize,
     failed: bool,
     spill_bytes: u64,
     read_bytes: u64,
@@ -79,7 +82,10 @@ impl RxQueue {
             cold: 0,
             releases: VecDeque::new(),
             writing: None,
-            reading: None,
+            reads: Vec::new(),
+            cold_index: BTreeSet::new(),
+            loaded: 0,
+            read_ahead_bytes: cfg.block_bytes,
             failed: false,
             spill_bytes: 0,
             read_bytes: 0,
@@ -102,7 +108,7 @@ impl RxQueue {
             && self.ready == 0
             && self.blocks.is_empty()
             && self.writing.is_none()
-            && self.reading.is_none()
+            && self.reads.is_empty()
             && !self.failed
     }
     pub fn stats(&self) -> [u64; 6] {
@@ -232,14 +238,58 @@ impl RxQueue {
                 .get(&self.head())
                 .is_some_and(|b| !matches!(b.data, Data::Cold(_)))
     }
+    pub fn set_read_ahead(&mut self, bytes: usize) -> io::Result<()> {
+        if bytes < self.cfg.block_bytes || bytes > self.cfg.logical_bytes || !self.pristine() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.read_ahead_bytes = bytes;
+        Ok(())
+    }
+    fn pending_read(&self, key: u64) -> bool {
+        self.reads.iter().any(|(_, k, _)| *k == key)
+    }
     pub fn needs_read(&self) -> bool {
         self.ready != 0
             && !self.failed
-            && self.reading.is_none()
-            && self
+            && !self.pending_read(self.head())
+            && self.cold_index.contains(&self.head())
+    }
+    fn next_read(&self) -> Option<u64> {
+        if self.failed
+            || self.ready == 0
+            || self.loaded + self.reads.len() >= self.read_ahead_bytes / self.cfg.block_bytes
+        {
+            return None;
+        }
+        let max = self.worker.max_pending();
+        let pending = self.worker.pending();
+        if pending.ops == max.ops || self.cfg.block_bytes > max.bytes.saturating_sub(pending.bytes)
+        {
+            return None;
+        }
+        if self.needs_read() {
+            return Some(self.head());
+        }
+        // Reserve one read residency slot for the application head:
+        // an in-flight spill could become the head before it finishes.
+        // A later speculative load must not prevent that demanded read.
+        let head_charged = self.pending_read(self.head())
+            || self
                 .blocks
                 .get(&self.head())
-                .is_some_and(|b| matches!(b.data, Data::Cold(_)))
+                .is_some_and(|b| matches!(b.data, Data::Loaded(_, _)));
+        let limit = self.read_ahead_bytes / self.cfg.block_bytes - usize::from(!head_charged);
+        if self.loaded + self.reads.len() >= limit {
+            return None;
+        }
+        // Read only already-contiguous admitted data, in application order.
+        // A cold out-of-order block is not a demand until its preceding gap
+        // is filled, so it cannot consume speculative read-ahead residency.
+        let end = self.base + self.ready as u64;
+        self.cold_index
+            .range(self.head()..end)
+            .copied()
+            .find(|&k| !self.pending_read(k))
     }
     pub fn bytes(&self, size: usize) -> &[u8] {
         if !self.readable() {
@@ -318,11 +368,13 @@ impl RxQueue {
                 Data::Hot(_) | Data::Writing(_, _, _) => self.hot -= 1,
                 Data::Cold(id) => {
                     self.cold -= 1;
+                    self.cold_index.remove(&k);
                     self.releases.push_back(id);
                 }
                 Data::Loaded(id, _) => {
                     self.hot -= 1;
                     self.cold -= 1;
+                    self.loaded -= 1;
                     self.releases.push_back(id);
                 }
             }
@@ -334,14 +386,10 @@ impl RxQueue {
         }
         let pending = self.worker.pending();
         let max = self.worker.max_pending();
-        if (!self.releases.is_empty() && pending.ops < max.ops)
-            || (self.needs_read()
-                && pending.ops < max.ops
-                && self.cfg.block_bytes <= max.bytes.saturating_sub(pending.bytes))
-        {
+        if (!self.releases.is_empty() && pending.ops < max.ops) || self.next_read().is_some() {
             return Some(now_us);
         }
-        if pending.ops != 0 || self.reading.is_some() || self.writing.is_some() {
+        if pending.ops != 0 || !self.reads.is_empty() || self.writing.is_some() {
             return None;
         }
         self.candidates
@@ -395,6 +443,7 @@ impl RxQueue {
                                     } else {
                                         self.hot -= 1;
                                         self.cold += 1;
+                                        self.cold_index.insert(k);
                                     }
                                 } else {
                                     self.releases.push_back(id)
@@ -407,11 +456,13 @@ impl RxQueue {
                         }
                     }
                     Outcome::Read { extent, result } => {
-                        let Some((req, k, id)) = self.reading.take() else {
+                        let Some(index) = self.reads.iter().position(|(req, _, _)| *req == c.id)
+                        else {
                             self.failed = true;
                             return;
                         };
-                        if req != c.id || id != extent {
+                        let (_, k, id) = self.reads.swap_remove(index);
+                        if id != extent {
                             self.failed = true;
                             return;
                         }
@@ -428,6 +479,8 @@ impl RxQueue {
                                         return;
                                     }
                                     b.data = Data::Loaded(id, v);
+                                    self.cold_index.remove(&k);
+                                    self.loaded += 1;
                                     self.hot_added();
                                 }
                             }
@@ -463,8 +516,7 @@ impl RxQueue {
             }
         }
         // The contiguous head read always has precedence over new spill.
-        if self.needs_read() {
-            let k = self.head();
+        while let Some(k) = self.next_read() {
             let Data::Cold(id) = self.blocks[&k].data else {
                 unreachable!()
             };
@@ -473,13 +525,15 @@ impl RxQueue {
                 offset: 0,
                 len: self.cfg.block_bytes,
             }) {
-                Ok(req) => self.reading = Some((req, k, id)),
-                Err(SubmitError::Full(_)) => (),
-                Err(_) => self.failed = true,
+                Ok(req) => self.reads.push((req, k, id)),
+                Err(SubmitError::Full(_)) => return,
+                Err(_) => {
+                    self.failed = true;
+                    return;
+                }
             }
-            return;
         }
-        if self.reading.is_some() || self.writing.is_some() || self.worker.pending().ops != 0 {
+        if !self.reads.is_empty() || self.writing.is_some() || self.worker.pending().ops != 0 {
             return;
         }
         // Keep the application head hot. Behind it, only fully admitted
@@ -573,6 +627,31 @@ mod tests {
         q.discard_empty();
         assert_eq!(q.stats()[1], 0);
         assert_eq!(q.len(), 0);
+    }
+    #[test]
+    fn sequential_read_ahead_respects_contiguous_frontier_and_budget() {
+        let mut q = queue(RamBackend::new(40).unwrap());
+        q.set_read_ahead(24).unwrap();
+        assert!(q.reserve(8, 16));
+        assert!(q.write_missing(8, b"abcdefghABCDEFGH", 1));
+        until(&mut q, |q| q.stats()[3] == 16);
+        assert_eq!(q.stats()[4], 0);
+        assert_eq!(q.len(), 0);
+        assert!(q.reserve(0, 8));
+        assert!(q.write_missing(0, b"12345678", 20_000));
+        q.enqueue(24);
+        q.service(20_000);
+        assert_eq!(q.reads.len(), 2);
+        until(&mut q, |q| q.reads.is_empty());
+        assert_eq!(q.stats()[4], 16);
+        assert_eq!(q.loaded, 2);
+        assert_eq!(q.bytes(8), b"12345678");
+        q.consume(8);
+        assert_eq!(q.bytes(8), b"abcdefgh");
+        q.consume(8);
+        assert_eq!(q.bytes(8), b"ABCDEFGH");
+        q.consume(8);
+        assert_eq!(q.loaded, 0);
     }
     #[test]
     fn failed_read_does_not_convert_accepted_tail_to_eof() {

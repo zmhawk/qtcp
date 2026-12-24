@@ -218,7 +218,8 @@ fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
         let b=if direct{FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
         b.map(Store::new)
     },Pending{ops:4,bytes:block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?},move||notify.wake())?;
-    let q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
+    let mut q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
+    q.set_read_ahead(number("QTCP_LAB_TIERED_RX_READ_AHEAD_KIB",block/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?)?;
     if !s.enable_experimental_tiered_rx(q){return Err(io::Error::other("tiered RX requires a fresh traditional SACK socket"))}
     Ok(())
 }
