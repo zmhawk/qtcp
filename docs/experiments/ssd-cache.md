@@ -172,3 +172,25 @@ to be implemented before any end-to-end SSD benchmark. Tests exercise both
 backends using tiny fixtures, reservation/reuse/fragmentation across 5,000
 random operations, ID exhaustion, threshold boundaries and partial-write
 failure. A failed read is surfaced without silently freeing the reservation.
+
+### Cold-extent telemetry and recovery reads
+
+Instrument before choosing a minimum block size. For traditional SACK the TX
+retained *emitted* range is logically contiguous from SND.UNA through the
+actual sent frontier: do not classify unsent queued payload as cold.
+An ordinary RTO rewinds from SND.UNA and can often use sequential read-ahead;
+time-based RACK repair of scattered missing packets instead risks random
+small reads. Record repair byte ranges, distinct cold extents touched,
+request coalescing, and time from repair eligibility to bytes ready.
+Compare fetch-only-requested bytes with bounded per-extent prefetch. Do not
+delay the ordinary retransmission algorithm to manufacture bigger reads.
+
+On RX, random 10% first-pass loss produces runs averaging only about nine
+full segments between holes. A 256 KiB contiguous minimum may initially
+admit almost nothing; repairs can coalesce those runs later. Count eligible
+ranges at the time of actual unread age, rather than assuming all queued
+bytes are cold. Record logical span, actual resident bytes, the fraction
+eligible to spill at each delay/size pair, and the fraction that would be
+read again before cumulative release or application consumption. Report
+both total physical bytes and I/O operation counts; SSD and HDD may have
+very different read-latency tradeoffs.
