@@ -354,6 +354,27 @@ fn cooperative_poll_yields_without_dropping_buffered_ingress() {
     assert!(device.rx_queue.is_empty());
 }
 
+#[test]
+#[cfg(feature = "medium-ip")]
+fn ingress_first_policy_does_not_start_egress_when_receive_yields() {
+    struct Counting(crate::tests::TestingDevice,usize);
+    impl Device for Counting {
+        type RxToken<'a>=<crate::tests::TestingDevice as Device>::RxToken<'a>;
+        type TxToken<'a>=<crate::tests::TestingDevice as Device>::TxToken<'a>;
+        fn receive(&mut self,t:Instant)->Option<(Self::RxToken<'_>,Self::TxToken<'_>)>{self.0.receive(t)}
+        fn transmit(&mut self,t:Instant)->Option<Self::TxToken<'_>>{self.0.transmit(t)}
+        fn capabilities(&self)->DeviceCapabilities{self.0.capabilities()}
+        fn poll_tx(&mut self)->bool{self.1+=1;self.0.poll_tx()}
+    }
+    let (mut iface,mut sockets,mut device)=setup(Medium::Ip);
+    device.rx_queue.push_back(vec![]);device.rx_queue.push_back(vec![]);
+    let mut device=Counting(device,0);
+    iface.poll_cooperative_ingress_policy(Instant::ZERO,&mut device,&mut sockets,||true,true);
+    assert_eq!(device.0.rx_queue.len(),1);assert_eq!(device.1,0);
+    iface.poll_cooperative_ingress_policy(Instant::ZERO,&mut device,&mut sockets,||false,true);
+    assert!(device.0.rx_queue.is_empty());assert!(device.1>0);
+}
+
 #[cfg(all(feature="std", feature="socket-tcp", feature="proto-ipv4", feature="medium-ip"))]
 #[test]
 fn brutal_wildcard_history_is_not_hidden_by_a_lower_exact_path_observation() {

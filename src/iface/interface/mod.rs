@@ -603,7 +603,22 @@ impl Interface {
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
+        should_yield: impl FnMut() -> bool,
+    ) -> PollResult {
+        self.poll_cooperative_ingress_policy(timestamp,device,sockets,should_yield,false)
+    }
+
+    /// Optional hosted policy: if cooperative ingress was interrupted by a
+    /// lock waiter, return to the reactor before selecting egress against
+    /// potentially stale ACK/SACK state. Immediate ingress replies have
+    /// already been sent; the next poll starts by draining ingress again.
+    pub fn poll_cooperative_ingress_policy(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_>,
         mut should_yield: impl FnMut() -> bool,
+        ingress_yield_skips_egress: bool,
     ) -> PollResult {
         let clock = PollClock::new(timestamp, device.poll_clock());
         self.inner.now = timestamp;
@@ -619,7 +634,10 @@ impl Interface {
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
-            if should_yield() { break; }
+            if should_yield() {
+                if ingress_yield_skips_egress {return res;}
+                break;
+            }
         }
 
         // Process egress using a fresh epoch rather than the old RX entry time.

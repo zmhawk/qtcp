@@ -885,6 +885,7 @@ impl Reactor {
         // Keep syscall batching within one cooperative poll. The off switch
         // is retained for isolated performance and wire-order comparisons.
         let batch_ingress_acks = std::env::var("QTCP_LAB_INGRESS_ACK_BATCH").as_deref() != Ok("0");
+        let ingress_first = std::env::var("QTCP_LAB_INGRESS_FIRST").as_deref() == Ok("1");
         let storage_stats = std::env::var("QTCP_LAB_STORAGE_STATS").as_deref() == Ok("1");
         let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
@@ -981,8 +982,8 @@ impl Reactor {
                 trace.mark("cooperative_poll");
                 if batch_ingress_acks { self.dev.begin_ingress_ack_syscall_batch(); }
                 let progressed = matches!(
-                    self.iface.poll_cooperative(qtcp_now(), &mut self.dev, sockets,
-                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready()),
+                    self.iface.poll_cooperative_ingress_policy(qtcp_now(), &mut self.dev, sockets,
+                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready(), ingress_first),
                     PollResult::SocketStateChanged
                 );
                 if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
