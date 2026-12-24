@@ -577,3 +577,40 @@ of steady-state throughput superiority or physical SSD performance.
 The existing tunnel executable is Linux-specific; a separate Linux
 guest on a separate host would help distinguish shared CPU and I/O
 contention from protocol behavior.
+
+### Split-host diagnostic (not a performance baseline)
+
+A native ARM64 Linux tunnel executable ran in a disposable Mac
+OrbStack container, with Sandbox x86_64 as sender. The two isolated
+Ethernet endpoints connected via a temporary local WireGuard underlay;
+that added routing, encryption and container-forwarding overhead.
+Both use the experimental traditional-SACK mode. Initial 64 MiB
+H2+mTLS transfer with no simulated impairment was SHA verified
+(586.12 Mbps body). Once the simulated 300 ms RTT was added, the
+512 MiB RAM/RAM no-loss arm achieved only 233.83 Mbps body / 219.20
+Mbps full, while the simulated forward qdisc reported zero drops
+and 1,170,762,745 bytes sent for 536,870,912 verified payload bytes.
+The path therefore cannot establish the native LAN/qTCP throughput
+ceiling or provide a fair high-bandwidth storage comparison.
+
+Three 256 MiB high-loss arms (single seed 9271, nominal 10% forward
+loss plus 5 ms jitter and 1% reorder) retained their SHA-verified
+results. The both-SSD arm was interrupted before recording a SHA
+receipt, and seed 9272 did not run.
+
+| Storage | Body Mbps | Full Mbps | TX peak RSS MiB | RX peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| RAM/RAM | 188.28 | 155.00 | 162.3 | 379.2 |
+| SSD/RAM | 321.78 | 237.87 | 83.2 | 293.3 |
+| RAM/SSD | 420.15 | 224.14 | 165.2 | 115.6 |
+
+The measured forward simulator loss was approximately 10% in each arm;
+the large additional traffic and inconsistent rates make throughput
+comparisons unreliable. Actual guest read_bytes for TX-only and RX-only
+were 267,386,880 and 255,115,264 respectively. Results demonstrate
+one-sided storage operation on independent physical hosts, not
+SSD outperforming RAM. The experiment containers, network, namespaces,
+temporary private keys, fixture and UDP listener were removed and
+their absence verified. No production network or main-branch changes.
+A bridged Linux VM with direct LAN connectivity is a more useful
+next test environment.
