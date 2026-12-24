@@ -11,10 +11,10 @@ use qtcp_repair_fec_experiment::{
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::OnceLock;
-const PAYLOAD: usize = 960; // same 1500-MTU-safe payload for windows up to 32
+const PAYLOAD: usize = 960; // current 1400-MTU-safe payload for windows up to 32
 const ORDINARY: usize = PAYLOAD + 40;
-const OUTER: usize = 56;
-const MTU: usize = 1500;
+const OUTER: usize = 72; // IPv4 + TCP + full HMAC-SHA256
+const MTU: usize = 1400;
 const RTT_US: u64 = 300_000;
 const WAIT: u64 = RTT_US * 3 / 100;
 const LOSS: f64 = 0.1;
@@ -711,8 +711,13 @@ fn main() {
         parity_cost(16),
         parity_cost(32)
     );
+    let filter=std::env::var("FEC_MODEL_MODES").ok();
+    let only_rate=std::env::var("FEC_MODEL_RATE").ok().map(|v|v.parse::<u64>().unwrap());
+    let selected=|m:Mode|filter.as_ref().is_none_or(|f|f.split(',').any(|v|v==m.name));
     for rate in [25, 200, 1000] {
+        if only_rate.is_some_and(|v|v!=rate){continue;}
         for mode in MODES {
+            if !selected(mode){continue;}
             if mode.budget_permille != 1000 && rate != 200 {
                 continue;
             }
@@ -724,7 +729,7 @@ fn main() {
         }
     }
     for mode in MODES.into_iter().filter(|m| {
-        matches!(
+        (only_rate.is_none()||only_rate==Some(200))&&selected(*m)&&matches!(
             m.name,
             "fixed16" | "online16-budget" | "online32-budget" | "online32-90%" | "online32-cum"
         )
