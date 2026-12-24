@@ -1038,6 +1038,22 @@ macro_rules! lab_tx_payload {
     }};
 }
 
+macro_rules! dispatch_tx_payload {
+    ($s:ident,$offset:expr,$len:expr) => {{
+        let offset=$offset;let len=$len;
+        #[cfg(feature = "std")]
+        if $s.experimental_tiered_tx.is_some(){
+            if $s.experimental_tiered_tx.as_ref().unwrap().bytes(offset,len).is_none(){
+                $s.experimental_tiered_tx.as_mut().unwrap().request(offset,len);
+                return Ok(());
+            }
+            $s.experimental_tiered_tx.as_ref().unwrap().bytes(offset,len).unwrap()
+        }else { lab_tx_payload!($s,offset,len) }
+        #[cfg(not(feature = "std"))]
+        {lab_tx_payload!($s,offset,len)}
+    }};
+}
+
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
 /// Note that, for listening sockets, there is no "backlog"; to be able to simultaneously
 /// accept several connections, as many sockets must be allocated, or any new connection
@@ -1053,6 +1069,8 @@ pub struct Socket<'a> {
     experimental_rx_age: Option<crate::storage::experimental_payload::age::AgeRanges>,
     #[cfg(feature = "std")]
     experimental_repair_reads: Option<crate::storage::experimental_payload::repair::RepairReads>,
+    #[cfg(feature = "std")]
+    experimental_tiered_tx: Option<crate::storage::experimental_payload::tx::TxQueue>,
     rx_buffer: SocketBuffer<'a>,
     rx_lifetime: rx_lifecycle::Lifecycle,
     tx_buffer: SocketBuffer<'a>,
@@ -1224,6 +1242,8 @@ impl<'a> Socket<'a> {
             experimental_rx_age: None,
             #[cfg(feature = "std")]
             experimental_repair_reads: None,
+            #[cfg(feature = "std")]
+            experimental_tiered_tx: None,
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
@@ -1656,6 +1676,10 @@ impl<'a> Socket<'a> {
         if self.experimental_rx_age.is_some() { self.experimental_rx_age = Some(Default::default()); }
         #[cfg(feature = "std")]
         if self.experimental_repair_reads.is_some() { self.experimental_repair_reads = Some(Default::default()); }
+        #[cfg(feature = "std")]
+        if let Some(q)=self.experimental_tiered_tx.take(){
+            self.tx_buffer=SocketBuffer::new(alloc::vec![0;q.capacity()]);
+        }
         self.tx_buffer.clear();
         #[cfg(feature = "alloc")]
         if let Some(q) = self.lab_owned_tx.as_mut() { *q = LabOwnedTx::default(); }
@@ -2112,6 +2136,8 @@ impl<'a> Socket<'a> {
     }
 
     fn tx_queued(&self) -> usize {
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_tx{return q.len()}
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_sparse_tx { return q.len(); }
         self.tx_buffer.len()
@@ -2125,6 +2151,8 @@ impl<'a> Socket<'a> {
             return false;
         }
 
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_tx{return q.room()!=0}
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_sparse_tx { return q.room() != 0; }
         #[cfg(feature = "alloc")]
@@ -2141,6 +2169,8 @@ impl<'a> Socket<'a> {
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn send_capacity(&self) -> usize {
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_tx{return q.capacity()}
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_sparse_tx { return q.capacity(); }
         self.tx_buffer.capacity()
@@ -2209,6 +2239,24 @@ impl<'a> Socket<'a> {
         true
     }
 
+    /// Hosted experiment: install a prepared asynchronous store after the
+    /// connect/listen reset, before admitting application payload.
+    #[cfg(feature = "std")]
+    pub fn enable_experimental_tiered_tx(&mut self,q:crate::storage::experimental_payload::tx::TxQueue)->bool{
+        if !matches!(self.state,State::Established|State::CloseWait)
+            || self.tx_queued()!=0 || self.lab_sparse_tx.is_some() || self.lab_owned_tx.is_some()
+            || self.experimental_tiered_tx.is_some() || q.capacity()!=self.tx_buffer.capacity()
+            || !self.lab_mature.as_ref().is_some_and(|m|m.renegable_replay_on_rto)
+        {return false}
+        self.tx_buffer=SocketBuffer::new(alloc::vec::Vec::new());
+        self.experimental_tiered_tx=Some(q);
+        true
+    }
+    #[cfg(feature = "std")]
+    pub fn experimental_tiered_tx_stats(&self)->Option<[u64;5]> {
+        self.experimental_tiered_tx.as_ref().map(|q|q.stats())
+    }
+
     /// Whether early SACK-based send-cache reclamation is active on this connection.
     #[cfg(feature = "alloc")]
     pub fn controlled_peer_sack_active(&self) -> bool {
@@ -2218,6 +2266,8 @@ impl<'a> Socket<'a> {
     /// Bytes that can be enqueued without discarding any source data.
     pub fn send_room(&self) -> usize {
         if !self.may_send() { return 0; }
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_tx{return q.room()}
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_sparse_tx { return q.room(); }
         #[cfg(feature = "alloc")]
@@ -2395,6 +2445,8 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_tx.is_some(){return Err(SendError::InvalidState)}
         #[cfg(feature = "alloc")]
         if self.lab_owned_tx.is_some() || self.lab_sparse_tx.is_some() { return Err(SendError::InvalidState); }
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
@@ -2407,6 +2459,14 @@ impl<'a> Socket<'a> {
     ///
     /// See also [send](#method.send).
     pub fn send_slice(&mut self, data: &[u8]) -> Result<usize, SendError> {
+        #[cfg(feature = "std")]
+        if let Some(q)=self.experimental_tiered_tx.as_mut(){
+            if !matches!(self.state,State::Established|State::CloseWait) {return Err(SendError::InvalidState)}
+            let old_length=q.len();
+            let n=q.append(data);
+            if n!=0 {Self::on_enqueued(old_length,self.remote_win_len,&self.rtte,&mut self.remote_last_ts,&mut self.timer);}
+            return Ok(n)
+        }
         #[cfg(feature = "alloc")]
         if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
         #[cfg(feature = "alloc")]
@@ -2432,6 +2492,17 @@ impl<'a> Socket<'a> {
     /// Once full, no further whole input slice is pulled from the iterator;
     /// the caller still owns and retries the suffix of a partially accepted slice.
     pub fn send_slices<'b>(&mut self, slices: impl IntoIterator<Item = &'b [u8]>) -> Result<usize, SendError> {
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_tx.is_some(){
+            if !self.may_send(){return Err(SendError::InvalidState)}
+            let mut total=0;
+            for data in slices{
+                if self.send_room()==0{break}
+                let n=self.send_slice(data)?;total+=n;
+                if n<data.len(){break}
+            }
+            return Ok(total)
+        }
         #[cfg(feature = "alloc")]
         if self.lab_owned_tx.is_some() { return Err(SendError::InvalidState); }
         #[cfg(feature = "alloc")]
@@ -2459,6 +2530,8 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn lab_enable_owned_tx(&mut self) -> bool {
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_tx.is_some(){return false}
         if self.tx_queued() != 0 || self.lab_sparse_tx.is_some() { return false; }
         self.lab_owned_tx = Some(LabOwnedTx::default());
         true
@@ -3874,6 +3947,12 @@ impl<'a> Socket<'a> {
     }
 
     #[cfg(feature = "alloc")]
+    fn tx_readable_len(&self,offset:usize,len:usize)->usize{
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_tx{return q.available(offset,len)}
+        lab_tx_payload!(self,offset,len).len()
+    }
+    #[cfg(feature = "alloc")]
     fn lab_pending_repair_copy(&self, now: Instant, max_len: usize) -> Option<lab_brutal::RepairTrain> {
         if !self.lab_mature_head() || self.pending_fast_retransmit ||
             self.lab_waiting_rto_head() || self.lab_pacer.mode == LabPacing::Disabled {
@@ -3898,7 +3977,7 @@ impl<'a> Socket<'a> {
             lab_brutal::repair_budget::copy_credit(window,m.pipe(),copies)
         };
         if t.len > max_len || t.len > credit ||
-            lab_tx_payload!(self, offset, t.len).len() != t.len {
+            self.tx_readable_len(offset,t.len) != t.len {
             return None;
         }
         Some(t)
@@ -4717,9 +4796,13 @@ impl<'a> Socket<'a> {
                 ack_len,
                 self.tx_queued() - ack_len
             );
+            #[cfg(feature = "std")]
+            let tiered_retired=if let Some(q)=self.experimental_tiered_tx.as_mut(){q.retire(ack_len);true}else{false};
+            #[cfg(not(feature = "std"))]
+            let tiered_retired=false;
             #[cfg(feature = "alloc")]
             if let Some(q) = self.lab_sparse_tx.as_mut() { q.release(ack_len); }
-            else { self.tx_buffer.dequeue_allocated(ack_len); }
+            else if !tiered_retired { self.tx_buffer.dequeue_allocated(ack_len); }
             #[cfg(not(feature = "alloc"))]
             self.tx_buffer.dequeue_allocated(ack_len);
             #[cfg(feature = "alloc")]
@@ -5328,6 +5411,20 @@ impl<'a> Socket<'a> {
         if self.tuple.is_none() {
             return Ok(());
         }
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_tx.is_some() && self.state.payload_tx(){
+            let emitted=(self.tx_sent_frontier()-self.local_seq_no).min(self.tx_queued());
+            let rtt=self.rtte.have_measurement.then_some(self.rtte.srtt as u64);
+            let q=self.experimental_tiered_tx.as_mut().unwrap();
+            let before=q.room();q.service(emitted,rtt);
+            #[cfg(feature = "async")]
+            if q.room()>before {self.tx_waker.wake();}
+            if q.failed(){self.abort();}
+        }
+        #[cfg(feature = "std")]
+        let storage_wait=self.experimental_tiered_tx.as_ref().is_some_and(|q|q.waiting()) && self.state.payload_tx();
+        #[cfg(not(feature = "std"))]
+        let storage_wait=false;
 
         #[cfg(feature = "alloc")]
         if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_mut()) {
@@ -5501,7 +5598,7 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
-        let data_gated = pace_hold
+        let data_gated = storage_wait || pace_hold
             && !self.lab_pace_fin_only()
             && !self.timer.should_zero_window_probe(cx.now());
         // Retire elapsed copy flight before computing ordinary recovery
@@ -5619,13 +5716,13 @@ impl<'a> Socket<'a> {
         let repair_copy: Option<(TcpSeqNumber, usize)> = None;
         let fin_probe = self.lab_fin_probe_deadline().is_some_and(|at| at <= cx.now())
             && !self.timer.should_retransmit(cx.now());
-        let data_ready = fin_probe
+        let data_ready = !storage_wait && (fin_probe
             || multi.is_some()
             || head_copy.is_some()
             || repair_copy.is_some()
             || rack_repair.is_some()
             || tlp_due
-            || (!data_gated && self.seq_to_transmit(cx));
+            || (!data_gated && self.seq_to_transmit(cx)));
         if !data_ready && !pace_hold {
             if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
                 self.lab_pacer.idle_reason = self.pacing_idle_reason();
@@ -5648,7 +5745,7 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_keep_alive(cx.now()) {
             // If we need to transmit a keep-alive packet, do it.
             tcp_trace!("keep-alive timer expired");
-        } else if self.timer.should_zero_window_probe(cx.now()) {
+        } else if !storage_wait && self.timer.should_zero_window_probe(cx.now()) {
             tcp_trace!("sending zero-window probe");
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
@@ -5770,13 +5867,13 @@ impl<'a> Socket<'a> {
                 let offset = if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_queued());
                     repr.seq_number = self.local_seq_no;
-                    repr.payload = lab_tx_payload!(self, 0, size);
+                    repr.payload = dispatch_tx_payload!(self, 0, size);
 
                     0
                 } else if let Some((seq, len)) = multi {
                     let offset = seq - self.local_seq_no;
                     repr.seq_number = seq;
-                    repr.payload = lab_tx_payload!(self, offset, len.min(effective_mss));
+                    repr.payload = dispatch_tx_payload!(self, offset, len.min(effective_mss));
                     self.rtte.on_retransmit();
                     offset
                 } else if let Some(len) = rack_repair {
@@ -5785,12 +5882,12 @@ impl<'a> Socket<'a> {
                         .min(self.remote_win_len)
                         .min(self.tx_queued());
                     repr.seq_number = self.local_seq_no;
-                    repr.payload = lab_tx_payload!(self, 0, size);
+                    repr.payload = dispatch_tx_payload!(self, 0, size);
                     sent_lab_rack = !repr.payload.is_empty();
                     0
                 } else if let Some(len) = head_copy {
                     repr.seq_number = self.local_seq_no;
-                    repr.payload = lab_tx_payload!(self, 0, len.min(effective_mss));
+                    repr.payload = dispatch_tx_payload!(self, 0, len.min(effective_mss));
                     0
                 } else if let Some((seq, len)) = repair_copy {
                     let offset = seq - self.local_seq_no;
@@ -5805,7 +5902,7 @@ impl<'a> Socket<'a> {
                         return Ok(());
                     }
                     repr.seq_number = seq;
-                    repr.payload = lab_tx_payload!(self, offset, len);
+                    repr.payload = dispatch_tx_payload!(self, offset, len);
                     offset
                 } else if tlp_due && let Some((seq, len, _)) = self.lab_recovery_tail_probe() {
                     if len > effective_mss {
@@ -5817,7 +5914,7 @@ impl<'a> Socket<'a> {
                         return Ok(());
                     }
                     repr.seq_number = seq;
-                    repr.payload = lab_tx_payload!(self, seq - self.local_seq_no, len);
+                    repr.payload = dispatch_tx_payload!(self, seq - self.local_seq_no, len);
                     if repr.payload.len() == len {
                         sent_lab_tlp = Some(true);
                         sent_recovery_tail_probe = true;
@@ -5848,7 +5945,7 @@ impl<'a> Socket<'a> {
                         )
                     };
                     repr.seq_number = seq;
-                    repr.payload = lab_tx_payload!(self, offset, size.min(effective_mss));
+                    repr.payload = dispatch_tx_payload!(self, offset, size.min(effective_mss));
                     if !repr.payload.is_empty() && (!retransmitted || repr.payload.len() == size) {
                         sent_lab_tlp = Some(retransmitted);
                     } else {
@@ -5868,7 +5965,7 @@ impl<'a> Socket<'a> {
                         .min(self.remote_win_len)
                         .min(self.tx_queued());
                     repr.seq_number = self.local_seq_no;
-                    repr.payload = lab_tx_payload!(self, 0, size);
+                    repr.payload = dispatch_tx_payload!(self, 0, size);
                     sent_lab_repair = !repr.payload.is_empty();
                     0
                 } else {
@@ -5966,7 +6063,7 @@ impl<'a> Socket<'a> {
                     };
 
                     let offset = self.flight_size();
-                    repr.payload = lab_tx_payload!(self, offset, size);
+                    repr.payload = dispatch_tx_payload!(self, offset, size);
                     #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
                     if train && offload_mss > 0 && size / offload_mss >= 2
                         && let (Some(q), Some(scratch)) = (self.lab_sparse_tx.as_ref(), sparse_scratch)
@@ -6460,6 +6557,23 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "alloc")]
         if self.tuple.is_some() && self.lab_mature.as_ref().is_some_and(|m| m.ack_mark_pending()) {
             return PollAt::Now;
+        }
+        #[cfg(feature = "std")]
+        if self.tuple.is_some() && self.state.payload_tx() && self.experimental_tiered_tx.as_ref().is_some_and(|q| q.waiting()){
+            if self.window_to_update() || (self.ack_to_transmit() && self.delayed_ack_expired(cx.now())) {return PollAt::Now;}
+            let ack=if self.ack_to_transmit(){match self.ack_delay_timer {
+                AckDelayTimer::Waiting(at)=>at.map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t))),
+                _=>PollAt::Ingress,
+            }}else{PollAt::Ingress};
+            let rto=if self.timer.is_retransmit(){
+                let pace=self.lab_pace_data_deadline().filter(|&at|at>cx.now());
+                match (pace,self.timer.poll_at()){
+                    (Some(at),PollAt::Now)=>PollAt::Time(at),
+                    (Some(at),PollAt::Time(t))=>PollAt::Time(t.max(at)),
+                    (_,p)=>p,
+                }
+            }else{PollAt::Ingress};
+            return ack.min(rto).min(self.timeout_deadline().map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t))));
         }
         let pace_hold = self.lab_pace_data_deadline().filter(|&at| at > cx.now());
         if self.tuple.is_none() {
@@ -12353,6 +12467,66 @@ mod test {
             #[cfg(feature = "std")]
             assert_eq!(s.experimental_repair_reads().unwrap()[0], [16,0,0,0]);
         }
+    }
+
+    #[cfg(all(feature = "std",unix))]
+    #[test]
+    fn experimental_tiered_socket_reloads_reneged_payload_from_file() {
+        use crate::storage::experimental_payload::{FileBackend,Store,tx::{Config,TxQueue},worker::{Worker,Pending}};
+        let mut s=socket_established();
+        s.state=State::Closed;
+        assert!(s.set_fixed_brutal(80_000_000,SmartBrutalConfig::default()));
+        assert!(s.set_experimental_traditional_sack());
+        s.listen(LISTEN_END).unwrap();
+        send!(s,TcpRepr{control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,sack_permitted:true,..SEND_TEMPL});
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        send!(s,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        s.remote_mss=8;s.set_lab_tlp(false);s.set_lab_pacing(LabPacing::Disabled);s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        let p=std::env::temp_dir().join(format!("qtcp-tiered-socket-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let worker=Worker::spawn(Store::new(FileBackend::create(&p,72).unwrap()),Pending{ops:4,bytes:64}).unwrap();
+        assert!(s.enable_experimental_tiered_tx(TxQueue::new(Config{logical_bytes:64,hot_bytes:16,block_bytes:8,delay_threshold_ms:1},worker).unwrap()));
+        assert!(!p.exists());
+        let start=LOCAL_SEQ+1;let peer=REMOTE_SEQ+1;
+        assert_eq!(s.send_slice(b"12345678abcdefghijk").unwrap(),16);
+        assert_eq!(s.send_room(),0);
+        recv!(s,time 1,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+        recv!(s,time 2,Ok(TcpRepr{seq_number:start+8,ack_number:Some(peer),payload:b"abcdefgh",..RECV_TEMPL}));
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while s.experimental_tiered_tx_stats().unwrap()[3]<16 {
+            recv_nothing(&mut s,Instant::from_millis(3));
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(s.experimental_tiered_tx_stats().unwrap(),[16,0,0,16,0]);
+        assert_eq!(s.send_room(),16);
+        // SACK of the tail does not retire its stored payload.
+        send!(s,time 302,TcpRepr{seq_number:peer,ack_number:Some(start),
+            sack_ranges:[Some(((start+8).0 as u32,(start+16).0 as u32)),None,None],..SEND_TEMPL});
+        assert_eq!(s.send_queue(),16);
+        let expiry=match s.timer{Timer::Retransmit{expires_at:Some(at)}=>at,_=>panic!("timer")};
+        // The first dispatch is allowed to schedule I/O, never to emit an
+        // empty segment or advance the sequence as though data were sent.
+        recv_nothing(&mut s,expiry);
+        assert_eq!(s.send_queue(),16);
+        let mut got=Vec::new();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while got.len()<16 {
+            s.cx.set_now(expiry+Duration::from_millis(1));
+            let result:Result<(),()>=s.socket.dispatch(&mut s.cx,|_,_,(_,r)|{
+                assert!(!r.payload.is_empty());assert_eq!(r.seq_number,start+got.len());
+                got.extend_from_slice(r.payload);Ok(())
+            });
+            assert!(result.is_ok());assert!(std::time::Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(got,b"12345678abcdefgh");
+        assert_eq!(s.experimental_tiered_tx_stats().unwrap()[4],16);
+        let ack_time=expiry+Duration::from_millis(300);
+        send!(s,time ack_time.total_millis(),TcpRepr{seq_number:peer,ack_number:Some(start+16),..SEND_TEMPL});
+        assert_eq!(s.send_queue(),0);
+        assert_eq!(s.state(),State::Established);
+        assert_eq!(s.experimental_tiered_tx_stats().unwrap()[1],0);
     }
 
     #[cfg(feature = "alloc")]

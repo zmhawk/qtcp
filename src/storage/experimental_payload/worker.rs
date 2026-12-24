@@ -105,7 +105,17 @@ impl Worker {
     /// Wake the caller's reactor after a completion is queued. The callback
     /// must not block or panic; it may signal the hosted reactor's notifier.
     pub fn spawn_notifying<B: Backend + Send + 'static>(
-        mut store: Store<B>,
+        store: Store<B>,
+        max: Pending,
+        notify: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_factory(move || Ok(store), max, notify)
+    }
+    /// Open a potentially slow file backend on the worker, never with the
+    /// protocol reactor lock held. Failure disconnects the worker and wakes
+    /// the caller, which must fail the affected connection explicitly.
+    pub fn spawn_factory<B: Backend + Send + 'static>(
+        factory: impl FnOnce() -> io::Result<Store<B>> + Send + 'static,
         max: Pending,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
@@ -117,6 +127,10 @@ impl Worker {
         std::thread::Builder::new()
             .name("qtcp-payload-io".into())
             .spawn(move || {
+                let mut store=match factory(){
+                    Ok(store)=>store,
+                    Err(_)=>{drop(rx);drop(complete_tx);notify();return}
+                };
                 while let Ok(Request { id, op, charge }) = rx.recv() {
                     let outcome = match op {
                         Operation::Reserve { len } => Outcome::Reserved(store.reserve(len)),
@@ -187,6 +201,8 @@ impl Worker {
             next: 0,
         })
     }
+
+    pub fn max_pending(&self) -> Pending {self.max}
 
     pub fn pending(&self) -> Pending {
         self.pending

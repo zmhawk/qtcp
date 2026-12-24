@@ -1,0 +1,426 @@
+//! Experimental sender queue. Sequence accounting is independent of
+//! residency; only cumulative acknowledgement removes the last copy.
+use super::{
+    ExtentId, SpillPolicy,
+    worker::{Operation, Outcome, RequestId, SubmitError, Worker},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    sync::{Arc, mpsc},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub logical_bytes: usize,
+    pub hot_bytes: usize,
+    pub block_bytes: usize,
+    pub delay_threshold_ms: u64,
+}
+enum Data {
+    Hot(Vec<u8>),
+    Writing(Arc<[u8]>, RequestId),
+    Cold(ExtentId),
+}
+struct Block {
+    len: usize,
+    data: Data,
+}
+pub struct TxQueue {
+    cfg: Config,
+    worker: Worker,
+    base: u64,
+    end: u64,
+    blocks: BTreeMap<u64, Block>,
+    hot_blocks: usize,
+    releases: VecDeque<ExtentId>,
+    read: Option<(RequestId, u64, ExtentId)>,
+    cache: Option<(u64, Vec<u8>)>,
+    waiting: bool,
+    failed: bool,
+    spill_bytes: u64,
+    read_bytes: u64,
+}
+impl std::fmt::Debug for TxQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxQueue")
+            .field("base", &self.base)
+            .field("end", &self.end)
+            .field("hot_blocks", &self.hot_blocks)
+            .field("waiting", &self.waiting)
+            .finish()
+    }
+}
+impl TxQueue {
+    pub fn new(cfg: Config, worker: Worker) -> io::Result<Self> {
+        if cfg.block_bytes == 0
+            || cfg.logical_bytes < cfg.block_bytes
+            || cfg.logical_bytes > i32::MAX as usize / 2
+            || cfg.hot_bytes < cfg.block_bytes
+            || cfg.hot_bytes > cfg.logical_bytes
+            || worker.max_pending().bytes < cfg.block_bytes
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            cfg,
+            worker,
+            base: 0,
+            end: 0,
+            blocks: BTreeMap::new(),
+            hot_blocks: 0,
+            releases: VecDeque::new(),
+            read: None,
+            cache: None,
+            waiting: false,
+            failed: false,
+            spill_bytes: 0,
+            read_bytes: 0,
+        })
+    }
+    pub fn capacity(&self) -> usize {
+        self.cfg.logical_bytes
+    }
+    pub fn len(&self) -> usize {
+        (self.end - self.base) as usize
+    }
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    pub fn stats(&self) -> [u64; 5] {
+        [
+            self.len() as u64,
+            (self.hot_blocks * self.cfg.block_bytes) as u64,
+            self.cache.as_ref().map_or(0, |(_, b)| b.len() as u64),
+            self.spill_bytes,
+            self.read_bytes,
+        ]
+    }
+    pub fn room(&self) -> usize {
+        if self.failed {
+            return 0;
+        }
+        let tail = self
+            .blocks
+            .last_key_value()
+            .and_then(|(_, b)| {
+                matches!(b.data, Data::Hot(_)).then_some(self.cfg.block_bytes - b.len)
+            })
+            .unwrap_or(0);
+        let free_blocks = self.cfg.hot_bytes / self.cfg.block_bytes - self.hot_blocks;
+        let bytes = tail.saturating_add(free_blocks * self.cfg.block_bytes);
+        bytes
+            .min(self.capacity() - self.len())
+            .min((u64::MAX - self.end).min(usize::MAX as u64) as usize)
+    }
+    pub fn append(&mut self, mut src: &[u8]) -> usize {
+        let n = src.len().min(self.room());
+        src = &src[..n];
+        while !src.is_empty() {
+            let tail = self.blocks.last_entry().and_then(|e| {
+                (e.get().len < self.cfg.block_bytes && matches!(e.get().data, Data::Hot(_)))
+                    .then_some(e)
+            });
+            if let Some(mut e) = tail {
+                let b = e.get_mut();
+                let count = (self.cfg.block_bytes - b.len).min(src.len());
+                let Data::Hot(data) = &mut b.data else {
+                    unreachable!()
+                };
+                data.extend_from_slice(&src[..count]);
+                b.len += count;
+                self.end += count as u64;
+                src = &src[count..];
+            } else {
+                let count = self.cfg.block_bytes.min(src.len());
+                let mut data = Vec::with_capacity(self.cfg.block_bytes);
+                data.extend_from_slice(&src[..count]);
+                self.blocks.insert(
+                    self.end,
+                    Block {
+                        len: count,
+                        data: Data::Hot(data),
+                    },
+                );
+                self.hot_blocks += 1;
+                self.end += count as u64;
+                src = &src[count..];
+            }
+        }
+        n
+    }
+    fn position(&self, offset: usize) -> Option<(u64, usize, &Block)> {
+        let pos = self.base.checked_add(offset as u64)?;
+        let (&start, b) = self.blocks.range(..=pos).next_back()?;
+        let inner = (pos - start) as usize;
+        (inner < b.len).then_some((start, inner, b))
+    }
+    pub fn available(&self, offset: usize, len: usize) -> usize {
+        self.position(offset)
+            .map_or(0, |(_, p, b)| len.min(b.len - p))
+    }
+    pub fn bytes(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        if len == 0 || offset >= self.len() {
+            return Some(&[]);
+        }
+        let (start, p, b) = self.position(offset)?;
+        let end = p + len.min(b.len - p);
+        match &b.data {
+            Data::Hot(data) => Some(&data[p..end]),
+            Data::Writing(data, _) => Some(&data[p..end]),
+            Data::Cold(_) => self
+                .cache
+                .as_ref()
+                .filter(|(k, _)| *k == start)
+                .map(|(_, v)| &v[p..end]),
+        }
+    }
+    pub fn request(&mut self, offset: usize, len: usize) {
+        if self.bytes(offset, len).is_some() {
+            return;
+        }
+        self.waiting = true;
+        if self.read.is_some() {
+            return;
+        }
+        let Some((start, _, b)) = self.position(offset) else {
+            self.failed = true;
+            return;
+        };
+        let Data::Cold(extent) = b.data else {
+            self.failed = true;
+            return;
+        };
+        let len = b.len;
+        match self.worker.try_submit(Operation::Read {
+            extent,
+            offset: 0,
+            len,
+        }) {
+            Ok(id) => {
+                self.cache = None;
+                self.read = Some((id, start, extent));
+            }
+            Err(SubmitError::Full(_)) => (),
+            Err(_) => self.failed = true,
+        }
+    }
+    pub fn retire(&mut self, count: usize) {
+        assert!(count <= self.len());
+        self.base += count as u64;
+        while self
+            .blocks
+            .first_key_value()
+            .is_some_and(|(&k, b)| k + b.len as u64 <= self.base)
+        {
+            let (k, b) = self.blocks.pop_first().unwrap();
+            match b.data {
+                Data::Hot(_) | Data::Writing(_, _) => self.hot_blocks -= 1,
+                Data::Cold(id) => self.releases.push_back(id),
+            }
+            if self.cache.as_ref().is_some_and(|(start, _)| *start == k) {
+                self.cache = None;
+            }
+        }
+    }
+    pub fn service(&mut self, emitted: usize, rtt: Option<u64>) {
+        if self.failed {
+            return;
+        }
+        loop {
+            match self.worker.try_complete() {
+                Ok(c) => match c.outcome {
+                    Outcome::Spilled { data, result } => {
+                        let key = self.blocks.iter().find_map(|(&k, b)| {
+                            matches!(&b.data,Data::Writing(_,id) if *id==c.id).then_some(k)
+                        });
+                        match result {
+                            Ok(extent) => {
+                                self.spill_bytes =
+                                    self.spill_bytes.saturating_add(data.len() as u64);
+                                if let Some(k) = key {
+                                    self.blocks.get_mut(&k).unwrap().data = Data::Cold(extent);
+                                    self.hot_blocks -= 1;
+                                } else {
+                                    self.releases.push_back(extent);
+                                }
+                            }
+                            // A failure never silently discards accepted data.
+                            // A live writing block still holds the original Arc.
+                            Err(_) => self.failed = true,
+                        }
+                    }
+                    Outcome::Read { extent, result } => {
+                        let Some((id, start, want)) = self.read.take() else {
+                            self.failed = true;
+                            return;
+                        };
+                        if id != c.id || want != extent {
+                            self.failed = true;
+                            return;
+                        }
+                        match result {
+                            Ok(bytes) => {
+                                self.read_bytes =
+                                    self.read_bytes.saturating_add(bytes.len() as u64);
+                                if self.blocks.get(&start).is_some_and(|b| {
+                                    matches!(b.data,Data::Cold(x) if x==extent)
+                                        && b.len == bytes.len()
+                                }) {
+                                    self.cache = Some((start, bytes));
+                                }
+                            }
+                            Err(_) => self.failed = true,
+                        }
+                        self.waiting = false;
+                    }
+                    Outcome::Released { result, .. } => {
+                        if result.is_err() {
+                            self.failed = true
+                        }
+                    }
+                    _ => self.failed = true,
+                },
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.failed = true;
+                    break;
+                }
+            }
+        }
+        if self.failed {
+            return;
+        }
+        // A queued release is always sent before further allocation.
+        while let Some(&extent) = self.releases.front() {
+            match self.worker.try_submit(Operation::Release { extent }) {
+                Ok(_) => {
+                    self.releases.pop_front();
+                }
+                Err(SubmitError::Full(_)) => return,
+                Err(_) => {
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        if self.waiting && self.read.is_none() {
+            self.waiting = false;
+        }
+        // No new writes can overtake a missing read. The worker owns the
+        // disk; all of these calls are bounded nonblocking channel operations.
+        if self.waiting {
+            return;
+        }
+        let policy = SpillPolicy {
+            delay_threshold_ms: self.cfg.delay_threshold_ms,
+            min_block_bytes: self.cfg.block_bytes,
+        };
+        if !policy.tx_eligible(rtt, self.cfg.block_bytes) {
+            return;
+        }
+        let high = self.base + emitted.min(self.len()) as u64;
+        for (&start, b) in &mut self.blocks {
+            if start + b.len as u64 > high {
+                break;
+            }
+            if b.len != self.cfg.block_bytes {
+                continue;
+            }
+            if !matches!(b.data, Data::Hot(_)) {
+                continue;
+            }
+            // Charge the worker before making another copy. A read has
+            // reserved queue headroom; pending writes are limited to one.
+            if self.worker.pending().ops != 0 {
+                break;
+            }
+            let Data::Hot(data) = &mut b.data else {
+                unreachable!()
+            };
+            let arc: Arc<[u8]> = std::mem::take(data).into();
+            match self
+                .worker
+                .try_submit(Operation::Spill { data: arc.clone() })
+            {
+                Ok(id) => {
+                    b.data = Data::Writing(arc, id);
+                }
+                Err(SubmitError::Full(_)) => {
+                    b.data = Data::Hot(arc.as_ref().to_vec());
+                }
+                Err(_) => {
+                    b.data = Data::Hot(arc.as_ref().to_vec());
+                    self.failed = true;
+                }
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::experimental_payload::{RamBackend, Store, worker::Pending};
+
+    fn queue() -> TxQueue {
+        TxQueue::new(
+            Config {
+                logical_bytes: 32,
+                hot_bytes: 8,
+                block_bytes: 8,
+                delay_threshold_ms: 10,
+            },
+            Worker::spawn(
+                Store::new(RamBackend::new(40).unwrap()),
+                Pending { ops: 4, bytes: 32 },
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    fn until(q: &mut TxQueue, mut condition: impl FnMut(&TxQueue) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !condition(q) {
+            q.service(q.len(), Some(300));
+            assert!(!q.failed());
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn cumulative_ack_during_write_and_read_never_reuses_old_payload() {
+        let mut q = queue();
+        assert_eq!(q.append(b"old-data"), 8);
+        q.service(8, Some(300)); // queued write, completion not consumed
+        q.retire(8);
+        assert_eq!(q.append(b"new-data"), 8);
+        until(&mut q, |q| q.stats()[3] >= 16 && q.hot_blocks == 0);
+        assert_eq!(q.len(), 8);
+        assert!(q.bytes(0, 8).is_none());
+        q.request(0, 8);
+        assert!(q.waiting());
+        // Cumulative ACK before the worker completion is consumed.
+        q.retire(8);
+        assert_eq!(q.append(b"third---"), 8);
+        until(&mut q, |q| !q.waiting() && q.hot_blocks == 0);
+        assert!(q.bytes(0, 8).is_none());
+        q.request(0, 8);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(0, 8), Some(&b"third---"[..]));
+    }
+    #[test]
+    fn unsent_and_low_rtt_stay_hot() {
+        let mut q = queue();
+        assert_eq!(q.append(b"payload!"), 8);
+        q.service(7, Some(300));
+        q.service(8, Some(2));
+        assert_eq!(q.stats(), [8, 8, 0, 0, 0]);
+        assert_eq!(q.bytes(0, 8), Some(&b"payload!"[..]));
+        assert_eq!(q.worker.pending().ops, 0);
+    }
+}

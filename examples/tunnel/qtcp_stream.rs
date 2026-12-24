@@ -150,6 +150,35 @@ impl Notify {
     }
 }
 
+// Opt-in experiment only. File creation and all payload I/O happen on
+// the worker; existing tunnels do not acquire a worker without this env.
+fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
+    use smoltcp::storage::experimental_payload::{FileBackend,Store,
+        tx::{Config as TxConfig,TxQueue},worker::{Worker,Pending}};
+    let Some(dir)=std::env::var_os("QTCP_LAB_TIERED_TX_DIR") else{return Ok(())};
+    let number=|name:&str,default:usize|->io::Result<usize>{
+        match std::env::var(name){
+            Ok(v)=>v.parse().map_err(io::Error::other),
+            Err(std::env::VarError::NotPresent)=>Ok(default),
+            Err(e)=>Err(io::Error::other(e)),
+        }
+    };
+    let block=number("QTCP_LAB_TIERED_TX_BLOCK_KIB",256)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let hot=number("QTCP_LAB_TIERED_TX_HOT_MIB",16)?.checked_mul(1024*1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let delay=number("QTCP_LAB_TIERED_TX_DELAY_MS",10)? as u64;
+    let logical=s.send_capacity();
+    static ID:AtomicUsize=AtomicUsize::new(0);
+    let id=ID.fetch_add(1,Ordering::Relaxed);
+    let path=std::path::PathBuf::from(dir).join(format!("qtcp-payload-{}-{}",std::process::id(),id));
+    let capacity=logical.checked_add(block).ok_or(io::ErrorKind::InvalidInput)?;
+    let notify=notify.clone();
+    let worker=Worker::spawn_factory(move || FileBackend::create(&path,capacity as u64).map(Store::new),
+        Pending{ops:4,bytes:block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?},move||notify.wake())?;
+    let q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
+    if !s.enable_experimental_tiered_tx(q){return Err(io::Error::other("tiered TX requires an empty traditional SACK socket"))}
+    Ok(())
+}
+
 type Reply = oneshot::Sender<io::Result<QStream>>;
 
 /// When an application cancels its pending connect, close the reply
@@ -849,6 +878,11 @@ impl Reactor {
                     let h = awaiting[i];
                     match sockets.get::<Socket>(h).state() {
                         State::Established | State::CloseWait => {
+                            if let Err(e)=install_tiered_tx(sockets.get_mut::<Socket>(h),&self.notify){
+                                eprintln!("experimental tiered TX: {e}");
+                                sockets.get_mut::<Socket>(h).abort();
+                                continue
+                            }
                             awaiting.swap_remove(i);
                             let record=Record::default();
                             let stream=QStream::new(&self.shared,&self.notify,h,&record.owner);
@@ -867,6 +901,10 @@ impl Reactor {
                 let mut retired = Vec::new();
                 for (&h, rec) in active.iter_mut() {
                     let s = sockets.get_mut::<Socket>(h);
+                    if rec.dial_reply.as_ref().is_some_and(|r|!r.is_closed())
+                        && matches!(s.state(),State::Established|State::CloseWait)
+                        && let Err(e)=install_tiered_tx(s,&self.notify)
+                    {eprintln!("experimental tiered TX: {e}");s.abort();}
                     if let Some(delivery)=rec.poll_dial(s,h,&self.shared,&self.notify) {replies.push(delivery);}
                     if rec.dropped {
                         if s.can_recv() {
@@ -925,9 +963,9 @@ impl Reactor {
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                         if storage_stats {
-                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?}",
+                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?}",
                                 s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),
-                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads());
+                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats());
                         }
                     }
                 }

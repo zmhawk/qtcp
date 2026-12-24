@@ -9,6 +9,7 @@
 pub mod age;
 pub mod repair;
 pub mod worker;
+pub mod tx;
 
 use std::{
     collections::BTreeMap,

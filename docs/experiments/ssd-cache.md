@@ -267,3 +267,41 @@ loss. Recovery uses only fresh bounded SACK scoreboard evidence, not
 the persistent delivery sampler's historical receipts. This is an
 experimental corrective candidate; not evidence of end-to-end fix
 until the long-stream loss trials pass.
+
+### First file-backed TCP sender path (experiment only)
+
+The renegable RTO candidate above completed both 8 GiB loss seeds,
+507.4 and 506.6 Mbit/s steady, each with one actual RTO and no reported
+receiver packet-socket drops; 200 Mbit/s loss remained 165.4 Mbit/s.
+
+The hosted opt-in TX queue now owns absolute stream coordinates independently
+of resident bytes. The existing TCP socket sends from hot blocks, preserves
+bytes during asynchronous writes, and reads spilled blocks asynchronously on
+repair. Full emitted blocks with a measured RTT meeting the configured
+threshold can move into the file backend. Cumulative ACK alone retires them.
+The reactor is notified on worker completion; a cold miss emits no counterfeit
+payload/FIN and reselects the repair after completion. Stale write completions
+release their orphan extent, and stale read completions cannot be reused at a
+different stream offset. The initial implementation keeps one whole read block
+hot (bounded separately from write staging); it is intentionally a correctness
+baseline, not the final grouped selected-range design. It also uses a serial
+worker with at most one spill pending, not a disk bandwidth optimization.
+
+For the experimental tunnel only, set traditional SACK on both endpoints and
+explicitly set `QTCP_LAB_TIERED_TX_DIR` to an owned private directory, prior
+to launching. The worker creates exclusive mode-0600 files and immediately
+unlinks them; opening and payload operations execute on the worker, not in
+the socket poll lock. The trial settings `QTCP_LAB_TIERED_TX_HOT_MIB`,
+`QTCP_LAB_TIERED_TX_BLOCK_KIB`, and `QTCP_LAB_TIERED_TX_DELAY_MS` configure
+independent hot admission, block size, and RTT eligibility. A worker or file
+I/O failure aborts the affected connection; default sockets remain unchanged.
+The logical send window remains the configured send capacity. This initial
+implementation does not yet control OS page-cache residency, group RACK ranges,
+or prove throughput, RAM/SSD efficiency, or production readiness.
+
+A real socket test emits two blocks, waits for both to leave hot RAM, receives
+an advisory SACK, then replays the original reneged data after RTO through an
+actual temporary file and verifies every returned byte and cumulative retirement.
+Additional queue tests cover ACK during pending write/read and low-RTT/unsent
+retention. The next step is a small end-to-end smoke trial and selected-range
+batch reads based on currently declared loss, keeping only repair bytes hot.
