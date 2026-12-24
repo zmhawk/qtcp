@@ -151,3 +151,24 @@ and end-to-end byte integrity after synthetic loss. This is experiment B's
 first correctness baseline, not a complete standards-compatibility claim or
 a file-backed implementation. For A/B, match the logical send span and the
 ordinary ring capacity explicitly.
+
+## Standalone extent-store prototype
+
+`storage::experimental_payload` is a hosted-only, worker-owned prototype.
+RAM and file backends share identical reserve/write/publish/read/release
+semantics and the same spill policy. A quota is reserved before writing,
+published only after full successful I/O, and reclaimed after release.
+Identifiers are monotonic within one store, preventing stale requests from
+accessing a reused physical range. The file backend creates an exclusive
+private temporary file and unlinks it before use; the directory determines
+the actual medium (SSD, RAM disk, etc.). It does not promise crash recovery,
+and page-cache residency is not yet controlled or measured. Caller-owned
+read output is usable only after successful I/O.
+
+This is not integrated into a socket; no transport hot path can call it.
+Both the I/O worker adapter and socket-side RAM/pending accounting, cold
+extent telemetry, partial extent reclamation, and prefetch scheduling remain
+to be implemented before any end-to-end SSD benchmark. Tests exercise both
+backends using tiny fixtures, reservation/reuse/fragmentation across 5,000
+random operations, ID exhaustion, threshold boundaries and partial-write
+failure. A failed read is surfaced without silently freeing the reservation.
