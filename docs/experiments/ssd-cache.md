@@ -328,3 +328,17 @@ millisecond batching delay is introduced, and all repair selection is
 revalidated on completion. A unit test demonstrates one full read returning
 only four selected bytes of an eight-byte extent, and subsequent new loss
 requiring a fresh read; a real file-backed socket RTO test remains covered.
+
+Cross-extent prefetch now immediately submits the demand block and additional
+currently declared lost ranges in later cold blocks, while the existing
+worker scratch/cache budgets permit. Completions are identified separately;
+a demand completion or cumulative retirement wakes the send path, without
+waiting for the entire batch. Previously selected fragments in a re-read
+block are retained within the cache quota. `QTCP_LAB_TIERED_TX_PREFETCH=0`
+disables later blocks for same-binary A/B. The 128 MiB loss smoke pair
+(200 Mbit/s target, 300 ms RTT, 10% forward loss, 5 ms jitter, 1% reordering,
+64 KiB blocks, 4 MiB staging) delivered 128.86→139.77 and 127.48→137.45
+Mbit/s body goodput (both seeds fully verified). Read volume was still
+roughly 494–509 MB from the logical file, not actual physical disk reads.
+Prefetch was a small portion of requests and does not yet close the RAM
+throughput gap. No production path or main branch was changed.

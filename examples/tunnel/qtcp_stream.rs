@@ -174,7 +174,8 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     let notify=notify.clone();
     let worker=Worker::spawn_factory(move || FileBackend::create(&path,capacity as u64).map(Store::new),
         Pending{ops:4,bytes:block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?},move||notify.wake())?;
-    let q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
+    let mut q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
+    q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
     if !s.enable_experimental_tiered_tx(q){return Err(io::Error::other("tiered TX requires an empty traditional SACK socket"))}
     Ok(())
 }
@@ -963,9 +964,9 @@ impl Reactor {
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                         if storage_stats {
-                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?}",
+                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?}",
                                 s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),
-                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats());
+                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats());
                         }
                     }
                 }

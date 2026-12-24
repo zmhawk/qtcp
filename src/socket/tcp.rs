@@ -1044,10 +1044,10 @@ macro_rules! dispatch_tx_payload {
         #[cfg(feature = "std")]
         if $s.experimental_tiered_tx.is_some(){
             if $s.experimental_tiered_tx.as_ref().unwrap().bytes(offset,len).is_none(){
-                let extra=$s.experimental_tiered_tx.as_ref().unwrap().block_bounds(offset)
-                    .and_then(|(lo,hi)|$s.lab_mature.as_ref().map(|m|m.storage_repair_ranges($s.local_seq_no,lo,hi)))
-                    .unwrap_or_default();
-                $s.experimental_tiered_tx.as_mut().unwrap().request(offset,len,&extra);
+                let ack=$s.local_seq_no;
+                let mature=$s.lab_mature.as_ref();
+                $s.experimental_tiered_tx.as_mut().unwrap().request_batch(offset,len,|lo,hi|
+                    mature.map(|m|m.storage_repair_ranges(ack,lo,hi)).unwrap_or_default());
                 return Ok(());
             }
             $s.experimental_tiered_tx.as_ref().unwrap().bytes(offset,len).unwrap()
@@ -2259,6 +2259,13 @@ impl<'a> Socket<'a> {
     pub fn experimental_tiered_tx_stats(&self)->Option<[u64;5]> {
         self.experimental_tiered_tx.as_ref().map(|q|q.stats())
     }
+    /// Read operations, demand misses, hits on already pending prefetch,
+    /// and prefetch submissions, respectively.
+    #[cfg(feature = "std")]
+    pub fn experimental_tiered_io_stats(&self)->Option<[u64;4]>{
+        self.experimental_tiered_tx.as_ref().map(|q|q.io_stats())
+    }
+
 
     /// Whether early SACK-based send-cache reclamation is active on this connection.
     #[cfg(feature = "alloc")]

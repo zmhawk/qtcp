@@ -34,7 +34,10 @@ pub struct TxQueue {
     blocks: BTreeMap<u64, Block>,
     hot_blocks: usize,
     releases: VecDeque<ExtentId>,
-    read: Option<(RequestId, u64, ExtentId)>,
+    reads: Vec<(RequestId, u64, ExtentId)>,
+    demand: Option<u64>,
+    io_stats: [u64; 4],
+    prefetch: bool,
     cache: BTreeMap<u64, Vec<(usize, Vec<u8>)>>,
     cache_fifo: VecDeque<u64>,
     cache_bytes: usize,
@@ -72,7 +75,10 @@ impl TxQueue {
             blocks: BTreeMap::new(),
             hot_blocks: 0,
             releases: VecDeque::new(),
-            read: None,
+            reads: Vec::new(),
+            demand: None,
+            io_stats: [0; 4],
+            prefetch: true,
             cache: BTreeMap::new(),
             cache_fifo: VecDeque::new(),
             cache_bytes: 0,
@@ -197,36 +203,46 @@ impl TxQueue {
         }
         self.cache_fifo.retain(|&k| k != start);
     }
-    pub fn request(&mut self, offset: usize, requested: usize, others: &[(usize, usize)]) {
-        if self.bytes(offset, requested).is_some() {
-            return;
+    pub fn set_prefetch(&mut self, enable: bool) {
+        self.prefetch = enable;
+    }
+    pub fn io_stats(&self) -> [u64; 4] {
+        self.io_stats
+    }
+    fn pending_block(&self, start: u64) -> bool {
+        self.reads.iter().any(|(_, k, _)| *k == start)
+    }
+    fn can_queue_read(&self, len: usize) -> bool {
+        let max = self.worker.max_pending();
+        let pending = self.worker.pending();
+        self.reads.len() < self.cfg.hot_bytes / self.cfg.block_bytes
+            && pending.ops < max.ops
+            && len.saturating_mul(2) <= max.bytes.saturating_sub(pending.bytes)
+    }
+    // Read once per touched cold extent, retaining old requested fragments
+    // in the same block when it is read again. Their bytes are immutable.
+    fn submit_block(&mut self, start: u64, mut ranges: Vec<(usize, usize)>) -> bool {
+        if self.pending_block(start) {
+            return true;
         }
-        self.waiting = true;
-        if self.read.is_some() {
-            return;
-        }
-        let Some((start, p, b)) = self.position(offset) else {
-            self.failed = true;
-            return;
+        let Some(b) = self.blocks.get(&start) else {
+            return false;
         };
         let Data::Cold(extent) = b.data else {
-            self.failed = true;
-            return;
+            return false;
         };
         let len = b.len;
-        let mut ranges = vec![(p, p + requested.min(len - p))];
-        for &(lo, hi) in others {
-            let left = (self.base + lo.min(self.len()) as u64).max(start);
-            let right = (self.base + hi.min(self.len()) as u64).min(start + len as u64);
-            if left < right {
-                ranges.push(((left - start) as usize, (right - start) as usize))
-            }
+        if !self.can_queue_read(len) {
+            return false;
+        }
+        if let Some(pieces) = self.cache.get(&start) {
+            ranges.extend(pieces.iter().map(|(lo, p)| (*lo, *lo + p.len())));
         }
         ranges.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
         for (lo, hi) in ranges {
             if let Some((_, end)) = merged.last_mut().filter(|(_, end)| lo <= *end) {
-                *end = (*end).max(hi);
+                *end = (*end).max(hi)
             } else {
                 merged.push((lo, hi))
             }
@@ -237,10 +253,105 @@ impl TxQueue {
             ranges: merged,
         }) {
             Ok(id) => {
-                self.read = Some((id, start, extent));
+                self.reads.push((id, start, extent));
+                self.io_stats[0] += 1;
+                true
             }
-            Err(SubmitError::Full(_)) => (),
-            Err(_) => self.failed = true,
+            Err(SubmitError::Full(_)) => false,
+            Err(_) => {
+                self.failed = true;
+                false
+            }
+        }
+    }
+    fn block_ranges(
+        &self,
+        start: u64,
+        len: usize,
+        others: &[(usize, usize)],
+    ) -> Vec<(usize, usize)> {
+        others
+            .iter()
+            .filter_map(|&(lo, hi)| {
+                let left = (self.base + lo.min(self.len()) as u64).max(start);
+                let right = (self.base + hi.min(self.len()) as u64).min(start + len as u64);
+                (left < right).then(|| ((left - start) as usize, (right - start) as usize))
+            })
+            .collect()
+    }
+    #[cfg(test)]
+    pub fn request(&mut self, offset: usize, requested: usize, others: &[(usize, usize)]) {
+        self.request_batch(offset, requested, |_, _| others.to_vec())
+    }
+    /// Submit the demanded cold block immediately, followed by only
+    /// currently declared loss in later cold blocks within the existing
+    /// worker/cache budgets. No timer or new delivery decision is involved.
+    pub fn request_batch(
+        &mut self,
+        offset: usize,
+        requested: usize,
+        mut losses: impl FnMut(usize, usize) -> Vec<(usize, usize)>,
+    ) {
+        if self.bytes(offset, requested).is_some() {
+            return;
+        }
+        self.waiting = true;
+        self.io_stats[1] += 1;
+        let Some((start, p, b)) = self.position(offset) else {
+            self.failed = true;
+            return;
+        };
+        let Data::Cold(_) = b.data else {
+            self.failed = true;
+            return;
+        };
+        let len = b.len;
+        if self.pending_block(start) {
+            self.demand = Some(start);
+            self.io_stats[2] += 1;
+            return;
+        }
+        let lo = start.saturating_sub(self.base) as usize;
+        let hi = (start + len as u64 - self.base) as usize;
+        let mut ranges = self.block_ranges(start, len, &losses(lo, hi));
+        ranges.push((p, p + requested.min(len - p)));
+        if !self.submit_block(start, ranges) {
+            self.demand = None;
+            return;
+        }
+        self.demand = Some(start);
+        // Walk later blocks in wire order. Partition-point journal lookup
+        // is provided by the caller; skip already-resident/full hits.
+        let mut cursor = start;
+        while self.prefetch && self.can_queue_read(self.cfg.block_bytes) {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let Some((&next, b)) = self
+                .blocks
+                .range((Excluded(cursor), Unbounded))
+                .find(|(k, b)| matches!(b.data, Data::Cold(_)) && !self.pending_block(**k))
+            else {
+                break;
+            };
+            cursor = next;
+            let len = b.len;
+            let lo = next.saturating_sub(self.base) as usize;
+            let hi = (next + len as u64 - self.base) as usize;
+            let parts = losses(lo, hi);
+            if parts.is_empty()
+                || parts
+                    .iter()
+                    .all(|&(a, b)| self.bytes(a, b.saturating_sub(a)).is_some())
+            {
+                continue;
+            }
+            let ranges = self.block_ranges(next, len, &parts);
+            if ranges.is_empty() {
+                continue;
+            }
+            if !self.submit_block(next, ranges) {
+                break;
+            }
+            self.io_stats[3] += 1;
         }
     }
     pub fn retire(&mut self, count: usize) {
@@ -257,6 +368,10 @@ impl TxQueue {
                 Data::Cold(id) => self.releases.push_back(id),
             }
             self.evict(k);
+            if self.demand == Some(k) {
+                self.demand = None;
+                self.waiting = false;
+            }
         }
     }
     pub fn service(&mut self, emitted: usize, rtt: Option<u64>) {
@@ -291,11 +406,13 @@ impl TxQueue {
                         len,
                         result,
                     } => {
-                        let Some((id, start, want)) = self.read.take() else {
+                        let Some(index) = self.reads.iter().position(|(id, _, _)| *id == c.id)
+                        else {
                             self.failed = true;
                             return;
                         };
-                        if id != c.id || want != extent {
+                        let (_, start, want) = self.reads.swap_remove(index);
+                        if want != extent {
                             self.failed = true;
                             return;
                         }
@@ -321,7 +438,10 @@ impl TxQueue {
                             }
                             Err(_) => self.failed = true,
                         }
-                        self.waiting = false;
+                        if self.demand == Some(start) {
+                            self.demand = None;
+                            self.waiting = false;
+                        }
                     }
                     Outcome::Released { result, .. } => {
                         if result.is_err() {
@@ -353,7 +473,7 @@ impl TxQueue {
                 }
             }
         }
-        if self.waiting && self.read.is_none() {
+        if self.waiting && self.demand.is_none() && self.can_queue_read(self.cfg.block_bytes) {
             self.waiting = false;
         }
         // No new writes can overtake a missing read. The worker owns the
@@ -476,7 +596,83 @@ mod tests {
         q.request(2, 1, &[]);
         until(&mut q, |q| !q.waiting());
         assert_eq!(q.bytes(2, 1), Some(&b"c"[..]));
-        assert_eq!(q.stats(), [8, 0, 1, 8, 16]);
+        assert_eq!(q.stats(), [8, 0, 5, 8, 16]);
+    }
+    #[test]
+    fn prefetch_queues_two_cold_blocks_and_retired_demand_does_not_block() {
+        let mut q = TxQueue::new(
+            Config {
+                logical_bytes: 32,
+                hot_bytes: 16,
+                block_bytes: 8,
+                delay_threshold_ms: 10,
+            },
+            Worker::spawn(
+                Store::new(RamBackend::new(40).unwrap()),
+                Pending { ops: 4, bytes: 32 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(q.append(b"abcdefgh12345678"), 16);
+        until(&mut q, |q| q.hot_blocks == 0);
+        q.request_batch(1, 1, |lo, hi| {
+            [(4, 6), (9, 11)]
+                .into_iter()
+                .filter(|&(a, b)| a < hi && b > lo)
+                .collect()
+        });
+        assert_eq!(q.reads.len(), 2);
+        assert_eq!(q.io_stats(), [2, 1, 0, 1]);
+        assert!(q.waiting());
+        q.retire(8);
+        assert!(!q.waiting());
+        until(&mut q, |q| q.reads.is_empty());
+        assert_eq!(q.bytes(1, 2), Some(&b"23"[..]));
+        assert_eq!(q.bytes(0, 1), None);
+        assert_eq!(q.stats(), [8, 0, 2, 16, 16]);
+    }
+    #[test]
+    fn read_failure_never_supplies_fake_bytes() {
+        use crate::storage::experimental_payload::Backend;
+        struct BrokenRead(RamBackend);
+        impl Backend for BrokenRead {
+            fn capacity(&self) -> u64 {
+                self.0.capacity()
+            }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+                self.0.write_at(offset, data)
+            }
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> io::Result<()> {
+                Err(io::ErrorKind::Other.into())
+            }
+        }
+        let mut q = TxQueue::new(
+            Config {
+                logical_bytes: 32,
+                hot_bytes: 16,
+                block_bytes: 8,
+                delay_threshold_ms: 10,
+            },
+            Worker::spawn(
+                Store::new(BrokenRead(RamBackend::new(40).unwrap())),
+                Pending { ops: 4, bytes: 32 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(q.append(b"abcdefgh12345678"), 16);
+        until(&mut q, |q| q.hot_blocks == 0);
+        q.request_batch(0, 1, |lo, _| vec![(lo, lo + 1)]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !q.failed() {
+            q.service(16, Some(300));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(q.len(), 16);
+        assert!(q.bytes(0, 1).is_none());
+        assert_eq!(q.room(), 0);
     }
     #[test]
     fn unsent_and_low_rtt_stay_hot() {
