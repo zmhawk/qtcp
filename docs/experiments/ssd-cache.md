@@ -527,3 +527,25 @@ two seeds 486.26→633.55 and 516.76→574.27 Mbps. Rx CPU sec/GiB
 205972 KiB (second 197184→199664), so this is a throughput improvement
 with a memory tradeoff, not a claim that write batching reduced peak RAM.
 Short screens, not a stable high-tier gate.
+
+Combined direct TX/RX screen (both endpoints in one two-vCPU guest, so
+they share simulated CPU and block-device resources). At 200 Mbit/s
+target, 512 MiB, TX 1 MiB unconfirmed read cache / 4 MiB hot+4 MiB
+repair, RX 64 KiB / 1 MiB read-ahead / 3 spill queue:
+153.50 vs RAM 166.40 Mbit/s body, sender and receiver peak RSS
+29456/26424 KiB vs RAM 150196/271684 KiB. At 1000 Mbit/s target
+256 MiB short screen with TX 16 MiB hot+16 MiB repair and the same
+RX settings, 379.27 vs RAM 648.19 Mbit/s; RSS 57744/96736 vs
+169748/402864 KiB. All SHA verified. These results establish the
+memory/throughput tradeoff, not peak capacity or a production claim.
+The RX hot target remains soft; file cache zero in guest direct mode
+does not establish physical host cache zero.
+
+Additional native and Linux test gates cover RX spill/read/FIN, read
+ahead reserving one head slot, multiple writes reserving one demand
+read slot, stale claims and direct read errors. Linux core 1111 passed
+(3 ignored), tunnel example 56 passed (2 real-device tests ignored);
+Mac native 1100 passed + hosted/irrevocable 3 each + no_std two
+configurations before the absolute RX coordinate guard; targeted
+overflow test passed after that guard. The experimental branch remains
+local, and the main branch is not changed.
