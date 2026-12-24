@@ -2260,9 +2260,10 @@ impl<'a> Socket<'a> {
         self.experimental_tiered_tx.as_ref().map(|q|q.stats())
     }
     /// Read operations, demand misses, hits on already pending prefetch,
-    /// and prefetch submissions, respectively.
+    /// later-block prefetch submissions, total/max demand wait microseconds,
+    /// and proactive reads at fresh RACK marks, respectively.
     #[cfg(feature = "std")]
-    pub fn experimental_tiered_io_stats(&self)->Option<[u64;4]>{
+    pub fn experimental_tiered_io_stats(&self)->Option<[u64;7]>{
         self.experimental_tiered_tx.as_ref().map(|q|q.io_stats())
     }
 
@@ -5440,6 +5441,13 @@ impl<'a> Socket<'a> {
         if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_mut()) {
             if m.flush_ack_mark(cx.now()) {
                 b.observe(cx.now(), 0, m.declared_loss_bytes, self.remote_mss);
+                #[cfg(feature = "std")]
+                if let Some(q)=self.experimental_tiered_tx.as_mut(){
+                    let ack=self.local_seq_no;
+                    if let Some(offset)=m.storage_first_loss(ack){
+                        q.prime_loss(offset,|lo,hi|m.storage_repair_ranges(ack,lo,hi));
+                    }
+                }
             }
         }
 

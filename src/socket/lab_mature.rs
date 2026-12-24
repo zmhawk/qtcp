@@ -516,6 +516,13 @@ impl Engine {
             .map(|attempt|(attempt,r.record_id))
     }
 
+    #[cfg(feature = "std")]
+    pub(super) fn storage_first_loss(&self,ack:TcpSeqNumber)->Option<usize>{
+        if !self.lost || self.until.is_some(){return None}
+        self.tx.range(self.repair_floor..).find(|x|x.lost&&!x.sacked)
+            .and_then(|x|(x.lo>=ack).then(||x.lo-ack))
+    }
+
     /// Snapshot only losses already declared in the selected storage block.
     /// The read completion does not authorize a retransmit; dispatch always
     /// selects again against the current RACK/SACK state.

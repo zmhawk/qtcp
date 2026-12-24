@@ -342,3 +342,26 @@ Mbit/s body goodput (both seeds fully verified). Read volume was still
 roughly 494–509 MB from the logical file, not actual physical disk reads.
 Prefetch was a small portion of requests and does not yet close the RAM
 throughput gap. No production path or main branch was changed.
+
+The next screening instrumentation measures wall-clock demand-wait time
+(total/max microseconds), and counts proactive read requests. Experimental
+`QTCP_LAB_TIERED_TX_PRIME=1` starts the oldest currently declared cold loss
+on a fresh RACK mark before the exact paced dispatch, without authorizing
+transmission. Worker payload quota can be compared with
+`QTCP_LAB_TIERED_TX_IO_KIB` and `QTCP_LAB_TIERED_TX_IO_OPS` (defaults
+unchanged). In a short one-seed screen the default 64 KiB/256 KiB worker
+quota gave 133.45 Mbit/s; raising quota to 1 MiB gave 133.34 Mbit/s.
+Proactive loading with 64 KiB gave 127.85 Mbit/s, not an improvement;
+256 KiB proactive gave 137.44 Mbit/s but logical read volume approached
+963 MB for 64 MiB of delivered data. The proactive mode stays off by
+default. No recommendation of a larger block or pending quota follows
+from these short trials.
+
+The spill scan now retains a monotonic absolute next-block cursor rather
+than walking the cold prefix every poll; a not-yet-complete or not-yet-emitted
+block is reconsidered. The optional pressure policy
+`QTCP_LAB_TIERED_TX_PRESSURE=1` only spills when hot staging is fully
+allocated, allowing light flows to remain in RAM. The eager policy
+remains the comparison default until pressure results are verified.
+Tests cover the transition under pressure and a partially filled block,
+along with existing failure, multiple pending, and real socket RTO tests.

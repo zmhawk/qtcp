@@ -172,10 +172,15 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     let path=std::path::PathBuf::from(dir).join(format!("qtcp-payload-{}-{}",std::process::id(),id));
     let capacity=logical.checked_add(block).ok_or(io::ErrorKind::InvalidInput)?;
     let notify=notify.clone();
+    let default_kib=block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?/1024;
+    let pending_bytes=number("QTCP_LAB_TIERED_TX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let pending_ops=number("QTCP_LAB_TIERED_TX_IO_OPS",4)?;
     let worker=Worker::spawn_factory(move || FileBackend::create(&path,capacity as u64).map(Store::new),
-        Pending{ops:4,bytes:block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?},move||notify.wake())?;
+        Pending{ops:pending_ops,bytes:pending_bytes},move||notify.wake())?;
     let mut q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
     q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
+    q.set_prime(std::env::var("QTCP_LAB_TIERED_TX_PRIME").as_deref()==Ok("1"));
+    q.set_pressure_only(std::env::var("QTCP_LAB_TIERED_TX_PRESSURE").as_deref()==Ok("1"));
     if !s.enable_experimental_tiered_tx(q){return Err(io::Error::other("tiered TX requires an empty traditional SACK socket"))}
     Ok(())
 }

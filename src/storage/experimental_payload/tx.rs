@@ -36,7 +36,11 @@ pub struct TxQueue {
     releases: VecDeque<ExtentId>,
     reads: Vec<(RequestId, u64, ExtentId)>,
     demand: Option<u64>,
-    io_stats: [u64; 4],
+    io_stats: [u64; 7],
+    wait_since: Option<std::time::Instant>,
+    prime: bool,
+    pressure_only: bool,
+    next_spill: u64,
     prefetch: bool,
     cache: BTreeMap<u64, Vec<(usize, Vec<u8>)>>,
     cache_fifo: VecDeque<u64>,
@@ -77,7 +81,11 @@ impl TxQueue {
             releases: VecDeque::new(),
             reads: Vec::new(),
             demand: None,
-            io_stats: [0; 4],
+            io_stats: [0; 7],
+            wait_since: None,
+            prime: false,
+            pressure_only: false,
+            next_spill: 0,
             prefetch: true,
             cache: BTreeMap::new(),
             cache_fifo: VecDeque::new(),
@@ -206,8 +214,61 @@ impl TxQueue {
     pub fn set_prefetch(&mut self, enable: bool) {
         self.prefetch = enable;
     }
-    pub fn io_stats(&self) -> [u64; 4] {
+    pub fn set_pressure_only(&mut self, enable: bool) {
+        self.pressure_only = enable;
+    }
+    pub fn set_prime(&mut self, enable: bool) {
+        self.prime = enable;
+    }
+    pub fn io_stats(&self) -> [u64; 7] {
         self.io_stats
+    }
+    fn begin_wait(&mut self) {
+        if !self.waiting {
+            self.wait_since = Some(std::time::Instant::now());
+        }
+        self.waiting = true;
+    }
+    fn finish_wait(&mut self) {
+        self.waiting = false;
+        if let Some(at) = self.wait_since.take() {
+            let us = at.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.io_stats[4] = self.io_stats[4].saturating_add(us);
+            self.io_stats[5] = self.io_stats[5].max(us);
+        }
+    }
+    /// On a fresh RACK declaration, start the oldest missing cold block
+    /// before the pacer chooses its exact retransmission. This is storage
+    /// prefetch only: no packet can be sent until normal dispatch selects it.
+    pub fn prime_loss(
+        &mut self,
+        offset: usize,
+        mut losses: impl FnMut(usize, usize) -> Vec<(usize, usize)>,
+    ) {
+        if !self.prime || self.failed || self.waiting || !self.reads.is_empty() {
+            return;
+        }
+        let Some((start, _, b)) = self.position(offset) else {
+            return;
+        };
+        if !matches!(b.data, Data::Cold(_)) || !self.can_queue_read(b.len) {
+            return;
+        }
+        let len = b.len;
+        let lo = start.saturating_sub(self.base) as usize;
+        let hi = (start + len as u64 - self.base) as usize;
+        let parts = losses(lo, hi);
+        if parts.is_empty()
+            || parts
+                .iter()
+                .all(|&(a, b)| self.bytes(a, b.saturating_sub(a)).is_some())
+        {
+            return;
+        }
+        let ranges = self.block_ranges(start, len, &parts);
+        if !ranges.is_empty() && self.submit_block(start, ranges) {
+            self.io_stats[6] += 1;
+        }
     }
     fn pending_block(&self, start: u64) -> bool {
         self.reads.iter().any(|(_, k, _)| *k == start)
@@ -295,7 +356,7 @@ impl TxQueue {
         if self.bytes(offset, requested).is_some() {
             return;
         }
-        self.waiting = true;
+        self.begin_wait();
         self.io_stats[1] += 1;
         let Some((start, p, b)) = self.position(offset) else {
             self.failed = true;
@@ -370,7 +431,7 @@ impl TxQueue {
             self.evict(k);
             if self.demand == Some(k) {
                 self.demand = None;
-                self.waiting = false;
+                self.finish_wait();
             }
         }
     }
@@ -440,7 +501,7 @@ impl TxQueue {
                         }
                         if self.demand == Some(start) {
                             self.demand = None;
-                            self.waiting = false;
+                            self.finish_wait();
                         }
                     }
                     Outcome::Released { result, .. } => {
@@ -474,11 +535,19 @@ impl TxQueue {
             }
         }
         if self.waiting && self.demand.is_none() && self.can_queue_read(self.cfg.block_bytes) {
-            self.waiting = false;
+            self.finish_wait();
         }
         // No new writes can overtake a missing read. The worker owns the
         // disk; all of these calls are bounded nonblocking channel operations.
         if self.waiting {
+            return;
+        }
+        // Avoid walking already spilled blocks on every packet. Successful
+        // writes are queued in absolute stream order; a partially emitted
+        // or incomplete next block must be reconsidered, never skipped.
+        if self.worker.pending().ops != 0
+            || (self.pressure_only && self.hot_blocks < self.cfg.hot_bytes / self.cfg.block_bytes)
+        {
             return;
         }
         let policy = SpillPolicy {
@@ -489,12 +558,12 @@ impl TxQueue {
             return;
         }
         let high = self.base + emitted.min(self.len()) as u64;
-        for (&start, b) in &mut self.blocks {
+        for (&start, b) in self.blocks.range_mut(self.next_spill..) {
             if start + b.len as u64 > high {
                 break;
             }
             if b.len != self.cfg.block_bytes {
-                continue;
+                break;
             }
             if !matches!(b.data, Data::Hot(_)) {
                 continue;
@@ -514,6 +583,7 @@ impl TxQueue {
             {
                 Ok(id) => {
                     b.data = Data::Writing(arc, id);
+                    self.next_spill = start + b.len as u64;
                 }
                 Err(SubmitError::Full(_)) => {
                     b.data = Data::Hot(arc.as_ref().to_vec());
@@ -623,7 +693,7 @@ mod tests {
                 .collect()
         });
         assert_eq!(q.reads.len(), 2);
-        assert_eq!(q.io_stats(), [2, 1, 0, 1]);
+        assert_eq!(&q.io_stats()[..4], &[2, 1, 0, 1]);
         assert!(q.waiting());
         q.retire(8);
         assert!(!q.waiting());
@@ -631,6 +701,21 @@ mod tests {
         assert_eq!(q.bytes(1, 2), Some(&b"23"[..]));
         assert_eq!(q.bytes(0, 1), None);
         assert_eq!(q.stats(), [8, 0, 2, 16, 16]);
+    }
+    #[test]
+    fn early_prime_reads_declared_ranges_without_waiting_or_emitting() {
+        let mut q = queue();
+        q.set_prime(true);
+        assert_eq!(q.append(b"abcdefgh"), 8);
+        until(&mut q, |q| q.hot_blocks == 0);
+        q.prime_loss(1, |_, _| vec![(1, 2), (4, 6)]);
+        assert!(!q.waiting());
+        assert_eq!(q.reads.len(), 1);
+        until(&mut q, |q| q.reads.is_empty());
+        assert_eq!(q.bytes(1, 1), Some(&b"b"[..]));
+        assert_eq!(q.bytes(4, 2), Some(&b"ef"[..]));
+        assert!(q.bytes(0, 1).is_none());
+        assert_eq!(q.io_stats()[6], 1);
     }
     #[test]
     fn read_failure_never_supplies_fake_bytes() {
@@ -673,6 +758,35 @@ mod tests {
         assert_eq!(q.len(), 16);
         assert!(q.bytes(0, 1).is_none());
         assert_eq!(q.room(), 0);
+    }
+    #[test]
+    fn pressure_mode_leaves_light_flows_hot_and_spill_cursor_revisits_partial_tail() {
+        let mut q = TxQueue::new(
+            Config {
+                logical_bytes: 32,
+                hot_bytes: 16,
+                block_bytes: 8,
+                delay_threshold_ms: 10,
+            },
+            Worker::spawn(
+                Store::new(RamBackend::new(40).unwrap()),
+                Pending { ops: 4, bytes: 32 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        q.set_pressure_only(true);
+        assert_eq!(q.append(b"abcdefgh"), 8);
+        q.service(8, Some(300));
+        assert_eq!(q.stats()[3], 0);
+        assert_eq!(q.append(b"1234"), 4);
+        until(&mut q, |q| q.stats()[3] == 8);
+        assert_eq!(q.bytes(8, 4), Some(&b"1234"[..]));
+        assert_eq!(q.append(b"5678"), 4);
+        assert_eq!(q.append(b"ABCDEFGH"), 8);
+        until(&mut q, |q| q.stats()[3] == 16);
+        assert!(q.bytes(8, 8).is_none());
+        assert_eq!(q.bytes(16, 8), Some(&b"ABCDEFGH"[..]));
     }
     #[test]
     fn unsent_and_low_rtt_stay_hot() {
