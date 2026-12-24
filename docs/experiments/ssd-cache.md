@@ -1023,3 +1023,90 @@ payloads reclaimed; read-only host monitoring stopped. Main
 and production untouched. The diagnostic supports focusing on
 latency hiding/read dependency and the virtual block path,
 rather than further increasing worker concurrency by default.
+
+### Speculative read-ahead across SACK/receive gaps
+
+Optional `QTCP_LAB_TIERED_TX_GAP_PREFETCH_MS` and
+`QTCP_LAB_TIERED_RX_GAP_PREFETCH_MS` (default zero) hide
+measured long device latency with a configured time horizon.
+Recent actual unique payload progression (TX newly emitted
+frontier, RX newly admitted bytes) is sampled and smoothed;
+lookahead bytes = observed rate × horizon, bounded by the
+existing repair/read-ahead residency budget, with extent
+granularity. The first test uses 50 ms based on measured
+device tails; the time horizon is configurable rather than
+itself automatically estimated from SSD latency.
+
+TX uses the existing validated SACK scoreboard for the current
+ACK and the exact unconfirmed journal. A later SACK is only a
+read hint, never a declaration of loss. No additional send or
+timer decision is made. The physical extent is read once and
+only its unconfirmed slices are retained; ordinary demand may
+read again if the cache is insufficient. Spare request/byte
+quota remains available to normal repair reads. Speculation is
+limited by the repair cache and does not intentionally evict
+actual repair data just to submit another speculative request.
+RX can prefetch fully admitted cold extents just past the
+contiguous frontier and avoids spilling hot full blocks in
+that small near-gap band. It still reserves the contiguous
+head read's residency and worker charge and never advances
+admitted/ready data before the transport assembler does.
+
+Initial screen: QD4 both direct, read-ready yield enabled,
+TX 1 MiB/16+16 MiB hot/repair, RX 64 KiB, read-ahead cap
+4 MiB **identical in all arms** (prior experiments used 1 MiB),
+256 MiB SHA, 1000 target / 300ms RTT / 10% loss / 5ms jitter /
+1% reorder. Seed 9271 modes 0→1→2→3, seed 9272 reverse.
+0 both off, 1 TX only, 2 RX only, 3 both.
+
+| Mode | Body Mbps | Full Mbps | Pair CPU s/GiB | TX wait s | RX wait s | TX/RX speculative submits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 410.42 / 440.02 | 281.28 / 291.74 | 26.73 / 25.01 | .801 / .633 | .227 / .226 | 0/0, 0/0 |
+| 1 | 370.85 / 395.69 | 264.94 / 293.88 | 29.49 / 28.17 | .628 / .618 | .260 / .261 | 2/0, 2/0 |
+| 2 | 441.56 / 369.81 | 259.41 / 245.98 | 24.57 / 28.53 | .556 / .689 | .127 / .098 | 0/608, 0/753 |
+| 3 | 374.01 / 372.59 | 281.49 / 246.28 | 28.93 / 28.49 | .630 / .583 | .087 / .070 | 2/626, 2/737 |
+
+All eight SHA arms passed; RX gap reads cut cold-head wait
+but without consistent throughput improvement. TX's first
+implementation searched a byte horizon from cumulative ACK;
+it primed only two extents per arm, yet CPU and throughput
+degraded. The RX/TX horizon telemetry showed real adaptive
+changes (peak TX ~5.6–7.1 MiB, RX capped 4 MiB), but the
+count evidence explains why the initial sender implementation
+was ineffective. These values are not gigabit capacity.
+
+Refine TX: use the horizon as a budget of speculative
+resident/in-flight extents, rather than distance from SND.UNA,
+and search forward to the actual SACK evidence for an
+uncached cold block with unresolved journal bytes. Skip
+redundant scans unless the ACK/SACK evidence, estimated
+extent window, storage completion counters or worker/cache
+quota changes. Existing normal repair path remains unchanged;
+a test proves the one-block initial budget can prefetch an
+evidenced third block even when the first two are not candidates.
+
+Refined TX screen, same-cap baseline and TX only 50ms, 256 MiB
+per arm, seeds 9271/9272 reversed, all four SHA passed:
+
+| Seed | Body Mbps off/on | Full Mbps off/on | Pair CPU s/GiB off/on | TX wait s off/on | RX wait s off/on | Speculative TX reads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9271 | 396.96 / 370.96 | 275.10 / 278.52 | 27.09 / 29.49 | .664 / .751 | .496 / .403 | 21 |
+| 9272 | 389.74 / 372.71 | 239.64 / 247.35 | 26.65 / 28.93 | .717 / .563 | .254 / .235 | 26 |
+
+The refined horizon actually primed more extents (peak 4.78/5.42
+MiB), but neither seed delivered better body goodput. CPU cost
+increased and actual demand wait was mixed. Keep both modes
+opt-in, no default change or saturation claim. At this loss
+level the sender reads almost the entire 256 MiB stream from
+SSD (~254 MB logical extent reads) even though only some packet
+bytes require repair. This motivates a separate, aligned
+selected-range read amplification experiment (merge contiguous
+regions and compare read bytes, IOPS, latency and throughput),
+not more speculative reads by default.
+
+Native full 1112 passed/3 ignored, hosted defaults and
+irrevocable SACK integrations 3 each, no_std alloc/noalloc
+checks passed. Both targeted no-delivery/no-wait and farther
+cold-extent tests passed. All twelve isolated Linux H2 checksums
+passed; payloads/namespaces reclaimed and read-only host samplers
+stopped. Main/production unchanged.

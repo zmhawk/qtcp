@@ -1,7 +1,7 @@
 //! Experimental sender queue. Sequence accounting is independent of
 //! residency; only cumulative acknowledgement removes the last copy.
 use super::{
-    ExtentId, SpillPolicy,
+    ExtentId, SpillPolicy, LookaheadRate,
     worker::{Operation, Outcome, RequestId, SubmitError, Worker},
 };
 use std::{
@@ -41,6 +41,10 @@ pub struct TxQueue {
     io_stats: [u64; 7],
     wait_since: Option<std::time::Instant>,
     prime: bool,
+    gap_prefetch: Option<LookaheadRate>,
+    gap_primed: BTreeSet<u64>,
+    gap_prefetch_reads: u64,
+    gap_probe: Option<(u64,u64,usize,u64,u64,usize,usize,usize)>,
     pressure_only: bool,
     next_spill: u64,
     prefetch: bool,
@@ -93,6 +97,10 @@ impl TxQueue {
             io_stats: [0; 7],
             wait_since: None,
             prime: false,
+            gap_prefetch: None,
+            gap_primed: BTreeSet::new(),
+            gap_prefetch_reads: 0,
+            gap_probe: None,
             pressure_only: false,
             next_spill: 0,
             prefetch: true,
@@ -305,6 +313,66 @@ impl TxQueue {
     }
     pub fn set_prime(&mut self, enable: bool) {
         self.prime = enable;
+    }
+    pub fn set_gap_prefetch(&mut self, horizon_ms: u64) {
+        self.gap_prefetch = (horizon_ms != 0).then(|| LookaheadRate::new(horizon_ms));
+    }
+    pub fn gap_prefetch_enabled(&self) -> bool { self.gap_prefetch.is_some() }
+    pub fn gap_prefetch_stats(&self) -> [u64;2] {
+        [self.gap_prefetch_reads, self.gap_prefetch.as_ref().map_or(0,|r|r.bytes(self.cfg.block_bytes,self.repair_budget) as u64)]
+    }
+    /// Use a valid later SACK only as a speculative payload-read hint.
+    /// No send, loss mark, timer or sequence decision is made here.
+    /// Each cold extent is primed at most once; ordinary demand can read it
+    /// again if speculation expired or new evidence changes its disposition.
+    pub fn prime_gap(
+        &mut self, evidence_end: usize,
+        mut missing: impl FnMut(usize,usize)->Vec<(usize,usize)>,
+    ) {
+        let Some(rate)=self.gap_prefetch.as_ref() else{return};
+        if self.waiting || self.failed || evidence_end==0 {return}
+        let horizon=rate.bytes(self.cfg.block_bytes,self.repair_budget);
+        let blocks=(horizon/self.cfg.block_bytes).max(1);
+        let end=self.base.saturating_add(evidence_end.min(self.len()) as u64);
+        let pending=self.worker.pending(); let max=self.worker.max_pending();
+        // Skip dispatch-path rescans unless the SACK/ACK evidence, current
+        // horizon, storage completions or memory/worker quota has changed.
+        let key=(self.base,end,blocks,self.spill_bytes,self.read_bytes,
+            pending.ops,pending.bytes,self.cache_bytes);
+        if self.gap_probe==Some(key){return}
+        self.gap_probe=Some(key);
+        // The lookahead budget counts speculative resident/in-flight
+        // extents, not distance from SND.UNA. Cached old blocks must not
+        // prevent reading the next unresolved cold extent farther ahead.
+        let live=self.gap_primed.iter().filter(|&&start|self.cache.contains_key(&start)||self.pending_block(start)).count();
+        let mut remaining=blocks.saturating_sub(live);
+        if remaining==0 || pending.ops.saturating_add(1)>=max.ops
+            || max.bytes.saturating_sub(pending.bytes)<self.cfg.block_bytes.saturating_mul(4)
+            || self.cache_bytes.saturating_add((self.reads.len()+1).saturating_mul(self.cfg.block_bytes))>self.repair_budget {return}
+        let candidates:Vec<_>=self.blocks.range(..end)
+            .filter_map(|(&start,b)| (matches!(b.data,Data::Cold(_))
+                && start+b.len as u64>self.base && !self.gap_primed.contains(&start)
+                && !self.cache.contains_key(&start) && !self.pending_block(start)).then_some((start,b.len))).collect();
+        for (start,len) in candidates {
+            let pending=self.worker.pending();
+            if remaining==0 || self.cache_bytes.saturating_add((self.reads.len()+1).saturating_mul(self.cfg.block_bytes))>self.repair_budget
+                || pending.ops.saturating_add(1)>=max.ops
+                || max.bytes.saturating_sub(pending.bytes)<self.cfg.block_bytes.saturating_mul(4) {break}
+            let lo=start.saturating_sub(self.base) as usize;
+            let hi=(start+len as u64-self.base) as usize;
+            let suspect=missing(lo,hi.min(evidence_end));
+            if suspect.is_empty(){continue}
+            // The whole physical extent is read anyway. Retain the other
+            // still-unconfirmed bytes in it, but never read a second extent
+            // without its own evidence-backed gap.
+            let parts=missing(lo,hi);
+            let ranges=self.block_ranges(start,len,&parts);
+            if !ranges.is_empty() && self.submit_block(start,ranges,false){
+                self.gap_primed.insert(start);
+                self.gap_prefetch_reads=self.gap_prefetch_reads.saturating_add(1);
+                remaining-=1;
+            }else{break}
+        }
     }
     pub fn execution_peak(&self)->usize{self.worker.execution_peak()}
     pub fn priority_bypasses(&self)->usize{self.worker.priority_bypasses()}
@@ -522,6 +590,9 @@ impl TxQueue {
     pub fn retire(&mut self, count: usize) {
         assert!(count <= self.len());
         self.base += count as u64;
+        if self.gap_prefetch.is_some() {
+            self.gap_primed.retain(|&k| k.saturating_add(self.cfg.block_bytes as u64)>self.base);
+        }
         while self
             .blocks
             .first_key_value()
@@ -540,6 +611,8 @@ impl TxQueue {
         }
     }
     pub fn service(&mut self, emitted: usize, rtt: Option<u64>) {
+        let sent=self.base.saturating_add(emitted.min(self.len()) as u64);
+        if let Some(rate)=self.gap_prefetch.as_mut(){rate.observe(sent,std::time::Instant::now());}
         if self.failed {
             return;
         }
@@ -855,6 +928,44 @@ mod tests {
         assert_eq!(q.bytes(1, 2), Some(&b"23"[..]));
         assert_eq!(q.bytes(0, 1), None);
         assert_eq!(q.stats(), [8, 0, 2, 16, 16]);
+    }
+    #[test]
+    fn gap_budget_finds_evidenced_cold_block_beyond_ack_prefix() {
+        let mut q=queue();
+        q.set_gap_prefetch(50);
+        q.configure_repair_cache(16,false).unwrap();
+        for data in [b"abcdefgh",b"12345678",b"ABCDEFGH"]{
+            assert_eq!(q.append(data),8);
+            until(&mut q,|q|q.hot_blocks==0);
+        }
+        // The two leading blocks are not candidates. The one-block initial
+        // speculation budget applies to the next evidenced cold block.
+        q.prime_gap(24,|lo,hi|if lo<=17&&hi>=18{vec![(17,18)]}else{vec![]});
+        assert_eq!(q.gap_prefetch_stats()[0],1);
+        until(&mut q,|q|q.reads.is_empty());
+        assert_eq!(q.bytes(17,1),Some(&b"B"[..]));
+        assert!(!q.waiting());
+    }
+    #[test]
+    fn sack_gap_hint_only_reads_without_waiting_and_never_repeats_extent() {
+        let mut q = queue();
+        q.set_gap_prefetch(50);
+        assert_eq!(q.append(b"abcdefgh"),8);
+        until(&mut q,|q|q.hot_blocks==0);
+        q.prime_gap(4,|lo,hi| if lo<2 && hi>1 {vec![(1,2)]}else{vec![]});
+        assert_eq!(q.gap_prefetch_stats()[0],1);
+        assert!(!q.waiting());
+        until(&mut q,|q|q.reads.is_empty());
+        assert_eq!(q.bytes(1,1),Some(&b"b"[..]));
+        assert_eq!(q.bytes(0,1),None);
+        q.prime_gap(8,|_,_|vec![(4,5)]);
+        assert_eq!(q.gap_prefetch_stats()[0],1);
+        // An actual later demand still reloads the unprefetched byte.
+        q.request(4,1,&[]);
+        until(&mut q,|q|!q.waiting());
+        assert_eq!(q.bytes(4,1),Some(&b"e"[..]));
+        q.retire(8);
+        assert!(q.gap_primed.is_empty());
     }
     #[test]
     fn early_prime_reads_declared_ranges_without_waiting_or_emitting() {

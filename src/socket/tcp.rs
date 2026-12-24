@@ -2313,6 +2313,11 @@ impl<'a> Socket<'a> {
         self.experimental_tiered_rx=Some(q);true
     }
     #[cfg(feature = "std")]
+    pub fn experimental_storage_gap_prefetch(&self)->[Option<[u64;2]>;2]{
+        [self.experimental_tiered_tx.as_ref().map(|q|q.gap_prefetch_stats()),
+         self.experimental_tiered_rx.as_ref().map(|q|q.gap_prefetch_stats())]
+    }
+    #[cfg(feature = "std")]
     pub fn experimental_storage_execution_peak(&self)->[Option<usize>;2]{
         [self.experimental_tiered_tx.as_ref().map(|q|q.execution_peak()),
          self.experimental_tiered_rx.as_ref().map(|q|q.execution_peak())]
@@ -2350,6 +2355,16 @@ impl<'a> Socket<'a> {
             let rtt=self.rtte.have_measurement.then_some(self.rtte.srtt as u64);
             let q=self.experimental_tiered_tx.as_mut().unwrap();
             let before=q.room();q.service(emitted,rtt);
+            if q.gap_prefetch_enabled() {
+                let ack=self.local_seq_no;
+                let evidence_end=if self.lab_board.ack==Some(ack) {
+                    self.lab_board.spans[..self.lab_board.len].last()
+                        .map(|&(_,hi)|hi as usize).unwrap_or(0).min(emitted)
+                } else {0};
+                if let Some(m)=self.lab_mature.as_ref(){
+                    q.prime_gap(evidence_end,|lo,hi|m.storage_read_ranges(ack,lo,hi,true));
+                }
+            }
             #[cfg(feature = "async")]
             if q.room()>before {self.tx_waker.wake();}
             if q.failed(){self.abort();}

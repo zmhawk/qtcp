@@ -4,7 +4,7 @@
 //! receive-window cap: a gap-filling packet must not be deadlocked by a
 //! quota full of incomplete out-of-order blocks.
 use super::{
-    ExtentId,
+    ExtentId, LookaheadRate,
     worker::{Operation, Outcome, RequestId, SubmitError, Worker},
 };
 use std::{
@@ -50,6 +50,9 @@ pub struct RxQueue {
     cold_index: BTreeSet<u64>,
     loaded: usize,
     read_ahead_bytes: usize,
+    gap_prefetch: Option<LookaheadRate>,
+    received_bytes: u64,
+    gap_prefetch_reads: u64,
     failed: bool,
     spill_bytes: u64,
     read_bytes: u64,
@@ -94,6 +97,9 @@ impl RxQueue {
             cold_index: BTreeSet::new(),
             loaded: 0,
             read_ahead_bytes: cfg.block_bytes,
+            gap_prefetch: None,
+            received_bytes: 0,
+            gap_prefetch_reads: 0,
             failed: false,
             spill_bytes: 0,
             read_bytes: 0,
@@ -250,6 +256,7 @@ impl RxQueue {
             }
             v[inner..inner + n].copy_from_slice(&bytes[..n]);
             b.filled += n;
+            if self.gap_prefetch.is_some(){self.received_bytes=self.received_bytes.saturating_add(n as u64);}
             b.youngest_ms = b.youngest_ms.max(ms);
             if b.filled == self.cfg.block_bytes {
                 self.candidates.insert((b.youngest_ms, k));
@@ -300,6 +307,27 @@ impl RxQueue {
         self.read_ahead_bytes = bytes;
         Ok(())
     }
+    pub fn set_gap_prefetch(&mut self, horizon_ms:u64)->io::Result<()>{
+        if !self.pristine(){return Err(io::ErrorKind::InvalidInput.into());}
+        self.gap_prefetch=(horizon_ms!=0).then(||LookaheadRate::new(horizon_ms));
+        Ok(())
+    }
+    pub fn gap_prefetch_stats(&self)->[u64;2]{
+        [self.gap_prefetch_reads,self.gap_prefetch.as_ref().map_or(0,|r|r.bytes(self.cfg.block_bytes,self.read_ahead_bytes) as u64)]
+    }
+    fn gap_band(&self)->Option<(u64,u64)>{
+        let rate=self.gap_prefetch.as_ref()?;
+        let frontier=self.base.saturating_add(self.ready as u64);
+        let start=self.key(frontier);
+        // Include one extent crossing the frontier; exact admitted bytes
+        // still remain inaccessible until the transport advances ready.
+        let end=start.saturating_add(rate.bytes(self.cfg.block_bytes,self.read_ahead_bytes) as u64)
+            .saturating_add(self.cfg.block_bytes as u64);
+        Some((frontier,end))
+    }
+    fn gap_protected(&self,k:u64)->bool{
+        self.gap_band().is_some_and(|(lo,hi)| k>=lo&&k<hi)
+    }
     fn pending_read(&self, key: u64) -> bool {
         self.reads.iter().any(|(_, k, _)| *k == key)
     }
@@ -311,7 +339,7 @@ impl RxQueue {
     }
     fn next_read(&self) -> Option<u64> {
         if self.failed
-            || self.ready == 0
+            || (self.ready == 0 && self.gap_prefetch.is_none())
             || self.loaded + self.reads.len() >= self.read_ahead_bytes / self.cfg.block_bytes
         {
             return None;
@@ -341,10 +369,16 @@ impl RxQueue {
         // A cold out-of-order block is not a demand until its preceding gap
         // is filled, so it cannot consume speculative read-ahead residency.
         let end = self.base + self.ready as u64;
-        self.cold_index
+        if let Some(k)=self.cold_index
             .range(self.head()..end)
             .copied()
-            .find(|&k| !self.pending_read(k))
+            .find(|&k| !self.pending_read(k)){return Some(k)}
+        let (lo,hi)=self.gap_band()?;
+        // Reserve space for the true contiguous demand even if prefetch
+        // is crossing a gap; only fully admitted cold extents can be read.
+        if pending.ops.saturating_add(1)>=max.ops
+            || self.cfg.block_bytes.saturating_mul(2)>max.bytes.saturating_sub(pending.bytes){return None}
+        self.cold_index.range(lo..hi).copied().find(|&k|!self.pending_read(k))
     }
     pub fn bytes(&self, size: usize) -> &[u8] {
         if !self.readable() {
@@ -449,7 +483,7 @@ impl RxQueue {
         }
         self.candidates
             .iter()
-            .find(|(_, k)| *k > self.base)
+            .find(|(_, k)| *k > self.base && !self.gap_protected(*k))
             .map(|(ms, _)| {
                 ms.saturating_add(self.cfg.delay_ms as i64)
                     .saturating_mul(1000)
@@ -457,6 +491,7 @@ impl RxQueue {
     }
     pub fn service(&mut self, now_us: i64) {
         self.collect_retired();
+        if let Some(rate)=self.gap_prefetch.as_mut(){rate.observe(self.received_bytes,std::time::Instant::now());}
         self.observe_head_wait();
         if self.failed {
             return;
@@ -583,12 +618,13 @@ impl RxQueue {
                 unreachable!()
             };
             let urgent=self.ready!=0&&k==self.head();
+            let speculative=self.gap_prefetch.is_some() && k>=self.base.saturating_add(self.ready as u64);
             match self.worker.try_submit_priority(Operation::Read {
                 extent: id,
                 offset: 0,
                 len: self.cfg.block_bytes,
             },urgent) {
-                Ok(req) => {self.reads.push((req,k,id));if urgent{self.urgent_head=Some(req);}},
+                Ok(req) => {self.reads.push((req,k,id));if urgent{self.urgent_head=Some(req);}if speculative{self.gap_prefetch_reads=self.gap_prefetch_reads.saturating_add(1);}},
                 Err(SubmitError::Full(_)) => return,
                 Err(_) => {
                     self.failed = true;
@@ -610,7 +646,7 @@ impl RxQueue {
                 .iter()
                 .copied()
                 .take_while(|(age, _)| *age <= cutoff)
-                .find(|(_, k)| *k > self.base)
+                .find(|(_, k)| *k > self.base && !self.gap_protected(*k))
             else {
                 return;
             };
@@ -702,6 +738,33 @@ mod tests {
         q.discard_empty();
         assert_eq!(q.stats()[1], 0);
         assert_eq!(q.len(), 0);
+    }
+    #[test]
+    fn gap_read_ahead_never_delivers_unadmitted_prefix() {
+        let mut q=queue(RamBackend::new(40).unwrap());
+        q.set_read_ahead(24).unwrap();
+        q.set_gap_prefetch(50).unwrap();
+        assert!(q.reserve(16,8));
+        assert!(q.write_missing(16,b"ABCDEFGH",1));
+        until(&mut q,|q|q.stats()[3]==8);
+        assert_eq!(q.stats()[4],0);
+        assert!(q.reserve(0,8));
+        assert!(q.write_missing(0,b"12345678",20_000));
+        q.enqueue(8); // gap at 8..16, prior cold extent is now near the frontier
+        until(&mut q,|q|q.gap_prefetch_stats()[0]==1&&q.reads.is_empty());
+        assert_eq!(q.stats()[4],8);
+        assert_eq!(q.bytes(8),b"12345678");
+        q.consume(8);
+        assert!(!q.readable());
+        assert_eq!(q.len(),0);
+        assert!(q.reserve(0,8));
+        assert!(q.write_missing(0,b"abcdefgh",20_000));
+        q.enqueue(16);
+        assert_eq!(q.bytes(8),b"abcdefgh");
+        q.consume(8);
+        assert_eq!(q.bytes(8),b"ABCDEFGH");
+        q.consume(8);
+        assert_eq!(q.len(),0);
     }
     #[test]
     fn sequential_read_ahead_respects_contiguous_frontier_and_budget() {

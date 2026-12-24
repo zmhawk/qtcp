@@ -17,6 +17,35 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
 };
 
+/// Estimate recent real unique-payload throughput, not the configured
+/// wire rate. Only used by the optional speculative prefetch policies.
+#[derive(Debug)]
+struct LookaheadRate {
+    horizon_ms: u64,
+    last: Option<(std::time::Instant, u64)>,
+    bytes_per_second: u64,
+}
+impl LookaheadRate {
+    fn new(horizon_ms: u64) -> Self {
+        Self { horizon_ms, last: None, bytes_per_second: 0 }
+    }
+    fn observe(&mut self, total: u64, now: std::time::Instant) {
+        let Some((start, old)) = self.last else { self.last=Some((now,total)); return; };
+        let elapsed = now.saturating_duration_since(start).as_micros();
+        // Rate sampling is independent of the loss/retransmission clock.
+        if elapsed < 10_000 { return; }
+        let rate = ((total.saturating_sub(old) as u128 * 1_000_000) / elapsed).min(u64::MAX as u128) as u64;
+        self.bytes_per_second = if self.bytes_per_second == 0 { rate }
+            else { self.bytes_per_second / 2 + rate / 2 };
+        self.last = Some((now,total));
+    }
+    fn bytes(&self, block: usize, cap: usize) -> usize {
+        let raw = ((self.bytes_per_second as u128 * self.horizon_ms as u128) / 1_000)
+            .min(usize::MAX as u128) as usize;
+        raw.max(block).min(cap)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpillPolicy {
     pub delay_threshold_ms: u64,
