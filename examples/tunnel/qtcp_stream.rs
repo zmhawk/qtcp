@@ -1099,6 +1099,7 @@ impl Reactor {
                             eprintln!("FEC-GAP-CACHE {:?}", s.lab_fec_recent_gap_stats());
                             eprintln!("FEC-PENDING {:?}", s.lab_fec_pending_stats());
                             eprintln!("FEC-DECODER {:?}", s.lab_fec_decoder_stats());
+                            eprintln!("FEC-RX-DEFER {:?}", s.lab_fec_rx_defer_stats());
                             eprintln!("FEC-FIRST-AUDIT {:?}", s.lab_fec_first_audit());
                             eprintln!("FEC-RETIRED-EXPOSURE {:?}", s.lab_fec_retired_exposure());
                         }

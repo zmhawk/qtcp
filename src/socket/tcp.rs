@@ -6602,6 +6602,14 @@ impl<'a> Socket<'a> {
                 || rack_repair.is_some()
                 || tlp_due
                 || (!data_gated && self.seq_to_transmit(cx)));
+        #[cfg(feature = "repair-fec-experiment")]
+        if !data_ready && !(self.ack_to_transmit() && self.delayed_ack_expired(cx.now()))
+            && !self.window_to_update() && !self.timer.should_keep_alive(cx.now())
+            && !self.timer.should_zero_window_probe(cx.now()) {
+            if let Some((ip,ack))=self.fec_service_deferred_rx(cx.now()) {
+                emit(cx,PacketMeta::default(),(ip,ack))?;return Ok(());
+            }
+        }
         if !data_ready && !pace_hold {
             if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
                 self.lab_pacer.idle_reason = self.pacing_idle_reason();
@@ -7623,7 +7631,10 @@ impl<'a> Socket<'a> {
             .min()
             .unwrap_or(&PollAt::Ingress)
         };
-        ordinary.min(storage_poll)
+        let result=ordinary.min(storage_poll);
+        #[cfg(feature = "repair-fec-experiment")]
+        let result=result.min(self.fec_rx_poll(cx.now()));
+        result
     }
 }
 

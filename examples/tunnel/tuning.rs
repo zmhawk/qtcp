@@ -170,6 +170,12 @@ impl Tuning {
                 }
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 assert!(s.set_lab_fec_carrier(config, key, loss));
+                if let Ok(delay) = std::env::var("QTCP_LAB_FEC_RX_DEFER_US") {
+                    let delay=delay.parse().expect("invalid FEC RX deferral");
+                    let age=std::env::var("QTCP_LAB_FEC_RX_DEFER_AGE_US").expect("FEC RX deferral age required").parse().expect("invalid FEC RX deferral age");
+                    let kib=std::env::var("QTCP_LAB_FEC_RX_DEFER_KIB").expect("FEC RX deferral memory required").parse::<usize>().expect("invalid FEC RX deferral memory");
+                    assert!(s.set_lab_fec_rx_defer(delay,age,kib.checked_mul(1024).unwrap()));
+                }
                 if let Ok(groups) = std::env::var("QTCP_LAB_FEC_RX_GROUPS") {
                     let groups = groups.parse().expect("invalid FEC RX group limit");
                     let sources = std::env::var("QTCP_LAB_FEC_RX_SOURCES").expect("FEC RX sources required").parse().expect("invalid FEC RX source limit");
