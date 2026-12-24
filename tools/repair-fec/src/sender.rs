@@ -1,0 +1,443 @@
+//! Optional transmitter staging only. Call `record_sent` AFTER the ordinary
+//! packet is accepted by the device, never before emission. Dropping a batch
+//! does not change TCP loss marks, timer, pacing, or normal retry eligibility.
+use crate::{
+    Budget, Goals, InvalidInput, Plan, Redundancy,
+    wire::{WireError, encode_group, plan_wire},
+};
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Config {
+    /// Group-wide success target, independent of retransmission attempt number.
+    pub repair_success_probability: f64,
+    /// Fraction (%) of measured RTT for the optional batch window. Zero
+    /// selects fixed `batch_delay_us` instead. In either mode the deadline
+    /// is captured when the first ordinary repair dispatch succeeds.
+    pub batch_delay_rtt_percent: u8,
+    /// Fixed wait (us), also used until a trustworthy RTT sample exists.
+    pub batch_delay_us: u64,
+    /// Maximum source packets per GF8 batch (1..=255).
+    pub max_sources: usize,
+    /// Maximum captured payload bytes per batch.
+    pub max_batch_bytes: usize,
+    /// Maximum ready batches awaiting the optional scheduler. On pressure,
+    /// decline new optional work rather than blocking ordinary transmission.
+    pub max_ready_batches: usize,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            repair_success_probability: 0.9999,
+            batch_delay_rtt_percent: 3,
+            batch_delay_us: 2_000,
+            max_sources: 16,
+            max_batch_bytes: 32 * 1024,
+            max_ready_batches: 4,
+        }
+    }
+}
+impl Config {
+    pub fn batch_wait_us(&self, rtt_us: Option<u64>) -> u64 {
+        if self.batch_delay_rtt_percent == 0 {
+            return self.batch_delay_us;
+        }
+        let Some(rtt) = rtt_us.filter(|&rtt| rtt != 0) else {
+            return self.batch_delay_us;
+        };
+        // u128 avoids overflow even with a very large measured RTT. The
+        // only minimum is one microsecond, the timer's representation.
+        ((u128::from(rtt) * u128::from(self.batch_delay_rtt_percent) / 100)
+            .min(u128::from(u64::MAX)) as u64)
+            .max(1)
+    }
+    pub fn validate(self) -> Result<Self, InvalidInput> {
+        Goals::from_group_success(self.repair_success_probability)?;
+        if self.batch_delay_us == 0
+            || self.batch_delay_rtt_percent > 100
+            || !(1..=255).contains(&self.max_sources)
+            || self.max_batch_bytes == 0
+            || self.max_ready_batches == 0
+        {
+            return Err(InvalidInput);
+        }
+        Ok(self)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentRepair {
+    pub offset: u64,
+    pub payload: Vec<u8>,
+    pub wire_bytes: usize,
+}
+#[derive(Debug)]
+pub struct Batch {
+    pub id: u64,
+    pub opened_us: u64,
+    pub last_sent_us: u64,
+    /// Snapshot: later RTT estimates cannot lengthen an already-open batch.
+    pub deadline_us: u64,
+    pub sources: Vec<SentRepair>,
+    payload_bytes: usize,
+}
+#[derive(Debug)]
+pub enum Extra {
+    Copy {
+        offset: u64,
+        payload: Vec<u8>,
+        wire_bytes: usize,
+    },
+    Parity {
+        frame: Vec<u8>,
+        wire_bytes: usize,
+    },
+}
+impl Extra {
+    pub fn wire_bytes(&self) -> usize {
+        match self {
+            Self::Copy { wire_bytes, .. } | Self::Parity { wire_bytes, .. } => *wire_bytes,
+        }
+    }
+}
+#[derive(Debug)]
+pub enum PrepareError {
+    Plan(InvalidInput),
+    Wire(WireError),
+}
+impl From<InvalidInput> for PrepareError {
+    fn from(e: InvalidInput) -> Self {
+        Self::Plan(e)
+    }
+}
+impl From<WireError> for PrepareError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+impl Batch {
+    /// Once the caller has the real optional pacing/flight budget, construct
+    /// only the additional packets. An insufficient budget reports unmet
+    /// probability rather than displacing any eligible ordinary packets.
+    pub fn prepare(
+        mut self,
+        config: Config,
+        loss: f64,
+        max_wire: usize,
+        parity_outer_bytes: usize,
+        budget: Budget,
+    ) -> Result<(Plan, Vec<Extra>), PrepareError> {
+        self.sources.sort_unstable_by_key(|s| s.offset);
+        let sizes: Vec<_> = self
+            .sources
+            .iter()
+            .map(|s| (s.payload.len(), s.wire_bytes))
+            .collect();
+        let plan = plan_wire(
+            loss,
+            Goals::from_group_success(config.repair_success_probability)?,
+            &sizes,
+            max_wire,
+            parity_outer_bytes,
+            budget,
+        )?;
+        let mut extra = Vec::new();
+        let mut copy = |s: &SentRepair, n: u16| {
+            for _ in 0..n {
+                extra.push(Extra::Copy {
+                    offset: s.offset,
+                    payload: s.payload.clone(),
+                    wire_bytes: s.wire_bytes,
+                });
+            }
+        };
+        match &plan.redundancy {
+            Redundancy::Copies(n) => {
+                for (s, &n) in self.sources.iter().zip(n) {
+                    copy(s, n)
+                }
+            }
+            Redundancy::ClassicGf8 {
+                parity,
+                head_copies,
+            } => {
+                copy(&self.sources[0], *head_copies);
+                let refs: Vec<_> = self
+                    .sources
+                    .iter()
+                    .map(|s| (s.offset, s.payload.as_slice()))
+                    .collect();
+                for frame in
+                    encode_group(self.id, &refs, *parity as u8, max_wire - parity_outer_bytes)?
+                {
+                    let wire_bytes = frame.len() + parity_outer_bytes;
+                    extra.push(Extra::Parity { frame, wire_bytes });
+                }
+            }
+        }
+        debug_assert_eq!(extra.len(), usize::from(plan.extra_packets));
+        debug_assert_eq!(
+            extra.iter().map(Extra::wire_bytes).sum::<usize>(),
+            plan.extra_wire_bytes
+        );
+        Ok((plan, extra))
+    }
+}
+#[derive(Debug)]
+pub struct Batcher {
+    config: Config,
+    current: Option<Batch>,
+    ready: VecDeque<Batch>,
+    next_id: u64,
+    pub dropped_batches: u64,
+}
+impl Batcher {
+    pub fn new(config: Config) -> Result<Self, InvalidInput> {
+        Ok(Self {
+            config: config.validate()?,
+            current: None,
+            ready: VecDeque::new(),
+            next_id: 0,
+            dropped_batches: 0,
+        })
+    }
+    pub fn config(&self) -> Config {
+        self.config
+    }
+    pub fn clear(&mut self) {
+        self.current = None;
+        self.ready.clear();
+        self.next_id = 0;
+        self.dropped_batches = 0;
+    }
+    pub fn has_ready(&self) -> bool { !self.ready.is_empty() }
+    pub fn pending_sources(&self) -> usize {
+        self.current.as_ref().map_or(0, |b| b.sources.len())
+            + self.ready.iter().map(|b| b.sources.len()).sum::<usize>()
+    }
+    pub fn deadline_us(&self) -> Option<u64> {
+        self.current.as_ref().map(|b| b.deadline_us)
+    }
+    fn flush(&mut self) {
+        if let Some(batch) = self.current.take() {
+            if self.ready.len() < self.config.max_ready_batches {
+                self.ready.push_back(batch)
+            } else {
+                self.dropped_batches += 1;
+            }
+        }
+    }
+    fn flush_due(&mut self, now: u64) {
+        if self.deadline_us().is_some_and(|d| now >= d) {
+            self.flush()
+        }
+    }
+    /// Observe one exact on-wire ordinary repair after successful dispatch.
+    /// Overlapping retransmissions are never treated as independent sources.
+    pub fn record_sent(&mut self, now: u64, offset: u64, payload: &[u8], wire_bytes: usize) {
+        self.record_sent_with_rtt(now, offset, payload, wire_bytes, None);
+    }
+    /// Same post-emit capture, with the current measured RTT for a newly
+    /// opened group. Unknown RTT uses the configurable fixed fallback.
+    pub fn record_sent_with_rtt(
+        &mut self,
+        now: u64,
+        offset: u64,
+        payload: &[u8],
+        wire_bytes: usize,
+        rtt_us: Option<u64>,
+    ) {
+        self.flush_due(now);
+        let Some(end) = offset.checked_add(payload.len() as u64) else {
+            return;
+        };
+        if payload.is_empty()
+            || payload.len() > u16::MAX as usize
+            || payload.len() > self.config.max_batch_bytes
+            || wire_bytes < payload.len()
+        {
+            return;
+        }
+        if self.current.as_ref().is_some_and(|b| {
+            b.payload_bytes.saturating_add(payload.len()) > self.config.max_batch_bytes
+                || b.sources
+                    .iter()
+                    .any(|s| offset < s.offset + s.payload.len() as u64 && s.offset < end)
+        }) {
+            self.flush();
+        }
+        if self.current.is_none() {
+            // Never reuse an identifier even at theoretical u64 exhaustion.
+            let Some(next) = self.next_id.checked_add(1) else {
+                return;
+            };
+            self.current = Some(Batch {
+                id: self.next_id,
+                opened_us: now,
+                last_sent_us: now,
+                deadline_us: now.saturating_add(self.config.batch_wait_us(rtt_us)),
+                sources: Vec::new(),
+                payload_bytes: 0,
+            });
+            self.next_id = next;
+        }
+        let b = self.current.as_mut().unwrap();
+        b.payload_bytes += payload.len();
+        b.last_sent_us = now;
+        b.sources.push(SentRepair {
+            offset,
+            payload: payload.to_vec(),
+            wire_bytes,
+        });
+        if b.sources.len() >= self.config.max_sources
+            || b.payload_bytes >= self.config.max_batch_bytes
+        {
+            self.flush()
+        }
+    }
+    /// Remove sources acknowledged before actually preparing optional packets.
+    /// Drop partially ACKed sources as well: a sliced copy is not the same
+    /// ordinary erasure event for the planner's probability model.
+    pub fn prune_cumulative(&mut self, ack_offset: u64) {
+        let prune = |b: &mut Batch| {
+            b.sources.retain(|s| s.offset >= ack_offset);
+            b.payload_bytes = b.sources.iter().map(|s| s.payload.len()).sum();
+        };
+        if let Some(b) = self.current.as_mut() {
+            prune(b);
+            if b.sources.is_empty() {
+                self.current = None;
+            }
+        }
+        self.ready.retain_mut(|b| {
+            prune(b);
+            !b.sources.is_empty()
+        });
+    }
+    pub fn take_ready(&mut self, now: u64) -> Option<Batch> {
+        self.flush_due(now);
+        self.ready.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn budget() -> Budget {
+        Budget {
+            extra_packets: 30,
+            extra_wire_bytes: 45_000,
+        }
+    }
+    #[test]
+    fn uniform_target_both_rounds_and_single_copy() {
+        let c = Config::default();
+        let mut b = Batcher::new(c).unwrap();
+        for t in [0, 300_000] {
+            b.record_sent(t, 0, &[7; 1200], 1240);
+            let (p, e) = b
+                .take_ready(t + 2000)
+                .unwrap()
+                .prepare(c, 0.1, 1500, 56, budget())
+                .unwrap();
+            assert!(p.meets_goals);
+            assert_eq!(p.redundancy, Redundancy::Copies(vec![3]));
+            assert_eq!(e.len(), 3);
+        }
+    }
+    #[test]
+    fn batch_deadline_count_sorted_and_exact_wire_cost() {
+        let c = Config {
+            max_sources: 10,
+            ..Config::default()
+        };
+        let mut b = Batcher::new(c).unwrap();
+        for i in (0..10).rev() {
+            b.record_sent(100, i * 1500, &[9; 1200], 1240);
+        }
+        let (p, e) = b
+            .take_ready(100)
+            .unwrap()
+            .prepare(c, 0.1, 1500, 56, budget())
+            .unwrap();
+        assert!(p.meets_goals);
+        assert!(matches!(p.redundancy, Redundancy::ClassicGf8 { .. }));
+        assert_eq!(
+            e.iter().map(Extra::wire_bytes).sum::<usize>(),
+            p.extra_wire_bytes
+        );
+        b.record_sent(200, 10, &[7; 8], 48);
+        assert!(b.take_ready(2199).is_none());
+        assert!(b.take_ready(2200).is_some());
+    }
+    #[test]
+    fn rtt_fraction_snapshot_and_immediate_count_flush() {
+        let c = Config::default();
+        assert_eq!(c.batch_wait_us(Some(300_000)), 9000);
+        assert_eq!(c.batch_wait_us(Some(10_000)), 300);
+        assert_eq!(c.batch_wait_us(Some(100)), 3);
+        assert_eq!(c.batch_wait_us(Some(1)), 1);
+        assert_eq!(c.batch_wait_us(None), 2000);
+        let fixed = Config {
+            batch_delay_rtt_percent: 0,
+            ..c
+        };
+        assert_eq!(fixed.batch_wait_us(Some(300_000)), 2000);
+        let mut b = Batcher::new(c).unwrap();
+        b.record_sent_with_rtt(100, 0, &[1; 8], 48, Some(300_000));
+        b.record_sent_with_rtt(150, 8, &[2; 8], 48, Some(900_000));
+        assert_eq!(b.deadline_us(), Some(9100));
+        assert!(b.take_ready(9099).is_none());
+        assert_eq!(b.take_ready(9100).unwrap().sources.len(), 2);
+        for i in 0..16 {
+            b.record_sent_with_rtt(10_000, i * 8, &[3; 8], 48, Some(300_000));
+        }
+        assert_eq!(b.take_ready(10_000).unwrap().sources.len(), 16);
+    }
+    #[test]
+    fn pressure_overlap_and_ack_never_block_or_double_count() {
+        let c = Config {
+            max_sources: 2,
+            max_ready_batches: 1,
+            ..Config::default()
+        };
+        let mut b = Batcher::new(c).unwrap();
+        b.record_sent(1, 0, &[1; 4], 44);
+        b.record_sent(1, 2, &[2; 4], 44); // overlap seals old group
+        b.record_sent(1, 8, &[3; 4], 44); // ready queue saturated, this group is optional and dropped
+        assert_eq!(b.dropped_batches, 1);
+        assert_eq!(b.pending_sources(), 1);
+        b.prune_cumulative(1);
+        assert!(b.take_ready(10_000).is_none());
+    }
+    #[test]
+    fn full_mss_uses_copies_and_budget_shortfall_is_reported() {
+        let c = Config {
+            max_sources: 2,
+            ..Config::default()
+        };
+        let mut b = Batcher::new(c).unwrap();
+        for i in 0..2 {
+            b.record_sent(0, i * 1460, &[7; 1460], 1500);
+        }
+        let (p, e) = b
+            .take_ready(0)
+            .unwrap()
+            .prepare(
+                c,
+                0.1,
+                1500,
+                56,
+                Budget {
+                    extra_packets: 1,
+                    extra_wire_bytes: 1500,
+                },
+            )
+            .unwrap();
+        assert!(!p.meets_goals);
+        assert!(matches!(p.redundancy, Redundancy::Copies(_)));
+        assert_eq!(e.len(), 1);
+    }
+}
+
+/// Cumulative rolling-window sender and idle-tail protection.
+pub mod sliding;

@@ -317,6 +317,8 @@ impl LinuxTcpTx {
             } else { unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) } };
             if n == bytes.len() as isize {
                 self.stats.accepted_segments += 1;
+                #[cfg(feature = "repair-fec-experiment")]
+                crate::rx_trace::event('S', 0, 1, 0);
                 self.stats.timed_segments += u64::from(due.is_some());
                 return true;
             }
@@ -390,6 +392,8 @@ impl LinuxTcpTx {
                 match self.send_batch(fd, &mut msgs[..count]) {
                     Ok(n) if n != 0 => {
                         self.stats.deferred_sent += n as u64;
+                        #[cfg(feature = "repair-fec-experiment")]
+                        crate::rx_trace::event('S', 0, n, self.pending.len());
                         for _ in 0..n {
                             let (_, due) = self.pending.pop_front().unwrap();
                             self.stats.timed_segments += u64::from(due.is_some());
@@ -1255,6 +1259,8 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
         }
         let mut bytes = [0; MTU];
         let result = f(&mut bytes[..len]);
+        #[cfg(feature = "repair-fec-experiment")]
+        crate::rx_trace::event('T', 0, len, 0);
         #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp"))]
         if self.tx.stats.software_batching {
             if bytes[0] >> 4 == 6 {

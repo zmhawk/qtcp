@@ -28,6 +28,9 @@ bitflags = { version = "1.0", default-features = false }
 defmt = { version = "1", optional = true, features = ["ip_in_core"] }
 cfg-if = "1.0.0"
 heapless = "0.9"
+# Local, opt-in repair FEC experiment; never enabled by default.
+qtcp-repair-fec-experiment = { path = "tools/repair-fec", optional = true }
+ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
 env_logger = "0.10"
@@ -86,6 +89,8 @@ defmt = ["dep:defmt", "heapless/defmt"]
 "socket-raw" = ["socket"]
 "socket-udp" = ["socket"]
 "socket-tcp" = ["socket"]
+"repair-fec-experiment" = ["std", "socket-tcp", "dep:qtcp-repair-fec-experiment", "dep:ring"]
+
 "socket-tcp-pause-synack" = ["socket-tcp"]
 "socket-icmp" = ["socket"]
 "socket-dhcpv4" = ["socket", "medium-ethernet", "proto-dhcpv4"]

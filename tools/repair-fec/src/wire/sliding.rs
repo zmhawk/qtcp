@@ -1,0 +1,472 @@
+//! Online classical GF8 elimination over overlapping authenticated wire
+//! frames. Uses the same GF8 backend and actual packet payloads, not a
+//! count-only oracle. Caller owns transport authentication and live range
+//! admission. A corrupt/inconsistent optional equation drops the whole
+//! optional state; ordinary TCP never depends on it for progress.
+use super::{Frame, Geometry, Recovered, Source, WireError, crc32, parse};
+use crate::Gf8Codec;
+use fec_classic::FieldOps;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug)]
+struct Group {
+    geometry: Geometry,
+    first_seen: u64,
+    parity_fingerprints: Vec<Option<u32>>,
+}
+#[derive(Debug, Default)]
+struct Row {
+    coeff: BTreeMap<Source, u8>,
+    rhs: Vec<u8>,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_groups: usize,
+    pub max_sources: usize,
+    pub ttl_ticks: u64,
+    pub max_frame: usize,
+}
+/// Bounded per-connection state. Known source data is retained only for
+/// descriptors in retained groups, never for arbitrary application traffic.
+#[derive(Debug)]
+pub struct OnlineReceiver {
+    limits: Limits,
+    field: FieldOps,
+    groups: BTreeMap<u64, Group>,
+    known: BTreeMap<Source, Vec<u8>>,
+    basis: BTreeMap<Source, Row>,
+    highest_group: Option<u64>,
+    // RS row coefficients depend on K/R, not payload width or group ID.
+    row_cache: BTreeMap<(usize, usize), Vec<Vec<u8>>>,
+}
+impl OnlineReceiver {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            field: FieldOps::default(),
+            groups: BTreeMap::new(),
+            known: BTreeMap::new(),
+            basis: BTreeMap::new(),
+            highest_group: None,
+            row_cache: BTreeMap::new(),
+        }
+    }
+    pub fn pending_rows(&self) -> usize {
+        self.basis.len()
+    }
+    pub fn known_sources(&self) -> usize {
+        self.known.len()
+    }
+    pub fn retained_groups(&self) -> usize {
+        self.groups.len()
+    }
+    fn active_sources(&self) -> BTreeSet<Source> {
+        self.groups
+            .values()
+            .flat_map(|g| g.geometry.sources.iter().cloned())
+            .collect()
+    }
+    fn trim_sources(&mut self) {
+        let active = self.active_sources();
+        self.known.retain(|s, _| active.contains(s));
+        // A pruned unknown may appear in existing equations. Discard such
+        // equations, never delete its coefficient and invent new information.
+        self.basis
+            .retain(|s, row| active.contains(s) && row.coeff.keys().all(|s| active.contains(s)));
+    }
+    pub fn expire(&mut self, now: u64) {
+        let before = self.groups.len();
+        self.groups
+            .retain(|_, g| now.saturating_sub(g.first_seen) < self.limits.ttl_ticks);
+        if self.groups.len() != before {
+            self.trim_sources();
+        }
+    }
+    fn discard_optional_state(&mut self) {
+        self.groups.clear();
+        self.known.clear();
+        self.basis.clear();
+        // Preserve highest group for bounded stale/replay filtering.
+    }
+    fn register(&mut self, now: u64, frame: &Frame<'_>) -> Result<bool, WireError> {
+        if self.limits.max_groups == 0
+            || self.limits.ttl_ticks == 0
+            || frame.geometry.sources.len() > self.limits.max_sources
+        {
+            return Ok(false);
+        }
+        let id = frame.geometry.group;
+        let high = self.highest_group.map_or(id, |h| h.max(id));
+        if high.saturating_sub(id) >= self.limits.max_groups as u64 {
+            return Ok(false);
+        }
+        let fingerprint = crc32(frame.payload);
+        if let Some(group) = self.groups.get_mut(&id) {
+            if group.geometry != frame.geometry {
+                return Err(WireError::Conflict);
+            }
+            if let Some(old) = group.parity_fingerprints[frame.index] {
+                return if old == fingerprint {
+                    Ok(false)
+                } else {
+                    Err(WireError::Conflict)
+                };
+            }
+            group.parity_fingerprints[frame.index] = Some(fingerprint);
+            return Ok(true);
+        }
+        self.highest_group = Some(high);
+        // A source is identified by exact byte range and checksum. Different
+        // checksum for the same range is not a new independent equation.
+        for s in &frame.geometry.sources {
+            if self
+                .groups
+                .values()
+                .flat_map(|g| &g.geometry.sources)
+                .any(|old| old.offset == s.offset && old.len == s.len && old.checksum != s.checksum)
+            {
+                return Err(WireError::Conflict);
+            }
+        }
+        let mut parity_fingerprints = vec![None; usize::from(frame.geometry.r)];
+        parity_fingerprints[frame.index] = Some(fingerprint);
+        self.groups.insert(
+            id,
+            Group {
+                geometry: frame.geometry.clone(),
+                first_seen: now,
+                parity_fingerprints,
+            },
+        );
+        self.groups
+            .retain(|&g, _| high.saturating_sub(g) < self.limits.max_groups as u64);
+        while self.groups.len() > self.limits.max_groups
+            || self.active_sources().len() > self.limits.max_sources
+        {
+            let Some((&old, _)) = self.groups.first_key_value() else {
+                break;
+            };
+            self.groups.remove(&old);
+        }
+        self.trim_sources();
+        Ok(self.groups.contains_key(&id))
+    }
+    fn subtract(&self, target: &mut Row, other: &Row, scale: u8) -> Result<(), WireError> {
+        for (s, &w) in &other.coeff {
+            let v = target.coeff.get(s).copied().unwrap_or(0) ^ self.field.multiply(scale, w);
+            if v == 0 {
+                target.coeff.remove(s);
+            } else {
+                target.coeff.insert(s.clone(), v);
+            }
+        }
+        if target.rhs.len() < other.rhs.len() {
+            target.rhs.resize(other.rhs.len(), 0);
+        }
+        self.field
+            .mul_add(scale, &other.rhs, &mut target.rhs[..other.rhs.len()])?;
+        Ok(())
+    }
+    fn eliminate(&mut self, mut row: Row) -> Result<Vec<Recovered>, WireError> {
+        for (s, pivot) in &self.basis {
+            if let Some(&c) = row.coeff.get(s) {
+                self.subtract(&mut row, pivot, c)?;
+            }
+        }
+        let Some((s, &lead)) = row.coeff.first_key_value() else {
+            if row.rhs.iter().any(|&x| x != 0) {
+                return Err(WireError::Integrity);
+            }
+            return Ok(vec![]);
+        };
+        let pivot = s.clone();
+        let scale = self.field.inverse(lead).ok_or(WireError::Integrity)?;
+        if scale != 1 {
+            for v in row.coeff.values_mut() {
+                *v = self.field.multiply(scale, *v);
+            }
+            let mut rhs = vec![0; row.rhs.len()];
+            self.field.scale(scale, &row.rhs, &mut rhs)?;
+            row.rhs = rhs;
+        }
+        // Existing pivots don't occur in the new row. Eliminate the new pivot
+        // from all old rows using exactly the same full-payload GF8 operation.
+        let mut basis = std::mem::take(&mut self.basis);
+        for existing in basis.values_mut() {
+            if let Some(&c) = existing.coeff.get(&pivot) {
+                self.subtract(existing, &row, c)?;
+            }
+        }
+        basis.insert(pivot, row);
+        self.basis = basis;
+        // Validate every solved candidate before returning ANY to the socket.
+        let solved: Vec<_> = self
+            .basis
+            .iter()
+            .filter(|(_, row)| row.coeff.len() == 1)
+            .map(|(s, _)| s.clone())
+            .collect();
+        let mut out = vec![];
+        for s in solved {
+            let row = self.basis.remove(&s).unwrap();
+            let n = usize::from(s.len);
+            if row.rhs.len() < n
+                || row.rhs[n..].iter().any(|&b| b != 0)
+                || !s.matches(&row.rhs[..n])
+            {
+                return Err(WireError::Integrity);
+            }
+            let bytes = row.rhs[..n].to_vec();
+            if let Some(old) = self.known.get(&s) {
+                if old != &bytes {
+                    return Err(WireError::Integrity);
+                }
+            } else {
+                self.known.insert(s.clone(), bytes.clone());
+                out.push(Recovered {
+                    offset: s.offset,
+                    bytes,
+                });
+            }
+        }
+        Ok(out)
+    }
+    fn refresh_inner(
+        &mut self,
+        active: impl IntoIterator<Item = Source>,
+        mut lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+    ) -> Result<Vec<Recovered>, WireError> {
+        let mut recovered = vec![];
+        for s in active {
+            if self.known.contains_key(&s) {
+                continue;
+            }
+            let Some(bytes) = lookup(&s).filter(|b| s.matches(b)) else {
+                continue;
+            };
+            self.known.insert(s.clone(), bytes.clone());
+            // A newly admitted ordinary repair is a singleton equation. It
+            // may unlock other rows but isn't itself reported as FEC repair.
+            if self.basis.values().any(|r| r.coeff.contains_key(&s)) {
+                recovered.extend(self.eliminate(Row {
+                    coeff: BTreeMap::from([(s, 1)]),
+                    rhs: bytes,
+                })?);
+            }
+        }
+        Ok(recovered)
+    }
+    /// Retry after actual ordinary RX storage admission. Caller must still
+    /// feed returned data through existing gap-only receive admission.
+    pub fn refresh(
+        &mut self,
+        now: u64,
+        lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+    ) -> Result<Vec<Recovered>, WireError> {
+        self.expire(now);
+        let active: BTreeSet<_> = self
+            .basis
+            .values()
+            .flat_map(|r| r.coeff.keys().cloned())
+            .collect();
+        let result = self.refresh_inner(active, lookup);
+        if result.is_err() {
+            self.discard_optional_state();
+        }
+        result
+    }
+    /// Accept an authenticated parity frame. The frame's encoded absolute
+    /// stream offsets must be authorised for the current connection.
+    pub fn accept(
+        &mut self,
+        now: u64,
+        buf: &[u8],
+        admissible: impl Fn(&Source) -> bool,
+        lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+    ) -> Result<Vec<Recovered>, WireError> {
+        self.expire(now);
+        let frame = parse(buf, self.limits.max_frame)?;
+        if !frame.geometry.sources.iter().all(admissible) {
+            return Err(WireError::Geometry);
+        }
+        if !self.register(now, &frame)? {
+            return Ok(vec![]);
+        }
+        let result = (|| {
+            let g = &frame.geometry;
+            // Ordinary ingress already refreshes older unresolved rows. Only
+            // query this frame's relevant source ranges on parity ingress.
+            let mut out = self.refresh_inner(g.sources.iter().cloned(), lookup)?;
+            let key = (g.sources.len(), usize::from(g.r));
+            if !self.row_cache.contains_key(&key) {
+                let codec = Gf8Codec::new(key.0, key.1, 1)?;
+                let rows = (0..key.1)
+                    .map(|i| codec.parity_coefficients(i).unwrap().to_vec())
+                    .collect();
+                if self.row_cache.len() >= self.limits.max_groups.max(1) {
+                    self.row_cache.pop_first();
+                }
+                self.row_cache.insert(key, rows);
+            }
+            let coeff = &self.row_cache[&key][frame.index];
+            let mut row = Row {
+                coeff: BTreeMap::new(),
+                rhs: frame.payload.to_vec(),
+            };
+            for (s, &c) in g.sources.iter().zip(coeff) {
+                if c == 0 {
+                    continue;
+                }
+                if let Some(bytes) = self.known.get(s) {
+                    self.field.mul_add(c, bytes, &mut row.rhs[..bytes.len()])?;
+                } else {
+                    row.coeff.insert(s.clone(), c);
+                }
+            }
+            out.extend(self.eliminate(row)?);
+            Ok(out)
+        })();
+        if result.is_err() {
+            self.discard_optional_state();
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::encode_group;
+    fn fixture() -> Vec<Vec<u8>> {
+        [960, 600, 720, 960, 1000]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (0..n).map(|j| ((j * 71 + i * 37) % 251) as u8).collect())
+            .collect()
+    }
+    fn refs<'a>(data: &'a [Vec<u8>], lo: usize, hi: usize) -> Vec<(u64, &'a [u8])> {
+        (lo..hi)
+            .map(|i| ((i * 1500) as u64, data[i].as_slice()))
+            .collect()
+    }
+    fn limits() -> Limits {
+        Limits {
+            max_groups: 8,
+            max_sources: 24,
+            ttl_ticks: 100,
+            max_frame: 1444,
+        }
+    }
+    #[test]
+    fn real_variable_width_overlapping_groups_jointly_decode() {
+        let data = fixture();
+        let a = encode_group(10, &refs(&data, 0, 4), 3, 1444).unwrap();
+        let b = encode_group(11, &refs(&data, 1, 5), 3, 1444).unwrap();
+        let ca = Gf8Codec::new(4, 3, 960).unwrap();
+        let cb = Gf8Codec::new(4, 3, 1000).unwrap();
+        let f = FieldOps::default();
+        let (i, j) = (0..3)
+            .flat_map(|i| (0..3).map(move |j| (i, j)))
+            .find(|&(i, j)| {
+                let x = ca.parity_coefficients(i).unwrap();
+                let y = cb.parity_coefficients(j).unwrap();
+                f.multiply(x[1], y[1]) ^ f.multiply(x[2], y[0]) != 0
+            })
+            .unwrap();
+        for reverse in [false, true] {
+            let mut rx = OnlineReceiver::new(limits());
+            let lookup = |s: &Source| {
+                let i = (s.offset / 1500) as usize;
+                (![1, 2].contains(&i)).then(|| data[i].clone())
+            };
+            let (first, second) = if reverse {
+                (&b[j], &a[i])
+            } else {
+                (&a[i], &b[j])
+            };
+            assert!(rx.accept(1, first, |_| true, lookup).unwrap().is_empty());
+            assert_eq!(rx.pending_rows(), 1);
+            assert!(rx.accept(2, first, |_| true, lookup).unwrap().is_empty()); // duplicate
+            let mut recovered = rx.accept(3, second, |_| true, lookup).unwrap();
+            recovered.sort_by_key(|r| r.offset);
+            assert_eq!(
+                recovered,
+                vec![
+                    Recovered {
+                        offset: 1500,
+                        bytes: data[1].clone()
+                    },
+                    Recovered {
+                        offset: 3000,
+                        bytes: data[2].clone()
+                    }
+                ]
+            );
+            assert_eq!(rx.pending_rows(), 0);
+            assert_eq!(rx.known_sources(), 5);
+        }
+    }
+    #[test]
+    fn late_ordinary_repair_unlocks_equations_without_redelivering_it() {
+        let data = fixture();
+        let a = encode_group(10, &refs(&data, 0, 4), 1, 1444).unwrap();
+        let mut rx = OnlineReceiver::new(limits());
+        let lookup = |s: &Source| {
+            let i = (s.offset / 1500) as usize;
+            (![1, 2].contains(&i)).then(|| data[i].clone())
+        };
+        assert!(rx.accept(1, &a[0], |_| true, lookup).unwrap().is_empty());
+        let got = rx
+            .refresh(2, |s| {
+                let i = (s.offset / 1500) as usize;
+                (i != 2).then(|| data[i].clone())
+            })
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![Recovered {
+                offset: 3000,
+                bytes: data[2].clone()
+            }]
+        );
+        assert!(rx.refresh(3, |_| None).unwrap().is_empty());
+    }
+    #[test]
+    fn corruption_and_bounds_abandon_optional_state_not_bytes() {
+        let data = fixture();
+        let mut a = encode_group(10, &refs(&data, 0, 4), 1, 1444).unwrap();
+        *a[0].last_mut().unwrap() ^= 1;
+        let mut rx = OnlineReceiver::new(limits());
+        let lookup = |s: &Source| {
+            let i = (s.offset / 1500) as usize;
+            (i != 2).then(|| data[i].clone())
+        };
+        assert_eq!(
+            rx.accept(0, &a[0], |_| true, lookup),
+            Err(WireError::Integrity)
+        );
+        assert_eq!(rx.pending_rows(), 0);
+        assert_eq!(rx.known_sources(), 0);
+        let mut rx = OnlineReceiver::new(Limits {
+            max_groups: 2,
+            max_sources: 5,
+            ..limits()
+        });
+        for id in [11, 12, 13] {
+            let b = encode_group(id, &refs(&data, 1, 5), 1, 1444).unwrap();
+            rx.accept(id, &b[0], |_| true, |_| None).unwrap();
+        }
+        assert_eq!(rx.retained_groups(), 2);
+        assert!(rx.pending_rows() <= 2);
+        let old = encode_group(11, &refs(&data, 0, 4), 1, 1444).unwrap();
+        assert!(
+            rx.accept(14, &old[0], |_| true, |_| None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(rx.retained_groups(), 2);
+        rx.expire(114);
+        assert_eq!(rx.retained_groups(), 0);
+        assert_eq!(rx.pending_rows(), 0);
+    }
+}

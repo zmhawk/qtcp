@@ -127,6 +127,10 @@ impl Tuning {
             Some(rate) => s.set_fixed_brutal(rate, self.brutal),
             None => s.set_smart_brutal(self.brutal),
         });
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Ok(mss) = std::env::var("QTCP_LAB_FEC_MSS") {
+            assert!(s.set_lab_fec_mss_limit(mss.parse().expect("invalid FEC MSS")));
+        }
         if self.experimental_traditional_sack {
             assert!(s.set_experimental_traditional_sack());
         }

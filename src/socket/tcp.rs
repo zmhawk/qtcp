@@ -1069,6 +1069,8 @@ pub struct Socket<'a> {
     timer: Timer,
     rtte: RttEstimator,
     assembler: Assembler,
+    #[cfg(feature = "repair-fec-experiment")]
+    fec_mss_override: Option<usize>,
     lab_rx_assembler_drops: u64,
     #[cfg(feature = "std")]
     experimental_rx_age: Option<crate::storage::experimental_payload::age::AgeRanges>,
@@ -1244,6 +1246,8 @@ impl<'a> Socket<'a> {
             timer: Timer::new(),
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
+            #[cfg(feature = "repair-fec-experiment")]
+            fec_mss_override: None,
             lab_rx_assembler_drops: 0,
             #[cfg(feature = "std")]
             experimental_rx_age: None,
@@ -2828,7 +2832,15 @@ impl<'a> Socket<'a> {
         };
     }
 
-    /// Paced payload-bearing packets and associated IP wire bytes.
+    /// Limit the advertised laboratory MSS for paired storage comparisons.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn set_lab_fec_mss_limit(&mut self, mss: usize) -> bool {
+        if self.state != State::Closed || !(64..=u16::MAX as usize).contains(&mss) {
+            return false;
+        }
+        self.fec_mss_override = Some(mss);
+        true
+    }
     /// Receive segments dropped because the reassembly range table is full.
     pub fn lab_rx_assembler_drops(&self) -> u64 {
         self.lab_rx_assembler_drops
@@ -3437,6 +3449,16 @@ impl<'a> Socket<'a> {
             );
         }
 
+        #[cfg(feature = "repair-fec-experiment")]
+        {
+            let (lo, hi) = reply_repr.sack_ranges[0].unwrap_or_default();
+            crate::rx_trace::event(
+                'A',
+                reply_repr.ack_number.unwrap().0 as u32,
+                lo as usize,
+                hi as usize,
+            );
+        }
         // Since the sACK option may have changed the length of the payload, update that.
         ip_reply_repr.set_payload_len(reply_repr.buffer_len());
         (ip_reply_repr, reply_repr)
@@ -4627,6 +4649,15 @@ impl<'a> Socket<'a> {
             return None;
         }
 
+        #[cfg(feature = "repair-fec-experiment")]
+        if !repr.payload.is_empty() {
+            crate::rx_trace::event(
+                'R',
+                repr.seq_number.0 as u32,
+                repr.payload.len(),
+                self.rx_window(),
+            );
+        }
         let window_start = self.remote_seq_no + self.rx_len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
@@ -4653,9 +4684,27 @@ impl<'a> Socket<'a> {
                 if let Some((lo, hi, offset, fin)) =
                     window_start.receive_clip(window_end, repr.seq_number, repr.payload.len())
                 {
+                    #[cfg(feature = "repair-fec-experiment")]
+                    if lo != 0 || hi != repr.payload.len() {
+                        crate::rx_trace::event(
+                            'C',
+                            repr.seq_number.0 as u32,
+                            lo,
+                            repr.payload.len() - hi,
+                        );
+                    }
                     self.local_rx_last_seq = Some(repr.seq_number);
                     (&repr.payload[lo..hi], offset, fin)
                 } else {
+                    #[cfg(feature = "repair-fec-experiment")]
+                    if !repr.payload.is_empty() {
+                        crate::rx_trace::event(
+                            'O',
+                            repr.seq_number.0 as u32,
+                            repr.payload.len(),
+                            window_start.0 as u32 as usize,
+                        );
+                    }
                     net_debug!("segment {} outside receive window {}..{}, will send ACK",
                         repr.seq_number, window_start, window_end);
                     // If we're in the TIME-WAIT state, restart the TIME-WAIT timeout, since
@@ -5275,6 +5324,8 @@ impl<'a> Socket<'a> {
         // the assembler (and advertising any SACK blocks).
         if !receive_fits(self.rx_window(), payload_offset, payload_len)
             || !self.rx_reserve_experimental(payload_offset,payload_len) {
+            #[cfg(feature = "repair-fec-experiment")]
+            crate::rx_trace::event('X', repr.seq_number.0 as u32, payload_len, payload_offset);
             return Some(self.ack_reply(ip_repr, repr));
         }
 
@@ -5313,6 +5364,13 @@ impl<'a> Socket<'a> {
         else {
             #[cfg(feature = "std")]
             if let Some(q)=self.experimental_tiered_rx.as_mut(){q.discard_empty();}
+            #[cfg(feature = "repair-fec-experiment")]
+            crate::rx_trace::event(
+                'D',
+                (self.remote_seq_no + self.rx_len() + payload_offset).0 as u32,
+                payload_len,
+                payload_offset,
+            );
             self.lab_rx_assembler_drops += 1;
             net_debug!(
                 "assembler: too many holes to add {} octets at offset {}",
@@ -5348,6 +5406,13 @@ impl<'a> Socket<'a> {
             debug_assert!(len_written == payload_len);
         }
 
+        #[cfg(feature = "repair-fec-experiment")]
+        crate::rx_trace::event(
+            'I',
+            (self.remote_seq_no + self.rx_len() + payload_offset).0 as u32,
+            payload_len,
+            self.assembler.iter_data().count(),
+        );
         if contig_len != 0 {
             // Enqueue the contiguous data octets in front of the buffer.
             tcp_trace!(
@@ -6372,6 +6437,9 @@ impl<'a> Socket<'a> {
         if repr.control == TcpControl::Syn {
             // Fill the MSS option. See RFC 6691 for an explanation of this calculation.
             let max_segment_size = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
+            #[cfg(feature = "repair-fec-experiment")]
+            let max_segment_size =
+                max_segment_size.min(self.fec_mss_override.unwrap_or(usize::MAX));
             repr.max_seg_size = Some(max_segment_size as u16);
         }
 
