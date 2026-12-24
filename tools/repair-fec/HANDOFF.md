@@ -88,3 +88,11 @@ done
 ```
 
 原始日志相对路径为 `ssdfec25-mtu-head-{9271,9272}-16-{0,10}-{base,fec}/run.log`，另有 `ssdfec25-mtu-head-*-16-10-feccpu/run.log` 和 `ssdfec25-mtu-hy2-*-16-10-cpu/run.log`。移植前跟踪在 `ssdfec25-{8192,16384,32768}-9272-2-10-trace1/run.log`，本机 `/tmp/ssd25/` 下保留原始抓包、events 和 report.json。复查时分别检查两端 RX-PEER-MSS、链路丢弃、rx_queue、gro_records、rx_assembler_drops、fallback 和完整校验，勿把 netem 指定丢包与额外丢弃相加。
+
+## Dot 接手（2026-12-25 01:03 +08）
+
+- `cd79b48` 接收 Codex 的调度修复：flight credit 被 ACK 释放后不再固定等一 RTT；空的新批次不触发 idle 退避。1125 核心测试（3 ignored）+ 6 集成测试通过。原同拓扑 1GiB 两种子、无抓包：body 318.80 / 327.78 Mbps，稳态 331.05 / 338.36；普通重传 128.25 / 127.21MB、满队列 116.83 / 118.95MB（91.1% / 93.5%）。不是主因。
+- `b783ab4` 增加 `FEC-SCHED`，顺序为 not due / storage / pacer / ordinary / ACK-control / flight credit / idle / no plan / ready-to-emit；数组第一项是 dispatch 次数，第二项是从上次观察到下一次 dispatch 的间隔累计微秒，不是排他 CPU 时间。两轮观察在有工作时 ordinary 阻塞 5.61/5.73s，storage 2.93/3.17s，pacer 0.47/0.43s，在途无观测；普通修复是主要门槛。控制台数据为最后可见累计快照。
+- `3456aa3` 增加可配置 `QTCP_LAB_FEC_READY_BATCHES`、`QTCP_LAB_FEC_READY_AGE_US` 和队列年龄统计，默认 4 个批（32 个源）无 age 上限不变。独立 1GiB 2-seed A/B：默认 body 328.69/308.00，32批+30ms 新鲜度 305.97/311.26；steady 353.77/321.70 vs 314.64/337.63；双端 CPU s/GiB 39.98/42.51 vs 42.19/41.78。默认进入规划 8.68/9.47MB，平均年龄 31.1/27.5ms，最大 368.84/347.12ms；新鲜度试验 35.04/30.08MB，平均 11.2/11.4ms，最大 <30ms，过期丢弃 16.36/19.25MB，队列满仍丢 90.92/92.65MB。接收恢复 1.63/1.69→4.13/3.14MB，但吞吐无稳定收益，**不改默认**。全部长度及 SHA 通过。
+- `4543772` 增加 `FEC-SOURCES`，按可用、已消费、真实缺口、已接收但非驻留、非法计数；同一源可能多次查询，不能当作独立丢包概率。真实 SSD 源非驻留被当作 erasure，当前不触发同步读取。新诊断先看此占比，再决定是否优化冷源供给；保留普通流和真实准入验证。不扩大默认冗余、不推送、不部署。
+- 复现日志：既有 Sandbox 路径下 `ssdfec25-mtu-dot-sched-*-16-10-fec-dot`、`ssdfec25-mtu-dot-observe-*-16-10-fec-obs`、`ssdfec25-mtu-dot-age-*-16-10-fec-age4`/`fec-age32`、`ssdfec25-mtu-dot-source-*-16-10-fec-src*`。新增的实验脚本 `mturun-dot-rx` 仅增加 RX_DELAY_MS 参数，默认10；其它配置不变。25 项 FEC crate 测试、2 联合消元实验、1125 核心测试通过。
