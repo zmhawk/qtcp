@@ -220,6 +220,7 @@ fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     },Pending{ops:4,bytes:block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?},move||notify.wake())?;
     let mut q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
     q.set_read_ahead(number("QTCP_LAB_TIERED_RX_READ_AHEAD_KIB",block/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?)?;
+    q.set_spill_ahead(number("QTCP_LAB_TIERED_RX_SPILL_AHEAD",1)?)?;
     if !s.enable_experimental_tiered_rx(q){return Err(io::Error::other("tiered RX requires a fresh traditional SACK socket"))}
     Ok(())
 }

@@ -501,3 +501,29 @@ body 170.78/170.21/171.02 Mbps, all SHA verified; receiver VmHWM
 and 16KiB 27.39. Guest file pages resident zero. These are short one-seed
 smokes, not steady-state gates. RX direct read currently demand-driven
 (one block), so sequential read-ahead remains a promising optimization.
+
+Further RX-only direct tests: 512 MiB at 200 Mbit/s target loss 64 KiB
+164.29 vs RAM 166.14 Mbit/s, receiver VmHWM 22716 vs 272056 KiB.
+At 1000 Mbit/s target one-head-read RX was 296.82 vs RAM 569.09 Mbit/s;
+receiver VmHWM 223832 vs 400140 KiB. All full SHA. At this rate one
+read per reactor return is a severe pipeline bottleneck.
+
+Sequential read-ahead `QTCP_LAB_TIERED_RX_READ_AHEAD_KIB` defaults to one
+block, can explicitly load contiguous accepted cold blocks ahead into a
+separate bounded set, reserving one slot for any future head demand even
+when a spill finishes underneath it. Does not read across an unfilled
+gap. High loss 256 MiB smoke (same binary) 64 KiB one-block→1 MiB
+ahead 288.52→473.97 Mbps, 16 KiB 1 MiB ahead 470.49, but 16 KiB
+higher CPU/RSS. All SHA. Peak hot allocation is measured, not hidden
+as a hard advertised-window limit.
+
+Write queue depth option `QTCP_LAB_TIERED_RX_SPILL_AHEAD` default 1,
+comparison value 3: queue multiple eligible complete cold blocks in
+age order while independently reserving one worker op and payload
+block for the next head-demand read; the backend is still a single
+serial worker, all reads due before writes. High loss 256 MiB same-binary
+two seeds 486.26→633.55 and 516.76→574.27 Mbps. Rx CPU sec/GiB
+11.24→8.80 and 10.80→9.32. Peak RSS rose on one seed from 150076 to
+205972 KiB (second 197184→199664), so this is a throughput improvement
+with a memory tradeoff, not a claim that write batching reduced peak RAM.
+Short screens, not a stable high-tier gate.

@@ -41,7 +41,8 @@ pub struct RxQueue {
     peak: usize,
     cold: usize,
     releases: VecDeque<ExtentId>,
-    writing: Option<(RequestId, u64)>,
+    writes: Vec<(RequestId, u64)>,
+    spill_ahead: usize,
     reads: Vec<(RequestId, u64, ExtentId)>,
     cold_index: BTreeSet<u64>,
     loaded: usize,
@@ -81,7 +82,8 @@ impl RxQueue {
             peak: 0,
             cold: 0,
             releases: VecDeque::new(),
-            writing: None,
+            writes: Vec::new(),
+            spill_ahead: 1,
             reads: Vec::new(),
             cold_index: BTreeSet::new(),
             loaded: 0,
@@ -107,7 +109,7 @@ impl RxQueue {
         self.base == 0
             && self.ready == 0
             && self.blocks.is_empty()
-            && self.writing.is_none()
+            && self.writes.is_empty()
             && self.reads.is_empty()
             && !self.failed
     }
@@ -237,6 +239,27 @@ impl RxQueue {
                 .blocks
                 .get(&self.head())
                 .is_some_and(|b| !matches!(b.data, Data::Cold(_)))
+    }
+    pub fn set_spill_ahead(&mut self, ops: usize) -> io::Result<()> {
+        if ops == 0 || ops > self.worker.max_pending().ops || !self.pristine() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.spill_ahead = ops;
+        Ok(())
+    }
+    fn can_spill(&self) -> bool {
+        let pending = self.worker.pending();
+        let max = self.worker.max_pending();
+        if self.writes.len() >= self.spill_ahead || self.needs_read() {
+            return false;
+        }
+        if self.spill_ahead == 1 {
+            return pending.ops == 0;
+        }
+        // Reserve a worker slot and a block of payload quota for the
+        // next read of the head. New writes always queue after read work.
+        pending.ops.saturating_add(1) < max.ops
+            && self.cfg.block_bytes.saturating_mul(2) <= max.bytes.saturating_sub(pending.bytes)
     }
     pub fn set_read_ahead(&mut self, bytes: usize) -> io::Result<()> {
         if bytes < self.cfg.block_bytes || bytes > self.cfg.logical_bytes || !self.pristine() {
@@ -389,7 +412,7 @@ impl RxQueue {
         if (!self.releases.is_empty() && pending.ops < max.ops) || self.next_read().is_some() {
             return Some(now_us);
         }
-        if pending.ops != 0 || !self.reads.is_empty() || self.writing.is_some() {
+        if !self.can_spill() {
             return None;
         }
         self.candidates
@@ -414,14 +437,12 @@ impl RxQueue {
                 }
                 Ok(c) => match c.outcome {
                     Outcome::Spilled { result, .. } => {
-                        let Some((req, k)) = self.writing.take() else {
+                        let Some(index) = self.writes.iter().position(|(req, _)| *req == c.id)
+                        else {
                             self.failed = true;
                             return;
                         };
-                        if req != c.id {
-                            self.failed = true;
-                            return;
-                        }
+                        let (req, k) = self.writes.swap_remove(index);
                         match result {
                             Ok(id) => {
                                 self.spill_bytes =
@@ -533,7 +554,7 @@ impl RxQueue {
                 }
             }
         }
-        if !self.reads.is_empty() || self.writing.is_some() || self.worker.pending().ops != 0 {
+        if !self.can_spill() {
             return;
         }
         // Keep the application head hot. Behind it, only fully admitted
@@ -541,30 +562,35 @@ impl RxQueue {
         let cutoff = now_us
             .div_euclid(1000)
             .saturating_sub(self.cfg.delay_ms as i64);
-        let Some((age, k)) = self
-            .candidates
-            .iter()
-            .copied()
-            .take_while(|(age, _)| *age <= cutoff)
-            .find(|(_, k)| *k > self.base)
-        else {
-            return;
-        };
-        let b = self.blocks.get_mut(&k).unwrap();
-        let Data::Hot(v) = &mut b.data else {
-            self.failed = true;
-            return;
-        };
-        let arc: Arc<[u8]> = v.as_slice().into();
-        match self.worker.try_submit(Operation::Spill { data: arc }) {
-            Ok(req) => {
-                let v = std::mem::take(v);
-                b.data = Data::Writing(v, req, false);
-                self.candidates.remove(&(age, k));
-                self.writing = Some((req, k));
+        while self.can_spill() {
+            let Some((age, k)) = self
+                .candidates
+                .iter()
+                .copied()
+                .take_while(|(age, _)| *age <= cutoff)
+                .find(|(_, k)| *k > self.base)
+            else {
+                return;
+            };
+            let b = self.blocks.get_mut(&k).unwrap();
+            let Data::Hot(v) = &mut b.data else {
+                self.failed = true;
+                return;
+            };
+            let arc: Arc<[u8]> = v.as_slice().into();
+            match self.worker.try_submit(Operation::Spill { data: arc }) {
+                Ok(req) => {
+                    let v = std::mem::take(v);
+                    b.data = Data::Writing(v, req, false);
+                    self.candidates.remove(&(age, k));
+                    self.writes.push((req, k));
+                }
+                Err(SubmitError::Full(_)) => return,
+                Err(_) => {
+                    self.failed = true;
+                    return;
+                }
             }
-            Err(SubmitError::Full(_)) => (),
-            Err(_) => self.failed = true,
         }
     }
 }
@@ -605,12 +631,12 @@ mod tests {
         let mut q = queue(RamBackend::new(40).unwrap());
         fill(&mut q);
         q.service(20_000);
-        assert!(q.writing.is_some());
+        assert!(!q.writes.is_empty());
         q.consume(8);
         assert_eq!(q.bytes_mut(), b"abcdefgh");
         q.bytes_mut().copy_from_slice(b"ABCDEFGH");
         q.consume(4);
-        until(&mut q, |q| q.writing.is_none());
+        until(&mut q, |q| q.writes.is_empty());
         assert_eq!(q.bytes(4), b"EFGH");
         assert_eq!(q.stats()[2], 0);
         q.consume(4);
@@ -652,6 +678,22 @@ mod tests {
         assert_eq!(q.bytes(8), b"ABCDEFGH");
         q.consume(8);
         assert_eq!(q.loaded, 0);
+    }
+    #[test]
+    fn queued_spills_reserve_room_for_head_read() {
+        let mut q = queue(RamBackend::new(40).unwrap());
+        q.set_spill_ahead(4).unwrap();
+        assert!(q.reserve(8, 24));
+        assert!(q.write_missing(8, b"abcdefghABCDEFGH01234567", 1));
+        q.service(20_000);
+        assert_eq!(q.writes.len(), 3);
+        assert_eq!(q.worker.pending().ops, 3);
+        assert!(q.reserve(0, 8));
+        assert!(q.write_missing(0, b"12345678", 20_000));
+        q.enqueue(32);
+        q.consume(8);
+        until(&mut q, |q| q.readable());
+        assert_eq!(q.bytes(8), b"abcdefgh");
     }
     #[test]
     fn failed_read_does_not_convert_accepted_tail_to_eof() {
