@@ -132,6 +132,7 @@ pub(super) struct Carrier {
     origin: Option<(TcpSeqNumber, TcpSeqNumber)>,
     rx_read: u64,
     rx: OnlineReceiver,
+    rx_limits: Limits,
     pending: VecDeque<Pending>,
     flight: VecDeque<(Instant, usize)>,
     pub(super) flight_bytes: usize,
@@ -165,13 +166,13 @@ impl core::fmt::Debug for Carrier {
     }
 }
 impl Carrier {
-    fn receiver() -> OnlineReceiver {
-        OnlineReceiver::new(Limits {
+    fn default_receiver_limits() -> Limits {
+        Limits {
             max_groups: 32,
             max_sources: 128,
             ttl_ticks: 1_000_000,
             max_frame: 65535,
-        })
+        }
     }
     fn new(key: &[u8; 32], loss: f64) -> Self {
         Self {
@@ -179,7 +180,8 @@ impl Carrier {
             loss,
             origin: None,
             rx_read: 0,
-            rx: Self::receiver(),
+            rx: OnlineReceiver::new(Self::default_receiver_limits()),
+            rx_limits: Self::default_receiver_limits(),
             pending: VecDeque::new(),
             flight: VecDeque::new(),
             flight_bytes: 0,
@@ -202,7 +204,7 @@ impl Carrier {
     pub(super) fn reset(&mut self) {
         self.origin = None;
         self.rx_read = 0;
-        self.rx = Self::receiver();
+        self.rx = OnlineReceiver::new(self.rx_limits);
         self.pending.clear();
         self.flight.clear();
         self.flight_bytes = 0;
@@ -347,6 +349,13 @@ impl Socket<'_> {
     }
     pub(super) fn fec_interleave_due(&self) -> bool {
         self.fec_carrier.as_ref().is_some_and(|c| c.interleave && c.repair_since_optional)
+    }
+    pub fn set_lab_fec_receiver_limits(&mut self, max_groups: usize, max_sources: usize, ttl_us: u64) -> bool {
+        if self.state != State::Closed || max_groups == 0 || max_sources < 2 || ttl_us == 0 { return false; }
+        let Some(c) = self.fec_carrier.as_mut() else { return false; };
+        c.rx_limits = Limits { max_groups, max_sources, ttl_ticks: ttl_us, ..Carrier::default_receiver_limits() };
+        c.rx = OnlineReceiver::new(c.rx_limits);
+        true
     }
     pub fn lab_fec_decoder_stats(&self) -> Option<([u64; 7], [u64; 8])> {
         self.fec_carrier.as_ref().map(|c| (c.rx_errors, c.rx.stats()))

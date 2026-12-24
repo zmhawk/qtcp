@@ -170,6 +170,12 @@ impl Tuning {
                 }
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 assert!(s.set_lab_fec_carrier(config, key, loss));
+                if let Ok(groups) = std::env::var("QTCP_LAB_FEC_RX_GROUPS") {
+                    let groups = groups.parse().expect("invalid FEC RX group limit");
+                    let sources = std::env::var("QTCP_LAB_FEC_RX_SOURCES").expect("FEC RX sources required").parse().expect("invalid FEC RX source limit");
+                    let ttl = std::env::var("QTCP_LAB_FEC_RX_TTL_US").ok().map(|v| v.parse().expect("invalid FEC RX TTL")).unwrap_or(1_000_000);
+                    assert!(s.set_lab_fec_receiver_limits(groups, sources, ttl));
+                }
                 if std::env::var("QTCP_LAB_FEC_AUDIT").as_deref() == Ok("1") {
                     assert!(s.set_lab_fec_audit(true));
                 }

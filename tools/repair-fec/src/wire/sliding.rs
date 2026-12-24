@@ -33,6 +33,11 @@ pub struct OnlineReceiver {
     limits: Limits,
     field: FieldOps,
     groups: BTreeMap<u64, Group>,
+    // Exact range checksum/refcount for all live descriptors. Keep the
+    // index incrementally; rescanning every retained geometry on each new
+    // group becomes quadratic when the reordering horizon is enlarged.
+    source_refs: BTreeMap<(u64, u16), (u32, usize)>,
+    expiry: BTreeSet<(u64, u64)>,
     known: BTreeMap<Source, Vec<u8>>,
     basis: BTreeMap<Source, Row>,
     highest_group: Option<u64>,
@@ -48,6 +53,8 @@ impl OnlineReceiver {
             limits,
             field: FieldOps::default(),
             groups: BTreeMap::new(),
+            source_refs: BTreeMap::new(),
+            expiry: BTreeSet::new(),
             known: BTreeMap::new(),
             basis: BTreeMap::new(),
             highest_group: None,
@@ -65,34 +72,46 @@ impl OnlineReceiver {
     pub fn retained_groups(&self) -> usize {
         self.groups.len()
     }
-    fn active_sources(&self) -> BTreeSet<Source> {
-        self.groups
-            .values()
-            .flat_map(|g| g.geometry.sources.iter().cloned())
-            .collect()
+    fn remove_group(&mut self, id: u64) -> bool {
+        let Some(g) = self.groups.remove(&id) else { return false; };
+        self.expiry.remove(&(g.first_seen, id));
+        let mut lost_source = false;
+        for s in &g.geometry.sources {
+            let key = (s.offset, s.len);
+            let entry = self.source_refs.get_mut(&key).expect("live group source reference");
+            debug_assert_eq!(entry.0, s.checksum);
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                self.source_refs.remove(&key);
+                self.known.remove(s);
+                lost_source = true;
+            }
+        }
+        lost_source
     }
     fn trim_sources(&mut self) {
-        let active = self.active_sources();
-        self.known.retain(|s, _| active.contains(s));
+        let refs = &self.source_refs;
+        let active = |s: &Source| refs.get(&(s.offset,s.len)).is_some_and(|&(crc,_)| crc == s.checksum);
         // A pruned unknown may appear in existing equations. Discard such
         // equations, never delete its coefficient and invent new information.
         let before = self.basis.len();
-        self.basis
-            .retain(|s, row| active.contains(s) && row.coeff.keys().all(|s| active.contains(s)));
+        self.basis.retain(|s, row| active(s) && row.coeff.keys().all(active));
         self.stats[6] += (before-self.basis.len()) as u64;
     }
     pub fn expire(&mut self, now: u64) {
-        let before = self.groups.len();
-        self.groups
-            .retain(|_, g| now.saturating_sub(g.first_seen) < self.limits.ttl_ticks);
-        if self.groups.len() != before {
-            self.stats[4] += (before-self.groups.len()) as u64;
-            self.trim_sources();
+        let mut trimmed = false;
+        while let Some(&(at,id)) = self.expiry.first() {
+            if now.saturating_sub(at) < self.limits.ttl_ticks { break; }
+            trimmed |= self.remove_group(id);
+            self.stats[4] += 1;
         }
+        if trimmed { self.trim_sources(); }
     }
     fn discard_optional_state(&mut self) {
         self.stats[7] += 1;
         self.groups.clear();
+        self.source_refs.clear();
+        self.expiry.clear();
         self.known.clear();
         self.basis.clear();
         // Preserve highest group for bounded stale/replay filtering.
@@ -132,17 +151,16 @@ impl OnlineReceiver {
         // A source is identified by exact byte range and checksum. Different
         // checksum for the same range is not a new independent equation.
         for s in &frame.geometry.sources {
-            if self
-                .groups
-                .values()
-                .flat_map(|g| &g.geometry.sources)
-                .any(|old| old.offset == s.offset && old.len == s.len && old.checksum != s.checksum)
-            {
+            if self.source_refs.get(&(s.offset,s.len)).is_some_and(|&(crc,_)| crc != s.checksum) {
                 return Err(WireError::Conflict);
             }
         }
         let mut parity_fingerprints = vec![None; usize::from(frame.geometry.r)];
         parity_fingerprints[frame.index] = Some(fingerprint);
+        for source in &frame.geometry.sources {
+            self.source_refs.entry((source.offset,source.len)).or_insert((source.checksum,0)).1 += 1;
+        }
+        self.expiry.insert((now,id));
         self.groups.insert(
             id,
             Group {
@@ -151,20 +169,15 @@ impl OnlineReceiver {
                 parity_fingerprints,
             },
         );
-        let before = self.groups.len();
-        self.groups
-            .retain(|&g, _| high.saturating_sub(g) < self.limits.max_groups as u64);
-        self.stats[5] += (before-self.groups.len()) as u64;
-        while self.groups.len() > self.limits.max_groups
-            || self.active_sources().len() > self.limits.max_sources
-        {
-            let Some((&old, _)) = self.groups.first_key_value() else {
-                break;
-            };
-            self.groups.remove(&old);
+        let mut trimmed = false;
+        while let Some((&old,_)) = self.groups.first_key_value() {
+            if high.saturating_sub(old) < self.limits.max_groups as u64
+                && self.groups.len() <= self.limits.max_groups
+                && self.source_refs.len() <= self.limits.max_sources { break; }
+            trimmed |= self.remove_group(old);
             self.stats[5] += 1;
         }
-        self.trim_sources();
+        if trimmed { self.trim_sources(); }
         let accepted = self.groups.contains_key(&id);
         self.stats[if accepted {0} else {3}] += 1;
         Ok(accepted)
@@ -387,6 +400,32 @@ mod tests {
             ttl_ticks: 100,
             max_frame: 1444,
         }
+    }
+    #[test]
+    fn source_reference_index_matches_live_groups_after_reordering_and_expiry() {
+        let data = fixture();
+        let mut rx = OnlineReceiver::new(Limits{ max_groups: 4, max_sources: 4, ..limits() });
+        let check = |r: &OnlineReceiver| {
+            let mut expected = BTreeMap::new();
+            let mut expiry = BTreeSet::new();
+            for (&id,g) in &r.groups {
+                expiry.insert((g.first_seen,id));
+                for s in &g.geometry.sources {
+                    expected.entry((s.offset,s.len)).or_insert((s.checksum,0)).1 += 1;
+                }
+            }
+            assert_eq!(r.source_refs,expected);
+            assert_eq!(r.expiry,expiry);
+            assert!(r.known.keys().all(|s|r.source_refs.contains_key(&(s.offset,s.len))));
+            assert!(r.basis.values().all(|row|row.coeff.keys().all(|s|r.source_refs.contains_key(&(s.offset,s.len)))));
+        };
+        for (at,id,lo,hi) in [(1,10,0,3),(2,12,2,5),(3,11,0,3),(5,13,1,5)] {
+            let frame=encode_group(id,&refs(&data,lo,hi),1,1444).unwrap();
+            rx.accept(at,&frame[0], |_|true, |d| Some(data[(d.offset/1500) as usize].clone())).unwrap();
+            check(&rx);
+        }
+        rx.expire(102); check(&rx);
+        rx.expire(200); check(&rx); assert!(rx.source_refs.is_empty());
     }
     #[test]
     fn real_variable_width_overlapping_groups_jointly_decode() {
