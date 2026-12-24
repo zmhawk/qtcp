@@ -311,6 +311,7 @@ pub(super) struct Engine {
     copy_sack_progress: Option<Instant>,
     pub(super) copy_stall_counts: [u64; 2],
     pub(super) preserve_on_rto: bool,
+    pub(super) renegable_replay_on_rto: bool,
     pub(super) rack_rto_age: bool,
     pub(super) rack_rto_zero_reo: bool,
     rto_reo_fack: Option<TcpSeqNumber>,
@@ -661,6 +662,53 @@ impl Engine {
         self.rto_scan_until = Some(high);
         self.rebuild_rto_time_index();
         self.preserved_rtos += 1;
+        self.enter_model_window(high);
+        true
+    }
+
+    /// Ordinary SACK may be reneged. In the controlled storage experiment
+    /// keep *transmission identities/ranges*, not old selective receipts.
+    /// Replay the outstanding flight as legacy rewind would, but continue
+    /// accepting fresh RACK evidence throughout that replay. No presumed
+    /// loss is charged to the controller or copy-loss estimator.
+    pub(super) fn replay_renegable_rto(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber, win: usize) -> bool {
+        if !self.renegable_replay_on_rto || self.preserve_on_rto || !self.has_head(ack)
+            || self.tx.front().is_none_or(|x| x.len() > win)
+            || self.tx.back().is_none_or(|x| x.hi != high)
+            || self.identity_counter.checked_add(self.tx.len() as u64).is_none()
+        { return false; }
+        self.rto_head_end = None;
+        self.rto_head_deadline = None;
+        self.rto_first_repair = self.tx.front().map(|x| x.hi);
+        self.rto_time_index = None;
+        self.send_queue = None;
+        if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
+        if let Some(bits) = self.unsacked_bits.as_mut() { bits.clear(); }
+        if let Some(history) = self.sack_history.as_mut() { history.ack = None; }
+        for (i,x) in self.tx.iter_mut().enumerate() {
+            // An already-scheduled copy/probe must never inherit this
+            // new recovery generation. The current ambiguous attempt is
+            // excluded from feedback, not recorded as a definite loss.
+            x.record_id = rack_record::allocate_identity(&mut self.identity_counter);
+            x.attempt_id = x.record_id;
+            if x.retries < 2 { x.feedback_sampled |= 1u8 << x.retries; }
+            x.sacked = false;
+            x.lost = true;
+            x.tail_probed = false;
+            if let Some(index)=self.unsacked_index.as_mut() { index.ordinals.insert(i as u64); }
+            if let Some(bits)=self.unsacked_bits.as_mut() { bits.push(i); }
+        }
+        pipe_accounting::reset(&mut self.pipe_bytes);
+        self.copy_stall_head = None;
+        self.copy_sack_progress = None;
+        self.head_rescue_probe = None;
+        self.latest = None;
+        self.pending_ack_mark = None;
+        self.mature_at = None;
+        self.repair_floor = 0;
+        self.lost = true;
+        self.rto_scan_until = Some(high);
+        self.rebuild_rto_time_index();
         self.enter_model_window(high);
         true
     }
@@ -1468,6 +1516,54 @@ mod tests {
         Instant::from_millis(n)
     }
 
+
+    #[test]
+    fn renegable_rto_replays_old_sack_and_accepts_only_fresh_sack_across_wrap() {
+        for bitmap in [false,true] {
+            let mut e = Engine { renegable_replay_on_rto:true, cache_pipe:true,
+                unsacked_bits:bitmap.then(Box::default), sack_cursor:bitmap,
+                sack_history:bitmap.then(Box::default), unsacked_index:(!bitmap).then(Box::default),
+                defer_ack_marks:true,..Engine::default() };
+            let base=TcpSeqNumber(i32::MAX-150);
+            let high=base+400;
+            for i in 0..4 {
+                let lo=base+i*100;
+                e.sent(lo,lo+100,lo,ms(1),base);
+            }
+            let wire=|n:usize|(base+n).0 as u32;
+            let mut board=LabSackBoard::default();
+            let reports=[Some((wire(100),wire(400))),None,None];
+            board.observe_offsets(base,high,[Some((100,400)),None,None]);
+            e.acknowledge(base,base,ms(301),&board,reports,100);
+            assert!(e.tx[1].sacked && e.tx[2].sacked && e.tx[3].sacked);
+            let old_id=e.tx[1].record_id;
+            assert!(e.replay_renegable_rto(base,high,400));
+            board.clear();
+            assert!(e.has_head(base));
+            assert_eq!(e.pipe(),0);
+            assert_eq!(e.declared_loss_bytes,0);
+            assert_eq!(e.preserved_rtos,0);
+            assert!(e.tx.iter().all(|x|!x.sacked && x.lost));
+            assert_ne!(e.tx[1].record_id,old_id);
+            assert_eq!(e.next_with_credit(base,400,400),Some((base,100)));
+            e.sent(base,base+100,high,ms(1000),base);
+            assert_eq!(e.pipe(),100);
+            // Only the last record is freshly SACKed. Old advisory receipts
+            // for the middle records cannot suppress their retranmission.
+            let reports=[Some((wire(300),wire(400))),None,None];
+            board.observe_offsets(base,high,[Some((300,400)),None,None]);
+            e.acknowledge(base,base,ms(1300),&board,reports,100);
+            assert!(e.tx[3].sacked);
+            assert!(!e.tx[1].sacked && !e.tx[2].sacked);
+            assert_eq!(e.next_with_credit(base,400,400),Some((base+100,100)));
+            e.sent(base+100,base+200,high,ms(1301),base);
+            e.sent(base+200,base+300,high,ms(1302),base);
+            e.acknowledge(high,base,ms(1602),&board,[None;3],100);
+            assert_eq!(e.pipe(),0);
+            assert!(e.tx.is_empty());
+            assert!(!e.in_recovery());
+        }
+    }
 
     #[test]
     fn silent_tail_batches_multiple_unconfirmed_repairs_without_waiting_for_head_ack() {

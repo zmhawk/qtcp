@@ -1689,6 +1689,7 @@ impl<'a> Socket<'a> {
         self.lab_rack_repairs = 0;
         #[cfg(feature = "alloc")]
         if let Some(m) = self.lab_mature.as_mut() {
+            let renegable_replay_on_rto = m.renegable_replay_on_rto;
             let (preserve_on_rto, head_rescue, head_only, head_bounded) =
                 (m.preserve_on_rto, m.head_rescue, m.rto_head_only, m.rto_head_bounded);
             let (rack_sack_threshold, rack_retrans_evidence) = (m.rack_sack_threshold, m.rack_retrans_evidence);
@@ -1717,6 +1718,7 @@ impl<'a> Socket<'a> {
             m.rack_rto_age = rack_rto_age;
             m.rack_rto_zero_reo = rack_rto_zero_reo;
             m.preserve_on_rto = preserve_on_rto;
+            m.renegable_replay_on_rto = renegable_replay_on_rto;
             m.rto_head_only = head_only;
             m.rto_head_bounded = head_bounded;
             m.head_rescue = head_rescue;
@@ -2203,6 +2205,7 @@ impl<'a> Socket<'a> {
         let Some(recovery) = self.lab_mature.as_mut() else { return false; };
         self.qtcp_sack_span = None;
         recovery.preserve_on_rto = false;
+        recovery.renegable_replay_on_rto = true;
         true
     }
 
@@ -4837,7 +4840,7 @@ impl<'a> Socket<'a> {
                         &self.lab_board,
                         recovery_reports,
                         self.remote_mss,
-                        self.lab_delivery.as_deref().filter(|obs| obs.shares_receipts()),
+                        self.lab_delivery.as_deref().filter(|obs| !m.renegable_replay_on_rto && obs.shares_receipts()),
                         self.tsval_generator.is_none() && repr.timestamp.is_none(),
                     );
                 }
@@ -5392,7 +5395,12 @@ impl<'a> Socket<'a> {
                 #[cfg(not(feature = "alloc"))]
                 let preserve = false;
                 #[cfg(feature = "alloc")]
-                if !preserve {
+                let replay = !preserve && self.lab_brutal.is_some() && self.lab_mature_head()
+                    && self.lab_mature.as_mut().unwrap().replay_renegable_rto(self.local_seq_no,payload_high,self.remote_win_len);
+                #[cfg(not(feature = "alloc"))]
+                let replay = false;
+                #[cfg(feature = "alloc")]
+                if !preserve && !replay {
                     if let Some(m) = self.lab_mature.as_mut() {
                         // SYN and FIN consume serial space, not payload
                         // records. A SYN retransmit must not poison the first
@@ -5424,7 +5432,7 @@ impl<'a> Socket<'a> {
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
-                if !preserve {
+                if !preserve && !replay {
                     #[cfg(feature = "alloc")]
                     if self.lab_sparse_tx.as_ref().is_some_and(|q| q.has_freed_holes()) {
                         // Losing the recovery journal must not turn retained SACKed

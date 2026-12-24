@@ -246,3 +246,24 @@ fixed 10 ms epoch. Cumulative ACK retires the logical origin without
 wrapping the stream coordinate. This is a no-I/O workload estimate,
 not measured disk IOPS, real cache hit rate or an implemented prefetch
 policy. A partial last block remains hot in the model.
+
+The 200 Mbit/s trial above delivered 2 GiB successfully. The repeated
+payload rate was about 3.6 MB/s. The hypothetical same-10-ms-epoch
+full-block read rates for 64 KiB, 256 KiB, 1 MiB, 4 MiB were
+65.5, 137.9, 301.4, 926.1 MB/s, respectively. Whole-block fetching
+without retaining hot blocks across recovery epochs is potentially very
+expensive. These are trace estimates, not storage benchmarks.
+
+Two 8 GiB traditional-SACK loss trials again stalled after RTO, with
+extra packet-socket drops and exhausted send rings. The old ordinary
+RTO path discards the recovery journal for the entire old emitted span
+and cannot use mature RACK for that span until a cumulative ACK retires
+it. Test a separate renegable RTO replay path: retain exact transmission
+ranges, clear old selective receipt bits and the scoreboard, replay all
+outstanding ranges unless fresh reports or cumulative ACKs retire them,
+and invalidate queued copy identities. Rebuild the unsacked indexes,
+preserve valid RTT evidence and do not charge the replay sweep as proven
+loss. Recovery uses only fresh bounded SACK scoreboard evidence, not
+the persistent delivery sampler's historical receipts. This is an
+experimental corrective candidate; not evidence of end-to-end fix
+until the long-stream loss trials pass.
