@@ -1087,6 +1087,8 @@ impl Reactor {
                         #[cfg(feature = "repair-fec-experiment")]
                         eprintln!("RX-PEER-MSS {}", s.lab_peer_mss());
                         #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("RX-HOL {:?}", s.lab_rx_hol_stats());
+                        #[cfg(feature = "repair-fec-experiment")]
                         if let Some(stats) = s.lab_fec_carrier_stats() {
                             eprintln!("FEC-STATS parity_copy_wire_rx_recovered={stats:?}");
                             eprintln!("FEC-STAGING {:?}", s.lab_fec_staging_stats());

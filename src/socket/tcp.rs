@@ -1062,6 +1062,35 @@ macro_rules! dispatch_tx_payload {
     }};
 }
 
+/// Receiver-observed head-of-line gap lifetime. Starts when out-of-order
+/// data supplies evidence that RCV.NXT is missing; finishes on actual
+/// contiguous receive admission. A subsequent hole starts a new lifetime.
+/// This does not include a missing final packet without later evidence.
+#[cfg(feature = "repair-fec-experiment")]
+#[derive(Debug, Default)]
+struct LabRxHol {
+    since: Option<Instant>,
+    // ordinary and FEC resolution separately. count, total us, max us,
+    // counts of >=50/100/150/250/300/450/600/900 ms.
+    resolved: [[u64; 11]; 2],
+}
+#[cfg(feature = "repair-fec-experiment")]
+impl LabRxHol {
+    fn admission(&mut self, now: Instant, advanced: bool, still_gap: bool, recovered: bool) {
+        if advanced && let Some(start) = self.since.take() {
+            let us = if now >= start { (now - start).total_micros() as u64 } else { 0 };
+            let a = &mut self.resolved[usize::from(recovered)];
+            a[0] += 1;
+            a[1] += us;
+            a[2] = a[2].max(us);
+            for (i, threshold) in [50_000, 100_000, 150_000, 250_000, 300_000, 450_000, 600_000, 900_000].into_iter().enumerate() {
+                a[i+3] += u64::from(us >= threshold);
+            }
+        }
+        if still_gap { self.since.get_or_insert(now); } else { self.since = None; }
+    }
+}
+
 /// Causes of failed FEC source lookups. A known cold source is different
 /// from an actual hole but cannot be used without asynchronous I/O.
 #[cfg(feature = "repair-fec-experiment")]
@@ -1173,6 +1202,8 @@ pub struct Socket<'a> {
     #[cfg(feature = "repair-fec-experiment")]
     fec_mss_override: Option<usize>,
     lab_rx_assembler_drops: u64,
+    #[cfg(feature = "repair-fec-experiment")]
+    lab_rx_hol: LabRxHol,
     #[cfg(feature = "std")]
     experimental_rx_age: Option<crate::storage::experimental_payload::age::AgeRanges>,
     #[cfg(feature = "std")]
@@ -1354,6 +1385,8 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "repair-fec-experiment")]
             fec_mss_override: None,
             lab_rx_assembler_drops: 0,
+            #[cfg(feature = "repair-fec-experiment")]
+            lab_rx_hol: LabRxHol::default(),
             #[cfg(feature = "std")]
             experimental_rx_age: None,
             #[cfg(feature = "std")]
@@ -1794,6 +1827,8 @@ impl<'a> Socket<'a> {
         self.set_congestion_control(congestion_control);
         self.assembler = Assembler::new();
         self.lab_rx_assembler_drops = 0;
+        #[cfg(feature = "repair-fec-experiment")]
+        { self.lab_rx_hol = LabRxHol::default(); }
         #[cfg(feature = "std")]
         if self.experimental_rx_age.is_some() { self.experimental_rx_age = Some(Default::default()); }
         #[cfg(feature = "std")]
@@ -3119,6 +3154,9 @@ impl<'a> Socket<'a> {
     pub fn lab_peer_mss(&self) -> usize {
         self.remote_mss
     }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn lab_rx_hol_stats(&self) -> [[u64; 11]; 2] { self.lab_rx_hol.resolved }
 
     /// Receive segments dropped because the reassembly range table is full.
     pub fn lab_rx_assembler_drops(&self) -> u64 {
@@ -5816,6 +5854,8 @@ impl<'a> Socket<'a> {
             tcp_trace!("assembler: {}", self.assembler);
         }
 
+        #[cfg(feature = "repair-fec-experiment")]
+        self.lab_rx_hol.admission(now, contig_len != 0, !self.assembler.is_empty(), recovered);
         Ok(assembler_was_empty)
     }
 
@@ -10006,6 +10046,18 @@ mod test {
         assert_eq!(s.recv_queue(), 0);
     }
 
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn rx_hol_counts_one_gap_lifetime_per_contiguous_advance() {
+        let mut t=LabRxHol::default();
+        t.admission(Instant::from_millis(10),false,true,false);
+        t.admission(Instant::from_millis(50),false,true,false);
+        t.admission(Instant::from_millis(320),true,true,true);
+        t.admission(Instant::from_millis(940),true,false,false);
+        assert_eq!(t.resolved[1], [1,310000,310000,1,1,1,1,1,0,0,0]);
+        assert_eq!(t.resolved[0], [1,620000,620000,1,1,1,1,1,1,1,0]);
+        assert_eq!(t.since,None);
+    }
     #[cfg(all(feature = "std", feature = "repair-fec-experiment", unix))]
     #[test]
     fn fec_recent_gap_cache_observes_only_actual_tiered_admission_across_wrap() {
