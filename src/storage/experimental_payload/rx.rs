@@ -159,6 +159,10 @@ impl RxQueue {
         };
         let mut k = self.key(lo);
         loop {
+            if k.checked_add(self.cfg.block_bytes as u64).is_none() {
+                self.discard_empty();
+                return false;
+            }
             if !self.blocks.contains_key(&k) {
                 let mut v = Vec::new();
                 if v.try_reserve_exact(self.cfg.block_bytes).is_err() {
@@ -380,11 +384,10 @@ impl RxQueue {
         (n, result)
     }
     fn collect_retired(&mut self) {
-        while self
-            .blocks
-            .first_key_value()
-            .is_some_and(|(&k, _)| k + self.cfg.block_bytes as u64 <= self.base)
-        {
+        while self.blocks.first_key_value().is_some_and(|(&k, _)| {
+            k.checked_add(self.cfg.block_bytes as u64)
+                .is_some_and(|end| end <= self.base)
+        }) {
             let (k, b) = self.blocks.pop_first().unwrap();
             self.candidates.remove(&(b.youngest_ms, k));
             match b.data {
@@ -641,6 +644,13 @@ mod tests {
         assert_eq!(q.stats()[2], 0);
         q.consume(4);
         assert_eq!(q.len(), 0);
+        assert_eq!(q.stats()[1], 0);
+    }
+    #[test]
+    fn absolute_block_end_never_wraps_at_stream_limit() {
+        let mut q = queue(RamBackend::new(40).unwrap());
+        q.base = u64::MAX - 3;
+        assert!(!q.reserve(0, 1));
         assert_eq!(q.stats()[1], 0);
     }
     #[test]
