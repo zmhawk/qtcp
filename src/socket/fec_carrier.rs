@@ -534,7 +534,17 @@ impl Socket<'_> {
         let cache = self.fec_carrier.as_ref()?.recent_gaps.as_ref()?;
         Some((cache.stats, cache.bytes))
     }
-    pub(super) fn fec_note_tiered_admission(&mut self, now: Instant, payload_offset: usize, payload: &[u8], holes: &[(usize, usize)]) {
+    /// The optional recent-gap policy is independent of the payload backend.
+    /// For the RAM ring, a new forward frontier cannot populate the cache;
+    /// avoid allocating a temporary missing-range list on that hot path.
+    pub(super) fn fec_gap_cache_needs_holes(&self, payload_offset: usize) -> bool {
+        let Some(c)=self.fec_carrier.as_ref() else{return false;};
+        let Some(cache)=c.recent_gaps.as_ref() else{return false;};
+        c.origin.is_some() && c.rx_read.checked_add(self.rx_len() as u64)
+            .and_then(|v|v.checked_add(payload_offset as u64))
+            .is_some_and(|start|start<cache.high)
+    }
+    pub(super) fn fec_note_admission(&mut self, now: Instant, payload_offset: usize, payload: &[u8], holes: &[(usize, usize)]) {
         let queued = self.rx_len();
         let Some(c) = &mut self.fec_carrier else { return; };
         let Some(cache) = &mut c.recent_gaps else { return; };

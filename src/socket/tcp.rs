@@ -5756,8 +5756,12 @@ impl<'a> Socket<'a> {
         let tiered_rx = false;
         #[cfg(feature = "std")]
         let mut tiered_holes = Vec::new();
+        #[cfg(feature = "repair-fec-experiment")]
+        let cache_gap = self.fec_gap_cache_needs_holes(payload_offset);
+        #[cfg(all(feature = "std", not(feature = "repair-fec-experiment")))]
+        let cache_gap = false;
         #[cfg(feature = "std")]
-        if tiered_rx {
+        if tiered_rx || cache_gap {
             self.assembler
                 .visit_missing(payload_offset, payload_offset + payload_len, |lo, hi| {
                     tiered_holes.push((lo, hi))
@@ -5836,14 +5840,12 @@ impl<'a> Socket<'a> {
                 }
             }
         }
-        #[cfg(all(feature = "std", feature = "repair-fec-experiment"))]
-        if tiered_rx {
-            self.fec_note_tiered_admission(now, payload_offset, payload, &tiered_holes);
-        }
         if !tiered_rx && !preserve_receipts {
             let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
             debug_assert!(len_written == payload_len);
         }
+        #[cfg(feature = "repair-fec-experiment")]
+        self.fec_note_admission(now, payload_offset, payload, &tiered_holes);
 
         #[cfg(feature = "repair-fec-experiment")]
         if crate::rx_trace::enabled() {
@@ -10109,6 +10111,17 @@ mod test {
     #[cfg(all(feature = "std", feature = "repair-fec-experiment", unix))]
     #[test]
     fn fec_recent_gap_cache_observes_only_actual_tiered_admission_across_wrap() {
+        check_fec_recent_gap_cache_observes_only_actual_admission_across_wrap(true);
+    }
+
+    #[cfg(all(feature = "std", feature = "repair-fec-experiment", unix))]
+    #[test]
+    fn fec_recent_gap_cache_observes_only_actual_ram_admission_across_wrap() {
+        check_fec_recent_gap_cache_observes_only_actual_admission_across_wrap(false);
+    }
+
+    #[cfg(all(feature = "std", feature = "repair-fec-experiment", unix))]
+    fn check_fec_recent_gap_cache_observes_only_actual_admission_across_wrap(tiered: bool) {
         use crate::storage::experimental_payload::{RamBackend,Store,rx::{Config,RxQueue},worker::{Worker,Pending}};
         let mut s=socket_established_with_buffer_sizes(64,64);
         s.state=State::Closed;
@@ -10117,8 +10130,10 @@ mod test {
         assert!(s.set_lab_fec_carrier(Default::default(), [17;32], 0.1));
         assert!(s.set_lab_fec_recent_gap_cache(32, 100_000, 0));
         s.listen(LISTEN_END).unwrap();
-        let worker=Worker::spawn(Store::new(RamBackend::new(72).unwrap()),Pending{ops:4,bytes:32}).unwrap();
-        assert!(s.enable_experimental_tiered_rx(RxQueue::new(Config{logical_bytes:64,block_bytes:8,delay_ms:5},worker).unwrap()));
+        if tiered {
+            let worker=Worker::spawn(Store::new(RamBackend::new(72).unwrap()),Pending{ops:4,bytes:32}).unwrap();
+            assert!(s.enable_experimental_tiered_rx(RxQueue::new(Config{logical_bytes:64,block_bytes:8,delay_ms:5},worker).unwrap()));
+        }
         send!(s,TcpRepr{control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,sack_permitted:true,..SEND_TEMPL});
         recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
         send!(s,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
@@ -10130,7 +10145,7 @@ mod test {
         assert_eq!(s.lab_fec_recent_gap_stats().unwrap().0[0],0);
         // Old admitted bytes in the overlap may not enter cache from a
         // conflicting retransmission. The gap itself is genuinely accepted.
-        let _=send(&mut s,Instant::from_millis(2),&TcpRepr{seq_number:base,ack_number:ack,payload:b"12345678XXXXXXXX",..SEND_TEMPL});
+        let _=send(&mut s,Instant::from_millis(2),&TcpRepr{seq_number:base,ack_number:ack,payload:if tiered {b"12345678XXXXXXXX"} else {b"12345678abcdefgh"},..SEND_TEMPL});
         assert_eq!(s.lab_fec_recent_gap_stats().unwrap().0[0],8);
         assert_eq!(s.fec_test_recent_gap_bytes(2000,0,8),Some(b"12345678".to_vec()));
         assert_eq!(s.fec_test_recent_gap_bytes(2000,8,8),None);
