@@ -5252,6 +5252,12 @@ impl<'a> Socket<'a> {
             data_ack.map_or(([None; 3], [None; 3]),
                 |ack| ack.filter_receipts(payload_end, repr.sack_ranges))
         } else { ([None; 3], [None; 3]) };
+        #[cfg(feature = "repair-fec-experiment")]
+        if crate::rx_trace::enabled() && payload_tx && !sent_syn && let Some(ack)=data_ack {
+            let mut any=false;
+            for (lo,hi) in receipts.iter().flatten() {any=true;crate::rx_trace::event('K',ack.0 as u32,*lo as usize,*hi as usize);}
+            if !any {crate::rx_trace::event('K',ack.0 as u32,0,0);}
+        }
         // Only a valid first-block D-SACK is additional recovery evidence;
         // it is deliberately absent from the delivery and release inputs.
         let mut recovery_reports = receipts;

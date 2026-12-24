@@ -13,6 +13,9 @@ def read(p):
         except ValueError:continue
 
 def analyze(tx,rx):
+    tx=list(tx);rx=list(rx)
+    sender_acks=[e for e in tx if e[1]=='K']
+    receiver_acks=[e for e in rx if e[1]=='A']
     tx=[e for e in tx if e[1]=='J' and e[3]>0]
     if not tx:raise ValueError('missing sender J events')
     origin=next(e[2] for e in tx if e[4]==0)
@@ -20,11 +23,26 @@ def analyze(tx,rx):
     limit=max(cv(e[2])+e[3] for e in tx)
     if limit>=2**31:raise ValueError('outside half-space')
     rx=[e for e in rx if e[1] in ('I','F') and e[3]>0 and cv(e[2])+e[3]<=limit]
-    events=sorted(tx+rx,key=lambda e:(e[0],{'J':0,'F':1,'I':2}[e[1]]))
-    cuts=sorted({0,limit}|{x for e in events for x in (cv(e[2]),cv(e[2])+e[3])});idx={x:i for i,x in enumerate(cuts)}
+    events=sorted(tx+rx+receiver_acks+sender_acks,key=lambda e:(e[0],{'J':0,'F':1,'I':2,'A':3,'K':4}[e[1]]))
+    points={0,limit}
+    for _,k,s,n,r in events:
+        if k in ('A','K'):
+            if cv(s)<=limit:points.add(cv(s))
+            if (n or r) and cv(n)<cv(r)<=limit:points.update((cv(n),cv(r)))
+        else:points.update((cv(s),cv(s)+n))
+    cuts=sorted(points);idx={x:i for i,x in enumerate(cuts)}
     admitted=[None]*(len(cuts)-1);kind=[None]*len(admitted);repair1=[None]*len(admitted);c=collections.Counter();ages=collections.Counter()
+    reports={'A':[None]*len(admitted),'K':[None]*len(admitted)};acked={'A':0,'K':0};report_age=collections.Counter()
     for t,k,seq,n,round_no in events:
         lo=cv(seq);hi=lo+n
+        if k in ('A','K'):
+            ranges=[]
+            if lo<=limit and lo>acked[k]:ranges.append((acked[k],lo));acked[k]=lo
+            if (n or round_no) and cv(n)<cv(round_no)<=limit:ranges.append((cv(n),cv(round_no)))
+            for a,b in ranges:
+                for i in range(idx[a],idx[b]):
+                    if reports[k][i] is None:reports[k][i]=t
+            continue
         for i in range(idx[lo],idx[hi]):
             size=cuts[i+1]-cuts[i]
             if k in ('I','F'):
@@ -38,6 +56,14 @@ def analyze(tx,rx):
                 if admitted[i] is not None and admitted[i]<t:
                     c['second_after_admission_bytes']+=size
                     c['second_after_'+('fec' if kind[i]=='F' else 'ordinary')+'_admission_bytes']+=size
+                    rt=reports['A'][i];st=reports['K'][i]
+                    if rt is None:c['second_admitted_not_reported_bytes']+=size
+                    else:
+                        c['second_admitted_reported_bytes']+=size
+                        gap=(t-rt)/1e6
+                        report_age[next((f'<{v}ms' for v in (50,100,150,200,250,300,450) if gap<v),'>=450ms')]+=size
+                    if sender_acks:
+                        c['second_admitted_sender_saw_ack_bytes' if st is not None else 'second_admitted_sender_no_ack_bytes']+=size
                     delta=(t-admitted[i])/1e6
                     ages[next((f'<{v}ms' for v in (10,50,100,150,250,300,450,600,1000) if delta<v),'>=1000ms')]+=size
                 else:c['second_before_admission_bytes']+=size
@@ -52,7 +78,7 @@ def analyze(tx,rx):
         label=next((f'<{v}ms' for v in (150,200,250,300,450,600,900) if delta<v),'>=900ms')
         first_age[label]+=size
         c['first_resolved_by_'+('fec' if kind[i]=='F' else 'ordinary')+'_bytes']+=size
-    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages)}
+    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages),'receiver_report_age_hist_bytes':dict(report_age),'sender_ack_trace_present':bool(sender_acks)}
 
 class Tests(unittest.TestCase):
     def test_partial_and_fec_precedes_second(self):
