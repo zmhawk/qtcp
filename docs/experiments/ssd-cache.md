@@ -549,3 +549,31 @@ Mac native 1100 passed + hosted/irrevocable 3 each + no_std two
 configurations before the absolute RX coordinate guard; targeted
 overflow test passed after that guard. The experimental branch remains
 local, and the main branch is not changed.
+
+### One-sided direct storage screen
+
+Same e143206-era spill-ahead release, two-vCPU guest, four isolated
+namespaces, 2 Gbit/s bottleneck, 1000 Mbit/s fixed send target, 300 ms
+RTT, forward 10% loss / 5 ms jitter / 1% reorder; 256 MiB total body
+per arm, both traditional SACK, 128 MiB TX capacity/span. Seed 9271
+RAM→TX→RX→both, 9272 reverse; enable TX file only on the sending
+endpoint and RX file only on the receiving endpoint. TX 1 MiB
+unconfirmed cache with 16 MiB hot + 16 MiB repair, RX 64 KiB,
+1 MiB read-ahead, 3 spill slots; direct I/O, no guest file pages
+resident in sampled file descriptors. All eight bodies SHA verified.
+
+| Storage | Body Mbps 9271 / 9272 | Full Mbps 9271 / 9272 | TX peak RSS MiB | RX peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| RAM/RAM | 480.43 / 509.07 | 291.41 / 350.53 | 165.8 / 167.3 | 351.7 / 386.7 |
+| SSD/RAM | 402.13 / 416.35 | 258.91 / 289.58 | 69.1 / 66.3 | 331.9 / 300.2 |
+| RAM/SSD | 484.74 / 578.61 | 242.04 / 293.07 | 164.6 / 165.2 | 190.9 / 206.2 |
+| SSD/SSD | 378.85 / 368.41 | 284.30 / 278.16 | 70.6 / 57.7 | 105.6 / 95.1 |
+
+The four-arm comparison isolates one-sided storage overhead but all
+traffic still shares the same guest CPUs and block device. RX-only
+is promising but short-body rates are sensitive to initial recovery;
+full transfer time is worse than RAM/RAM for both seeds. No claim
+of steady-state throughput superiority or physical SSD performance.
+The existing tunnel executable is Linux-specific; a separate Linux
+guest on a separate host would help distinguish shared CPU and I/O
+contention from protocol behavior.
