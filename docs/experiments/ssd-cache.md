@@ -433,3 +433,24 @@ one-seed 64 MiB direct smoke, 1 MiB unconfirmed/whole achieved
 256 KiB unconfirmed 132.71 Mbit/s, ~63 MB reads. This is a testable
 tradeoff between strict selected-only and full-block caching; strict
 selected-only remains the default. Paired confirmation pending.
+
+Paired 128 MiB direct unconfirmed-cache 200 Mbit/s loss tests: 1 MiB
+148.27 / 156.65 Mbit/s, 2 MiB 144.76 / 142.16. The 1 MiB strategy read
+132–141 MB from its original ~132 MB stored data, rather than ~261–272 MB
+for the same-size whole-cache control; every leg verified SHA. The
+first 256 MiB 1000 Mbit/s target direct high-loss screen (1 MiB unconfirmed)
+delivered 379.03 with 4 MiB hot / 4 MiB repair budget, 418.76 with 16 MiB
+each, and the RAM control delivered 571.81 Mbit/s, all SHA verified.
+These are short-flow diagnostics, not steady capacity measurements.
+
+The user proposed temporary whole-block cache followed by trimming when
+the block's initial loss decisions are known. Experimental
+`QTCP_LAB_TIERED_TX_CACHE_WHOLE=1` plus
+`QTCP_LAB_TIERED_TX_TRIM_RESOLVED=1` implements that two-phase policy.
+A natural read boundary rechecks older full blocks; the RACK journal must
+cover the entire still-live range and every record must already be SACKed,
+declared lost, or retransmitted. Only then discard confirmed slices from
+RAM, keeping the unresolved repair payload. The authoritative file extent
+is unchanged, a later reneging can demand another read, and no fixed timer
+or changed loss decision is involved. Tests verify unresolved/then resolved
+trim, late demand re-read, and disposition across wrap and ordinary RTO.

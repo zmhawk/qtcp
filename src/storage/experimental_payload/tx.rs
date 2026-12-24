@@ -5,7 +5,7 @@ use super::{
     worker::{Operation, Outcome, RequestId, SubmitError, Worker},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::{Arc, mpsc},
 };
@@ -48,6 +48,8 @@ pub struct TxQueue {
     repair_budget: usize,
     whole_cache: bool,
     cache_unconfirmed: bool,
+    trim_resolved: bool,
+    untrimmed: BTreeSet<u64>,
     waiting: bool,
     failed: bool,
     spill_bytes: u64,
@@ -96,6 +98,8 @@ impl TxQueue {
             repair_budget: cfg.hot_bytes,
             whole_cache: false,
             cache_unconfirmed: false,
+            trim_resolved: false,
+            untrimmed: BTreeSet::new(),
             waiting: false,
             failed: false,
             spill_bytes: 0,
@@ -211,7 +215,58 @@ impl TxQueue {
             (start + b.len as u64 - self.base) as usize,
         ))
     }
+    /// Two-phase repair residency: keep a block whole when first read;
+    /// once the journal has a first recovery disposition for every live
+    /// byte, trim confirmed bytes. Call at a natural read boundary, not
+    /// on a timer and never delaying the next actual demanded read.
+    pub fn trim_resolved_blocks(
+        &mut self,
+        mut resolved: impl FnMut(usize, usize) -> Option<Vec<(usize, usize)>>,
+    ) {
+        if !self.trim_resolved || !self.whole_cache {
+            return;
+        }
+        let keys: Vec<_> = self.untrimmed.iter().copied().collect();
+        for start in keys {
+            let Some(b) = self.blocks.get(&start) else {
+                self.evict(start);
+                continue;
+            };
+            let len = b.len;
+            let lo = start.saturating_sub(self.base) as usize;
+            let hi = (start + len as u64 - self.base) as usize;
+            let Some(ranges) = resolved(lo, hi) else {
+                continue;
+            };
+            let parts = self.block_ranges(start, len, &ranges);
+            let Some(old) = self.cache.remove(&start) else {
+                self.untrimmed.remove(&start);
+                continue;
+            };
+            let old_bytes: usize = old.iter().map(|(_, p)| p.len()).sum();
+            let mut kept = Vec::new();
+            // The untrimmed entry was returned as one full extent.
+            if let Some((off, full)) = old.first() {
+                for (a, b) in parts {
+                    let a = a.max(*off);
+                    let b = b.min(*off + full.len());
+                    if a < b {
+                        kept.push((a, full[a - *off..b - *off].to_vec()))
+                    }
+                }
+            }
+            self.cache_bytes -= old_bytes;
+            self.cache_bytes += kept.iter().map(|(_, p)| p.len()).sum::<usize>();
+            self.untrimmed.remove(&start);
+            if kept.is_empty() {
+                self.cache_fifo.retain(|&k| k != start);
+            } else {
+                self.cache.insert(start, kept);
+            }
+        }
+    }
     fn evict(&mut self, start: u64) {
+        self.untrimmed.remove(&start);
         if let Some(pieces) = self.cache.remove(&start) {
             self.cache_bytes -= pieces.iter().map(|(_, p)| p.len()).sum::<usize>();
         }
@@ -234,6 +289,9 @@ impl TxQueue {
         self.repair_budget = bytes;
         self.whole_cache = whole;
         Ok(())
+    }
+    pub fn set_trim_resolved(&mut self, enable: bool) {
+        self.trim_resolved = enable;
     }
     pub fn set_cache_unconfirmed(&mut self, enable: bool) {
         self.cache_unconfirmed = enable;
@@ -524,6 +582,9 @@ impl TxQueue {
                                         self.evict(k);
                                     }
                                     self.cache_bytes += n;
+                                    if self.whole_cache && self.trim_resolved {
+                                        self.untrimmed.insert(start);
+                                    }
                                     self.cache.insert(start, pieces);
                                     self.cache_fifo.push_back(start);
                                 }
@@ -864,6 +925,28 @@ mod tests {
         q.request(5, 2, &[]);
         assert!(!q.waiting());
         assert_eq!(q.io_stats()[0], 1);
+    }
+    #[test]
+    fn whole_block_trims_only_after_all_live_bytes_have_disposition() {
+        let mut q = queue();
+        q.configure_repair_cache(8, true).unwrap();
+        q.set_trim_resolved(true);
+        assert_eq!(q.append(b"abcdefgh"), 8);
+        until(&mut q, |q| q.hot_blocks == 0);
+        q.request(1, 1, &[]);
+        until(&mut q, |q| !q.waiting());
+        q.trim_resolved_blocks(|_, _| None);
+        assert_eq!(q.stats()[2], 8);
+        q.trim_resolved_blocks(|_, _| Some(vec![(1, 2), (4, 6)]));
+        assert_eq!(q.stats()[2], 3);
+        assert_eq!(q.bytes(1, 1), Some(&b"b"[..]));
+        assert_eq!(q.bytes(4, 2), Some(&b"ef"[..]));
+        assert!(q.bytes(0, 1).is_none());
+        assert_eq!(q.len(), 8);
+        q.request(0, 1, &[]);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(0, 1), Some(&b"a"[..]));
+        assert_eq!(q.stats()[4], 16);
     }
     #[test]
     fn unsent_and_low_rtt_stay_hot() {

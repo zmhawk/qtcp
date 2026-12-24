@@ -1046,6 +1046,8 @@ macro_rules! dispatch_tx_payload {
             if $s.experimental_tiered_tx.as_ref().unwrap().bytes(offset,len).is_none(){
                 let ack=$s.local_seq_no;
                 let mature=$s.lab_mature.as_ref();
+                $s.experimental_tiered_tx.as_mut().unwrap().trim_resolved_blocks(|lo,hi|
+                    mature.and_then(|m|m.storage_resolved_ranges(ack,lo,hi)));
                 $s.experimental_tiered_tx.as_mut().unwrap().request_batch(offset,len,|lo,hi,unconfirmed|
                     mature.map(|m|m.storage_read_ranges(ack,lo,hi,unconfirmed)).unwrap_or_default());
                 return Ok(());

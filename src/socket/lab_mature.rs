@@ -530,6 +530,24 @@ impl Engine {
     pub(super) fn storage_repair_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize)->Vec<(usize,usize)>{
         self.storage_read_ranges(ack,lo,hi,false)
     }
+    /// A block can leave temporary whole-cache residency when all its
+    /// live bytes are accounted for and have already been received,
+    /// declared lost, or retransmitted. This is a storage policy only.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_resolved_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize)->Option<Vec<(usize,usize)>>{
+        if self.until.is_some()||lo>=hi{return None}
+        let left=ack+lo;let right=ack+hi;let mut cursor=left;
+        let mut keep=Vec::new();
+        for s in self.tx.iter().skip(self.tx.partition_point(|s|s.hi<=left)).take_while(|s|s.lo<right){
+            if s.lo>cursor || (!s.sacked&&!s.lost&&s.retries==0){return None}
+            let end=s.hi.min(right);
+            if !s.sacked && cursor<end {keep.push((cursor-ack,end-ack));}
+            cursor=end;
+            if cursor==right{break}
+        }
+        (cursor==right).then_some(keep)
+    }
+
     /// Optional cache policy: when a block is already being read for a
     /// declared loss, keep its other *unconfirmed* bytes too. This does not
     /// authorize retransmission or schedule reads of other unconfirmed blocks.
@@ -1557,6 +1575,8 @@ mod tests {
                 let lo=base+i*100;
                 e.sent(lo,lo+100,lo,ms(1),base);
             }
+            #[cfg(feature = "std")]
+            assert_eq!(e.storage_resolved_ranges(base,0,400),None);
             let wire=|n:usize|(base+n).0 as u32;
             let mut board=LabSackBoard::default();
             let reports=[Some((wire(100),wire(400))),None,None];
@@ -1571,6 +1591,8 @@ mod tests {
             assert_eq!(e.declared_loss_bytes,0);
             assert_eq!(e.preserved_rtos,0);
             assert!(e.tx.iter().all(|x|!x.sacked && x.lost));
+            #[cfg(feature = "std")]
+            assert_eq!(e.storage_resolved_ranges(base,0,400),Some(vec![(0,100),(100,200),(200,300),(300,400)]));
             assert_ne!(e.tx[1].record_id,old_id);
             assert_eq!(e.next_with_credit(base,400,400),Some((base,100)));
             e.sent(base,base+100,high,ms(1000),base);
@@ -1581,6 +1603,8 @@ mod tests {
             board.observe_offsets(base,high,[Some((300,400)),None,None]);
             e.acknowledge(base,base,ms(1300),&board,reports,100);
             assert!(e.tx[3].sacked);
+            #[cfg(feature = "std")]
+            assert_eq!(e.storage_resolved_ranges(base,0,400),Some(vec![(0,100),(100,200),(200,300)]));
             assert!(!e.tx[1].sacked && !e.tx[2].sacked);
             assert_eq!(e.next_with_credit(base,400,400),Some((base+100,100)));
             e.sent(base+100,base+200,high,ms(1301),base);
