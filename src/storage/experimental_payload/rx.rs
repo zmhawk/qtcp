@@ -520,6 +520,7 @@ impl RxQueue {
                             self.failed = true;
                             return;
                         }
+                        let wait = if self.ready != 0 && k == self.head() { self.head_wait_since } else { None };
                         match result {
                             Ok(v) => {
                                 if v.len() != self.cfg.block_bytes {
@@ -543,6 +544,7 @@ impl RxQueue {
                                 return;
                             }
                         }
+                        if let Some(trace) = c.read_trace { trace.report("rx", c.id, k, wait); }
                     }
                     Outcome::Released { result, .. } => {
                         if result.is_err() {

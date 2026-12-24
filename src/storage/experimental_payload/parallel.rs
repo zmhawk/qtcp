@@ -3,7 +3,9 @@
 //! same-extent operations retain their original submission order, including
 //! release. The allocator cannot recycle a physical range while I/O is live.
 use super::super::{ExtentId, FileBackend, Store};
-use super::{Completion, Operation, Outcome, Pending, Request, RequestChannel, RequestId, Worker};
+use super::{
+    Completion, Operation, Outcome, Pending, ReadTrace, Request, RequestChannel, RequestId, Worker,
+};
 use std::{
     collections::{BTreeSet, VecDeque},
     io,
@@ -81,11 +83,13 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
         op,
         charge,
         urgent,
+        read_trace,
     } = req;
     let done = |outcome| Completion {
         id,
         outcome,
         charge,
+        read_trace: None, // rejected or metadata-only operation
     };
     match op {
         Operation::Reserve { len } => Err(done(Outcome::Reserved(store.reserve(len)))),
@@ -102,6 +106,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                         op: Operation::Spill { data },
                         charge,
                         urgent,
+                        read_trace,
                     },
                     extent,
                     offset,
@@ -119,6 +124,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                     op: Operation::Write { extent, data },
                     charge,
                     urgent,
+                    read_trace,
                 },
                 extent,
                 offset,
@@ -144,6 +150,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                     },
                     charge,
                     urgent,
+                    read_trace,
                 },
                 extent,
                 offset: physical,
@@ -168,6 +175,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                     },
                     charge,
                     urgent,
+                    read_trace,
                 },
                 extent,
                 offset,
@@ -180,16 +188,35 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
         },
     }
 }
-fn read(file: &mut FileBackend, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+fn read(
+    file: &mut FileBackend,
+    offset: u64,
+    len: usize,
+    trace: &mut Option<ReadTrace>,
+) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(io::Error::other)?;
     out.resize(len, 0);
-    file.read_positioned(offset, &mut out)?;
+    if let Some(t) = trace {
+        t.mark(4);
+    }
+    let result = file.read_positioned(offset, &mut out);
+    if let Some(t) = trace {
+        t.mark(5);
+    }
+    result?;
     Ok(out)
 }
 fn execute(file: &mut FileBackend, job: Job) -> Completion {
     let Job {
-        request: Request { id, op, charge, .. },
+        request:
+            Request {
+                id,
+                op,
+                charge,
+                mut read_trace,
+                ..
+            },
         extent,
         offset,
     } = job;
@@ -208,10 +235,10 @@ fn execute(file: &mut FileBackend, job: Job) -> Completion {
         }
         Operation::Read { len, .. } => Outcome::Read {
             extent,
-            result: read(file, offset, len),
+            result: read(file, offset, len, &mut read_trace),
         },
         Operation::ReadSelected { len, ranges, .. } => {
-            let result = read(file, offset, len).map(|full| {
+            let result = read(file, offset, len, &mut read_trace).map(|full| {
                 if ranges.as_slice() == [(0, len)] {
                     vec![(0, full)]
                 } else {
@@ -229,10 +256,22 @@ fn execute(file: &mut FileBackend, job: Job) -> Completion {
         }
         _ => unreachable!("allocator operation dispatched to file lane"),
     };
+    if let Some(t) = &mut read_trace {
+        t.mark(6);
+    }
+    // A failed read may never have reached the file; only successful
+    // positioned reads have a meaningful complete timing breakdown.
+    if matches!(
+        &outcome,
+        Outcome::Read { result: Err(_), .. } | Outcome::Selected { result: Err(_), .. }
+    ) {
+        read_trace = None;
+    }
     Completion {
         id,
         outcome,
         charge,
+        read_trace,
     }
 }
 fn publish(store: &mut Store<FileBackend>, extent: ExtentId) {
@@ -326,6 +365,7 @@ where
     if lanes == 0 || lanes > max.ops {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let trace_reads = std::env::var("QTCP_LAB_STORAGE_TRACE_READS").as_deref() == Ok("1");
     let (tx, rx) = mpsc::channel::<Event>();
     let (complete_tx, complete_rx) = mpsc::sync_channel(max.ops);
     let peak = Arc::new(AtomicUsize::new(0));
@@ -366,7 +406,10 @@ where
                 let result = std::thread::Builder::new()
                     .name(format!("qtcp-file-lane-{lane}"))
                     .spawn(move || {
-                        while let Ok(job) = job_rx.recv() {
+                        while let Ok(mut job) = job_rx.recv() {
+                            if let Some(t) = &mut job.request.read_trace {
+                                t.mark(3);
+                            }
                             let n = actual.fetch_add(1, Ordering::Relaxed) + 1;
                             peak.fetch_max(n, Ordering::Relaxed);
                             #[cfg(test)]
@@ -400,7 +443,10 @@ where
             let mut free: Vec<usize> = (0..lanes).rev().collect();
             let mut busy = BTreeSet::new();
             let mut pending: VecDeque<Request> = VecDeque::new();
-            let complete = |c: Completion| -> bool {
+            let complete = |mut c: Completion| -> bool {
+                if let Some(t) = &mut c.read_trace {
+                    t.mark(7);
+                }
                 if complete_tx.send(c).is_err() {
                     return false;
                 }
@@ -409,7 +455,12 @@ where
             };
             'worker: loop {
                 match rx.recv() {
-                    Ok(Event::Request(r)) => pending.push_back(r),
+                    Ok(Event::Request(mut r)) => {
+                        if let Some(t) = &mut r.read_trace {
+                            t.mark(1);
+                        }
+                        pending.push_back(r);
+                    }
                     Ok(Event::Promote(id)) => {
                         if read_first && let Some(r) = pending.iter_mut().find(|r| r.id == id) {
                             r.urgent = true;
@@ -439,7 +490,10 @@ where
                         bypass_coord.fetch_add(1, Ordering::Relaxed);
                     }
                     match prepare(&mut store, pending.remove(index).unwrap()) {
-                        Ok(job) => {
+                        Ok(mut job) => {
+                            if let Some(t) = &mut job.request.read_trace {
+                                t.mark(2);
+                            }
                             let lane = free.pop().expect("eligible lane");
                             assert!(busy.insert(job.extent));
                             if senders[lane].send(job).is_err() {
@@ -469,6 +523,7 @@ where
         next: 0,
         execution_peak: peak,
         priority_bypasses: bypasses,
+        trace_reads,
     })
 }
 
@@ -514,6 +569,7 @@ mod tests {
             op,
             charge: 8,
             urgent,
+            read_trace: None,
         };
         let mut pending = VecDeque::from([
             mk(
@@ -553,6 +609,36 @@ mod tests {
             true,
         ));
         assert_eq!(select_ready(&store, &pending, &busy, true, true), Some(0));
+    }
+    #[test]
+    fn traced_file_read_stamps_are_ordered() {
+        let file_path = path();
+        let mut w = spawn(
+            move || FileBackend::create(&file_path, 16).map(Store::new),
+            Pending { ops: 4, bytes: 32 },
+            2,
+            false,
+            || {},
+        )
+        .unwrap();
+        w.trace_reads = true;
+        spill(&mut w, b"abcdefgh");
+        let Outcome::Spilled {
+            result: Ok(extent), ..
+        } = recv(&mut w).outcome
+        else {
+            panic!("spill");
+        };
+        w.try_submit(Operation::Read {
+            extent,
+            offset: 0,
+            len: 8,
+        })
+        .unwrap();
+        let c = recv(&mut w);
+        assert!(matches!(c.outcome, Outcome::Read { result: Ok(data), .. } if data == b"abcdefgh"));
+        let t = c.read_trace.unwrap();
+        assert!(t.stamps.windows(2).all(|x| x[0] <= x[1]));
     }
     #[test]
     fn two_file_lanes_really_overlap_without_shared_cursor() {

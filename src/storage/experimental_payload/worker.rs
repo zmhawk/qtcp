@@ -5,6 +5,7 @@
 use super::{Backend, ExtentId, Store};
 use std::{
     io,
+    time::Instant,
     sync::{Arc, mpsc, atomic::{AtomicUsize, Ordering}},
 };
 
@@ -75,17 +76,53 @@ pub enum Outcome {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(u64);
+/// Opt-in observation across the asynchronous read path. Stamps use one
+/// process monotonic clock. No tracing or logging occurs in the normal mode.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadTrace {
+    stamps: [Instant; 9],
+}
+impl ReadTrace {
+    fn new() -> Self { Self { stamps: [Instant::now(); 9] } }
+    fn mark(&mut self, stage: usize) { self.stamps[stage] = Instant::now(); }
+    fn us(d: std::time::Duration) -> u64 { d.as_micros().min(u64::MAX as u128) as u64 }
+    /// The nine stamps are submit, coordinator received, dispatch,
+    /// lane start, file read start/end, lane done, completion published,
+    /// reactor dequeued. Report only outliers; the wait can have started
+    /// before the request was submitted or after a speculative submission.
+    pub fn report(self, side: &str, id: RequestId, start: u64, wait: Option<Instant>) {
+        let now = Instant::now();
+        let elapsed = Self::us(now.saturating_duration_since(self.stamps[0]));
+        let waited = wait.map(|at| Self::us(now.saturating_duration_since(at)));
+        if elapsed < 10_000 && waited.unwrap_or(0) < 10_000 { return; }
+        let all: [u64; 9] = std::array::from_fn(|i| {
+            let end = if i == 8 { now } else { self.stamps[i+1] };
+            Self::us(end.saturating_duration_since(self.stamps[i]))
+        });
+        let during = wait.map(|at| {
+            let before = Self::us(self.stamps[0].saturating_duration_since(at));
+            let parts: [u64; 9] = std::array::from_fn(|i| {
+                let end = if i == 8 { now } else { self.stamps[i+1] };
+                Self::us(end.saturating_duration_since(self.stamps[i].max(at)))
+            });
+            (before, parts)
+        });
+        eprintln!("SSD-READ-TRACE side={side} id={id:?} block={start} total_us={elapsed} stages_us={all:?} demand_us={waited:?} demand_parts={during:?}");
+    }
+}
 #[derive(Debug)]
 pub struct Completion {
     pub id: RequestId,
     pub outcome: Outcome,
     charge: usize,
+    pub read_trace: Option<ReadTrace>,
 }
 struct Request {
     id: RequestId,
     op: Operation,
     charge: usize,
     urgent: bool,
+    read_trace: Option<ReadTrace>,
 }
 
 #[derive(Debug)]
@@ -119,6 +156,7 @@ pub struct Worker {
     next: u64,
     execution_peak: Arc<AtomicUsize>,
     priority_bypasses: Arc<AtomicUsize>,
+    trace_reads: bool,
 }
 impl Worker {
     pub fn spawn<B: Backend + Send + 'static>(store: Store<B>, max: Pending) -> io::Result<Self> {
@@ -228,6 +266,7 @@ impl Worker {
                             id,
                             outcome,
                             charge,
+                            read_trace: None,
                         })
                         .is_err()
                     {
@@ -244,6 +283,7 @@ impl Worker {
             next: 0,
             execution_peak,
             priority_bypasses:Arc::new(AtomicUsize::new(0)),
+            trace_reads: false,
         })
     }
 
@@ -264,6 +304,7 @@ impl Worker {
     }
 
     pub fn max_pending(&self) -> Pending {self.max}
+    pub fn trace_reads(&self) -> bool { self.trace_reads }
 
     pub fn pending(&self) -> Pending {
         self.pending
@@ -286,7 +327,8 @@ impl Worker {
             return Err(SubmitError::Exhausted(op));
         };
         let id = RequestId(self.next);
-        let req=Request{id,op,charge,urgent};
+        let read_trace = (self.trace_reads && matches!(&op, Operation::Read{..}|Operation::ReadSelected{..})).then(ReadTrace::new);
+        let req=Request{id,op,charge,urgent,read_trace};
         match &self.requests {
             RequestChannel::Serial(tx)=>match tx.try_send(req){
                 Ok(())=>{},
@@ -323,7 +365,8 @@ impl Worker {
     /// be included in its independent resident memory budget. Disconnection
     /// is a connection/storage fault, never a successful completion.
     pub fn try_complete(&mut self) -> Result<Completion, mpsc::TryRecvError> {
-        let completion = self.completions.try_recv()?;
+        let mut completion = self.completions.try_recv()?;
+        if let Some(trace) = &mut completion.read_trace { trace.mark(8); }
         self.pending.ops -= 1;
         self.pending.bytes -= completion.charge;
         Ok(completion)

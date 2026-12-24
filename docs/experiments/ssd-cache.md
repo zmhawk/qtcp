@@ -779,3 +779,60 @@ irrevocable-SACK integration 3 each; no_std allocated and
 nonallocated checks passed. Linux cross-build and seven isolated
 real H2 checksums passed. Sandbox namespaces and payload files
 reclaimed, host sampler stopped. No main or production changes.
+
+### Read-wait latency decomposition
+
+Set `QTCP_LAB_STORAGE_TRACE_READS=1` with the experimental parallel
+worker to trace successful read requests. The normal option remains
+off. Monotonic stamps record submission, coordinator receipt, dispatch,
+lane start, positioned file call start/end, lane completion, completion
+publication and reactor dequeue. Trace records are emitted after
+applying a completion only if total or actual demand wait is at least
+10 ms. `stages_us` is the nine consecutive durations, including final
+dequeue-to-application. `demand_parts` additionally clips each duration
+to the actual demand interval and includes any pre-submission delay.
+Speculative reads that complete before demand are not counted as
+demand stalls. TX stalls ending when queue space returns without
+a matching read are reported separately.
+
+Same dual-direct QD4, mode 2 above, 1000 Mbit/s target, 256 MiB body,
+300 ms RTT / 10% loss / 5 ms jitter / 1% reorder, seed 9271 trace
+off/on and 9272 trace on/off. All four full SHA checks passed.
+Body Mbit/s trace off 414.82/384.22; on 406.34/382.17.
+This is a short diagnostic, not a steady-state benchmark.
+
+The following table counts actual demand intervals >=10 ms in
+trace-enabled arms, from completion-linked records (not all reads):
+
+| Seed / direction | Count | Total ms | Positioned file call ms | Completion published to reactor dequeue ms | Other ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9271 TX | 30 | 577.74 | 322.13 | 224.68 | 30.93 |
+| 9271 RX | 13 | 526.13 | 214.47 | 298.82 | 12.84 |
+| 9272 TX | 15 | 338.97 | 174.22 | 144.44 | 20.31 |
+| 9272 RX | 24 | 526.28 | 78.31 | 344.88 | 103.09 |
+| Total | 82 | 1969.12 | 789.13 | 1012.82 | 167.17 |
+
+Total includes independent (potentially overlapping) sender and
+receiver stalls; it is not elapsed transfer time. Worst observed RX
+demand interval 340.55 ms: 152.96 ms inside positioned read call
+and 187.57 ms from completion publication to reactor dequeue. A
+different RX interval waited 52.01 ms before request submission
+then only 0.88 ms until processing. TX maximum 96.37 ms included
+94.86 ms positioned file call; another 56.60 ms included 51.06 ms
+waiting for reactor dequeuing and only 5.34 ms inside the call.
+No TX queue-space-wait events >=10 ms in these traces.
+
+Thus roughly 51% of long actual demand waits accrued **after
+the result had been published**, 40% inside the guest's file
+read call (including guest CPU scheduling / aligned-buffer copy,
+not equivalent to physical device service), and 9% elsewhere.
+Do not infer the physical disk itself requires 153 ms. Next
+investigate reactor scheduling/lock acquisition/ingress and egress
+poll spans before changing queue depth. A nominal <=10 ms reactor
+poll timeout is not a bound on reactor service under load.
+
+Native full 1107 passed/3 ignored; hosted defaults and irrevocable
+SACK integration 3 each; no_std with/without alloc checks passed.
+The regression checks monotonic ordering of trace stamps. Four
+Linux H2 SHA checks passed. Sandbox namespaces and payloads reclaimed,
+host physical-device sampler stopped, no production/main changes.

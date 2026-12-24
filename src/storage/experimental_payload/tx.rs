@@ -615,6 +615,9 @@ impl TxQueue {
                             }
                             Err(_) => self.failed = true,
                         }
+                        if let Some(trace) = c.read_trace {
+                            trace.report("tx", c.id, start, if self.demand == Some(start) { self.wait_since } else { None });
+                        }
                         if self.demand == Some(start) {
                             self.demand = None;
                             self.finish_wait();
@@ -651,6 +654,10 @@ impl TxQueue {
             }
         }
         if self.waiting && self.demand.is_none() && self.can_queue_read(self.cfg.block_bytes) {
+            if self.worker.trace_reads() && let Some(at) = self.wait_since {
+                let us = at.elapsed().as_micros();
+                if us >= 10_000 { eprintln!("SSD-READ-WAIT-QUEUE side=tx us={us}"); }
+            }
             self.finish_wait();
         }
         // No new writes can overtake a missing read. The worker owns the
