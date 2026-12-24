@@ -207,6 +207,8 @@ impl Socket<'_> {
         cx: &mut Context,
         ip: &IpRepr,
         repr: &TcpRepr,
+        offset: usize,
+        len: usize,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         if self.state != State::Established {
             return None;
@@ -219,8 +221,10 @@ impl Socket<'_> {
             }
             let consumed = c.rx_read;
             let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
+            let start = consumed.checked_add(offset as u64)?;
+            let end = start.checked_add(len as u64)?;
             let got =
-                c.rx.refresh(cx.now().total_micros().max(0) as u64, |d| {
+                c.rx.refresh_range(cx.now().total_micros().max(0) as u64, start..end, |d| {
                     if d.offset < consumed {
                         return None;
                     }

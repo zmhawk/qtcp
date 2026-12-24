@@ -1084,7 +1084,9 @@ impl FecSendState {
     fn ack(&mut self, sent_syn: bool, payload_bytes: usize) {
         if sent_syn {
             self.ack_offset = Some(0);
-        } else if let Some(base) = self.ack_offset {
+        } else if payload_bytes != 0
+            && let Some(base) = self.ack_offset
+        {
             self.ack_offset = base.checked_add(payload_bytes as u64);
             if let Some(offset) = self.ack_offset {
                 self.batches.prune_cumulative(offset);
@@ -5608,11 +5610,14 @@ impl<'a> Socket<'a> {
             return Some(self.ack_reply(ip_repr, repr));
         }
 
+        // Capture the clipped range before enqueue advances RCV.NXT.
+        #[cfg(feature = "repair-fec-experiment")]
+        let admitted = self.rx_len() + payload_offset;
         let assembler_was_empty = self
             .admit_clipped_payload(cx.now(), payload_offset, payload, false)
             .ok()?;
         #[cfg(feature = "repair-fec-experiment")]
-        if let Some(reply) = self.fec_refresh(cx, ip_repr, repr) {
+        if let Some(reply) = self.fec_refresh(cx, ip_repr, repr, admitted, payload_len) {
             return Some(reply);
         }
 

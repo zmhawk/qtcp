@@ -263,11 +263,24 @@ impl OnlineReceiver {
         now: u64,
         lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
     ) -> Result<Vec<Recovered>, WireError> {
+        self.refresh_range(now, 0..u64::MAX, lookup)
+    }
+
+    /// Only a source intersecting newly admitted data can become complete
+    /// through this admission. Cold SSD misses stay optional erasures.
+    pub fn refresh_range(
+        &mut self,
+        now: u64,
+        admitted: std::ops::Range<u64>,
+        lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+    ) -> Result<Vec<Recovered>, WireError> {
         self.expire(now);
         let active: BTreeSet<_> = self
             .basis
             .values()
-            .flat_map(|r| r.coeff.keys().cloned())
+            .flat_map(|r| r.coeff.keys())
+            .filter(|s| s.offset < admitted.end && s.end().is_some_and(|end| end > admitted.start))
+            .cloned()
             .collect();
         let result = self.refresh_inner(active, lookup);
         if result.is_err() {
@@ -416,8 +429,14 @@ mod tests {
             (![1, 2].contains(&i)).then(|| data[i].clone())
         };
         assert!(rx.accept(1, &a[0], |_| true, lookup).unwrap().is_empty());
+        assert!(
+            rx.refresh_range(2, 0..1500, |_| panic!("unrelated lookup"))
+                .unwrap()
+                .is_empty()
+        );
         let got = rx
-            .refresh(2, |s| {
+            .refresh_range(2, 1500..1501, |s| {
+                assert_eq!(s.offset, 1500);
                 let i = (s.offset / 1500) as usize;
                 (i != 2).then(|| data[i].clone())
             })
