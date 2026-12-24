@@ -704,6 +704,78 @@ and failed direct-alignment spill rollback. Native full suite 1104
 passed/3 ignored, hosted defaults and irrevocable-SACK integration
 3 each, no_std alloc/nonalloc checks. Linux cross release built; 64 MiB
 200 Mbit/s target direct both endpoints, four lanes, full SHA passed
-and the receiver reported actual peak 4. The high-rate paired
-concurrency sweep is in progress; no throughput claim yet. The
-experimental branch remains local.
+and the receiver reported actual peak 4. The high-rate paired concurrency sweep used the same new binary,
+dual direct I/O, 2-vCPU Sandbox, 300 ms RTT / 10% loss / 5 ms jitter /
+1% reordering, 1000 Mbit/s target, 256 MiB SHA-verified bodies, seeds
+9271 and 9272 in reverse order. TX 16+16 MiB, 1 MiB blocks; RX 64 KiB
+blocks, 1 MiB read ahead; 16 outstanding requests per side (RX spill
+ahead 15), per-end worker lanes changed together.
+
+| Lanes per end | Body Mbit/s | Pair CPU s/GiB | RX peak RSS MiB | TX demand-read wait s | Physical mean QD |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 391.75 / 380.52 | 27.77 / 28.85 | 154.2 / 117.2 | 1.196 / 1.174 | 3.62 / 2.48 |
+| 4 | 403.52 / 392.82 | 26.17 / 26.29 | 71.6 / 63.8 | 1.061 / 1.038 | 3.06 / 4.10 |
+| 8 | 396.11 / 402.16 | 26.37 / 25.89 | 71.1 / 65.9 | 0.879 / 0.918 | 3.16 / 4.47 |
+| 16 | 363.33 / 390.70 | 28.33 / 25.73 | 67.4 / 70.9 | 1.121 / 1.115 | 4.93 / 5.08 |
+
+Actual overlapping lane peaks matched requests at 1/4/8; 16 reached
+14/16 TX/RX. Four/eight reduced RSS, CPU and wait with only a modest
+throughput gain. Sixteen raised physical queue depth without a stable
+speed gain. Physical SSD average busy remained 26–42% (host
+one-second samples), not saturated at this achieved bandwidth. This
+is a short screening experiment, not a stable gigabit result.
+The experimental branch remains local.
+
+### Demand-read priority and bounded transmit spill-ahead
+
+Optional `QTCP_LAB_TIERED_TX_SPILL_AHEAD` (default 1) allows more
+than one independent TX block to be in flight, reserving one request
+slot and two block-sized byte charges for repair reads. Each write
+completion is tracked by request identity, including blocks retired
+by cumulative ACK before completion. The original payload is retained
+until successful write publication. Retransmission itself never
+requires a new disk write.
+
+With the parallel coordinator, optional
+`QTCP_LAB_TIERED_TX_IO_READ_FIRST=1` and
+`QTCP_LAB_TIERED_RX_IO_READ_FIRST=1` allow a demanded repair or
+contiguous receive-head read to bypass unrelated queued work, but
+never a same-extent predecessor or an active/unpublished extent.
+A queued speculative read may be promoted when it becomes demanded.
+Allocation/release ordering remains intact. New telemetry
+`io_priority_bypass` counts actual overtaking; `rx_head_wait`
+reports count, cumulative and maximum service-observed microseconds
+with contiguous data held behind cold storage (not a network gap).
+Storage stats are periodic, so final samples may precede the final
+bytes.
+
+Same QD4 per end, same 16-op/byte budgets as the preceding test,
+1000 Mbit/s/300 ms RTT/10% loss/5 ms jitter/1% reorder, 256 MiB
+SHA-verified bodies, seeds 9271 and 9272 in reverse mode order.
+Mode 0 = one TX spill/FIFO; mode 1 = three TX spills/FIFO; mode 2 =
+three TX spills/priority read on both sides.
+
+| Mode | Body Mbit/s | Full Mbit/s | Pair CPU s/GiB (body) | TX demand wait s | RX cold-head wait s | Actual TX/RX bypass |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 383.60 / 375.58 | 244.58 / 249.60 | 27.81 / 29.29 | 1.016 / 0.810 | 1.266 / 0.610 | 0/0, 0/0 |
+| 1 | 376.82 / 390.18 | 283.20 / 286.06 | 28.25 / 28.01 | 1.273 / 0.864 | 1.067 / 1.163 | 0/0, 0/0 |
+| 2 | 406.23 / 374.65 | 234.37 / 281.48 | 25.57 / 28.93 | 1.137 / 1.065 | 0.952 / 0.961 | 0/8, 0/4 |
+
+All six high-tier arms passed SHA; 200 Mbit/s 64 MiB mode-2 smoke
+also passed (151.68 body Mbit/s). Actual execution peak 4/4 in every
+high-tier arm. Observed physical SSD busy 28–42%, weighted queue
+3.11–4.70, weighted I/O await ~1.4–1.8 ms; no swapout. Peak RSS
+remains much smaller than the RAM reference; changing spill policy
+did not deliver a repeatable throughput improvement. TX priority
+did not overtake any request in these traces; RX only overtook
+4–8 requests. Despite idle physical-device capacity, cold reads
+still block progress for significant cumulative time. Increasing
+lanes or spill-ahead alone does not remove this latency dependency.
+Keep these options experimental and off by default; do not claim
+gigabit throughput. Additional gains require reducing demand reads
+or the dependency on their completion (not delaying retransmission).
+Native tests: 1106 passed/3 ignored, hosted defaults and
+irrevocable-SACK integration 3 each; no_std allocated and
+nonallocated checks passed. Linux cross-build and seven isolated
+real H2 checksums passed. Sandbox namespaces and payload files
+reclaimed, host sampler stopped. No main or production changes.

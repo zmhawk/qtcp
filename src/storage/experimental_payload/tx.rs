@@ -35,6 +35,8 @@ pub struct TxQueue {
     hot_blocks: usize,
     releases: VecDeque<ExtentId>,
     reads: Vec<(RequestId, u64, ExtentId)>,
+    writes: Vec<(RequestId,u64)>,
+    spill_ahead: usize,
     demand: Option<u64>,
     io_stats: [u64; 7],
     wait_since: Option<std::time::Instant>,
@@ -85,6 +87,8 @@ impl TxQueue {
             hot_blocks: 0,
             releases: VecDeque::new(),
             reads: Vec::new(),
+            writes: Vec::new(),
+            spill_ahead:1,
             demand: None,
             io_stats: [0; 7],
             wait_since: None,
@@ -303,6 +307,15 @@ impl TxQueue {
         self.prime = enable;
     }
     pub fn execution_peak(&self)->usize{self.worker.execution_peak()}
+    pub fn priority_bypasses(&self)->usize{self.worker.priority_bypasses()}
+    pub fn set_spill_ahead(&mut self,ops:usize)->io::Result<()>{
+        let max=self.worker.max_pending();
+        if self.base!=0||self.end!=0||ops==0||ops>max.ops
+            ||ops>1&&(ops>=max.ops||max.bytes<self.cfg.block_bytes.saturating_mul(3)){
+            return Err(io::ErrorKind::InvalidInput.into())
+        }
+        self.spill_ahead=ops;Ok(())
+    }
     pub fn io_stats(&self) -> [u64; 7] {
         self.io_stats
     }
@@ -349,7 +362,7 @@ impl TxQueue {
             return;
         }
         let ranges = self.block_ranges(start, len, &parts);
-        if !ranges.is_empty() && self.submit_block(start, ranges) {
+        if !ranges.is_empty() && self.submit_block(start, ranges,false) {
             self.io_stats[6] += 1;
         }
     }
@@ -365,7 +378,7 @@ impl TxQueue {
     }
     // Read once per touched cold extent, retaining old requested fragments
     // in the same block when it is read again. Their bytes are immutable.
-    fn submit_block(&mut self, start: u64, mut ranges: Vec<(usize, usize)>) -> bool {
+    fn submit_block(&mut self, start: u64, mut ranges: Vec<(usize, usize)>, urgent:bool) -> bool {
         if self.pending_block(start) {
             return true;
         }
@@ -394,11 +407,11 @@ impl TxQueue {
                 merged.push((lo, hi))
             }
         }
-        match self.worker.try_submit(Operation::ReadSelected {
+        match self.worker.try_submit_priority(Operation::ReadSelected {
             extent,
             len,
             ranges: merged,
-        }) {
+        },urgent) {
             Ok(id) => {
                 self.reads.push((id, start, extent));
                 self.io_stats[0] += 1;
@@ -453,16 +466,17 @@ impl TxQueue {
             return;
         };
         let len = b.len;
-        if self.pending_block(start) {
-            self.demand = Some(start);
-            self.io_stats[2] += 1;
-            return;
+        if let Some((id,_,_))=self.reads.iter().find(|(_,k,_)|*k==start){
+            if self.demand!=Some(start){self.worker.promote(*id);}
+            self.demand=Some(start);
+            self.io_stats[2]+=1;
+            return
         }
         let lo = start.saturating_sub(self.base) as usize;
         let hi = (start + len as u64 - self.base) as usize;
         let mut ranges = self.block_ranges(start, len, &losses(lo, hi, self.cache_unconfirmed));
         ranges.push((p, p + requested.min(len - p)));
-        if !self.submit_block(start, ranges) {
+        if !self.submit_block(start, ranges,true) {
             self.demand = None;
             return;
         }
@@ -499,7 +513,7 @@ impl TxQueue {
             if ranges.is_empty() {
                 continue;
             }
-            if !self.submit_block(next, ranges) {
+            if !self.submit_block(next, ranges,false) {
                 break;
             }
             self.io_stats[3] += 1;
@@ -533,9 +547,18 @@ impl TxQueue {
             match self.worker.try_complete() {
                 Ok(c) => match c.outcome {
                     Outcome::Spilled { data, result } => {
-                        let key = self.blocks.iter().find_map(|(&k, b)| {
-                            matches!(&b.data,Data::Writing(_,id) if *id==c.id).then_some(k)
+                        let Some(i)=self.writes.iter().position(|(id,_)|*id==c.id) else{
+                            self.failed=true;return
+                        };
+                        let (_,start)=self.writes.swap_remove(i);
+                        let key=self.blocks.get(&start).map(|b| {
+                            matches!(&b.data,Data::Writing(_,id) if *id==c.id).then_some(start)
                         });
+                        let key=match key{
+                            Some(Some(k))=>Some(k),
+                            None=>None, // ACK retired this block during the write
+                            Some(None)=>{self.failed=true;return}
+                        };
                         match result {
                             Ok(extent) => {
                                 self.spill_bytes =
@@ -638,9 +661,7 @@ impl TxQueue {
         // Avoid walking already spilled blocks on every packet. Successful
         // writes are queued in absolute stream order; a partially emitted
         // or incomplete next block must be reconsidered, never skipped.
-        if self.worker.pending().ops != 0
-            || (self.pressure_only && self.hot_blocks < self.cfg.hot_bytes / self.cfg.block_bytes)
-        {
+        if self.pressure_only && self.hot_blocks < self.cfg.hot_bytes / self.cfg.block_bytes {
             return;
         }
         let policy = SpillPolicy {
@@ -661,10 +682,17 @@ impl TxQueue {
             if !matches!(b.data, Data::Hot(_)) {
                 continue;
             }
-            // Charge the worker before making another copy. A read has
-            // reserved queue headroom; pending writes are limited to one.
-            if self.worker.pending().ops != 0 {
-                break;
+            // Preserve the historical one-write policy by default. An
+            // explicit spill-ahead policy may keep independent writes in
+            // flight, but leaves a slot and two-block byte charge for a
+            // later urgent ReadSelected (one full block + selected copies).
+            let pending=self.worker.pending();
+            let max=self.worker.max_pending();
+            if self.spill_ahead==1 && pending.ops!=0
+                ||self.spill_ahead>1&&(self.writes.len()>=self.spill_ahead
+                  ||pending.ops.saturating_add(1)>=max.ops
+                  ||self.cfg.block_bytes.saturating_mul(3)>max.bytes.saturating_sub(pending.bytes)){
+                break
             }
             let Data::Hot(data) = &mut b.data else {
                 unreachable!()
@@ -676,17 +704,20 @@ impl TxQueue {
             {
                 Ok(id) => {
                     b.data = Data::Writing(arc, id);
+                    self.writes.push((id,start));
                     self.next_spill = start + b.len as u64;
                 }
                 Err(SubmitError::Full(_)) => {
                     b.data = Data::Hot(arc.as_ref().to_vec());
+                    break;
                 }
                 Err(_) => {
                     b.data = Data::Hot(arc.as_ref().to_vec());
                     self.failed = true;
+                    break;
                 }
             }
-            break;
+            if self.spill_ahead==1{break}
         }
     }
 }
@@ -720,6 +751,29 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+    #[test]
+    fn multiple_pending_spills_preserve_ack_retirement_and_read_headroom() {
+        let mut q = TxQueue::new(
+            Config { logical_bytes: 64, hot_bytes: 32, block_bytes: 8, delay_threshold_ms: 10 },
+            Worker::spawn(Store::new(RamBackend::new(64).unwrap()), Pending { ops: 4, bytes: 48 }).unwrap(),
+        ).unwrap();
+        q.set_spill_ahead(3).unwrap();
+        assert_eq!(q.append(b"12345678abcdefghABCDEFGH01234567"), 32);
+        q.service(32, Some(300));
+        assert_eq!(q.writes.len(), 3);
+        assert_eq!(q.worker.pending().ops, 3);
+        q.retire(16);
+        until(&mut q, |q| q.writes.is_empty() && q.hot_blocks == 0);
+        assert_eq!(q.len(), 16);
+        q.request(0, 8, &[]);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(0, 8), Some(&b"ABCDEFGH"[..]));
+        assert_eq!(q.append(b"new-data"), 8);
+        until(&mut q, |q| q.writes.is_empty() && q.hot_blocks == 0);
+        q.request(16, 8, &[]);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(16, 8), Some(&b"new-data"[..]));
     }
     #[test]
     fn cumulative_ack_during_write_and_read_never_reuses_old_payload() {

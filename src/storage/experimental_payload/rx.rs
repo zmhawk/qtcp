@@ -44,6 +44,9 @@ pub struct RxQueue {
     writes: Vec<(RequestId, u64)>,
     spill_ahead: usize,
     reads: Vec<(RequestId, u64, ExtentId)>,
+    urgent_head: Option<RequestId>,
+    head_wait_since:Option<std::time::Instant>,
+    head_wait:[u64;3],
     cold_index: BTreeSet<u64>,
     loaded: usize,
     read_ahead_bytes: usize,
@@ -85,6 +88,9 @@ impl RxQueue {
             writes: Vec::new(),
             spill_ahead: 1,
             reads: Vec::new(),
+            urgent_head:None,
+            head_wait_since:None,
+            head_wait:[0;3],
             cold_index: BTreeSet::new(),
             loaded: 0,
             read_ahead_bytes: cfg.block_bytes,
@@ -114,6 +120,26 @@ impl RxQueue {
             && !self.failed
     }
     pub fn execution_peak(&self)->usize{self.worker.execution_peak()}
+    pub fn priority_bypasses(&self)->usize{self.worker.priority_bypasses()}
+    /// Service/consume-observed time with contiguous data held behind a
+    /// cold head (count, total/max microseconds), not network gap wait.
+    pub fn head_wait_stats(&self)->[u64;3]{
+        let mut s=self.head_wait;
+        if let Some(since)=self.head_wait_since{
+            let us=since.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            s[1]=s[1].saturating_add(us);s[2]=s[2].max(us);
+        }
+        s
+    }
+    fn observe_head_wait(&mut self){
+        let cold=self.ready!=0&&!self.failed&&self.blocks.get(&self.head()).is_some_and(|b|matches!(b.data,Data::Cold(_)));
+        if cold{
+            if self.head_wait_since.is_none(){self.head_wait_since=Some(std::time::Instant::now());self.head_wait[0]+=1;}
+        }else if let Some(since)=self.head_wait_since.take(){
+            let us=since.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.head_wait[1]=self.head_wait[1].saturating_add(us);self.head_wait[2]=self.head_wait[2].max(us);
+        }
+    }
     pub fn stats(&self) -> [u64; 6] {
         [
             self.ready as u64,
@@ -236,6 +262,7 @@ impl RxQueue {
     pub fn enqueue(&mut self, n: usize) {
         assert!(n <= self.window());
         self.ready += n;
+        self.observe_head_wait();
     }
     pub fn readable(&self) -> bool {
         self.ready != 0
@@ -354,6 +381,7 @@ impl RxQueue {
         self.ready -= n;
         self.base += n as u64;
         self.collect_retired();
+        self.observe_head_wait();
     }
     // A recv callback may return a reference into the consumed bytes.
     // Retire only logical coordinates until the next mutable operation.
@@ -429,6 +457,7 @@ impl RxQueue {
     }
     pub fn service(&mut self, now_us: i64) {
         self.collect_retired();
+        self.observe_head_wait();
         if self.failed {
             return;
         }
@@ -528,6 +557,12 @@ impl RxQueue {
                 },
             }
         }
+        self.observe_head_wait();
+        // A previously prefetched block can become the contiguous app head
+        // while it is still queued. Promote once per such request.
+        if self.ready!=0 && let Some((id,_,_))=self.reads.iter().find(|(_,k,_)|*k==self.head()){
+            if self.urgent_head!=Some(*id){self.worker.promote(*id);self.urgent_head=Some(*id);}
+        }
         while let Some(&extent) = self.releases.front() {
             match self.worker.try_submit(Operation::Release { extent }) {
                 Ok(_) => {
@@ -545,12 +580,13 @@ impl RxQueue {
             let Data::Cold(id) = self.blocks[&k].data else {
                 unreachable!()
             };
-            match self.worker.try_submit(Operation::Read {
+            let urgent=self.ready!=0&&k==self.head();
+            match self.worker.try_submit_priority(Operation::Read {
                 extent: id,
                 offset: 0,
                 len: self.cfg.block_bytes,
-            }) {
-                Ok(req) => self.reads.push((req, k, id)),
+            },urgent) {
+                Ok(req) => {self.reads.push((req,k,id));if urgent{self.urgent_head=Some(req);}},
                 Err(SubmitError::Full(_)) => return,
                 Err(_) => {
                     self.failed = true;

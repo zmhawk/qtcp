@@ -85,6 +85,7 @@ struct Request {
     id: RequestId,
     op: Operation,
     charge: usize,
+    urgent: bool,
 }
 
 #[derive(Debug)]
@@ -117,6 +118,7 @@ pub struct Worker {
     pending: Pending,
     next: u64,
     execution_peak: Arc<AtomicUsize>,
+    priority_bypasses: Arc<AtomicUsize>,
 }
 impl Worker {
     pub fn spawn<B: Backend + Send + 'static>(store: Store<B>, max: Pending) -> io::Result<Self> {
@@ -154,7 +156,7 @@ impl Worker {
                     Ok(store)=>store,
                     Err(_)=>{drop(rx);drop(complete_tx);notify();return}
                 };
-                while let Ok(Request { id, op, charge }) = rx.recv() {
+                while let Ok(Request { id, op, charge, .. }) = rx.recv() {
                     peak.store(1,Ordering::Relaxed);
                     let outcome = match op {
                         Operation::Reserve { len } => Outcome::Reserved(store.reserve(len)),
@@ -241,22 +243,24 @@ impl Worker {
             pending: Pending { ops: 0, bytes: 0 },
             next: 0,
             execution_peak,
+            priority_bypasses:Arc::new(AtomicUsize::new(0)),
         })
     }
 
     /// Actual maximum concurrently executing lane requests, not the
     /// pending queue depth. The serial worker reports one after doing I/O.
     pub fn execution_peak(&self)->usize{self.execution_peak.load(Ordering::Relaxed)}
+    pub fn priority_bypasses(&self)->usize{self.priority_bypasses.load(Ordering::Relaxed)}
 
     /// The coordinator retains sole ownership of extent allocation and
     /// publication; independent file lanes execute positional I/O.
     #[cfg(unix)]
     pub fn spawn_parallel_file_factory(
         factory:impl FnOnce()->io::Result<Store<super::FileBackend>>+Send+'static,
-        max:Pending, lanes:usize,
+        max:Pending, lanes:usize, read_first:bool,
         notify:impl Fn()+Send+'static,
     )->io::Result<Self>{
-        parallel::spawn(factory,max,lanes,notify)
+        parallel::spawn(factory,max,lanes,read_first,notify)
     }
 
     pub fn max_pending(&self) -> Pending {self.max}
@@ -269,6 +273,9 @@ impl Worker {
     /// before returning a successful submission, retire only when the
     /// reactor consumes its completion (not when the worker finishes I/O).
     pub fn try_submit(&mut self, op: Operation) -> Result<RequestId, SubmitError> {
+        self.try_submit_priority(op,false)
+    }
+    pub fn try_submit_priority(&mut self, op: Operation, urgent:bool) -> Result<RequestId, SubmitError> {
         let charge = op.charge();
         if self.pending.ops == self.max.ops
             || charge > self.max.bytes.saturating_sub(self.pending.bytes)
@@ -279,7 +286,7 @@ impl Worker {
             return Err(SubmitError::Exhausted(op));
         };
         let id = RequestId(self.next);
-        let req=Request{id,op,charge};
+        let req=Request{id,op,charge,urgent};
         match &self.requests {
             RequestChannel::Serial(tx)=>match tx.try_send(req){
                 Ok(())=>{},
@@ -299,6 +306,17 @@ impl Worker {
         self.pending.ops+=1;
         self.pending.bytes+=charge;
         Ok(id)
+    }
+
+    /// A prefetched request can become the demanded head while queued.
+    /// Active/completed requests need no change. Serial mode is unchanged.
+    pub fn promote(&self,id:RequestId){
+        #[cfg(unix)]
+        if let RequestChannel::Parallel(tx)=&self.requests{
+            let _=tx.send(parallel::Event::Promote(id));
+        }
+        #[cfg(not(unix))]
+        let _=id;
     }
 
     /// Nonblocking. The returned buffers now belong to the caller and must

@@ -2318,6 +2318,15 @@ impl<'a> Socket<'a> {
          self.experimental_tiered_rx.as_ref().map(|q|q.execution_peak())]
     }
     #[cfg(feature = "std")]
+    pub fn experimental_storage_priority_bypasses(&self)->[Option<usize>;2]{
+        [self.experimental_tiered_tx.as_ref().map(|q|q.priority_bypasses()),
+         self.experimental_tiered_rx.as_ref().map(|q|q.priority_bypasses())]
+    }
+    #[cfg(feature = "std")]
+    pub fn experimental_storage_rx_head_wait(&self)->Option<[u64;3]>{
+        self.experimental_tiered_rx.as_ref().map(|q|q.head_wait_stats())
+    }
+    #[cfg(feature = "std")]
     pub fn experimental_tiered_rx_stats(&self)->Option<[u64;6]>{self.experimental_tiered_rx.as_ref().map(|q|q.stats())}
     #[cfg(feature = "std")]
     pub fn experimental_rx_storage_failed(&self)->bool{self.experimental_tiered_rx.as_ref().is_some_and(|q|q.failed())}

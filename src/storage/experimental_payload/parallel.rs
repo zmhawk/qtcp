@@ -3,7 +3,7 @@
 //! same-extent operations retain their original submission order, including
 //! release. The allocator cannot recycle a physical range while I/O is live.
 use super::super::{ExtentId, FileBackend, Store};
-use super::{Completion, Operation, Outcome, Pending, Request, RequestChannel, Worker};
+use super::{Completion, Operation, Outcome, Pending, Request, RequestChannel, RequestId, Worker};
 use std::{
     collections::{BTreeSet, VecDeque},
     io,
@@ -16,6 +16,7 @@ use std::{
 
 pub(super) enum Event {
     Request(Request),
+    Promote(RequestId),
     Done(Done),
     Shutdown,
 }
@@ -75,7 +76,12 @@ fn valid_ranges(len: usize, ranges: &[(usize, usize)]) -> io::Result<()> {
 }
 /// Immediate allocator ops and rejected requests never occupy an I/O lane.
 fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completion> {
-    let Request { id, op, charge } = req;
+    let Request {
+        id,
+        op,
+        charge,
+        urgent,
+    } = req;
     let done = |outcome| Completion {
         id,
         outcome,
@@ -95,6 +101,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                         id,
                         op: Operation::Spill { data },
                         charge,
+                        urgent,
                     },
                     extent,
                     offset,
@@ -111,6 +118,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                     id,
                     op: Operation::Write { extent, data },
                     charge,
+                    urgent,
                 },
                 extent,
                 offset,
@@ -135,6 +143,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                         len,
                     },
                     charge,
+                    urgent,
                 },
                 extent,
                 offset: physical,
@@ -158,6 +167,7 @@ fn prepare(store: &mut Store<FileBackend>, req: Request) -> Result<Job, Completi
                         ranges,
                     },
                     charge,
+                    urgent,
                 },
                 extent,
                 offset,
@@ -179,7 +189,7 @@ fn read(file: &mut FileBackend, offset: u64, len: usize) -> io::Result<Vec<u8>> 
 }
 fn execute(file: &mut FileBackend, job: Job) -> Completion {
     let Job {
-        request: Request { id, op, charge },
+        request: Request { id, op, charge, .. },
         extent,
         offset,
     } = job;
@@ -247,7 +257,46 @@ fn finish(store: &mut Store<FileBackend>, extent: ExtentId, outcome: &Outcome) {
         _ => {}
     }
 }
-pub(super) fn spawn<F, N>(factory: F, max: Pending, lanes: usize, notify: N) -> io::Result<Worker>
+// A demanded read may bypass unrelated queued work only on an already
+// published, non-busy extent, with no preceding request for that identity.
+// Allocation/free ordering and every same-extent dependency stay FIFO.
+fn select_ready(
+    store: &Store<FileBackend>,
+    pending: &VecDeque<Request>,
+    busy: &BTreeSet<ExtentId>,
+    lane: bool,
+    read_first: bool,
+) -> Option<usize> {
+    if read_first && lane {
+        let mut earlier = BTreeSet::new();
+        for (index, r) in pending.iter().enumerate() {
+            if let Some(id) = extent_of(&r.op) {
+                if r.urgent
+                    && matches!(
+                        r.op,
+                        Operation::Read { .. } | Operation::ReadSelected { .. }
+                    )
+                    && !earlier.contains(&id)
+                    && !busy.contains(&id)
+                    && store.extents.get(&id).is_some_and(|e| e.published)
+                {
+                    return Some(index);
+                }
+                earlier.insert(id);
+            }
+        }
+    }
+    let r = pending.front()?;
+    (!extent_of(&r.op).is_some_and(|e| busy.contains(&e)) && (!file_job(&r.op) || lane))
+        .then_some(0)
+}
+pub(super) fn spawn<F, N>(
+    factory: F,
+    max: Pending,
+    lanes: usize,
+    read_first: bool,
+    notify: N,
+) -> io::Result<Worker>
 where
     F: FnOnce() -> io::Result<Store<FileBackend>> + Send + 'static,
     N: Fn() + Send + 'static,
@@ -256,6 +305,7 @@ where
         factory,
         max,
         lanes,
+        read_first,
         notify,
         #[cfg(test)]
         None,
@@ -265,6 +315,7 @@ fn spawn_inner<F, N>(
     factory: F,
     max: Pending,
     lanes: usize,
+    read_first: bool,
     notify: N,
     #[cfg(test)] on_start: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> io::Result<Worker>
@@ -279,6 +330,8 @@ where
     let (complete_tx, complete_rx) = mpsc::sync_channel(max.ops);
     let peak = Arc::new(AtomicUsize::new(0));
     let actual = Arc::new(AtomicUsize::new(0));
+    let bypasses = Arc::new(AtomicUsize::new(0));
+    let bypass_coord = bypasses.clone();
     let (peak_coord, actual_coord) = (peak.clone(), actual.clone());
     let coord_tx = tx.clone();
     std::thread::Builder::new()
@@ -357,6 +410,11 @@ where
             'worker: loop {
                 match rx.recv() {
                     Ok(Event::Request(r)) => pending.push_back(r),
+                    Ok(Event::Promote(id)) => {
+                        if read_first && let Some(r) = pending.iter_mut().find(|r| r.id == id) {
+                            r.urgent = true;
+                        }
+                    }
                     Ok(Event::Done(Done {
                         lane,
                         extent,
@@ -374,13 +432,13 @@ where
                 // FIFO submission is deliberate: release cannot be overtaken
                 // by a newly allocated spill, and same-extent reads/releases
                 // cannot race an earlier write or physical range reuse.
-                while let Some(front) = pending.front() {
-                    if extent_of(&front.op).is_some_and(|e| busy.contains(&e))
-                        || file_job(&front.op) && free.is_empty()
-                    {
-                        break;
+                while let Some(index) =
+                    select_ready(&store, &pending, &busy, !free.is_empty(), read_first)
+                {
+                    if index > 0 {
+                        bypass_coord.fetch_add(1, Ordering::Relaxed);
                     }
-                    match prepare(&mut store, pending.pop_front().unwrap()) {
+                    match prepare(&mut store, pending.remove(index).unwrap()) {
                         Ok(job) => {
                             let lane = free.pop().expect("eligible lane");
                             assert!(busy.insert(job.extent));
@@ -410,6 +468,7 @@ where
         pending: Pending { ops: 0, bytes: 0 },
         next: 0,
         execution_peak: peak,
+        priority_bypasses: bypasses,
     })
 }
 
@@ -445,6 +504,57 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn demanded_read_bypasses_only_unrelated_work() {
+        let mut store = Store::new(FileBackend::create(&path(), 32).unwrap());
+        let a = store.reserve(8).unwrap();
+        store.write(a, b"abcdefgh").unwrap();
+        let b = store.reserve(8).unwrap();
+        let mk = |id, op, urgent| Request {
+            id: RequestId(id),
+            op,
+            charge: 8,
+            urgent,
+        };
+        let mut pending = VecDeque::from([
+            mk(
+                1,
+                Operation::Spill {
+                    data: Arc::from(&b"newbytes"[..]),
+                },
+                false,
+            ),
+            mk(
+                2,
+                Operation::Read {
+                    extent: a,
+                    offset: 0,
+                    len: 8,
+                },
+                true,
+            ),
+        ]);
+        let mut busy = BTreeSet::new();
+        assert_eq!(select_ready(&store, &pending, &busy, true, false), Some(0));
+        assert_eq!(select_ready(&store, &pending, &busy, true, true), Some(1));
+        busy.insert(a);
+        assert_eq!(select_ready(&store, &pending, &busy, true, true), Some(0));
+        busy.clear();
+        pending.push_front(mk(3, Operation::Release { extent: a }, false));
+        assert_eq!(select_ready(&store, &pending, &busy, true, true), Some(0));
+        pending.pop_front();
+        pending.pop_back();
+        pending.push_back(mk(
+            4,
+            Operation::Read {
+                extent: b,
+                offset: 0,
+                len: 8,
+            },
+            true,
+        ));
+        assert_eq!(select_ready(&store, &pending, &busy, true, true), Some(0));
+    }
+    #[test]
     fn two_file_lanes_really_overlap_without_shared_cursor() {
         let path = path();
         let gate = Arc::new(Barrier::new(2));
@@ -458,6 +568,7 @@ mod tests {
             move || FileBackend::create(&path, 16).map(Store::new),
             Pending { ops: 4, bytes: 32 },
             2,
+            false,
             || {},
             Some(hook),
         )
@@ -506,6 +617,7 @@ mod tests {
             move || FileBackend::create(&path, 8).map(Store::new),
             Pending { ops: 4, bytes: 32 },
             2,
+            false,
             || {},
         )
         .unwrap();
@@ -575,6 +687,7 @@ mod tests {
                 bytes: 8192,
             },
             2,
+            false,
             || {},
         )
         .unwrap();
