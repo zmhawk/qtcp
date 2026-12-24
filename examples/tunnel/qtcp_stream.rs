@@ -748,6 +748,9 @@ impl Reactor {
         let mut awaiting = Vec::new();
         let mut requests_closed=false;
         let mut stat_at = std::time::Instant::now();
+        // Keep syscall batching within one cooperative poll. The off switch
+        // is retained for isolated performance and wire-order comparisons.
+        let batch_ingress_acks = std::env::var("QTCP_LAB_INGRESS_ACK_BATCH").as_deref() != Ok("0");
         let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
@@ -834,11 +837,13 @@ impl Reactor {
                     }
                 }
 
+                if batch_ingress_acks { self.dev.begin_ingress_ack_syscall_batch(); }
                 let progressed = matches!(
                     self.iface.poll_cooperative(qtcp_now(), &mut self.dev, sockets,
                         || self.notify.app_waiters.load(Ordering::Acquire) != 0),
                     PollResult::SocketStateChanged
                 );
+                if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
                 for i in (0..awaiting.len()).rev() {
                     let h = awaiting[i];
                     match sockets.get::<Socket>(h).state() {
