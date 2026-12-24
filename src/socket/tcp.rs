@@ -3108,6 +3108,12 @@ impl<'a> Socket<'a> {
         self.fec_mss_override = Some(mss);
         true
     }
+    /// Actual MSS from the peer's SYN after all experimental limits.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn lab_peer_mss(&self) -> usize {
+        self.remote_mss
+    }
+
     /// Receive segments dropped because the reassembly range table is full.
     pub fn lab_rx_assembler_drops(&self) -> u64 {
         self.lab_rx_assembler_drops

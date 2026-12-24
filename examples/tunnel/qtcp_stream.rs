@@ -1085,6 +1085,8 @@ impl Reactor {
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                         #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("RX-PEER-MSS {}", s.lab_peer_mss());
+                        #[cfg(feature = "repair-fec-experiment")]
                         if let Some(stats) = s.lab_fec_carrier_stats() {
                             eprintln!("FEC-STATS parity_copy_wire_rx_recovered={stats:?}");
                             eprintln!("FEC-STAGING {:?}", s.lab_fec_staging_stats());

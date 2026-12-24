@@ -4,9 +4,9 @@
 use crate::{Budget, CodecError, Gf8Codec, Goals, InvalidInput, Plan, choose_plan_internal};
 use std::collections::BTreeMap;
 
-const VERSION: u8 = 1;
-const HEADER: usize = 14; // version, K, R, index, width, group ID
-const DESC: usize = 14; // stream offset (not wrapping TCP seq), length, CRC32
+const VERSION: u8 = 2;
+const HEADER: usize = 22; // version, K, R, index, width, group ID, absolute base
+const DESC: usize = 10; // unsigned delta from base, length, CRC32
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
@@ -220,6 +220,21 @@ fn encode_group_inner(
             .collect(),
     };
     geometry.validate()?;
+    // Source order defines GF8 columns. Use the minimum as the base without
+    // sorting the columns, even when a later repair fills an earlier hole.
+    let base = geometry
+        .sources
+        .iter()
+        .map(|s| s.offset)
+        .min()
+        .ok_or(WireError::Geometry)?;
+    let mut descriptors = Vec::with_capacity(DESC * k);
+    for s in &geometry.sources {
+        let delta = u32::try_from(s.offset - base).map_err(|_| WireError::Geometry)?;
+        descriptors.extend_from_slice(&delta.to_be_bytes());
+        descriptors.extend_from_slice(&s.len.to_be_bytes());
+        descriptors.extend_from_slice(&s.checksum.to_be_bytes());
+    }
     let mut shards: Vec<_> = sources
         .iter()
         .map(|(_, s)| {
@@ -251,11 +266,8 @@ fn encode_group_inner(
             buf.extend_from_slice(&[VERSION, k as u8, r, idx as u8]);
             buf.extend_from_slice(&geometry.width.to_be_bytes());
             buf.extend_from_slice(&group.to_be_bytes());
-            for s in &geometry.sources {
-                buf.extend_from_slice(&s.offset.to_be_bytes());
-                buf.extend_from_slice(&s.len.to_be_bytes());
-                buf.extend_from_slice(&s.checksum.to_be_bytes());
-            }
+            buf.extend_from_slice(&base.to_be_bytes());
+            buf.extend_from_slice(&descriptors);
             buf.extend_from_slice(parity);
             buf
         })
@@ -287,14 +299,23 @@ fn parse(buf: &[u8], limit: usize) -> Result<Frame<'_>, WireError> {
     {
         return Err(WireError::Malformed);
     }
+    let base = u64::from_be_bytes(buf[14..HEADER].try_into().unwrap());
     let sources = buf[HEADER..HEADER + DESC * k]
         .chunks_exact(DESC)
-        .map(|s| Source {
-            offset: u64::from_be_bytes(s[..8].try_into().unwrap()),
-            len: u16::from_be_bytes(s[8..10].try_into().unwrap()),
-            checksum: u32::from_be_bytes(s[10..14].try_into().unwrap()),
+        .map(|s| {
+            let delta = u32::from_be_bytes(s[..4].try_into().unwrap());
+            Ok(Source {
+                offset: base
+                    .checked_add(u64::from(delta))
+                    .ok_or(WireError::Geometry)?,
+                len: u16::from_be_bytes(s[4..6].try_into().unwrap()),
+                checksum: u32::from_be_bytes(s[6..10].try_into().unwrap()),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, WireError>>()?;
+    if !sources.iter().any(|s| s.offset == base) {
+        return Err(WireError::Geometry);
+    }
     let geometry = Geometry {
         group,
         r,
@@ -580,9 +601,42 @@ mod tests {
         assert_eq!(rx.accept(5, &frames[0], |_| true), Ok(None)); // late duplicate
     }
     #[test]
+    fn compact_window_fits_tunnel_mtu_across_serial_wrap() {
+        let base = (1u64 << 32) - 100;
+        let data = [42; 960];
+        let refs: Vec<_> = (0..32)
+            .rev()
+            .map(|i| (base + i * 960, data.as_slice()))
+            .collect();
+        for outer in [72, 92] {
+            let limit = 1400 - outer;
+            assert!(max_source_payload(32, limit).unwrap() >= 960);
+            let mut packet = encode_group(9, &refs, 1, limit).unwrap().remove(0);
+            assert_eq!(packet.len(), 1302);
+            let frame = parse(&packet, limit).unwrap();
+            assert!(
+                frame
+                    .geometry
+                    .sources
+                    .iter()
+                    .map(|s| s.offset)
+                    .eq(refs.iter().map(|s| s.0))
+            );
+            packet[14..HEADER].copy_from_slice(&u64::MAX.to_be_bytes());
+            assert!(matches!(parse(&packet, limit), Err(WireError::Geometry)));
+            packet[0] = 1;
+            assert!(matches!(parse(&packet, limit), Err(WireError::Malformed)));
+        }
+        assert_eq!(
+            encode_group(1, &[(0, &[1]), (1u64 << 32, &[2])], 1, 1400),
+            Err(WireError::Geometry)
+        );
+    }
+
+    #[test]
     fn mtu_bounds_full_mss_fallback_and_overlap_validation() {
         let limit = max_source_payload(4, LIMIT).unwrap();
-        assert_eq!(limit, 1390);
+        assert_eq!(limit, 1398);
         let full = vec![1; limit];
         let short = vec![2; 13];
         let parts = [
@@ -623,7 +677,7 @@ mod tests {
         assert_eq!(rx.accept(1, &changed, |_| true), Err(WireError::Conflict));
         // Conflicting descriptors for same group are not combined.
         let mut changed = frames[1].clone();
-        changed[HEADER + 13] ^= 1;
+        changed[HEADER + DESC - 1] ^= 1;
         assert_eq!(rx.accept(1, &changed, |_| true), Err(WireError::Conflict));
         let other = encode_group(10, &src, 2, LIMIT).unwrap();
         assert_eq!(rx.accept(1, &other[0], |_| true), Ok(None));
@@ -653,7 +707,7 @@ mod tests {
         };
         assert_eq!(
             p.extra_wire_bytes,
-            usize::from(parity) * (14 + 140 + 1200 + 56) + usize::from(head_copies) * 1240
+            usize::from(parity) * (22 + 100 + 1200 + 56) + usize::from(head_copies) * 1240
         );
         let p = plan_wire(0.1, goals, &[(1460, 1500); 10], 1500, 56, budget).unwrap();
         assert!(matches!(p.redundancy, Redundancy::Copies(_)));
