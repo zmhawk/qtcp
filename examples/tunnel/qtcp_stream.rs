@@ -116,6 +116,8 @@ struct Notify {
     fd: OwnedFd,
     pending: AtomicBool,
     app_waiters: AtomicUsize,
+    storage_read_ready: AtomicBool,
+    yield_on_storage_read: bool,
 }
 impl Notify {
     fn new() -> io::Result<Self> {
@@ -128,6 +130,8 @@ impl Notify {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             pending: AtomicBool::new(false),
             app_waiters: AtomicUsize::new(0),
+            storage_read_ready: AtomicBool::new(false),
+            yield_on_storage_read: std::env::var("QTCP_LAB_STORAGE_YIELD_ON_READ").as_deref() == Ok("1"),
         })
     }
     fn wake(&self) {
@@ -138,6 +142,20 @@ impl Notify {
                 libc::write(self.fd.as_raw_fd(), (&one as *const u64).cast(), 8);
             }
         }
+    }
+    // Completion is published before the callback. Read-ready is
+    // independent of eventfd coalescing and application waiters.
+    fn wake_storage(&self, read: bool) {
+        if self.yield_on_storage_read && read {
+            self.storage_read_ready.store(true, Ordering::Release);
+        }
+        self.wake();
+    }
+    fn storage_read_ready(&self) -> bool {
+        self.yield_on_storage_read && self.storage_read_ready.load(Ordering::Acquire)
+    }
+    fn take_storage_read_ready(&self) -> bool {
+        self.yield_on_storage_read && self.storage_read_ready.swap(false, Ordering::AcqRel)
     }
     fn clear(&self) {
         let mut val = 0u64;
@@ -183,8 +201,8 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     };
     let max=Pending{ops:pending_ops,bytes:pending_bytes};
     let worker=if std::env::var_os("QTCP_LAB_TIERED_TX_IO_CONCURRENCY").is_some(){
-        Worker::spawn_parallel_file_factory(factory,max,number("QTCP_LAB_TIERED_TX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_TX_IO_READ_FIRST").as_deref()==Ok("1"),move||notify.wake())?
-    }else{Worker::spawn_factory(factory,max,move||notify.wake())?};
+        Worker::spawn_parallel_file_factory_read_notifying(factory,max,number("QTCP_LAB_TIERED_TX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_TX_IO_READ_FIRST").as_deref()==Ok("1"),move|read|notify.wake_storage(read))?
+    }else{Worker::spawn_factory_read_notifying(factory,max,move|read|notify.wake_storage(read))?};
     let mut q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
     q.set_spill_ahead(number("QTCP_LAB_TIERED_TX_SPILL_AHEAD",1)?)?;
     q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
@@ -227,8 +245,8 @@ fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     };
     let max=Pending{ops:pending_ops,bytes:pending_bytes};
     let worker=if std::env::var_os("QTCP_LAB_TIERED_RX_IO_CONCURRENCY").is_some(){
-        Worker::spawn_parallel_file_factory(factory,max,number("QTCP_LAB_TIERED_RX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_RX_IO_READ_FIRST").as_deref()==Ok("1"),move||notify.wake())?
-    }else{Worker::spawn_factory(factory,max,move||notify.wake())?};
+        Worker::spawn_parallel_file_factory_read_notifying(factory,max,number("QTCP_LAB_TIERED_RX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_RX_IO_READ_FIRST").as_deref()==Ok("1"),move|read|notify.wake_storage(read))?
+    }else{Worker::spawn_factory_read_notifying(factory,max,move|read|notify.wake_storage(read))?};
     let mut q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
     q.set_read_ahead(number("QTCP_LAB_TIERED_RX_READ_AHEAD_KIB",block/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?)?;
     q.set_spill_ahead(number("QTCP_LAB_TIERED_RX_SPILL_AHEAD",1)?)?;
@@ -829,6 +847,33 @@ struct Reactor {
     next_port: u16,
 }
 
+// Diagnostic-only correlation of long reactor phases with the storage
+// completion timestamps. CPU-time excludes descheduling and blocked time.
+struct ReactorTrace {
+    enabled: bool,
+    previous: Option<(&'static str, u64, u64)>,
+}
+impl ReactorTrace {
+    fn new() -> Self {
+        Self { enabled: std::env::var("QTCP_LAB_REACTOR_TRACE").as_deref() == Ok("1"), previous: None }
+    }
+    fn cpu_us() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 { return 0; }
+        (ts.tv_sec as u64).saturating_mul(1_000_000).saturating_add(ts.tv_nsec as u64 / 1000)
+    }
+    fn mark(&mut self, phase: &'static str) {
+        if !self.enabled { return; }
+        let now = smoltcp::storage::experimental_payload::worker::trace_clock_us(std::time::Instant::now());
+        let cpu = Self::cpu_us();
+        if let Some((previous, start, start_cpu)) = self.previous.replace((phase, now, cpu)) {
+            let elapsed = now.saturating_sub(start);
+            if elapsed >= 3_000 {
+                eprintln!("SSD-REACTOR-TRACE phase={previous} start_us={start} end_us={now} wall_us={elapsed} cpu_us={}", cpu.saturating_sub(start_cpu));
+            }
+        }
+    }
+}
 impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
@@ -841,12 +886,16 @@ impl Reactor {
         let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
+        let mut trace = ReactorTrace::new();
         loop {
+            trace.mark("notify_clear");
             self.notify.clear();
+            trace.mark("lock");
             let mut replies = Vec::new();
             let mut new_inbound = Vec::new();
             let micros = {
                 let mut shared = self.shared.lock().map_err(|_| dead())?;
+                trace.mark("admission");
                 let Shared {
                     sockets, active, ..
                 } = &mut *shared;
@@ -926,13 +975,15 @@ impl Reactor {
                     }
                 }
 
+                trace.mark("cooperative_poll");
                 if batch_ingress_acks { self.dev.begin_ingress_ack_syscall_batch(); }
                 let progressed = matches!(
                     self.iface.poll_cooperative(qtcp_now(), &mut self.dev, sockets,
-                        || self.notify.app_waiters.load(Ordering::Acquire) != 0),
+                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready()),
                     PollResult::SocketStateChanged
                 );
                 if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
+                trace.mark("rx_service");
                 for i in (0..awaiting.len()).rev() {
                     let h = awaiting[i];
                     if sockets.get::<Socket>(h).experimental_rx_storage_failed(){return Err(io::Error::other("experimental RX storage worker failed"));}
@@ -958,9 +1009,13 @@ impl Reactor {
                         _ => (),
                     }
                 }
+                // Clear before servicing; a concurrent later completion
+                // sets the flag again and interrupts the next cooperative pass.
+                let storage_read_ready = self.notify.take_storage_read_ready();
                 let mut retired = Vec::new();
                 for (&h, rec) in active.iter_mut() {
                     let s = sockets.get_mut::<Socket>(h);
+                    if storage_read_ready { s.service_experimental_tx(); }
                     s.service_experimental_rx(qtcp_now());
                     if rec.dial_reply.as_ref().is_some_and(|r|!r.is_closed())
                         && matches!(s.state(),State::Established|State::CloseWait)
@@ -976,12 +1031,14 @@ impl Reactor {
                     }
                     rec.notify_socket(s);
                 }
+                trace.mark("egress");
                 let app_waiting = self.notify.app_waiters.load(Ordering::Acquire) != 0;
                 let flushed = !app_waiting && matches!(
                     self.iface
                         .poll_egress(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
                 );
+                trace.mark("schedule_unlock");
                 for h in retired {
                     sockets.remove(h);
                     active.remove(&h);
@@ -1010,6 +1067,7 @@ impl Reactor {
                     }
                 }
             };
+            trace.mark("stats");
             if native_gso_stats && stat_at.elapsed().as_secs() >= 1 {
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|
@@ -1032,6 +1090,7 @@ impl Reactor {
                 }
                 stat_at = std::time::Instant::now();
             }
+            trace.mark("publish");
             // Deliver outside the lock: a canceled receiver can drop a stream.
             for (reply, value) in replies {
                 publish_reply(reply,value);
@@ -1040,6 +1099,7 @@ impl Reactor {
                 if let Err(e)=self.accepted.send(stream) {e.0.cancel_unclaimed();}
             }
 
+            trace.mark("yield_or_prepare");
             // Do not sleep through an already-due send after a pass
             // that made progress; yield the socket lock to the app instead.
             if micros == 0 {
@@ -1062,6 +1122,7 @@ impl Reactor {
                 tv_sec: 0,
                 tv_nsec: (micros * 1000) as _,
             };
+            trace.mark("ppoll");
             let rc = unsafe {
                 libc::ppoll(
                     watched.as_mut_ptr(),
@@ -1070,6 +1131,7 @@ impl Reactor {
                     std::ptr::null(),
                 )
             };
+            trace.mark("poll_return");
             if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted {

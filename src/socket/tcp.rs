@@ -2341,6 +2341,20 @@ impl<'a> Socket<'a> {
             if q.failed(){self.abort();}
         }
     }
+    /// Drain storage completions outside the packet dispatch loop as well.
+    /// This preserves the same socket accounting and failure semantics.
+    #[cfg(feature = "std")]
+    pub fn service_experimental_tx(&mut self) {
+        if self.experimental_tiered_tx.is_some() && self.state.payload_tx(){
+            let emitted=(self.tx_sent_frontier()-self.local_seq_no).min(self.tx_queued());
+            let rtt=self.rtte.have_measurement.then_some(self.rtte.srtt as u64);
+            let q=self.experimental_tiered_tx.as_mut().unwrap();
+            let before=q.room();q.service(emitted,rtt);
+            #[cfg(feature = "async")]
+            if q.room()>before {self.tx_waker.wake();}
+            if q.failed(){self.abort();}
+        }
+    }
     #[inline]
     fn rx_reserve_experimental(&mut self,offset:usize,len:usize)->bool{
         #[cfg(feature = "std")]
@@ -5549,15 +5563,7 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
         #[cfg(feature = "std")]
-        if self.experimental_tiered_tx.is_some() && self.state.payload_tx(){
-            let emitted=(self.tx_sent_frontier()-self.local_seq_no).min(self.tx_queued());
-            let rtt=self.rtte.have_measurement.then_some(self.rtte.srtt as u64);
-            let q=self.experimental_tiered_tx.as_mut().unwrap();
-            let before=q.room();q.service(emitted,rtt);
-            #[cfg(feature = "async")]
-            if q.room()>before {self.tx_waker.wake();}
-            if q.failed(){self.abort();}
-        }
+        self.service_experimental_tx();
         #[cfg(feature = "std")]
         let storage_wait=self.experimental_tiered_tx.as_ref().is_some_and(|q|q.waiting()) && self.state.payload_tx();
         #[cfg(not(feature = "std"))]

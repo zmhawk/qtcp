@@ -836,3 +836,97 @@ SACK integration 3 each; no_std with/without alloc checks passed.
 The regression checks monotonic ordering of trace stamps. Four
 Linux H2 SHA checks passed. Sandbox namespaces and payloads reclaimed,
 host physical-device sampler stopped, no production/main changes.
+
+### Correlating the storage completion with reactor work
+
+`QTCP_LAB_REACTOR_TRACE=1` adds coarse per-phase wall and
+thread-CPU timings for >=3 ms spans in the hosted reactor. The
+previous read trace now includes common process-monotonic
+completion publication/dequeue timestamps, demand start, and
+consumer thread name. Thread CPU time excludes time blocked or
+descheduled; the difference is not necessarily pure runqueue wait.
+
+Same QD4 mode-2 dual-direct configuration. Four 256 MiB H2 arms,
+trace off/on in seed 9271 and on/off in seed 9272; full SHA passed.
+For actual demand intervals overlapping >=10 ms between completion
+publication and consumption, correlate the intersection with the
+reactor spans (server/client use separate origins):
+
+| Seed / direction | Completion wait ms | Cooperative poll overlap ms |
+| --- | ---: | ---: |
+| 9271 TX | 198.681 | 187.428 |
+| 9271 RX | 444.279 | 442.708 |
+| 9272 TX | 114.081 | 113.837 |
+| 9272 RX | 204.626 | 202.598 |
+| Total | 961.667 | 946.571 |
+
+98.4% of these long post-completion demand waits occurred during
+`poll_cooperative`, which previously yielded only for application
+lock waiters. Largest RX post-completion wait 185.713 ms fell
+within a 194.571 ms cooperative pass (80.991 ms on-CPU). Another
+RX wait 79.491 ms overlapped an 89.823 ms pass (81.591 ms on-CPU).
+The TX 115.697 ms example occurred within a 129.206 ms pass
+(107.301 ms on-CPU). There was no evidence that the disk
+scheduler queue itself was responsible for these waits.
+
+### Read-completion-aware cooperative yield
+
+`QTCP_LAB_STORAGE_YIELD_ON_READ=1` is an opt-in hosted
+experiment. Workers distinguish published read completions from
+other notifications. The reactor maintains a separate atomic
+read-ready flag, independent of eventfd coalescing. Existing
+cooperative packet polling checks that flag alongside the
+application-waiter condition, yielding after actual packet work
+instead of continuing to drain the ingress queue indefinitely.
+Before servicing the active sockets the flag is atomically
+cleared; read completions posted concurrently can set it again.
+RX service and explicit TX storage service then consume ready
+completions with existing socket accounting, without changing
+normal retransmission/ACK semantics. Non-read completions retain
+their original wake behavior; option off remains the control.
+
+Same binary and both traces enabled throughout this first
+confirmation: 256 MiB SHA-verified bodies, 300ms RTT/10% loss/
+5ms jitter/1% reorder; seed 9271 off/on and 9272 on/off.
+
+| Seed | Body Mbit/s off/on | Full Mbit/s off/on | Pair CPU s/GiB off/on | TX demand wait s off/on | RX cold-head wait s off/on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9271 | 386.02 / 425.14 | 286.82 / 287.53 | 28.97 / 25.89 | 1.024 / .645 | .868 / .427 |
+| 9272 | 390.27 / 415.46 | 289.66 / 282.34 | 29.13 / 27.49 | .833 / .726 | 1.113 / .652 |
+
+Largest observed post-completion demand wait in each seed fell
+from 126.06/85.25 ms to 10.71/6.27 ms. The sum of post-completion
+demand intervals >=10 ms fell from ~791 ms to ~11 ms; measured
+overlap with long cooperative poll spans fell from ~768 ms to
+zero. This directly addresses the observed scheduling dependency.
+It does not eliminate remaining file call latency or establish
+gigabit throughput. Larger no-trace confirmation follows below.
+Native full 1109 passed/3 ignored, hosted defaults and irrevocable
+SACK integration 3 each, no_std both profiles; added independent
+serial/parallel tests that read notification follows published
+completion and other outcomes are distinguished.
+
+#### 1 GiB confirmation without trace logging
+
+Identical binary and QD4/direct/1 MiB TX/64 KiB RX settings; both
+trace options disabled, 1 GiB SHA per arm, seed 9271 off/on and
+9272 on/off. All four verified. 10s-to-end is the body interval
+after the first ten seconds, not the full 60-second steady gate.
+
+| Seed | Body Mbit/s off/on | 10s-to-end Mbit/s off/on | Full Mbit/s off/on | Pair CPU s/GiB off/on | TX wait s off/on | RX wait s off/on |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9271 | 391.21 / 401.88 | 409.74 / 411.85 | 360.09 / 355.52 | 29.60 / 28.47 | 3.845 / 2.729 | 4.558 / 2.433 |
+| 9272 | 380.09 / 377.51 | 409.14 / 404.23 | 345.24 / 349.05 | 30.46 / 30.10 | 3.667 / 2.681 | 4.022 / 2.735 |
+
+TX maximum actual demand wait 151.17/113.59 ms off and
+98.33/38.95 ms on. RX maximum 185.46/276.73 ms off and
+67.95/113.02 ms on. These include guest file-call latency,
+unlike the post-completion-only metric. Physical SSD mean busy
+34–41%, mean QD 3.58–4.48, no swapout. This confirms substantial
+reduction in actual read wait per GiB but **not a consistent
+long-flow goodput increase**. Keep the yield option experimental;
+residual file-call stalls and shared CPU remain to be investigated.
+No claim that sustained bandwidth is saturated. All 12 isolated
+H2 arms across correlation/short/no-trace confirmation verified;
+the namespaces, transient payloads and host sampler were cleaned.
+No production/main changes.

@@ -76,6 +76,11 @@ pub enum Outcome {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(u64);
+/// Process-wide monotonic trace origin shared with the hosted reactor.
+pub fn trace_clock_us(at: Instant) -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    at.saturating_duration_since(*ORIGIN.get_or_init(|| at)).as_micros().min(u64::MAX as u128) as u64
+}
 /// Opt-in observation across the asynchronous read path. Stamps use one
 /// process monotonic clock. No tracing or logging occurs in the normal mode.
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +88,11 @@ pub struct ReadTrace {
     stamps: [Instant; 9],
 }
 impl ReadTrace {
-    fn new() -> Self { Self { stamps: [Instant::now(); 9] } }
+    fn new() -> Self {
+        let now = Instant::now();
+        trace_clock_us(now);
+        Self { stamps: [now; 9] }
+    }
     fn mark(&mut self, stage: usize) { self.stamps[stage] = Instant::now(); }
     fn us(d: std::time::Duration) -> u64 { d.as_micros().min(u64::MAX as u128) as u64 }
     /// The nine stamps are submit, coordinator received, dispatch,
@@ -107,7 +116,11 @@ impl ReadTrace {
             });
             (before, parts)
         });
-        eprintln!("SSD-READ-TRACE side={side} id={id:?} block={start} total_us={elapsed} stages_us={all:?} demand_us={waited:?} demand_parts={during:?}");
+        let published = trace_clock_us(self.stamps[7]);
+        let dequeued = trace_clock_us(self.stamps[8]);
+        let demand_at = wait.map(trace_clock_us);
+        let thread = std::thread::current();
+        eprintln!("SSD-READ-TRACE side={side} id={id:?} block={start} total_us={elapsed} stages_us={all:?} demand_us={waited:?} demand_parts={during:?} published_us={published} dequeued_us={dequeued} demand_at_us={demand_at:?} consumer={}", thread.name().unwrap_or("unnamed"));
     }
 }
 #[derive(Debug)]
@@ -180,6 +193,15 @@ impl Worker {
         max: Pending,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::spawn_factory_read_notifying(factory, max, move |_| notify())
+    }
+    /// Like spawn_factory, but distinguish a queued read completion from
+    /// other wakeups. A read may have become demanded while in flight.
+    pub fn spawn_factory_read_notifying<B: Backend + Send + 'static>(
+        factory: impl FnOnce() -> io::Result<Store<B>> + Send + 'static,
+        max: Pending,
+        notify: impl Fn(bool) + Send + 'static,
+    ) -> io::Result<Self> {
         if max.ops == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -192,7 +214,7 @@ impl Worker {
             .spawn(move || {
                 let mut store=match factory(){
                     Ok(store)=>store,
-                    Err(_)=>{drop(rx);drop(complete_tx);notify();return}
+                    Err(_)=>{drop(rx);drop(complete_tx);notify(false);return}
                 };
                 while let Ok(Request { id, op, charge, .. }) = rx.recv() {
                     peak.store(1,Ordering::Relaxed);
@@ -261,6 +283,7 @@ impl Worker {
                             result: store.release(extent),
                         },
                     };
+                    let read = matches!(&outcome, Outcome::Read {..} | Outcome::Selected {..});
                     if complete_tx
                         .send(Completion {
                             id,
@@ -272,7 +295,7 @@ impl Worker {
                     {
                         break; // caller/connection is gone
                     }
-                    notify();
+                    notify(read);
                 }
             })?;
         Ok(Self {
@@ -301,6 +324,14 @@ impl Worker {
         notify:impl Fn()+Send+'static,
     )->io::Result<Self>{
         parallel::spawn(factory,max,lanes,read_first,notify)
+    }
+    #[cfg(unix)]
+    pub fn spawn_parallel_file_factory_read_notifying(
+        factory:impl FnOnce()->io::Result<Store<super::FileBackend>>+Send+'static,
+        max:Pending, lanes:usize, read_first:bool,
+        notify:impl Fn(bool)+Send+'static,
+    )->io::Result<Self>{
+        parallel::spawn_read_notifying(factory,max,lanes,read_first,notify)
     }
 
     pub fn max_pending(&self) -> Pending {self.max}
@@ -401,6 +432,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_notification_follows_publication_and_distinguishes_write() {
+        let (tx, rx) = mpsc::channel();
+        let mut w = Worker::spawn_factory_read_notifying(
+            || Ok(Store::new(RamBackend::new(16).unwrap())),
+            Pending { ops: 2, bytes: 16 }, move |read| { tx.send(read).unwrap(); },
+        ).unwrap();
+        w.try_submit(Operation::Spill { data: Arc::from(&b"abcdefgh"[..]) }).unwrap();
+        assert!(!rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        let c = w.try_complete().unwrap();
+        let Outcome::Spilled { result: Ok(extent), .. } = c.outcome else { panic!("spill"); };
+        w.try_submit(Operation::Read { extent, offset: 0, len: 8 }).unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        assert!(matches!(w.try_complete().unwrap().outcome, Outcome::Read { result: Ok(data), .. } if data == b"abcdefgh"));
+    }
     #[test]
     fn pending_counts_include_ready_completions_and_rejected_ops_keep_data() {
         let mut w = Worker::spawn(

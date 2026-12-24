@@ -340,6 +340,19 @@ where
     F: FnOnce() -> io::Result<Store<FileBackend>> + Send + 'static,
     N: Fn() + Send + 'static,
 {
+    spawn_read_notifying(factory, max, lanes, read_first, move |_| notify())
+}
+pub(super) fn spawn_read_notifying<F, N>(
+    factory: F,
+    max: Pending,
+    lanes: usize,
+    read_first: bool,
+    notify: N,
+) -> io::Result<Worker>
+where
+    F: FnOnce() -> io::Result<Store<FileBackend>> + Send + 'static,
+    N: Fn(bool) + Send + 'static,
+{
     spawn_inner(
         factory,
         max,
@@ -360,7 +373,7 @@ fn spawn_inner<F, N>(
 ) -> io::Result<Worker>
 where
     F: FnOnce() -> io::Result<Store<FileBackend>> + Send + 'static,
-    N: Fn() + Send + 'static,
+    N: Fn(bool) + Send + 'static,
 {
     if lanes == 0 || lanes > max.ops {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -382,7 +395,7 @@ where
                 Err(_) => {
                     drop(rx);
                     drop(complete_tx);
-                    notify();
+                    notify(false);
                     return;
                 }
             };
@@ -393,7 +406,7 @@ where
                     Err(_) => {
                         drop(rx);
                         drop(complete_tx);
-                        notify();
+                        notify(false);
                         return;
                     }
                 };
@@ -434,7 +447,7 @@ where
                 if result.is_err() {
                     drop(rx);
                     drop(complete_tx);
-                    notify();
+                    notify(false);
                     return;
                 }
                 senders.push(job_tx);
@@ -447,10 +460,11 @@ where
                 if let Some(t) = &mut c.read_trace {
                     t.mark(7);
                 }
+                let read = matches!(&c.outcome, Outcome::Read { .. } | Outcome::Selected { .. });
                 if complete_tx.send(c).is_err() {
                     return false;
                 }
-                notify();
+                notify(read);
                 true
             };
             'worker: loop {
@@ -513,7 +527,7 @@ where
             // This store is transient; no later connection can reuse the file.
             drop(rx);
             drop(complete_tx);
-            notify();
+            notify(false);
         })?;
     Ok(Worker {
         requests: RequestChannel::Parallel(tx),
@@ -611,6 +625,39 @@ mod tests {
         assert_eq!(select_ready(&store, &pending, &busy, true, true), Some(0));
     }
     #[test]
+    fn read_notification_is_queued_after_completion() {
+        let file_path = path();
+        let (tx, rx) = mpsc::channel();
+        let mut w = spawn_read_notifying(
+            move || FileBackend::create(&file_path, 16).map(Store::new),
+            Pending { ops: 4, bytes: 32 },
+            2,
+            false,
+            move |read| {
+                let _ = tx.send(read);
+            },
+        )
+        .unwrap();
+        spill(&mut w, b"abcdefgh");
+        assert!(!rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        let Outcome::Spilled {
+            result: Ok(extent), ..
+        } = w.try_complete().unwrap().outcome
+        else {
+            panic!("spill");
+        };
+        w.try_submit(Operation::Read {
+            extent,
+            offset: 0,
+            len: 8,
+        })
+        .unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        assert!(
+            matches!(w.try_complete().unwrap().outcome, Outcome::Read { result: Ok(data), .. } if data == b"abcdefgh")
+        );
+    }
+    #[test]
     fn traced_file_read_stamps_are_ordered() {
         let file_path = path();
         let mut w = spawn(
@@ -655,7 +702,7 @@ mod tests {
             Pending { ops: 4, bytes: 32 },
             2,
             false,
-            || {},
+            |_| {},
             Some(hook),
         )
         .unwrap();
