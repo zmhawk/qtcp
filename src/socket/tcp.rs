@@ -5851,7 +5851,8 @@ impl<'a> Socket<'a> {
             if recovered {crate::rx_trace::event('F',seq,payload_len,0);}
             // Counting all assembler ranges is diagnostic work, and must
             // not run on every ingress packet with tracing disabled.
-            crate::rx_trace::event('I',seq,payload_len,self.assembler.iter_data().count());
+            let ranges = if crate::rx_trace::detail_enabled() { self.assembler.iter_data().count() } else { 0 };
+            crate::rx_trace::event('I',seq,payload_len,ranges);
         }
         if contig_len != 0 {
             // Enqueue the contiguous data octets in front of the buffer.
