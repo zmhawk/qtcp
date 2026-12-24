@@ -1062,6 +1062,12 @@ macro_rules! dispatch_tx_payload {
     }};
 }
 
+/// Causes of failed FEC source lookups. A known cold source is different
+/// from an actual hole but cannot be used without asynchronous I/O.
+#[cfg(feature = "repair-fec-experiment")]
+#[derive(Clone, Copy, Debug)]
+enum FecSourceMiss { Invalid, Gap, Nonresident }
+
 /// Per-live-connection absolute send coordinate. Never derive a 64-bit
 /// stream offset from the ISN alone (it aliases after 4 GiB).
 #[cfg(feature = "repair-fec-experiment")]
@@ -5819,17 +5825,21 @@ impl<'a> Socket<'a> {
                     .is_some_and(|m| m.renegable_replay_on_rto))
     }
 
-    #[cfg(feature = "repair-fec-experiment")]
+    #[cfg(all(feature = "repair-fec-experiment", test))]
     fn fec_rx_source(&mut self, seq: TcpSeqNumber, len: usize) -> Option<alloc::vec::Vec<u8>> {
+        self.fec_rx_source_detailed(seq, len).ok()
+    }
+    #[cfg(feature = "repair-fec-experiment")]
+    fn fec_rx_source_detailed(&mut self, seq: TcpSeqNumber, len: usize) -> Result<alloc::vec::Vec<u8>, FecSourceMiss> {
         if !self.fec_sack_active() || self.rx_lifetime.finished || len == 0 {
-            return None;
+            return Err(FecSourceMiss::Invalid);
         }
         // Caller resolves the unwrapped stream position against this live
         // connection first. The ring itself fits in the TCP half-space.
-        let offset = usize::try_from(seq.0.wrapping_sub(self.remote_seq_no.0)).ok()?;
-        let end = offset.checked_add(len)?;
+        let offset = usize::try_from(seq.0.wrapping_sub(self.remote_seq_no.0)).map_err(|_| FecSourceMiss::Invalid)?;
+        let end = offset.checked_add(len).ok_or(FecSourceMiss::Invalid)?;
         if end > self.recv_capacity() {
-            return None;
+            return Err(FecSourceMiss::Invalid);
         }
         let queued = self.rx_len();
         let lo = offset.saturating_sub(queued);
@@ -5838,11 +5848,11 @@ impl<'a> Socket<'a> {
             let mut missing = false;
             self.assembler.visit_missing(lo, hi, |_, _| missing = true);
             if missing {
-                return None;
+                return Err(FecSourceMiss::Gap);
             }
         }
         if let Some(q) = &self.experimental_tiered_rx {
-            return q.copy_resident(offset, len);
+            return q.copy_resident(offset, len).ok_or(FecSourceMiss::Nonresident);
         }
         let mut bytes = alloc::vec![0; len];
         let allocated = queued.saturating_sub(offset).min(len);
@@ -5852,7 +5862,7 @@ impl<'a> Socket<'a> {
                 .read_allocated(offset, &mut bytes[..allocated])
                 != allocated
         {
-            return None;
+            return Err(FecSourceMiss::Invalid);
         }
         let mut copied = allocated;
         while copied < len {
@@ -5860,12 +5870,12 @@ impl<'a> Socket<'a> {
                 .rx_buffer
                 .get_unallocated(lo + copied - allocated, len - copied);
             if chunk.is_empty() {
-                return None;
+                return Err(FecSourceMiss::Invalid);
             }
             bytes[copied..copied + chunk.len()].copy_from_slice(chunk);
             copied += chunk.len();
         }
-        Some(bytes)
+        Ok(bytes)
     }
 
     /// Accept only the still-missing part of an authenticated repair.

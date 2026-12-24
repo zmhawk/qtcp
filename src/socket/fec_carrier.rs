@@ -55,6 +55,9 @@ pub(super) struct Carrier {
     scheduling_counts: [u64; 9],
     scheduling_us: [u64; 9],
     last_scheduling: Option<(Instant, usize)>,
+    // Attempt counts, repeated lookups can reference the same source.
+    // available, consumed, missing gap, known nonresident, invalid
+    source_lookups: [u64; 5],
 }
 impl core::fmt::Debug for Carrier {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -88,6 +91,7 @@ impl Carrier {
             scheduling_counts: [0; 9],
             scheduling_us: [0; 9],
             last_scheduling: None,
+            source_lookups: [0; 5],
         }
     }
     pub(super) fn reset(&mut self) {
@@ -102,6 +106,7 @@ impl Carrier {
         self.scheduling_counts = [0; 9];
         self.scheduling_us = [0; 9];
         self.last_scheduling = None;
+        self.source_lookups = [0; 5];
     }
     pub(super) fn start(&mut self, tx: TcpSeqNumber, rx: TcpSeqNumber) {
         self.reset();
@@ -204,6 +209,20 @@ impl Socket<'_> {
         c.scheduling_counts[reason] = c.scheduling_counts[reason].saturating_add(1);
         c.last_scheduling = Some((now, reason));
     }
+    pub fn lab_fec_source_stats(&self) -> Option<[u64; 5]> {
+        self.fec_carrier.as_ref().map(|c| c.source_lookups)
+    }
+    fn fec_lookup_source(&mut self, consumed: u64, offset: u64, seq: TcpSeqNumber, len: usize, stats: &mut [u64; 5]) -> Option<Vec<u8>> {
+        if offset < consumed { stats[1] += 1; return None; }
+        match self.fec_rx_source_detailed(seq, len) {
+            Ok(bytes) => { stats[0] += 1; Some(bytes) },
+            Err(miss) => {
+                let index = match miss { FecSourceMiss::Gap => 2, FecSourceMiss::Nonresident => 3, FecSourceMiss::Invalid => 4 };
+                stats[index] += 1;
+                None
+            }
+        }
+    }
     pub fn lab_fec_carrier_stats(&self) -> Option<[u64; 5]> {
         self.fec_carrier.as_ref().map(|c| c.stats)
     }
@@ -247,10 +266,7 @@ impl Socket<'_> {
             let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
             let got =
                 c.rx.accept(cx.now().total_micros().max(0) as u64, frame, valid, |d| {
-                    if d.offset < consumed {
-                        return None;
-                    }
-                    self.fec_rx_source(seq(d.offset), usize::from(d.len))
+                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups)
                 })
                 .ok()?;
             c.stats[3] += 1;
@@ -291,10 +307,7 @@ impl Socket<'_> {
             let end = start.checked_add(len as u64)?;
             let got =
                 c.rx.refresh_range(cx.now().total_micros().max(0) as u64, start..end, |d| {
-                    if d.offset < consumed {
-                        return None;
-                    }
-                    self.fec_rx_source(seq(d.offset), usize::from(d.len))
+                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups)
                 })
                 .ok()?;
             let mut reply = None;
