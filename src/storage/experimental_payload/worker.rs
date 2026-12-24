@@ -86,14 +86,64 @@ pub fn trace_clock_us(at: Instant) -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub struct ReadTrace {
     stamps: [Instant; 9],
+    io_sample: Option<FileReadSample>,
+}
+#[derive(Clone, Copy, Debug)]
+struct FileReadSample {
+    start: Instant,
+    end: Instant,
+    tid: u64,
+    mono_start_ns: u64,
+    mono_end_ns: u64,
+    cpu_start_ns: u64,
+    cpu_end_ns: u64,
+}
+#[cfg(all(target_os = "linux", feature = "libc"))]
+#[allow(unsafe_code)]
+fn file_clock_ns(clock: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid writable timespec is passed to clock_gettime.
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 { return 0; }
+    (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+}
+#[cfg(all(target_os = "linux", feature = "libc"))]
+#[allow(unsafe_code)]
+fn file_thread_id() -> u64 {
+    // SAFETY: gettid takes no arguments and has no memory side effects.
+    unsafe { libc::syscall(libc::SYS_gettid) as u64 }
+}
+impl FileReadSample {
+    fn begin() -> Self {
+        let now = Instant::now();
+        #[cfg(all(target_os = "linux", feature = "libc"))]
+        let (tid, mono, cpu) = (file_thread_id(),
+            file_clock_ns(libc::CLOCK_MONOTONIC), file_clock_ns(libc::CLOCK_THREAD_CPUTIME_ID));
+        #[cfg(not(all(target_os = "linux", feature = "libc")))]
+        let (tid, mono, cpu) = (0, 0, 0);
+        Self { start: now, end: now, tid, mono_start_ns: mono, mono_end_ns: mono,
+            cpu_start_ns: cpu, cpu_end_ns: cpu }
+    }
+    fn finish(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "libc"))]
+        {
+            self.cpu_end_ns = file_clock_ns(libc::CLOCK_THREAD_CPUTIME_ID);
+            self.mono_end_ns = file_clock_ns(libc::CLOCK_MONOTONIC);
+        }
+        self.end = Instant::now();
+    }
 }
 impl ReadTrace {
     fn new() -> Self {
         let now = Instant::now();
         trace_clock_us(now);
-        Self { stamps: [now; 9] }
+        Self { stamps: [now; 9], io_sample: None }
     }
     fn mark(&mut self, stage: usize) { self.stamps[stage] = Instant::now(); }
+    fn file_call(&mut self, starting: bool) {
+        if starting { self.io_sample = Some(FileReadSample::begin()); }
+        else if let Some(sample) = &mut self.io_sample { sample.finish(); }
+    }
+
     fn us(d: std::time::Duration) -> u64 { d.as_micros().min(u64::MAX as u128) as u64 }
     /// The nine stamps are submit, coordinator received, dispatch,
     /// lane start, file read start/end, lane done, completion published,
@@ -120,7 +170,14 @@ impl ReadTrace {
         let dequeued = trace_clock_us(self.stamps[8]);
         let demand_at = wait.map(trace_clock_us);
         let thread = std::thread::current();
-        eprintln!("SSD-READ-TRACE side={side} id={id:?} block={start} total_us={elapsed} stages_us={all:?} demand_us={waited:?} demand_parts={during:?} published_us={published} dequeued_us={dequeued} demand_at_us={demand_at:?} consumer={}", thread.name().unwrap_or("unnamed"));
+        let sample = self.io_sample.map(|io| (
+            io.tid, io.mono_start_ns, io.mono_end_ns,
+            Self::us(io.start.saturating_duration_since(self.stamps[4])),
+            Self::us(io.end.saturating_duration_since(io.start)),
+            io.cpu_end_ns.saturating_sub(io.cpu_start_ns) / 1000,
+            Self::us(self.stamps[5].saturating_duration_since(io.end)),
+        ));
+        eprintln!("SSD-READ-TRACE side={side} id={id:?} block={start} total_us={elapsed} stages_us={all:?} demand_us={waited:?} demand_parts={during:?} published_us={published} dequeued_us={dequeued} demand_at_us={demand_at:?} consumer={} io_sample={sample:?}", thread.name().unwrap_or("unnamed"));
     }
 }
 #[derive(Debug)]

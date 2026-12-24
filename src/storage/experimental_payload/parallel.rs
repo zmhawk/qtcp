@@ -200,7 +200,11 @@ fn read(
     if let Some(t) = trace {
         t.mark(4);
     }
-    let result = file.read_positioned(offset, &mut out);
+    let result = file.read_positioned(offset, &mut out, |starting| {
+        if let Some(t) = trace {
+            t.file_call(starting);
+        }
+    });
     if let Some(t) = trace {
         t.mark(5);
     }
@@ -686,6 +690,14 @@ mod tests {
         assert!(matches!(c.outcome, Outcome::Read { result: Ok(data), .. } if data == b"abcdefgh"));
         let t = c.read_trace.unwrap();
         assert!(t.stamps.windows(2).all(|x| x[0] <= x[1]));
+        let io = t.io_sample.expect("positioned read observed");
+        assert!(t.stamps[4] <= io.start && io.start <= io.end && io.end <= t.stamps[5]);
+        #[cfg(all(target_os = "linux", feature = "libc"))]
+        {
+            assert!(io.tid != 0);
+            assert!(io.mono_start_ns <= io.mono_end_ns);
+            assert!(io.cpu_start_ns <= io.cpu_end_ns);
+        }
     }
     #[test]
     fn two_file_lanes_really_overlap_without_shared_cursor() {

@@ -145,15 +145,23 @@ impl FileBackend {
             self.file.write_all_at(aligned,offset)
         } else { self.file.write_all_at(data,offset) }
     }
-    fn read_positioned(&mut self, offset:u64, out:&mut [u8])->io::Result<()> {
+    fn read_positioned(&mut self, offset:u64, out:&mut [u8],mut observe:impl FnMut(bool))->io::Result<()> {
         use std::os::unix::fs::FileExt;
         self.check_range(offset,out.len())?;
         if self.direct {
             let aligned=Self::aligned_scratch(&mut self.scratch,out.len())?;
-            self.file.read_exact_at(aligned,offset)?;
+            observe(true);
+            let result=self.file.read_exact_at(aligned,offset);
+            observe(false);
+            result?;
             out.copy_from_slice(aligned);
             Ok(())
-        } else { self.file.read_exact_at(out,offset) }
+        } else {
+            observe(true);
+            let result=self.file.read_exact_at(out,offset);
+            observe(false);
+            result
+        }
     }
     fn check_range(&self, offset: u64, len: usize) -> io::Result<()> {
         if self.direct && (offset%4096!=0 || len%4096!=0){

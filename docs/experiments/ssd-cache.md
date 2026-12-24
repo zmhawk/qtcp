@@ -930,3 +930,96 @@ No claim that sustained bandwidth is saturated. All 12 isolated
 H2 arms across correlation/short/no-trace confirmation verified;
 the namespaces, transient payloads and host sampler were cleaned.
 No production/main changes.
+
+### Exact file-read call and guest scheduler correlation
+
+With storage read tracing active, the lane now also stamps the
+actual positional `read_exact_at` call, separately from aligned
+scratch preparation and the copy to the caller's buffer.
+`io_sample` contains Linux thread ID, CLOCK_MONOTONIC start/end
+nanoseconds, pre-call wall microseconds, call wall microseconds,
+thread CPU microseconds, and post-call wall microseconds. Kernel
+clocks are diagnostic only and the existing no-trace path does
+not call them. The syscall wrapper may retry a short read; the
+measured window includes those calls.
+
+In an isolated temporary guest ftrace instance with the monotonic
+clock, filter sched_switch and sched_wakeup to qtcp file-lane
+threads. The 2-vCPU Sandbox kernel already had schedstats and
+delayacct off; no global setting was changed. Correlate each
+same-thread call window with switch-out, wakeup, and switch-in:
+off CPU while blocked before wakeup vs runnable but not scheduled.
+No trace buffer overruns/drops (142,890 records read); the
+instance was deleted. Same dual-direct mode 2/QD4 with read-ready
+yield, 300 ms RTT/10% loss/5 ms jitter/1% reorder, two 256 MiB
+SHA arms seed 9271/9272, body 408.84/375.53 Mbit/s.
+
+| Whole file call >=10ms | Calls | Wall ms | Guest blocked ms | Guest runnable wait ms | Thread CPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9271 TX | 26 | 311.60 | 289.42 | 15.66 | 6.52 |
+| 9271 RX | 35 | 575.95 | 501.55 | 67.73 | 4.98 |
+| 9272 TX | 17 | 206.95 | 177.51 | 20.73 | 7.03 |
+| 9272 RX | 21 | 340.81 | 315.15 | 21.43 | 4.21 |
+| Total | 99 | 1435.31 | 1283.62 | 125.55 | 22.73 |
+
+About 89.4% of those whole-call durations were guest blocked,
+8.7% runnable wait, 1.6% on CPU and a small residual due to
+clock/sampling resolution. These are slow file calls, not
+necessarily the time that all calls were actively demanded.
+Subset where actual demand >=10 ms and whole call >=10 ms:
+20 calls, 297.60 ms whole-call summed; blocked 237.04 ms,
+runnable 50.08 ms, CPU 7.13 ms (minor residual). Several RX
+lanes had almost synchronous ~32 ms blocked intervals. This
+rules out guest CPU run-queue waiting as the dominant source
+in these traces; blocked time is not automatically the
+physical media service time.
+
+### Guest virtual block request latency
+
+Sandbox virtual disk: virtio-scsi-single, dedicated I/O thread,
+local-lvm, guest I/O scheduler none. A second isolated ftrace
+instance captured read-only block_bio_queue/complete,
+block_rq_insert/issue/complete for the test guest's disk. The
+trace was written to a private bounded tmpfs file during tests,
+then copied after completion; no global config change.
+Two 256 MiB same dual-direct/yield-on arms passed SHA; body
+362.29/386.44 Mbit/s. No trace drops/overruns. Matched 8,086
+issue/complete pairs unambiguously by device, operation, sector
+and sector count, with no overlapping duplicates or unpaired
+requests (7,602 bio-queue events, some requests split into
+multiple transfers; no insert/bio-complete events emitted).
+
+| Guest request issue-to-complete | Latency ms |
+| --- | ---: |
+| Mean | 2.392 |
+| P50 | 1.219 |
+| P95 | 7.516 |
+| P99 | 12.116 |
+| Maximum | 72.655 |
+
+158 requests >=10 ms, 5 >=50 ms. Correlating read-call thread
+ID and monotonic interval with bio and issued sector ranges:
+143 matched file calls >=10 ms accumulated 2135.02 ms in
+whole-call latency; outstanding request union accounted for
+1875.98 ms (87.9%); first bio-to-first-issue aggregate 38.32 ms.
+For the longest 1 MiB call 74.63 ms, two split device requests
+were outstanding for 72.66 ms, first bio-to-issue 0.075 ms.
+The next 68.73 ms file call spent 67.94 ms with an issued
+device request outstanding. Thus the major residual is AFTER
+guest request issue, not user-space I/O queue or guest read
+worker CPU scheduling. Host physical SSD one-second samples
+mean busy 38.04/35.83%, mean sampled await 3.60/1.63ms, maximum
+one-second sampled await 11.38/2.06ms. Physical request-specific
+latency was not correlated; guest completion includes virtio,
+host scheduling/block path, storage and guest completion
+interrupt handling. Do not attribute the tail solely to SSD
+media or claim host I/O-thread saturation.
+
+Native full 1109 passed/3 ignored; hosted defaults and
+irrevocable SACK 3 each; no_std alloc/noalloc passed. All four
+Linux H2 checksums verified. Both temporary kernel trace
+instances, tmpfs capture, isolated networking and transient
+payloads reclaimed; read-only host monitoring stopped. Main
+and production untouched. The diagnostic supports focusing on
+latency hiding/read dependency and the virtual block path,
+rather than further increasing worker concurrency by default.
