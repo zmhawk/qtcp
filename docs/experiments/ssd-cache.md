@@ -667,3 +667,43 @@ or assert gigabit capacity without actual full-rate measurement.
 All eight arms SHA verified; test queue, isolated namespaces and
 PVE sampler stopped, payload directory reclaimed, no production
 changes. Raw host/guest logs retained for later comparison.
+
+### Experimental parallel positioned file lanes
+
+The protocol reactor and its pending operation/byte accounting are
+unchanged. An optional per-connection file coordinator owns the sole
+extent allocator and publication state. Independent worker lanes use
+cloned file descriptors with positional read/write operations and
+separate aligned scratch, so they can perform actual I/O concurrently.
+No seek cursor is shared. Submission remains FIFO at the coordinator:
+a release cannot overtake an active operation for the same extent, nor
+can a later allocation overtake that release. A spill reserves first,
+publishes only after successful write, and reclaims an unpublished
+reservation on failure while returning the user's original data.
+Out-of-order completions retain their original request identities.
+Cold reads are allowed only against a published validated extent.
+Caller-disconnect closes the unlinked transient file after the
+outstanding lane operations return.
+
+Experimental hosted options:
+- `QTCP_LAB_TIERED_TX_IO_CONCURRENCY` and
+  `QTCP_LAB_TIERED_RX_IO_CONCURRENCY` explicitly select the parallel
+  coordinator (including 1 for the same-coordinator serial-lane
+  control). Omit them to preserve the previous single worker.
+- `QTCP_LAB_TIERED_TX_IO_OPS/IO_KIB` remain the outstanding operation
+  count and byte quota. RX now also supports
+  `QTCP_LAB_TIERED_RX_IO_OPS/IO_KIB` with the former defaults unchanged.
+  Pending limits include unconsumed completions, and the requested
+  lanes must fit the configured operation quota.
+- `io_execution_peak` logs actually overlapping lane execution per
+  socket side, not the physical device's kernel queue depth.
+
+Native targeted tests force two file lanes to overlap, verify distinct
+payloads, ordered read/release/reallocation and stale identity rejection,
+and failed direct-alignment spill rollback. Native full suite 1104
+passed/3 ignored, hosted defaults and irrevocable-SACK integration
+3 each, no_std alloc/nonalloc checks. Linux cross release built; 64 MiB
+200 Mbit/s target direct both endpoints, four lanes, full SHA passed
+and the receiver reported actual peak 4. The high-rate paired
+concurrency sweep is in progress; no throughput claim yet. The
+experimental branch remains local.

@@ -177,11 +177,14 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     let pending_ops=number("QTCP_LAB_TIERED_TX_IO_OPS",4)?;
     let direct=std::env::var("QTCP_LAB_TIERED_TX_DIRECT").as_deref()==Ok("1");
     if direct && (block%4096!=0 || capacity%4096!=0){return Err(io::Error::other("direct storage requires 4 KiB alignment"))}
-    let worker=Worker::spawn_factory(move || {
+    let factory=move || {
         let backend=if direct {FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
         backend.map(Store::new)
-    },
-        Pending{ops:pending_ops,bytes:pending_bytes},move||notify.wake())?;
+    };
+    let max=Pending{ops:pending_ops,bytes:pending_bytes};
+    let worker=if std::env::var_os("QTCP_LAB_TIERED_TX_IO_CONCURRENCY").is_some(){
+        Worker::spawn_parallel_file_factory(factory,max,number("QTCP_LAB_TIERED_TX_IO_CONCURRENCY",1)?,move||notify.wake())?
+    }else{Worker::spawn_factory(factory,max,move||notify.wake())?};
     let mut q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
     q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
     q.set_prime(std::env::var("QTCP_LAB_TIERED_TX_PRIME").as_deref()==Ok("1"));
@@ -214,10 +217,17 @@ fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     let direct=std::env::var("QTCP_LAB_TIERED_RX_DIRECT").as_deref()==Ok("1");
     if direct && (block%4096!=0||capacity%4096!=0){return Err(io::Error::other("RX direct storage requires 4 KiB alignment"))}
     let notify=notify.clone();
-    let worker=Worker::spawn_factory(move||{
+    let pending_ops=number("QTCP_LAB_TIERED_RX_IO_OPS",4)?;
+    let default_kib=block.checked_mul(pending_ops).ok_or(io::ErrorKind::InvalidInput)?/1024;
+    let pending_bytes=number("QTCP_LAB_TIERED_RX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let factory=move||{
         let b=if direct{FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
         b.map(Store::new)
-    },Pending{ops:4,bytes:block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?},move||notify.wake())?;
+    };
+    let max=Pending{ops:pending_ops,bytes:pending_bytes};
+    let worker=if std::env::var_os("QTCP_LAB_TIERED_RX_IO_CONCURRENCY").is_some(){
+        Worker::spawn_parallel_file_factory(factory,max,number("QTCP_LAB_TIERED_RX_IO_CONCURRENCY",1)?,move||notify.wake())?
+    }else{Worker::spawn_factory(factory,max,move||notify.wake())?};
     let mut q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
     q.set_read_ahead(number("QTCP_LAB_TIERED_RX_READ_AHEAD_KIB",block/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?)?;
     q.set_spill_ahead(number("QTCP_LAB_TIERED_RX_SPILL_AHEAD",1)?)?;
@@ -1013,9 +1023,9 @@ impl Reactor {
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                         if storage_stats {
-                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?}",
+                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?} io_execution_peak={:?}",
                                 s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),
-                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats(),s.experimental_tiered_rx_stats());
+                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats(),s.experimental_tiered_rx_stats(),s.experimental_storage_execution_peak());
                         }
                     }
                 }

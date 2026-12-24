@@ -130,6 +130,31 @@ impl FileBackend {
         let skip=(4096-(scratch.as_ptr() as usize)%4096)%4096;
         Ok(&mut scratch[skip..skip+len])
     }
+    /// Each parallel lane owns its own aligned scratch. Positional I/O
+    /// never changes the shared open-file cursor of the cloned descriptor.
+    fn clone_for_positioned_io(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()?, capacity: self.capacity,
+            direct: self.direct, scratch: Vec::new() })
+    }
+    fn write_positioned(&mut self, offset:u64, data:&[u8])->io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.check_range(offset,data.len())?;
+        if self.direct {
+            let aligned=Self::aligned_scratch(&mut self.scratch,data.len())?;
+            aligned.copy_from_slice(data);
+            self.file.write_all_at(aligned,offset)
+        } else { self.file.write_all_at(data,offset) }
+    }
+    fn read_positioned(&mut self, offset:u64, out:&mut [u8])->io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.check_range(offset,out.len())?;
+        if self.direct {
+            let aligned=Self::aligned_scratch(&mut self.scratch,out.len())?;
+            self.file.read_exact_at(aligned,offset)?;
+            out.copy_from_slice(aligned);
+            Ok(())
+        } else { self.file.read_exact_at(out,offset) }
+    }
     fn check_range(&self, offset: u64, len: usize) -> io::Result<()> {
         if self.direct && (offset%4096!=0 || len%4096!=0){
             return Err(io::Error::new(io::ErrorKind::InvalidInput,"unaligned direct extent"));

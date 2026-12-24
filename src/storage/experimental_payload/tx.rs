@@ -302,6 +302,7 @@ impl TxQueue {
     pub fn set_prime(&mut self, enable: bool) {
         self.prime = enable;
     }
+    pub fn execution_peak(&self)->usize{self.worker.execution_peak()}
     pub fn io_stats(&self) -> [u64; 7] {
         self.io_stats
     }

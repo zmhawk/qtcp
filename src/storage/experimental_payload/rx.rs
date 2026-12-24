@@ -113,6 +113,7 @@ impl RxQueue {
             && self.reads.is_empty()
             && !self.failed
     }
+    pub fn execution_peak(&self)->usize{self.worker.execution_peak()}
     pub fn stats(&self) -> [u64; 6] {
         [
             self.ready as u64,

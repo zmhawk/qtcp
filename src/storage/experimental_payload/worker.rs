@@ -5,7 +5,7 @@
 use super::{Backend, ExtentId, Store};
 use std::{
     io,
-    sync::{Arc, mpsc},
+    sync::{Arc, mpsc, atomic::{AtomicUsize, Ordering}},
 };
 
 #[derive(Debug)]
@@ -102,12 +102,21 @@ pub struct Pending {
     pub ops: usize,
     pub bytes: usize,
 }
+#[cfg(unix)]
+#[path="parallel.rs"]
+mod parallel;
+enum RequestChannel {
+    Serial(mpsc::SyncSender<Request>),
+    #[cfg(unix)]
+    Parallel(mpsc::Sender<parallel::Event>),
+}
 pub struct Worker {
-    requests: mpsc::SyncSender<Request>,
+    requests: RequestChannel,
     completions: mpsc::Receiver<Completion>,
     max: Pending,
     pending: Pending,
     next: u64,
+    execution_peak: Arc<AtomicUsize>,
 }
 impl Worker {
     pub fn spawn<B: Backend + Send + 'static>(store: Store<B>, max: Pending) -> io::Result<Self> {
@@ -136,6 +145,8 @@ impl Worker {
         }
         let (tx, rx) = mpsc::sync_channel::<Request>(max.ops);
         let (complete_tx, complete_rx) = mpsc::sync_channel(max.ops);
+        let execution_peak=Arc::new(AtomicUsize::new(0));
+        let peak=execution_peak.clone();
         std::thread::Builder::new()
             .name("qtcp-payload-io".into())
             .spawn(move || {
@@ -144,6 +155,7 @@ impl Worker {
                     Err(_)=>{drop(rx);drop(complete_tx);notify();return}
                 };
                 while let Ok(Request { id, op, charge }) = rx.recv() {
+                    peak.store(1,Ordering::Relaxed);
                     let outcome = match op {
                         Operation::Reserve { len } => Outcome::Reserved(store.reserve(len)),
                         Operation::Spill { data } => {
@@ -223,12 +235,28 @@ impl Worker {
                 }
             })?;
         Ok(Self {
-            requests: tx,
+            requests: RequestChannel::Serial(tx),
             completions: complete_rx,
             max,
             pending: Pending { ops: 0, bytes: 0 },
             next: 0,
+            execution_peak,
         })
+    }
+
+    /// Actual maximum concurrently executing lane requests, not the
+    /// pending queue depth. The serial worker reports one after doing I/O.
+    pub fn execution_peak(&self)->usize{self.execution_peak.load(Ordering::Relaxed)}
+
+    /// The coordinator retains sole ownership of extent allocation and
+    /// publication; independent file lanes execute positional I/O.
+    #[cfg(unix)]
+    pub fn spawn_parallel_file_factory(
+        factory:impl FnOnce()->io::Result<Store<super::FileBackend>>+Send+'static,
+        max:Pending, lanes:usize,
+        notify:impl Fn()+Send+'static,
+    )->io::Result<Self>{
+        parallel::spawn(factory,max,lanes,notify)
     }
 
     pub fn max_pending(&self) -> Pending {self.max}
@@ -251,16 +279,26 @@ impl Worker {
             return Err(SubmitError::Exhausted(op));
         };
         let id = RequestId(self.next);
-        match self.requests.try_send(Request { id, op, charge }) {
-            Ok(()) => {
-                self.next = next;
-                self.pending.ops += 1;
-                self.pending.bytes += charge;
-                Ok(id)
+        let req=Request{id,op,charge};
+        match &self.requests {
+            RequestChannel::Serial(tx)=>match tx.try_send(req){
+                Ok(())=>{},
+                Err(mpsc::TrySendError::Full(req))=>return Err(SubmitError::Full(req.op)),
+                Err(mpsc::TrySendError::Disconnected(req))=>return Err(SubmitError::Disconnected(req.op)),
+            },
+            #[cfg(unix)]
+            RequestChannel::Parallel(tx)=>{
+                // The caller's existing pending/byte budget bounds this
+                // event channel, including queued completions.
+                if let Err(mpsc::SendError(parallel::Event::Request(req)))=tx.send(parallel::Event::Request(req)){
+                    return Err(SubmitError::Disconnected(req.op))
+                }
             }
-            Err(mpsc::TrySendError::Full(req)) => Err(SubmitError::Full(req.op)),
-            Err(mpsc::TrySendError::Disconnected(req)) => Err(SubmitError::Disconnected(req.op)),
         }
+        self.next=next;
+        self.pending.ops+=1;
+        self.pending.bytes+=charge;
+        Ok(id)
     }
 
     /// Nonblocking. The returned buffers now belong to the caller and must
@@ -271,6 +309,15 @@ impl Worker {
         self.pending.ops -= 1;
         self.pending.bytes -= completion.charge;
         Ok(completion)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let RequestChannel::Parallel(tx)=&self.requests{
+            let _=tx.send(parallel::Event::Shutdown);
+        }
     }
 }
 

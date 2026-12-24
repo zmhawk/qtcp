@@ -2313,6 +2313,11 @@ impl<'a> Socket<'a> {
         self.experimental_tiered_rx=Some(q);true
     }
     #[cfg(feature = "std")]
+    pub fn experimental_storage_execution_peak(&self)->[Option<usize>;2]{
+        [self.experimental_tiered_tx.as_ref().map(|q|q.execution_peak()),
+         self.experimental_tiered_rx.as_ref().map(|q|q.execution_peak())]
+    }
+    #[cfg(feature = "std")]
     pub fn experimental_tiered_rx_stats(&self)->Option<[u64;6]>{self.experimental_tiered_rx.as_ref().map(|q|q.stats())}
     #[cfg(feature = "std")]
     pub fn experimental_rx_storage_failed(&self)->bool{self.experimental_tiered_rx.as_ref().is_some_and(|q|q.failed())}
