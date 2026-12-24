@@ -20,6 +20,25 @@ pub(super) struct Pending {
     index: Option<u8>,
     generation: u64,
 }
+#[derive(Clone, Copy)]
+enum Retry {
+    Pacer(Instant),
+    Credit { bytes: usize, until: Instant },
+    Idle(Instant),
+}
+
+impl Retry {
+    // An ACK can replenish ordinary flight credit well before optional
+    // flight expires. A fresh batch supersedes a blocked idle-tail plan.
+    fn deadline(self, credit: impl FnOnce() -> usize, fresh: bool) -> Option<Instant> {
+        match self {
+            Self::Pacer(t) => Some(t),
+            Self::Credit { bytes, until } => (credit() < bytes).then_some(until),
+            Self::Idle(t) => (!fresh).then_some(t),
+        }
+    }
+}
+
 pub(super) struct Carrier {
     key: hmac::Key,
     loss: f64,
@@ -29,7 +48,7 @@ pub(super) struct Carrier {
     pending: VecDeque<Pending>,
     flight: VecDeque<(Instant, usize)>,
     pub(super) flight_bytes: usize,
-    retry: Option<Instant>,
+    retry: Option<Retry>,
     stats: [u64; 5],
 }
 impl core::fmt::Debug for Carrier {
@@ -250,6 +269,15 @@ impl Socket<'_> {
         self.fec_carrier = Some(c);
         result
     }
+    fn fec_retry_deadline(&self, c: &Carrier) -> Option<Instant> {
+        c.retry?.deadline(
+            || self.cwnd_remaining().saturating_sub(c.flight_bytes),
+            self.fec_send
+                .as_ref()
+                .is_some_and(|f| f.batches.pending_sources() != 0),
+        )
+    }
+
     /// Poll readiness is independent of ordinary data/ACK timers. No wake
     /// spins on exhausted optional flight credit; dispatch sets retry deadline.
     pub(super) fn fec_poll(&self, now: Instant) -> PollAt {
@@ -275,7 +303,7 @@ impl Socket<'_> {
                 .and_then(|r| r.idle_deadline_us())
                 .map(|v| Instant::from_micros(v.min(i64::MAX as u64) as i64))
         };
-        let t = t.map(|t| c.retry.map_or(t, |retry| t.max(retry)));
+        let t = t.map(|t| self.fec_retry_deadline(c).map_or(t, |retry| t.max(retry)));
         let expiry = c.flight.front().map(|(t, _)| *t);
         match (t, expiry) {
             (None, None) => PollAt::Ingress,
@@ -301,7 +329,7 @@ impl Socket<'_> {
         }
         let c = self.fec_carrier.as_ref()?;
         let now = cx.now();
-        if c.origin.is_none() || c.retry.is_some_and(|t| t > now) {
+        if c.origin.is_none() || self.fec_retry_deadline(c).is_some_and(|t| t > now) {
             return None;
         }
         if c.pending.is_empty() {
@@ -319,41 +347,45 @@ impl Socket<'_> {
             }
         }
         if let Some(deadline) = self.lab_pacer.deadline(false).filter(|&t| t > now) {
-            self.fec_carrier.as_mut().unwrap().retry = Some(deadline);
+            self.fec_carrier.as_mut().unwrap().retry = Some(Retry::Pacer(deadline));
             return None;
         }
         let credit = self.cwnd_remaining().saturating_sub(c.flight_bytes);
         let rtt = Duration::from_millis(u64::from(self.rtte.srtt).max(1));
-        if credit < ip_header + TCP_HEADER_LEN + TAG + 1 {
-            let c = self.fec_carrier.as_mut().unwrap();
-            c.retry = Some(
-                c.flight
-                    .front()
-                    .map_or(now + rtt, |(t, _)| (*t).max(now + Duration::from_micros(1))),
-            );
+        let minimum = ip_header + TCP_HEADER_LEN + TAG + 1;
+        if credit < minimum {
+            self.fec_carrier.as_mut().unwrap().retry = Some(Retry::Credit {
+                bytes: minimum,
+                until: now + rtt,
+            });
             return None;
         }
         let loss = c.loss;
+        let c = self.fec_carrier.as_mut().unwrap();
+        c.retry = None;
         if c.pending.is_empty() {
             let budget = Budget {
                 extra_packets: 256,
                 extra_wire_bytes: credit,
             };
             let outer = ip_header + TCP_HEADER_LEN + TAG;
-            let prep = self
+            let fresh = self
                 .take_lab_sliding_repair_fec_packets(now, loss, cx.ip_mtu(), outer, budget)
                 .ok()
-                .flatten()
-                .or_else(|| {
-                    self.finish_lab_sliding_repair_fec_idle(now, loss, cx.ip_mtu(), outer, budget)
-                        .ok()
-                        .flatten()
-                });
+                .flatten();
+            let idle = fresh.is_none();
+            let prep = fresh.or_else(|| {
+                self.finish_lab_sliding_repair_fec_idle(now, loss, cx.ip_mtu(), outer, budget)
+                    .ok()
+                    .flatten()
+            });
             if let Some(p) = prep {
                 let c = self.fec_carrier.as_mut().unwrap();
                 c.queue(p);
-                if c.pending.is_empty() {
-                    c.retry = Some(now + rtt);
+                // An empty advance consumed a batch. Let the next batch run.
+                // Only an unchanged idle tail needs a guard against spinning.
+                if idle && c.pending.is_empty() {
+                    c.retry = Some(Retry::Idle(now + rtt));
                 }
             }
         }
@@ -367,10 +399,10 @@ impl Socket<'_> {
             let out = match &p.extra {
                 Extra::Parity { frame, wire_bytes } => {
                     if *wire_bytes > credit {
-                        c.retry =
-                            Some(c.flight.front().map_or(now + rtt, |(t, _)| {
-                                (*t).max(now + Duration::from_micros(1))
-                            }));
+                        c.retry = Some(Retry::Credit {
+                            bytes: *wire_bytes,
+                            until: now + rtt,
+                        });
                         return None;
                     }
                     let payload = c.seal(frame)?;
@@ -416,7 +448,10 @@ impl Socket<'_> {
                     }
                     let wire_bytes = ip_header + TCP_HEADER_LEN + payload.len();
                     if wire_bytes > credit {
-                        c.retry = Some(now + rtt);
+                        c.retry = Some(Retry::Credit {
+                            bytes: wire_bytes,
+                            until: now + rtt,
+                        });
                         return None;
                     }
                     Some(Outgoing {
@@ -459,6 +494,25 @@ impl Socket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credit_wait_ends_when_ack_opens_room_but_pacing_is_independent() {
+        let t = Instant::from_millis(300);
+        let wait = Retry::Credit {
+            bytes: 1374,
+            until: t,
+        };
+        assert_eq!(wait.deadline(|| 1373, true), Some(t));
+        assert_eq!(wait.deadline(|| 1374, false), None);
+        assert_eq!(Retry::Pacer(t).deadline(|| 4096, true), Some(t));
+    }
+
+    #[test]
+    fn idle_backoff_does_not_delay_new_repairs() {
+        let t = Instant::from_millis(300);
+        assert_eq!(Retry::Idle(t).deadline(|| 4096, false), Some(t));
+        assert_eq!(Retry::Idle(t).deadline(|| 4096, true), None);
+    }
+
     #[test]
     fn tag_is_bound_to_live_connection_and_direction() {
         let mut a = Carrier::new(&[17; 32], 0.1);
