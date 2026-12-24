@@ -10,7 +10,7 @@ use qtcp_repair_fec_experiment::{
         Extra,
         sliding::{Prepared, SlidingConfig},
     },
-    wire::sliding::{Limits, OnlineReceiver},
+    wire::sliding::{Limits, OnlineReceiver, SourceLookup},
 };
 use ring::hmac;
 const TAG: usize = 32;
@@ -173,6 +173,7 @@ pub(super) struct Carrier {
     rx: OnlineReceiver,
     rx_limits: Limits,
     peeling_rx: bool,
+    cache_confirmed_gaps: bool,
     async_rx_jobs: Option<usize>,
     joint_rx_limit: Option<usize>,
     deferred_rx: Option<DeferredRx>,
@@ -226,6 +227,7 @@ impl Carrier {
             rx: OnlineReceiver::new(Self::default_receiver_limits()),
             rx_limits: Self::default_receiver_limits(),
             peeling_rx: false,
+            cache_confirmed_gaps: false,
             async_rx_jobs: None,
             joint_rx_limit: None,
             deferred_rx: None,
@@ -432,7 +434,7 @@ impl Socket<'_> {
             let mut admitted=false;
             for r in got {
                 let seq=TcpSeqNumber(origin.0.wrapping_add(r.offset as u32 as i32));
-                if let Some(bytes)=self.admit_fec_recovered_range(now,&ip,&repr,seq,&r.bytes){c.stats[4]+=bytes as u64;admitted=true;}
+                if let Some(bytes)=self.admit_fec_recovered_range(now,&ip,&repr,seq,&r.bytes){c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));c.stats[4]+=bytes as u64;admitted=true;}
             }
             admitted.then(||self.ack_reply(&ip,&repr))
         })();self.fec_carrier=Some(c);result
@@ -517,6 +519,15 @@ impl Socket<'_> {
     pub fn lab_fec_pending_stats(&self) -> Option<[u64; 4]> {
         self.fec_carrier.as_ref().map(|c| c.pending_stats)
     }
+    pub fn set_lab_fec_confirmed_gap_cache(&mut self, enabled: bool) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(c) = self.fec_carrier.as_mut() else { return false; };
+        c.cache_confirmed_gaps = enabled;
+        true
+    }
+    pub fn lab_fec_confirmed_gap_stats(&self) -> Option<(u64, usize)> {
+        self.fec_carrier.as_ref().map(|c| c.rx.gap_cache_stats())
+    }
     pub fn lab_fec_source_stats(&self) -> Option<[u64; 5]> {
         self.fec_carrier.as_ref().map(|c| c.source_lookups)
     }
@@ -552,19 +563,21 @@ impl Socket<'_> {
         let Some(start) = c.rx_read.checked_add(queued as u64).and_then(|v| v.checked_add(payload_offset as u64)) else { return; };
         cache.note(now.total_micros().max(0) as u64, start, payload_offset, payload, holes);
     }
-    fn fec_lookup_source(&mut self, consumed: u64, offset: u64, seq: TcpSeqNumber, len: usize, stats: &mut [u64; 5], recent: &mut Option<RecentGapCache>, now: u64) -> Option<Vec<u8>> {
+    fn fec_lookup_source(&mut self, consumed: u64, offset: u64, seq: TcpSeqNumber, len: usize, stats: &mut [u64; 5], recent: &mut Option<RecentGapCache>, now: u64, cache_gap: bool) -> SourceLookup {
         if offset < consumed {
             stats[1] += 1;
-            return recent.as_mut()?.lookup(now, offset, len, true);
+            return recent.as_mut().and_then(|r| r.lookup(now, offset, len, true)).map_or(SourceLookup::Retryable, SourceLookup::Available);
         }
         match self.fec_rx_source_detailed(seq, len) {
-            Ok(bytes) => { stats[0] += 1; Some(bytes) },
+            Ok(bytes) => { stats[0] += 1; SourceLookup::Available(bytes) },
             Err(miss) => {
                 let index = match miss { FecSourceMiss::Gap => 2, FecSourceMiss::Nonresident => 3, FecSourceMiss::Invalid => 4 };
                 stats[index] += 1;
                 if matches!(miss, FecSourceMiss::Nonresident) {
-                    recent.as_mut()?.lookup(now, offset, len, false)
-                } else { None }
+                    recent.as_mut().and_then(|r| r.lookup(now, offset, len, false)).map_or(SourceLookup::Retryable, SourceLookup::Available)
+                } else if cache_gap && matches!(miss, FecSourceMiss::Gap) {
+                    SourceLookup::Gap
+                } else { SourceLookup::Retryable }
             }
         }
     }
@@ -619,8 +632,8 @@ impl Socket<'_> {
             };
             let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
             let got =
-                c.rx.accept(now.total_micros().max(0) as u64, frame, valid, |d| {
-                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, now.total_micros().max(0) as u64)
+                c.rx.accept_classified(now.total_micros().max(0) as u64, frame, valid, |d| {
+                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, now.total_micros().max(0) as u64, c.cache_confirmed_gaps)
                 })
                 ;
             let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
@@ -628,6 +641,7 @@ impl Socket<'_> {
             let mut admitted = false;
             for r in got {
                 if let Some(missing) = self.admit_fec_recovered_range(now, ip, repr, seq(r.offset), &r.bytes) {
+                    c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));
                     c.stats[4] += missing as u64;
                     admitted = true;
                 }
@@ -646,7 +660,7 @@ impl Socket<'_> {
         let mut admitted=false;
         for r in got {
             let seq=TcpSeqNumber(origin.0.wrapping_add(r.offset as u32 as i32));
-            if let Some(bytes)=self.admit_fec_recovered_range(now,ip,repr,seq,&r.bytes){c.stats[4]+=bytes as u64;admitted=true;}
+            if let Some(bytes)=self.admit_fec_recovered_range(now,ip,repr,seq,&r.bytes){c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));c.stats[4]+=bytes as u64;admitted=true;}
         }
         admitted
     }
@@ -672,14 +686,15 @@ impl Socket<'_> {
             let start = consumed.checked_add(offset as u64)?;
             let end = start.checked_add(len as u64)?;
             let got =
-                c.rx.refresh_range(cx.now().total_micros().max(0) as u64, start..end, |d| {
-                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, cx.now().total_micros().max(0) as u64)
+                c.rx.refresh_range_classified(cx.now().total_micros().max(0) as u64, start..end, |d| {
+                    self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, cx.now().total_micros().max(0) as u64, c.cache_confirmed_gaps)
                 })
                 ;
             let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
             let mut admitted = false;
             for r in got {
                 if let Some(missing) = self.admit_fec_recovered_range(cx.now(), ip, repr, seq(r.offset), &r.bytes) {
+                    c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));
                     c.stats[4] += missing as u64;
                     admitted = true;
                 }

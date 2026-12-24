@@ -175,6 +175,7 @@ impl Tuning {
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 assert!(s.set_lab_fec_carrier(config, key, loss));
                 if std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}
+                if std::env::var("QTCP_LAB_FEC_CONFIRMED_GAP_CACHE").as_deref()==Ok("1") {assert!(s.set_lab_fec_confirmed_gap_cache(true));}
                 if let Ok(delay) = std::env::var("QTCP_LAB_FEC_RX_DEFER_US") {
                     let delay=delay.parse().expect("invalid FEC RX deferral");
                     let age=std::env::var("QTCP_LAB_FEC_RX_DEFER_AGE_US").expect("FEC RX deferral age required").parse().expect("invalid FEC RX deferral age");

@@ -1143,6 +1143,7 @@ impl Reactor {
                             eprintln!("FEC-STAGING {:?}", s.lab_fec_staging_stats());
                             eprintln!("FEC-SCHED {:?}", s.lab_fec_scheduling_stats());
                             eprintln!("FEC-SOURCES {:?}", s.lab_fec_source_stats());
+                            eprintln!("FEC-CONFIRMED-GAPS {:?}", s.lab_fec_confirmed_gap_stats());
                             eprintln!("FEC-GAP-CACHE {:?}", s.lab_fec_recent_gap_stats());
                             eprintln!("FEC-PENDING {:?}", s.lab_fec_pending_stats());
                             eprintln!("FEC-DECODER {:?}", s.lab_fec_decoder_stats());

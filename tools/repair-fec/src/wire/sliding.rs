@@ -146,6 +146,22 @@ pub struct Limits {
     pub ttl_ticks: u64,
     pub max_frame: usize,
 }
+/// Only an observed, unadmitted transport gap may be cached. Other misses
+/// (e.g. cold storage) can change without a receive admission.
+pub enum SourceLookup {
+    Available(Vec<u8>),
+    Gap,
+    Retryable,
+}
+impl SourceLookup {
+    fn from_option(value: Option<Vec<u8>>) -> Self {
+        value.map_or(Self::Retryable, Self::Available)
+    }
+    fn into_option(self) -> Option<Vec<u8>> {
+        match self { Self::Available(bytes) => Some(bytes), _ => None }
+    }
+}
+
 /// Bounded per-connection state. Known source data is retained only for
 /// descriptors in retained groups, never for arbitrary application traffic.
 #[derive(Debug)]
@@ -159,6 +175,9 @@ pub struct OnlineReceiver {
     source_refs: BTreeMap<(u64, u16), (u32, usize)>,
     expiry: BTreeSet<(u64, u64)>,
     known: BTreeMap<Source, Vec<u8>>,
+    // Only live descriptors with an explicitly confirmed transport gap.
+    confirmed_gaps: BTreeSet<Source>,
+    gap_skips: u64,
     basis: BTreeMap<Source, Row>,
     // Inverted sparse matrix index: source -> pivots of equations that
     // contain it. New data and parity cannot require scanning an entire
@@ -193,6 +212,8 @@ impl OnlineReceiver {
             source_refs: BTreeMap::new(),
             expiry: BTreeSet::new(),
             known: BTreeMap::new(),
+            confirmed_gaps: BTreeSet::new(),
+            gap_skips: 0,
             basis: BTreeMap::new(),
             by_source: BTreeMap::new(),
             max_source_len: 0,
@@ -211,6 +232,17 @@ impl OnlineReceiver {
         }
     }
     pub fn stats(&self) -> [u64; 8] { self.stats }
+    pub fn gap_cache_stats(&self) -> (u64, usize) { (self.gap_skips, self.confirmed_gaps.len()) }
+    /// Call after any actual receive admission, including recovered data.
+    /// A partially filled source must be checked again, not assumed complete.
+    pub fn invalidate_gap_range(&mut self, admitted: std::ops::Range<u64>) {
+        if admitted.start >= admitted.end || self.confirmed_gaps.is_empty() { return; }
+        let lo = Source { offset: admitted.start.saturating_sub(self.max_source_len), len: 0, checksum: 0 };
+        let hi = Source { offset: admitted.end, len: 0, checksum: 0 };
+        let invalidated: Vec<_> = self.confirmed_gaps.range(lo..hi)
+            .filter(|s| s.end().is_some_and(|end| end > admitted.start)).cloned().collect();
+        for source in invalidated { self.confirmed_gaps.remove(&source); }
+    }
     pub fn enable_peeling(&mut self) -> bool {
         if !self.groups.is_empty() {return false;}
         self.peeling=true; true
@@ -254,6 +286,7 @@ impl OnlineReceiver {
             if entry.1 == 0 {
                 self.source_refs.remove(&key);
                 self.known.remove(s);
+                self.confirmed_gaps.remove(s);
                 lost_source = true;
             }
         }
@@ -299,6 +332,7 @@ impl OnlineReceiver {
         self.source_refs.clear();
         self.expiry.clear();
         self.known.clear();
+        self.confirmed_gaps.clear();
         self.basis.clear();
         self.by_source.clear();
         self.peel_groups.clear();
@@ -462,6 +496,7 @@ impl OnlineReceiver {
         Ok(out)
     }
     fn peel_mark_known(&mut self, source: Source, bytes: Vec<u8>, work: &mut BTreeSet<u64>) {
+        self.confirmed_gaps.remove(&source);
         if self.known.contains_key(&source) {return;}
         if let Some(ids)=self.peel_groups.get(&source) {work.extend(ids.iter().copied());}
         self.known.insert(source,bytes);
@@ -592,10 +627,15 @@ impl OnlineReceiver {
         if result.is_err(){self.discard_optional_state();}
         result
     }
-    fn peel_refresh(&mut self, active:impl IntoIterator<Item=Source>,mut lookup:impl FnMut(&Source)->Option<Vec<u8>>,mut work:BTreeSet<u64>)->Result<Vec<Recovered>,WireError>{
+    fn peel_refresh(&mut self, active:impl IntoIterator<Item=Source>,mut lookup:impl FnMut(&Source)->SourceLookup,mut work:BTreeSet<u64>)->Result<Vec<Recovered>,WireError>{
         for s in active {
             if self.known.contains_key(&s){continue;}
-            if let Some(bytes)=lookup(&s).filter(|b|s.matches(b)){self.peel_mark_known(s,bytes,&mut work);}
+            if self.confirmed_gaps.contains(&s){self.gap_skips=self.gap_skips.saturating_add(1);continue;}
+            match lookup(&s) {
+                SourceLookup::Available(bytes) if s.matches(&bytes) => self.peel_mark_known(s,bytes,&mut work),
+                SourceLookup::Gap => { self.confirmed_gaps.insert(s); }
+                _ => {} // checksum mismatches and retryable misses never become cached gaps
+            }
         }
         self.peel_solve(work)
     }
@@ -640,16 +680,24 @@ impl OnlineReceiver {
         &mut self,
         now: u64,
         admitted: std::ops::Range<u64>,
-        lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+        mut lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+    ) -> Result<Vec<Recovered>, WireError> {
+        self.refresh_range_classified(now, admitted, |source| SourceLookup::from_option(lookup(source)))
+    }
+
+    pub fn refresh_range_classified(
+        &mut self, now: u64, admitted: std::ops::Range<u64>,
+        mut lookup: impl FnMut(&Source) -> SourceLookup,
     ) -> Result<Vec<Recovered>, WireError> {
         self.expire(now);
+        self.invalidate_gap_range(admitted.clone());
         let lo = Source { offset: admitted.start.saturating_sub(self.max_source_len), len: 0, checksum: 0 };
         let hi = Source { offset: admitted.end, len: 0, checksum: 0 };
         let active: Vec<_> = if admitted.start < admitted.end {
             if self.peeling {self.peel_groups.range(lo..hi).map(|(s,_)|s).filter(|s|s.end().is_some_and(|end|end>admitted.start)).cloned().collect()}
             else {self.by_source.range(lo..hi).map(|(s,_)| s).filter(|s| s.end().is_some_and(|end| end > admitted.start)).cloned().collect()}
         } else { vec![] };
-        let result = if self.peeling {self.peel_refresh(active,lookup,BTreeSet::new())} else {self.refresh_inner(active, lookup)};
+        let result = if self.peeling {self.peel_refresh(active,lookup,BTreeSet::new())} else {self.refresh_inner(active, |source| lookup(source).into_option())};
         if result.is_err() {
             self.discard_optional_state();
         }
@@ -662,7 +710,14 @@ impl OnlineReceiver {
         now: u64,
         buf: &[u8],
         admissible: impl Fn(&Source) -> bool,
-        lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+        mut lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
+    ) -> Result<Vec<Recovered>, WireError> {
+        self.accept_classified(now, buf, admissible, |source| SourceLookup::from_option(lookup(source)))
+    }
+
+    pub fn accept_classified(
+        &mut self, now: u64, buf: &[u8], admissible: impl Fn(&Source) -> bool,
+        mut lookup: impl FnMut(&Source) -> SourceLookup,
     ) -> Result<Vec<Recovered>, WireError> {
         self.expire(now);
         let frame = parse(buf, self.limits.max_frame)?;
@@ -684,7 +739,7 @@ impl OnlineReceiver {
             let g = &frame.geometry;
             // Ordinary ingress already refreshes older unresolved rows. Only
             // query this frame's relevant source ranges on parity ingress.
-            let mut out = self.refresh_inner(g.sources.iter().cloned(), lookup)?;
+            let mut out = self.refresh_inner(g.sources.iter().cloned(), |source| lookup(source).into_option())?;
             let key = (g.sources.len(), usize::from(g.r));
             if !self.row_cache.contains_key(&key) {
                 let codec = Gf8Codec::new(key.0, key.1, 1)?;
@@ -745,6 +800,79 @@ mod tests {
             max_frame: 1444,
         }
     }
+    #[test]
+    fn confirmed_gap_is_reused_across_parity_and_partial_admission() {
+        let data=fixture();
+        let frames=encode_group(10,&refs(&data,0,5),3,1444).unwrap();
+        let other=encode_group(11,&refs(&data,1,5),1,1444).unwrap();
+        let mut rx=OnlineReceiver::new(limits());
+        assert!(rx.enable_peeling());
+        // Four confirmed gaps keep the window underdetermined through 3 rows.
+        let mut calls=[0;5];
+        let mut lookup=|s:&Source| {
+            let i=(s.offset/1500) as usize;calls[i]+=1;
+            if i==0 {SourceLookup::Available(data[i].clone())} else {SourceLookup::Gap}
+        };
+        rx.accept_classified(1,&frames[0], |_|true,&mut lookup).unwrap();
+        rx.accept_classified(2,&frames[1], |_|true,&mut lookup).unwrap();
+        rx.accept_classified(3,&other[0], |_|true,&mut lookup).unwrap();
+        assert_eq!(calls,[1;5]);
+        assert_eq!(rx.gap_cache_stats(),(8,4));
+        // Partial admission invalidates only the exact overlapping source;
+        // if still incomplete it may be memoized again, never declared known.
+        let mut calls=0;
+        rx.refresh_range_classified(4,1500..1501, |_|{calls+=1;SourceLookup::Gap}).unwrap();
+        assert_eq!(calls,1);
+        // A later real admission makes the source available to all windows,
+        // and lets the third row recover the remaining sources.
+        rx.refresh_range_classified(5,1501..2100, |s|SourceLookup::Available(data[(s.offset/1500) as usize].clone())).unwrap();
+        let out=rx.accept_classified(6,&frames[2], |_|true, |_|panic!("unmodified confirmed gaps should be skipped")).unwrap();
+        assert_eq!(out.len(),3);
+        for r in out {assert_eq!(r.bytes,data[(r.offset/1500) as usize]);}
+        assert_eq!(rx.gap_cache_stats().1,0);
+    }
+
+    #[test]
+    fn retryable_and_checksum_mismatch_are_not_gap_cached() {
+        let data=fixture();
+        let frames=encode_group(10,&refs(&data,0,5),2,1444).unwrap();
+        let mut rx=OnlineReceiver::new(limits());assert!(rx.enable_peeling());
+        rx.accept_classified(1,&frames[0], |_|true, |s| {
+            if s.offset==0 {SourceLookup::Available(vec![0;usize::from(s.len)])}
+            else {SourceLookup::Retryable}
+        }).unwrap();
+        assert_eq!(rx.gap_cache_stats(),(0,0));
+        let mut calls=0;
+        rx.accept_classified(2,&frames[1], |_|true, |s| {
+            calls+=1;
+            if s.offset<4500 {SourceLookup::Available(data[(s.offset/1500) as usize].clone())}
+            else {SourceLookup::Retryable}
+        }).unwrap();
+        assert_eq!(calls,5);
+        assert_eq!(rx.known_sources(),5);
+    }
+
+    #[test]
+    fn confirmed_gap_lifetime_is_bound_to_live_descriptors() {
+        let data=fixture();
+        let a=encode_group(10,&refs(&data,0,3),1,1444).unwrap();
+        let b=encode_group(11,&refs(&data,2,5),1,1444).unwrap();
+        let mut rx=OnlineReceiver::new(Limits{max_groups:1,..limits()});assert!(rx.enable_peeling());
+        rx.accept_classified(1,&a[0], |_|true, |_|SourceLookup::Gap).unwrap();
+        assert_eq!(rx.gap_cache_stats(),(0,3));
+        rx.accept_classified(2,&b[0], |_|true, |_|SourceLookup::Gap).unwrap();
+        assert_eq!(rx.gap_cache_stats().1,3);
+        assert!(rx.confirmed_gaps.iter().all(|source|source.offset>=3000));
+        rx.invalidate_gap_range(3100..3200); // partial recovered admission
+        assert_eq!(rx.gap_cache_stats().1,2);
+        rx.expire(103);assert_eq!(rx.gap_cache_stats().1,0);
+        let c=encode_group(12,&refs(&data,0,3),1,1444).unwrap();
+        let mut calls=0;
+        rx.accept_classified(104,&c[0], |_|true, |_|{calls+=1;SourceLookup::Gap}).unwrap();
+        assert_eq!(calls,3);
+        rx.discard_optional_state();assert_eq!(rx.gap_cache_stats().1,0);
+    }
+
     #[test]
     fn source_reference_index_matches_live_groups_after_reordering_and_expiry() {
         let data = fixture();

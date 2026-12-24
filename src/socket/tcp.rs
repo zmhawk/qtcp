@@ -14758,6 +14758,56 @@ mod test {
 
     #[cfg(feature = "repair-fec-experiment")]
     #[test]
+    fn fec_confirmed_gap_cache_rechecks_real_partial_ordinary_admission() {
+        use qtcp_repair_fec_experiment::wire::encode_group;
+        let key = [0x41;32];
+        let mut r=socket_established_with_buffer_sizes(8192,8192);
+        r.state=State::Closed;
+        assert!(r.set_lab_fec_carrier(Default::default(),key,0.1));
+        assert!(r.set_fixed_brutal(100_000_000,SmartBrutalConfig::default()));
+        assert!(r.set_experimental_traditional_sack());
+        assert!(r.set_lab_fec_peeling_receiver(true));
+        assert!(r.set_lab_fec_confirmed_gap_cache(true));
+        r.state=State::Established;
+        r.remote_has_sack=true;
+        let start=REMOTE_SEQ+1;
+        let peer=LOCAL_SEQ+1;
+        r.remote_seq_no=start;
+        r.remote_last_ack=Some(start);
+        r.remote_last_win=8192;
+        r.fec_carrier.as_mut().unwrap().start(peer,start);
+        let frames=encode_group(1,&[(0,b"abcdefgh"),(8,b"ijklmnop"),(16,b"qrstuvwx")],2,1444).unwrap();
+        for (i,frame) in frames.iter().enumerate() {
+            let mut authenticated=b"qtcp-fec-lab-v1".to_vec();
+            authenticated.extend_from_slice(&start.0.to_be_bytes());
+            authenticated.extend_from_slice(&peer.0.to_be_bytes());
+            authenticated.extend_from_slice(frame);
+            let mac=ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256,&key),&authenticated);
+            let mut payload=frame.clone();payload.extend_from_slice(mac.as_ref());
+            assert!(send(&mut r,Instant::from_millis(i as i64+1),&TcpRepr{
+                control:TcpControl::Fec,seq_number:start,ack_number:None,window_len:0,payload:&payload,..SEND_TEMPL
+            }).is_none());
+        }
+        assert_eq!(r.lab_fec_source_stats().unwrap()[2],3);
+        assert_eq!(r.lab_fec_confirmed_gap_stats(),Some((3,3)));
+        let _=send(&mut r,Instant::from_millis(3),&TcpRepr{
+            seq_number:start,ack_number:Some(peer),payload:b"abcd",..SEND_TEMPL
+        });
+        assert_eq!(r.lab_fec_source_stats().unwrap()[2],4);
+        assert_eq!(r.lab_fec_confirmed_gap_stats(),Some((3,3)));
+        let ack=send(&mut r,Instant::from_millis(4),&TcpRepr{
+            seq_number:start+4,ack_number:Some(peer),payload:b"efgh",..SEND_TEMPL
+        }).unwrap();
+        assert_eq!(ack.ack_number,Some(start+24));
+        assert_eq!(r.lab_fec_carrier_stats().unwrap()[4],16);
+        assert_eq!(r.lab_fec_confirmed_gap_stats(),Some((3,0)));
+        let mut out=[0;24];
+        assert_eq!(r.recv_slice(&mut out),Ok(24));
+        assert_eq!(&out,b"abcdefghijklmnopqrstuvwx");
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
     fn fec_authenticated_carrier_serialized_packets_recover_real_rack_gap() {
         use crate::phy::ChecksumCapabilities;
         use crate::wire::TcpPacket;
