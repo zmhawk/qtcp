@@ -45,6 +45,8 @@ pub struct TxQueue {
     cache: BTreeMap<u64, Vec<(usize, Vec<u8>)>>,
     cache_fifo: VecDeque<u64>,
     cache_bytes: usize,
+    repair_budget: usize,
+    whole_cache: bool,
     waiting: bool,
     failed: bool,
     spill_bytes: u64,
@@ -90,6 +92,8 @@ impl TxQueue {
             cache: BTreeMap::new(),
             cache_fifo: VecDeque::new(),
             cache_bytes: 0,
+            repair_budget: cfg.hot_bytes,
+            whole_cache: false,
             waiting: false,
             failed: false,
             spill_bytes: 0,
@@ -214,6 +218,21 @@ impl TxQueue {
     pub fn set_prefetch(&mut self, enable: bool) {
         self.prefetch = enable;
     }
+    /// Optional control for the selected-read experiment. Budget is
+    /// independent of the hot write queue and includes completed read
+    /// payload; the physical disk always reads the same whole extent.
+    pub fn configure_repair_cache(&mut self, bytes: usize, whole: bool) -> io::Result<()> {
+        if bytes < self.cfg.block_bytes
+            || bytes > self.cfg.logical_bytes
+            || !self.reads.is_empty()
+            || self.cache_bytes != 0
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.repair_budget = bytes;
+        self.whole_cache = whole;
+        Ok(())
+    }
     pub fn set_pressure_only(&mut self, enable: bool) {
         self.pressure_only = enable;
     }
@@ -276,7 +295,7 @@ impl TxQueue {
     fn can_queue_read(&self, len: usize) -> bool {
         let max = self.worker.max_pending();
         let pending = self.worker.pending();
-        self.reads.len() < self.cfg.hot_bytes / self.cfg.block_bytes
+        self.reads.len() < self.repair_budget / self.cfg.block_bytes
             && pending.ops < max.ops
             && len.saturating_mul(2) <= max.bytes.saturating_sub(pending.bytes)
     }
@@ -296,7 +315,10 @@ impl TxQueue {
         if !self.can_queue_read(len) {
             return false;
         }
-        if let Some(pieces) = self.cache.get(&start) {
+        if self.whole_cache {
+            ranges.clear();
+            ranges.push((0, len));
+        } else if let Some(pieces) = self.cache.get(&start) {
             ranges.extend(pieces.iter().map(|(lo, p)| (*lo, *lo + p.len())));
         }
         ranges.sort_unstable();
@@ -485,7 +507,7 @@ impl TxQueue {
                                 }) {
                                     let n = pieces.iter().map(|(_, p)| p.len()).sum::<usize>();
                                     self.evict(start);
-                                    while self.cache_bytes + n > self.cfg.hot_bytes {
+                                    while self.cache_bytes + n > self.repair_budget {
                                         let Some(k) = self.cache_fifo.front().copied() else {
                                             self.failed = true;
                                             return;
@@ -787,6 +809,21 @@ mod tests {
         until(&mut q, |q| q.stats()[3] == 16);
         assert!(q.bytes(8, 8).is_none());
         assert_eq!(q.bytes(16, 8), Some(&b"ABCDEFGH"[..]));
+    }
+    #[test]
+    fn whole_extent_control_uses_one_read_for_new_later_loss() {
+        let mut q = queue();
+        q.configure_repair_cache(8, true).unwrap();
+        assert_eq!(q.append(b"abcdefgh"), 8);
+        until(&mut q, |q| q.hot_blocks == 0);
+        q.request(1, 1, &[]);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(1, 1), Some(&b"b"[..]));
+        assert_eq!(q.bytes(5, 2), Some(&b"fg"[..]));
+        assert_eq!(q.stats(), [8, 0, 8, 8, 8]);
+        q.request(5, 2, &[]);
+        assert!(!q.waiting());
+        assert_eq!(q.io_stats()[0], 1);
     }
     #[test]
     fn unsent_and_low_rtt_stay_hot() {

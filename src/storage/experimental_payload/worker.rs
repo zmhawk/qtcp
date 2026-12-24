@@ -199,7 +199,8 @@ impl Worker {
                                 full.try_reserve_exact(len).map_err(io::Error::other)?;
                                 full.resize(len,0);
                                 store.read(extent,0,&mut full)?;
-                                Ok(ranges.into_iter().map(|(lo,hi)|(lo,full[lo..hi].to_vec())).collect())
+                                if ranges.as_slice()==[(0,len)]{Ok(vec![(0,full)])}
+                                else{Ok(ranges.into_iter().map(|(lo,hi)|(lo,full[lo..hi].to_vec())).collect())}
                             })();
                             Outcome::Selected{extent,len,result}
                         }

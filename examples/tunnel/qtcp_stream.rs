@@ -186,6 +186,8 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
     q.set_prime(std::env::var("QTCP_LAB_TIERED_TX_PRIME").as_deref()==Ok("1"));
     q.set_pressure_only(std::env::var("QTCP_LAB_TIERED_TX_PRESSURE").as_deref()==Ok("1"));
+    let repair=number("QTCP_LAB_TIERED_TX_REPAIR_KIB",hot/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    q.configure_repair_cache(repair,std::env::var("QTCP_LAB_TIERED_TX_CACHE_WHOLE").as_deref()==Ok("1"))?;
     if !s.enable_experimental_tiered_tx(q){return Err(io::Error::other("tiered TX requires an empty traditional SACK socket"))}
     Ok(())
 }

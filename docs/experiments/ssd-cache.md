@@ -385,3 +385,22 @@ page cache, not necessarily the VM host cache or physical drive cache.
 One serial worker retains at most an additional block-sized scratch plus
 alignment bytes; selected payload staging remains separately bounded.
 Default remains buffered. No production or main branch changes.
+
+Guest direct-I/O smoke: 64 MiB verified, 200 Mbit/s target with 10% loss,
+same-binary buffered/direct 134.30/103.67 Mbit/s, demand wait
+0.37/1.52 seconds respectively. Direct file resident bytes were zero in
+the guest, block-accounted reads ~176 MB, and sender RSS ~23 MiB. Host
+cache remains outside this measurement.
+
+An alternate experiment controls the memory tradeoff: set
+`QTCP_LAB_TIERED_TX_REPAIR_KIB` to a separate completed read cache budget
+(default equals staging), and `QTCP_LAB_TIERED_TX_CACHE_WHOLE=1` to keep
+whole fetched blocks in that budget. It uses no different retransmit
+decision and fetches only when there is declared loss. Selected slices
+remain the default. Whole-cache mode can also transfer ownership of its
+full read buffer directly instead of copying every slice. In the two
+64 MiB direct-read smoke seeds with a 4 MiB repair cache, selected/whole
+goodput was 104.79/115.13 and 101.85/109.51 Mbit/s; all SHA verified.
+Logical reads fell from 179–180 MB to 83–87 MB, and sampled sender RSS
+rose from ~23–24 MiB to ~27 MiB. This is a bounded memory/read-latency
+tradeoff, not proof that whole blocks should be the default.
