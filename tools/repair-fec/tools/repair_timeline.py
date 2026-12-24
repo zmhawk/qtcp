@@ -32,6 +32,7 @@ def analyze(tx,rx):
             elif round_no==1:
                 c['first_repair_bytes']+=size
                 if repair1[i] is None:repair1[i]=t
+                if admitted[i] is not None and admitted[i]<t:c['first_after_admission_bytes']+=size
             elif round_no==2:
                 c['second_repair_bytes']+=size
                 if admitted[i] is not None and admitted[i]<t:
@@ -41,7 +42,17 @@ def analyze(tx,rx):
                     ages[next((f'<{v}ms' for v in (10,50,100,150,250,300,450,600,1000) if delta<v),'>=1000ms')]+=size
                 else:c['second_before_admission_bytes']+=size
             elif round_no>=3:c['third_plus_repair_bytes']+=size
-    return {'counts':dict(c),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages)}
+    first_age=collections.Counter()
+    for i,t in enumerate(repair1):
+        if t is None:continue
+        size=cuts[i+1]-cuts[i]
+        if admitted[i] is None:first_age['censored']+=size;continue
+        if admitted[i]<t:first_age['already_admitted']+=size;continue
+        delta=(admitted[i]-t)/1e6
+        label=next((f'<{v}ms' for v in (150,200,250,300,450,600,900) if delta<v),'>=900ms')
+        first_age[label]+=size
+        c['first_resolved_by_'+('fec' if kind[i]=='F' else 'ordinary')+'_bytes']+=size
+    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages)}
 
 class Tests(unittest.TestCase):
     def test_partial_and_fec_precedes_second(self):
