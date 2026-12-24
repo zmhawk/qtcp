@@ -925,9 +925,9 @@ impl Reactor {
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                         if storage_stats {
-                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?}",
+                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?}",
                                 s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),
-                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap());
+                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads());
                         }
                     }
                 }

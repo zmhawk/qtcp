@@ -7,6 +7,7 @@
 //! No transport path calls this prototype yet.
 
 pub mod age;
+pub mod repair;
 pub mod worker;
 
 use std::{

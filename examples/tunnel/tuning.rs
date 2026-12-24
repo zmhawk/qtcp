@@ -133,6 +133,9 @@ impl Tuning {
         if std::env::var("QTCP_LAB_STORAGE_AGE").as_deref() == Ok("1") {
             assert!(s.enable_experimental_rx_age());
         }
+        if self.experimental_traditional_sack && std::env::var("QTCP_LAB_REPAIR_READS").as_deref() == Ok("1") {
+            assert!(s.enable_experimental_repair_reads());
+        }
         // Leave the standard path unchanged when defaults are used.
         if self.brutal.repair_copies && (self.repair_target_ppm != SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM
             || self.repair_spacing_ms != SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS

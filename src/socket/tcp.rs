@@ -1051,6 +1051,8 @@ pub struct Socket<'a> {
     lab_rx_assembler_drops: u64,
     #[cfg(feature = "std")]
     experimental_rx_age: Option<crate::storage::experimental_payload::age::AgeRanges>,
+    #[cfg(feature = "std")]
+    experimental_repair_reads: Option<crate::storage::experimental_payload::repair::RepairReads>,
     rx_buffer: SocketBuffer<'a>,
     rx_lifetime: rx_lifecycle::Lifecycle,
     tx_buffer: SocketBuffer<'a>,
@@ -1220,6 +1222,8 @@ impl<'a> Socket<'a> {
             lab_rx_assembler_drops: 0,
             #[cfg(feature = "std")]
             experimental_rx_age: None,
+            #[cfg(feature = "std")]
+            experimental_repair_reads: None,
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
@@ -1650,6 +1654,8 @@ impl<'a> Socket<'a> {
         self.lab_rx_assembler_drops = 0;
         #[cfg(feature = "std")]
         if self.experimental_rx_age.is_some() { self.experimental_rx_age = Some(Default::default()); }
+        #[cfg(feature = "std")]
+        if self.experimental_repair_reads.is_some() { self.experimental_repair_reads = Some(Default::default()); }
         self.tx_buffer.clear();
         #[cfg(feature = "alloc")]
         if let Some(q) = self.lab_owned_tx.as_mut() { *q = LabOwnedTx::default(); }
@@ -2920,6 +2926,18 @@ impl<'a> Socket<'a> {
         if self.state != State::Closed { return false; }
         self.experimental_rx_age = Some(Default::default());
         true
+    }
+
+    #[cfg(feature = "std")]
+    pub fn enable_experimental_repair_reads(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        self.experimental_repair_reads = Some(Default::default());
+        true
+    }
+
+    #[cfg(feature = "std")]
+    pub fn experimental_repair_reads(&self) -> Option<[[u64;4];4]> {
+        self.experimental_repair_reads.as_ref().and_then(|r| r.snapshot())
     }
 
     /// Logical TX emitted span (not physical RAM under irrevocable SACK),
@@ -4687,6 +4705,8 @@ impl<'a> Socket<'a> {
             }
         }
         if ack_len > 0 {
+            #[cfg(feature = "std")]
+            if let Some(r) = &mut self.experimental_repair_reads { r.acknowledge(ack_len); }
             // Dequeue acknowledged octets.
             debug_assert!(self.tx_queued() >= ack_len);
             tcp_trace!(
@@ -5645,6 +5665,9 @@ impl<'a> Socket<'a> {
             self.hop_limit.unwrap_or(64),
         );
 
+        #[cfg(feature = "std")]
+        let trace_high = self.experimental_repair_reads.as_ref().map(|_|
+            (self.tx_sent_frontier()-self.local_seq_no).min(self.tx_queued()));
         // Construct the basic TCP representation, an empty ACK packet.
         // We'll adjust this to be more specific as needed.
         let mut repr = TcpRepr {
@@ -6053,6 +6076,13 @@ impl<'a> Socket<'a> {
             packet_meta.tx_pacing = Some((first, rate));
         }
         emit(cx, packet_meta, (ip_repr, repr))?;
+        #[cfg(feature = "std")]
+        if let (Some(r), Some(high)) = (&mut self.experimental_repair_reads, trace_high) {
+            if !is_keep_alive && !is_zero_window_probe && !repr.payload.is_empty()
+                && repr.control != TcpControl::Syn && repr.seq_number >= self.local_seq_no {
+                r.emitted(repr.seq_number-self.local_seq_no, repr.payload.len(), high, cx.now().total_micros());
+            }
+        }
         if repr.control==TcpControl::Syn {self.local_syn_emitted=true;}
         #[cfg(feature = "alloc")]
         if borrowed_head && repr.seq_number == self.local_seq_no && !repr.payload.is_empty()
@@ -12256,6 +12286,8 @@ mod test {
                 s.set_smart_brutal(SmartBrutalConfig::default())
             });
             assert!(s.set_experimental_traditional_sack());
+            #[cfg(feature = "std")]
+            assert!(s.enable_experimental_repair_reads());
             s.listen(LISTEN_END).unwrap(); // exercises reset
             assert!(s.qtcp_sack_span.is_none());
             assert!(!s.lab_mature.as_ref().unwrap().preserve_on_rto);
@@ -12278,6 +12310,8 @@ mod test {
             recv!(s,time 2,Ok(TcpRepr{seq_number:start+8,ack_number:Some(peer),payload:b"abcdefgh",..RECV_TEMPL}));
             send!(s,time 302,TcpRepr{seq_number:peer,ack_number:Some(start),
                 sack_ranges:[Some(((start+8).0 as u32,(start+16).0 as u32)),None,None],..SEND_TEMPL});
+            #[cfg(feature = "std")]
+            assert_eq!(s.experimental_repair_reads().unwrap()[0], [0;4]);
             assert_eq!(s.send_queue(),16);
             assert_eq!(lab_tx_payload!(s,8,8),b"abcdefgh");
             assert!(s.lab_sparse_summary().is_none());
@@ -12308,6 +12342,8 @@ mod test {
             send!(s,time final_ack_ms,TcpRepr{seq_number:peer,ack_number:Some(start+16),..SEND_TEMPL});
             assert_eq!(s.state(),State::Established);
             assert_eq!(s.send_queue(),0);
+            #[cfg(feature = "std")]
+            assert_eq!(s.experimental_repair_reads().unwrap()[0], [16,0,0,0]);
         }
     }
 

@@ -226,3 +226,23 @@ for irrevocable SACK this is not a physical RAM measurement. No disk writes
 or changes to congestion/loss behavior are introduced by the telemetry.
 Age tracking is disabled during normal throughput comparisons because
 per-packet instrumentation can itself distort the result.
+
+### Measured cold residency and repair-read model
+
+At 300 ms RTT, 200 Mbit/s sent target, 10% forward loss, 5 ms jitter
+and 1% reordering (seed 9272, 2 GiB verified with traditional SACK),
+steady diagnostic samples showed median emitted/unacknowledged TX
+19.93 MiB and out-of-order RX 13.12 MiB. Approximately 20.4% of sampled
+RX resident bytes qualified at 10 ms and 256 KiB; 1 MiB and 4 MiB
+qualified essentially none. These are occupancy snapshots, not a measured
+disk-write rate. TX is the initial spill candidate.
+
+With `QTCP_LAB_REPAIR_READS=1` and traditional SACK, actual successful
+repeated TCP payload emissions (not first sends or fake probes) accumulate
+four counters for 64 KiB, 256 KiB, 1 MiB and 4 MiB aligned extents:
+repeated payload bytes, portion in fully emitted blocks, full block bytes
+if fetched on every touch, and full block bytes if reused within one
+fixed 10 ms epoch. Cumulative ACK retires the logical origin without
+wrapping the stream coordinate. This is a no-I/O workload estimate,
+not measured disk IOPS, real cache hit rate or an implemented prefetch
+policy. A partial last block remains hot in the model.
