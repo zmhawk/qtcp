@@ -345,6 +345,11 @@ pub(super) struct Engine {
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
     pub(super) counts: [u64; 7],
+    // Actual successful ordinary journal retransmissions, first / second /
+    // third-or-later, counted in records and payload bytes. Optional copies
+    // skip this path; journal fallback invalidates round attribution.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) repair_rounds: [[u64; 3]; 2],
     // First fallback: reason, lo, hi, frontier, ack, record count,
     // first lo, last hi, timestamp. Kept for benchmark diagnosis.
     pub(super) first_fallback: Option<[i64; 9]>,
@@ -926,6 +931,12 @@ impl Engine {
             tx.sent = now;
             tx.attempt_id=rack_record::allocate_identity(&mut self.identity_counter);
             tx.retries = rack_record::next_retry(tx.retries);
+            #[cfg(feature = "repair-fec-experiment")]
+            {
+                let round = usize::from(tx.retries.saturating_sub(1)).min(2);
+                self.repair_rounds[0][round] += 1;
+                self.repair_rounds[1][round] += (hi-lo) as u64;
+            }
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             if let Some(index)=self.rto_time_index.as_mut() { index.insert(tx); }
             if let Some(queue) = &mut self.send_queue
@@ -2171,6 +2182,8 @@ mod tests {
         e.sent(later, high, high, ms(600), head);
         assert_eq!(e.next_exact_retransmit_number(later, 100), Some(3));
         assert_eq!(e.next_exact_retransmit_number(head, 100), Some(1));
+        #[cfg(feature = "repair-fec-experiment")]
+        assert_eq!(e.repair_rounds, [[1,1,0],[100,100,0]]);
     }
 
     #[test]
