@@ -182,6 +182,15 @@ impl Batch {
         Ok((plan, extra))
     }
 }
+/// Byte counters refer to ordinary repair payload, never optional wire cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagingStats {
+    pub captured: u64,
+    pub queue_full: u64,
+    pub cumulative_pruned: u64,
+    pub handed_to_planner: u64,
+}
+
 #[derive(Debug)]
 pub struct Batcher {
     config: Config,
@@ -189,6 +198,7 @@ pub struct Batcher {
     ready: VecDeque<Batch>,
     next_id: u64,
     pub dropped_batches: u64,
+    stats: StagingStats,
 }
 impl Batcher {
     pub fn new(config: Config) -> Result<Self, InvalidInput> {
@@ -198,6 +208,7 @@ impl Batcher {
             ready: VecDeque::new(),
             next_id: 0,
             dropped_batches: 0,
+            stats: StagingStats::default(),
         })
     }
     pub fn config(&self) -> Config {
@@ -208,6 +219,10 @@ impl Batcher {
         self.ready.clear();
         self.next_id = 0;
         self.dropped_batches = 0;
+        self.stats = StagingStats::default();
+    }
+    pub fn stats(&self) -> StagingStats {
+        self.stats
     }
     pub fn has_ready(&self) -> bool { !self.ready.is_empty() }
     pub fn pending_sources(&self) -> usize {
@@ -223,6 +238,7 @@ impl Batcher {
                 self.ready.push_back(batch)
             } else {
                 self.dropped_batches += 1;
+                self.stats.queue_full += batch.payload_bytes as u64;
             }
         }
     }
@@ -281,6 +297,7 @@ impl Batcher {
             self.next_id = next;
         }
         let b = self.current.as_mut().unwrap();
+        self.stats.captured += payload.len() as u64;
         b.payload_bytes += payload.len();
         b.last_sent_us = now;
         b.sources.push(SentRepair {
@@ -298,9 +315,11 @@ impl Batcher {
     /// Drop partially ACKed sources as well: a sliced copy is not the same
     /// ordinary erasure event for the planner's probability model.
     pub fn prune_cumulative(&mut self, ack_offset: u64) {
-        let prune = |b: &mut Batch| {
+        let mut prune = |b: &mut Batch| {
+            let before = b.payload_bytes;
             b.sources.retain(|s| s.offset >= ack_offset);
             b.payload_bytes = b.sources.iter().map(|s| s.payload.len()).sum();
+            self.stats.cumulative_pruned += (before - b.payload_bytes) as u64;
         };
         if let Some(b) = self.current.as_mut() {
             prune(b);
@@ -315,7 +334,9 @@ impl Batcher {
     }
     pub fn take_ready(&mut self, now: u64) -> Option<Batch> {
         self.flush_due(now);
-        self.ready.pop_front()
+        let batch = self.ready.pop_front()?;
+        self.stats.handed_to_planner += batch.payload_bytes as u64;
+        Some(batch)
     }
 }
 
@@ -408,6 +429,19 @@ mod tests {
         assert_eq!(b.pending_sources(), 1);
         b.prune_cumulative(1);
         assert!(b.take_ready(10_000).is_none());
+        b.record_sent(10_001, 16, &[4; 3], 43);
+        assert!(b.take_ready(20_000).is_some());
+        assert_eq!(
+            b.stats(),
+            StagingStats {
+                captured: 15,
+                queue_full: 8,
+                cumulative_pruned: 4,
+                handed_to_planner: 3,
+            }
+        );
+        b.clear();
+        assert_eq!(b.stats(), StagingStats::default());
     }
     #[test]
     fn full_mss_uses_copies_and_budget_shortfall_is_reported() {

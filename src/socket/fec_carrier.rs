@@ -146,6 +146,11 @@ impl Socket<'_> {
     pub fn lab_fec_carrier_stats(&self) -> Option<[u64; 5]> {
         self.fec_carrier.as_ref().map(|c| c.stats)
     }
+    pub fn lab_fec_staging_stats(
+        &self,
+    ) -> Option<qtcp_repair_fec_experiment::sender::StagingStats> {
+        self.fec_send.as_ref().map(|s| s.batches.stats())
+    }
     pub(super) fn fec_mss(&self, mtu: usize, ip_header: usize) -> Option<usize> {
         self.fec_carrier.as_ref()?;
         let f = self.fec_send.as_ref()?.rolling.as_ref()?;
