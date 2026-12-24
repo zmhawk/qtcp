@@ -38,6 +38,9 @@ pub struct OnlineReceiver {
     highest_group: Option<u64>,
     // RS row coefficients depend on K/R, not payload width or group ID.
     row_cache: BTreeMap<(usize, usize), Vec<Vec<u8>>>,
+    // fresh rows, duplicate, stale, limit reject, expired groups,
+    // evicted groups, removed basis rows, optional-state resets
+    stats: [u64; 8],
 }
 impl OnlineReceiver {
     pub fn new(limits: Limits) -> Self {
@@ -49,8 +52,10 @@ impl OnlineReceiver {
             basis: BTreeMap::new(),
             highest_group: None,
             row_cache: BTreeMap::new(),
+            stats: [0; 8],
         }
     }
+    pub fn stats(&self) -> [u64; 8] { self.stats }
     pub fn pending_rows(&self) -> usize {
         self.basis.len()
     }
@@ -71,18 +76,22 @@ impl OnlineReceiver {
         self.known.retain(|s, _| active.contains(s));
         // A pruned unknown may appear in existing equations. Discard such
         // equations, never delete its coefficient and invent new information.
+        let before = self.basis.len();
         self.basis
             .retain(|s, row| active.contains(s) && row.coeff.keys().all(|s| active.contains(s)));
+        self.stats[6] += (before-self.basis.len()) as u64;
     }
     pub fn expire(&mut self, now: u64) {
         let before = self.groups.len();
         self.groups
             .retain(|_, g| now.saturating_sub(g.first_seen) < self.limits.ttl_ticks);
         if self.groups.len() != before {
+            self.stats[4] += (before-self.groups.len()) as u64;
             self.trim_sources();
         }
     }
     fn discard_optional_state(&mut self) {
+        self.stats[7] += 1;
         self.groups.clear();
         self.known.clear();
         self.basis.clear();
@@ -93,11 +102,13 @@ impl OnlineReceiver {
             || self.limits.ttl_ticks == 0
             || frame.geometry.sources.len() > self.limits.max_sources
         {
+            self.stats[3] += 1;
             return Ok(false);
         }
         let id = frame.geometry.group;
         let high = self.highest_group.map_or(id, |h| h.max(id));
         if high.saturating_sub(id) >= self.limits.max_groups as u64 {
+            self.stats[2] += 1;
             return Ok(false);
         }
         let fingerprint = crc32(frame.payload);
@@ -107,12 +118,14 @@ impl OnlineReceiver {
             }
             if let Some(old) = group.parity_fingerprints[frame.index] {
                 return if old == fingerprint {
+                    self.stats[1] += 1;
                     Ok(false)
                 } else {
                     Err(WireError::Conflict)
                 };
             }
             group.parity_fingerprints[frame.index] = Some(fingerprint);
+            self.stats[0] += 1;
             return Ok(true);
         }
         self.highest_group = Some(high);
@@ -138,8 +151,10 @@ impl OnlineReceiver {
                 parity_fingerprints,
             },
         );
+        let before = self.groups.len();
         self.groups
             .retain(|&g, _| high.saturating_sub(g) < self.limits.max_groups as u64);
+        self.stats[5] += (before-self.groups.len()) as u64;
         while self.groups.len() > self.limits.max_groups
             || self.active_sources().len() > self.limits.max_sources
         {
@@ -147,9 +162,12 @@ impl OnlineReceiver {
                 break;
             };
             self.groups.remove(&old);
+            self.stats[5] += 1;
         }
         self.trim_sources();
-        Ok(self.groups.contains_key(&id))
+        let accepted = self.groups.contains_key(&id);
+        self.stats[if accepted {0} else {3}] += 1;
+        Ok(accepted)
     }
     fn subtract(&self, target: &mut Row, other: &Row, scale: u8) -> Result<(), WireError> {
         for (s, &w) in &other.coeff {

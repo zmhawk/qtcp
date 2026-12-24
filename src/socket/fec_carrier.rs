@@ -149,6 +149,8 @@ pub(super) struct Carrier {
     // emitted packets, plan-to-emit sum/max us, parity rows not credited
     // because the geometry changed before wire dispatch
     pending_stats: [u64; 4],
+    // auth rejection, geometry, MTU, malformed, conflict, integrity, codec
+    rx_errors: [u64; 7],
     storage_idle: bool,
     interleave: bool,
     repair_since_optional: bool,
@@ -188,6 +190,7 @@ impl Carrier {
             source_lookups: [0; 5],
             recent_gaps: None,
             pending_stats: [0; 4],
+            rx_errors: [0; 7],
             storage_idle: false,
             interleave: false,
             repair_since_optional: false,
@@ -208,6 +211,7 @@ impl Carrier {
         self.last_scheduling = None;
         self.source_lookups = [0; 5];
         self.pending_stats = [0; 4];
+        self.rx_errors = [0; 7];
         self.repair_since_optional = false;
         if let Some(cache) = &mut self.recent_gaps { cache.clear(); }
     }
@@ -249,6 +253,11 @@ impl Carrier {
         let (frame, tag) = bytes.split_at(n);
         hmac::verify(&self.key, &Self::auth_input(rx, tx, frame), tag).ok()?;
         Some(frame)
+    }
+    fn note_rx_error(&mut self, e: qtcp_repair_fec_experiment::wire::WireError) {
+        use qtcp_repair_fec_experiment::wire::WireError::*;
+        let i = match e { Geometry => 1, Mtu => 2, Malformed => 3, Conflict => 4, Integrity => 5, Codec(_) => 6 };
+        self.rx_errors[i] += 1;
     }
     fn queue(&mut self, p: Prepared, now: Instant) {
         for (extra, index) in p.packets.into_iter().zip(p.indices) {
@@ -337,6 +346,9 @@ impl Socket<'_> {
     pub(super) fn fec_interleave_due(&self) -> bool {
         self.fec_carrier.as_ref().is_some_and(|c| c.interleave && c.repair_since_optional)
     }
+    pub fn lab_fec_decoder_stats(&self) -> Option<([u64; 7], [u64; 8])> {
+        self.fec_carrier.as_ref().map(|c| (c.rx_errors, c.rx.stats()))
+    }
     pub fn lab_fec_pending_stats(&self) -> Option<[u64; 4]> {
         self.fec_carrier.as_ref().map(|c| c.pending_stats)
     }
@@ -409,7 +421,7 @@ impl Socket<'_> {
         }
         let mut c = self.fec_carrier.take()?;
         let result = (|| {
-            let frame = c.verify(repr.payload)?;
+            let Some(frame) = c.verify(repr.payload) else { c.rx_errors[0] += 1; return None; };
             let (_, origin) = c.origin?;
             let consumed = c.rx_read;
             let capacity = self.recv_capacity() as u64;
@@ -426,7 +438,8 @@ impl Socket<'_> {
                 c.rx.accept(cx.now().total_micros().max(0) as u64, frame, valid, |d| {
                     self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, cx.now().total_micros().max(0) as u64)
                 })
-                .ok()?;
+                ;
+            let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
             c.stats[3] += 1;
             let mut reply = None;
             for r in got {
@@ -467,7 +480,8 @@ impl Socket<'_> {
                 c.rx.refresh_range(cx.now().total_micros().max(0) as u64, start..end, |d| {
                     self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, cx.now().total_micros().max(0) as u64)
                 })
-                .ok()?;
+                ;
+            let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
             let mut reply = None;
             for r in got {
                 if let Some((ip, ack, missing)) =

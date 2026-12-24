@@ -1098,6 +1098,7 @@ impl Reactor {
                             eprintln!("FEC-SOURCES {:?}", s.lab_fec_source_stats());
                             eprintln!("FEC-GAP-CACHE {:?}", s.lab_fec_recent_gap_stats());
                             eprintln!("FEC-PENDING {:?}", s.lab_fec_pending_stats());
+                            eprintln!("FEC-DECODER {:?}", s.lab_fec_decoder_stats());
                         }
                         if storage_stats {
                             eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?} io_execution_peak={:?} io_priority_bypass={:?} rx_head_wait={:?} gap_prefetch={:?} bypassed_repair={:?}",
