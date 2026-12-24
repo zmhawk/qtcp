@@ -112,12 +112,22 @@ struct Shared {
     failed: bool,
 }
 
+/// One-shot signal from the core's existing reader-ready waker. The hosted
+/// reactor publishes the real application waker only after checking the
+/// stream action, so spurious core hints do not repoll a blocked app.
+#[derive(Default)]
+struct SocketReadReady(AtomicBool);
+impl std::task::Wake for SocketReadReady {
+    fn wake(self: Arc<Self>) { self.wake_by_ref(); }
+    fn wake_by_ref(self: &Arc<Self>) { self.0.store(true, Ordering::Release); }
+}
 struct Notify {
     fd: OwnedFd,
     pending: AtomicBool,
     app_waiters: AtomicUsize,
     storage_read_ready: AtomicBool,
     yield_on_storage_read: bool,
+    socket_read_ready: Option<Arc<SocketReadReady>>,
 }
 impl Notify {
     fn new() -> io::Result<Self> {
@@ -132,6 +142,9 @@ impl Notify {
             app_waiters: AtomicUsize::new(0),
             storage_read_ready: AtomicBool::new(false),
             yield_on_storage_read: std::env::var("QTCP_LAB_STORAGE_YIELD_ON_READ").as_deref() == Ok("1"),
+            socket_read_ready: (cfg!(feature = "async")
+                && std::env::var("QTCP_LAB_SOCKET_READ_WAKE").as_deref() == Ok("1"))
+                .then(|| Arc::new(SocketReadReady::default())),
         })
     }
     fn wake(&self) {
@@ -156,6 +169,20 @@ impl Notify {
     }
     fn take_storage_read_ready(&self) -> bool {
         self.yield_on_storage_read && self.storage_read_ready.swap(false, Ordering::AcqRel)
+    }
+    fn arm_socket_read(&self, socket: &mut Socket<'_>) {
+        #[cfg(feature = "async")]
+        if let Some(ready) = &self.socket_read_ready {
+            socket.register_recv_waker(&Waker::from(ready.clone()));
+        }
+        #[cfg(not(feature = "async"))]
+        let _ = socket;
+    }
+    fn socket_read_ready(&self) -> bool {
+        self.socket_read_ready.as_ref().is_some_and(|ready| ready.0.load(Ordering::Acquire))
+    }
+    fn clear_socket_read_ready(&self) {
+        if let Some(ready) = &self.socket_read_ready { ready.0.store(false, Ordering::Release); }
     }
     fn clear(&self) {
         let mut val = 0u64;
@@ -492,6 +519,7 @@ impl QStream {
                 StreamReadAction::Reset=>return Poll::Ready(Err(reset())),
                 StreamReadAction::Wait=>{
                     rec.read=Some(cx.waker().clone());
+                    self.notify.arm_socket_read(socket);
                     return Poll::Pending;
                 }
                 StreamReadAction::Data=>{}
@@ -590,6 +618,7 @@ impl AsyncRead for QStream {
             StreamReadAction::Reset=>Poll::Ready(Err(reset())),
             StreamReadAction::Wait=>{
                 rec.read=Some(cx.waker().clone());
+                this.notify.arm_socket_read(socket);
                 Poll::Pending
             }
         }
@@ -987,12 +1016,13 @@ impl Reactor {
                 }
 
                 trace.mark("cooperative_poll");
+                self.notify.clear_socket_read_ready();
                 if batch_ingress_acks { self.dev.begin_ingress_ack_syscall_batch(); }
                 let poll_started = poll_quantum.map(|_| std::time::Instant::now());
                 let quantum_elapsed = || poll_started.zip(poll_quantum).is_some_and(|(started, duration)| started.elapsed() >= duration);
                 let progressed = matches!(
                     self.iface.poll_cooperative_ingress_policy(qtcp_now(), &mut self.dev, sockets,
-                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready() || quantum_elapsed(), ingress_first),
+                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready() || self.notify.socket_read_ready() || quantum_elapsed(), ingress_first),
                     PollResult::SocketStateChanged
                 );
                 if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
@@ -1043,10 +1073,14 @@ impl Reactor {
                         continue;
                     }
                     rec.notify_socket(s);
+                    // Re-arm after a spurious signal, e.g. logical contiguity
+                    // arrived but the tiered head is not resident yet.
+                    if rec.read.is_some() { self.notify.arm_socket_read(s); }
                 }
                 trace.mark("egress");
                 let app_waiting = self.notify.app_waiters.load(Ordering::Acquire) != 0;
-                let flushed = !app_waiting && !quantum_elapsed() && matches!(
+                let readable = self.notify.socket_read_ready();
+                let flushed = !app_waiting && !readable && !quantum_elapsed() && matches!(
                     self.iface
                         .poll_egress(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
@@ -1062,7 +1096,7 @@ impl Reactor {
                     self.dev.tx_pending()) {
                     return Ok(());
                 }
-                if app_waiting || quantum_elapsed() {
+                if app_waiting || readable || quantum_elapsed() {
                     0
                 } else if self.dev.tx_pending() {
                     self.dev
@@ -1301,6 +1335,27 @@ mod stream_tests {
         fn with_socket(&mut self,h:SocketHandle,f:impl FnOnce(&mut Socket<'_>)) {
             f(self.shared.lock().unwrap().sockets.get_mut::<Socket>(h));
         }
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn pending_reader_requests_cooperative_yield_on_core_admission() {
+        let (mut fixture, mut wire) = Fixture::new();
+        Arc::get_mut(&mut wire.notify).unwrap().socket_read_ready =
+            Some(Arc::new(SocketReadReady::default()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut data = [0; 8];
+        let mut buf = ReadBuf::new(&mut data);
+        assert!(matches!(Pin::new(&mut wire).poll_read(&mut cx, &mut buf), Poll::Pending));
+        assert!(!wire.notify.socket_read_ready());
+        fixture.with_socket(fixture.peer, |s| { assert_eq!(s.send_slice(b"hello").unwrap(), 5); });
+        // No hosted Record notification; the core wake itself must signal.
+        fixture.pump(false);
+        assert!(wire.notify.socket_read_ready());
+        wire.notify.clear_socket_read_ready();
+        assert!(matches!(Pin::new(&mut wire).poll_read(&mut cx, &mut buf), Poll::Ready(Ok(()))));
+        assert_eq!(buf.filled(), b"hello");
+        assert!(!wire.notify.socket_read_ready());
     }
 
     #[tokio::test(start_paused = true)]
