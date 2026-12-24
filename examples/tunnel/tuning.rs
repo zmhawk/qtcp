@@ -166,6 +166,7 @@ impl Tuning {
                 if let Ok(age) = std::env::var("QTCP_LAB_FEC_READY_AGE_US") {
                     config.batch.max_ready_age_us = Some(age.parse().expect("invalid FEC batch queue age"));
                 }
+                config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 assert!(s.set_lab_fec_carrier(config, key, loss));
                 if let Ok(kib) = std::env::var("QTCP_LAB_FEC_RECENT_GAP_KIB") {
                     let bytes = kib.parse::<usize>().expect("invalid FEC recent gap cache").checked_mul(1024).unwrap();

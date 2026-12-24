@@ -27,6 +27,9 @@ pub struct Config {
     /// Optional laboratory freshness bound from the first source's ordinary
     /// emit. Expired work is discarded, never holding ordinary repairs.
     pub max_ready_age_us: Option<u64>,
+    /// Optional overload policy: retain the batch containing SND.UNA and
+    /// prefer recent candidates over old non-head batches.
+    pub prefer_fresh_ready: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -38,6 +41,7 @@ impl Default for Config {
             max_batch_bytes: 32 * 1024,
             max_ready_batches: 4,
             max_ready_age_us: None,
+            prefer_fresh_ready: false,
         }
     }
 }
@@ -208,6 +212,7 @@ pub struct Batcher {
     next_id: u64,
     pub dropped_batches: u64,
     stats: StagingStats,
+    cumulative_offset: u64,
 }
 impl Batcher {
     pub fn new(config: Config) -> Result<Self, InvalidInput> {
@@ -218,6 +223,7 @@ impl Batcher {
             next_id: 0,
             dropped_batches: 0,
             stats: StagingStats::default(),
+            cumulative_offset: 0,
         })
     }
     pub fn config(&self) -> Config {
@@ -229,6 +235,7 @@ impl Batcher {
         self.next_id = 0;
         self.dropped_batches = 0;
         self.stats = StagingStats::default();
+        self.cumulative_offset = 0;
     }
     pub fn stats(&self) -> StagingStats {
         self.stats
@@ -247,7 +254,18 @@ impl Batcher {
                 self.ready.push_back(batch)
             } else {
                 self.dropped_batches += 1;
-                self.stats.queue_full += batch.payload_bytes as u64;
+                // Ordinary repair already emitted. Replacing stale optional
+                // work cannot drop or block a normal TCP retransmission.
+                let victim = if self.config.prefer_fresh_ready {
+                    self.ready.iter().position(|b| !b.sources.iter().any(|s| s.offset == self.cumulative_offset))
+                } else { None };
+                if let Some(index) = victim {
+                    let old = self.ready.remove(index).unwrap();
+                    self.stats.queue_full += old.payload_bytes as u64;
+                    self.ready.push_back(batch);
+                } else {
+                    self.stats.queue_full += batch.payload_bytes as u64;
+                }
             }
         }
     }
@@ -333,6 +351,7 @@ impl Batcher {
     /// Drop partially ACKed sources as well: a sliced copy is not the same
     /// ordinary erasure event for the planner's probability model.
     pub fn prune_cumulative(&mut self, ack_offset: u64) {
+        self.cumulative_offset = self.cumulative_offset.max(ack_offset);
         let mut prune = |b: &mut Batch| {
             let before = b.payload_bytes;
             b.sources.retain(|s| s.offset >= ack_offset);
@@ -468,6 +487,17 @@ mod tests {
         );
         b.clear();
         assert_eq!(b.stats(), StagingStats::default());
+    }
+    #[test]
+    fn fresh_overload_keeps_head_batch_and_replaces_old_non_head() {
+        let mut b = Batcher::new(Config { max_sources: 1, max_ready_batches: 2,
+            prefer_fresh_ready: true, ..Config::default() }).unwrap();
+        b.record_sent(1, 0, &[1; 4], 44);
+        b.record_sent(2, 4, &[2; 4], 44);
+        b.record_sent(3, 8, &[3; 4], 44);
+        assert_eq!(b.take_ready(4).unwrap().sources[0].offset, 0);
+        assert_eq!(b.take_ready(4).unwrap().sources[0].offset, 8);
+        assert_eq!(b.stats().queue_full, 4);
     }
     #[test]
     fn freshness_bound_drops_expired_batches_without_displacing_fresh_work() {
