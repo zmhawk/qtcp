@@ -486,7 +486,6 @@ impl OnlineReceiver {
         if self.joint_limit==0||self.peel_worker.as_ref().is_none_or(|w|!w.room()){return;}
         let mut queue=std::collections::VecDeque::from([seed]);
         let mut seen=BTreeSet::new();let mut ids=BTreeSet::new();let mut unknown=BTreeSet::new();let mut all_sources=BTreeSet::new();let mut rows=0usize;
-        let mut stamp=0x9e3779b97f4a7c15u64;
         while let Some(id)=queue.pop_front(){
             if !seen.insert(id){continue;}
             let Some(g)=self.groups.get(&id) else{continue;};let Some(parity)=g.peel_parity.as_ref()else{continue;};
@@ -500,12 +499,21 @@ impl OnlineReceiver {
             }
             let n=parity.iter().flatten().count();if n==0{continue;}
             ids.insert(id);rows+=n;all_sources.extend(g.geometry.sources.iter().cloned());
-            stamp=stamp.wrapping_mul(0x100000001b3)^id.wrapping_mul(131).wrapping_add(n as u64).wrapping_add((missing.len() as u64)<<32);
             for s in missing {
                 if unknown.insert(s.clone()) {if let Some(groups)=self.peel_groups.get(&s){queue.extend(groups.iter().copied());}}
             }
         }
-        if ids.len()<2||rows<unknown.len()||ids.iter().all(|id|self.groups[id].joint_stamp==Some(stamp)){return;}
+        if ids.len()<2||rows<unknown.len(){return;}
+        // Stable component signature regardless of which member was the
+        // trigger; an unsuccessful rank attempt is not repeated without
+        // a changed group, new parity, or newly known source.
+        let mut stamp=0x9e3779b97f4a7c15u64;
+        for &id in &ids {
+            let g=&self.groups[&id];let n=g.peel_parity.as_ref().unwrap().iter().flatten().count();
+            let missing=g.geometry.sources.iter().filter(|s|!self.known.contains_key(*s)).count();
+            stamp=stamp.wrapping_mul(0x100000001b3)^id.wrapping_mul(131).wrapping_add(n as u64).wrapping_add((missing as u64)<<32);
+        }
+        if ids.iter().all(|id|self.groups[id].joint_stamp==Some(stamp)){return;}
         let mut groups=vec![];let mut known=BTreeMap::new();
         for &id in &ids {
             let g=&self.groups[&id];let parity=g.peel_parity.as_ref().unwrap().clone();
