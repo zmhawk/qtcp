@@ -40,6 +40,11 @@ pub struct OnlineReceiver {
     expiry: BTreeSet<(u64, u64)>,
     known: BTreeMap<Source, Vec<u8>>,
     basis: BTreeMap<Source, Row>,
+    // Inverted sparse matrix index: source -> pivots of equations that
+    // contain it. New data and parity cannot require scanning an entire
+    // retained reordering horizon in the socket reactor.
+    by_source: BTreeMap<Source, BTreeSet<Source>>,
+    max_source_len: u64,
     highest_group: Option<u64>,
     // RS row coefficients depend on K/R, not payload width or group ID.
     row_cache: BTreeMap<(usize, usize), Vec<Vec<u8>>>,
@@ -57,6 +62,8 @@ impl OnlineReceiver {
             expiry: BTreeSet::new(),
             known: BTreeMap::new(),
             basis: BTreeMap::new(),
+            by_source: BTreeMap::new(),
+            max_source_len: 0,
             highest_group: None,
             row_cache: BTreeMap::new(),
             stats: [0; 8],
@@ -89,14 +96,30 @@ impl OnlineReceiver {
         }
         lost_source
     }
+    fn remove_row(&mut self, pivot: &Source) -> Option<Row> {
+        let row = self.basis.remove(pivot)?;
+        for source in row.coeff.keys() {
+            let pivots = self.by_source.get_mut(source).expect("basis source index");
+            pivots.remove(pivot);
+            if pivots.is_empty() { self.by_source.remove(source); }
+        }
+        Some(row)
+    }
+    fn insert_row(&mut self, pivot: Source, row: Row) {
+        debug_assert!(!self.basis.contains_key(&pivot));
+        for source in row.coeff.keys() {
+            self.by_source.entry(source.clone()).or_default().insert(pivot.clone());
+        }
+        self.basis.insert(pivot,row);
+    }
     fn trim_sources(&mut self) {
         let refs = &self.source_refs;
         let active = |s: &Source| refs.get(&(s.offset,s.len)).is_some_and(|&(crc,_)| crc == s.checksum);
         // A pruned unknown may appear in existing equations. Discard such
         // equations, never delete its coefficient and invent new information.
-        let before = self.basis.len();
-        self.basis.retain(|s, row| active(s) && row.coeff.keys().all(active));
-        self.stats[6] += (before-self.basis.len()) as u64;
+        let stale: Vec<_> = self.basis.iter().filter(|(s,row)| !active(s) || !row.coeff.keys().all(active)).map(|(s,_)|s.clone()).collect();
+        self.stats[6] += stale.len() as u64;
+        for s in stale { self.remove_row(&s); }
     }
     pub fn expire(&mut self, now: u64) {
         let mut trimmed = false;
@@ -114,6 +137,8 @@ impl OnlineReceiver {
         self.expiry.clear();
         self.known.clear();
         self.basis.clear();
+        self.by_source.clear();
+        self.max_source_len = 0;
         // Preserve highest group for bounded stale/replay filtering.
     }
     fn register(&mut self, now: u64, frame: &Frame<'_>) -> Result<bool, WireError> {
@@ -158,6 +183,7 @@ impl OnlineReceiver {
         let mut parity_fingerprints = vec![None; usize::from(frame.geometry.r)];
         parity_fingerprints[frame.index] = Some(fingerprint);
         for source in &frame.geometry.sources {
+            self.max_source_len = self.max_source_len.max(u64::from(source.len));
             self.source_refs.entry((source.offset,source.len)).or_insert((source.checksum,0)).1 += 1;
         }
         self.expiry.insert((now,id));
@@ -199,10 +225,12 @@ impl OnlineReceiver {
         Ok(())
     }
     fn eliminate(&mut self, mut row: Row) -> Result<Vec<Recovered>, WireError> {
-        for (s, pivot) in &self.basis {
-            if let Some(&c) = row.coeff.get(s) {
-                self.subtract(&mut row, pivot, c)?;
-            }
+        // Rows are in reduced echelon form; existing pivot rows contain
+        // no other existing pivots. Iterate the incoming sparse row, not
+        // every retained equation. The loop is conservative even if a
+        // future implementation introduces a pivot during subtraction.
+        while let Some((source,c)) = row.coeff.iter().find_map(|(s,&c)| self.basis.contains_key(s).then(||(s.clone(),c))) {
+            self.subtract(&mut row, &self.basis[&source], c)?;
         }
         let Some((s, &lead)) = row.coeff.first_key_value() else {
             if row.rhs.iter().any(|&x| x != 0) {
@@ -222,24 +250,23 @@ impl OnlineReceiver {
         }
         // Existing pivots don't occur in the new row. Eliminate the new pivot
         // from all old rows using exactly the same full-payload GF8 operation.
-        let mut basis = std::mem::take(&mut self.basis);
-        for existing in basis.values_mut() {
-            if let Some(&c) = existing.coeff.get(&pivot) {
-                self.subtract(existing, &row, c)?;
-            }
+        let affected = self.by_source.get(&pivot).cloned().unwrap_or_default();
+        let mut solved = Vec::new();
+        for old in affected {
+            let mut existing = self.remove_row(&old).expect("coefficient index references live row");
+            let c = existing.coeff[&pivot];
+            self.subtract(&mut existing, &row, c)?;
+            if existing.coeff.len() == 1 { solved.push(old.clone()); }
+            self.insert_row(old, existing);
         }
-        basis.insert(pivot, row);
-        self.basis = basis;
+        if row.coeff.len() == 1 { solved.push(pivot.clone()); }
+        self.insert_row(pivot, row);
+        // Preserve the previous deterministic sorted recovery order.
+        solved.sort_unstable();
         // Validate every solved candidate before returning ANY to the socket.
-        let solved: Vec<_> = self
-            .basis
-            .iter()
-            .filter(|(_, row)| row.coeff.len() == 1)
-            .map(|(s, _)| s.clone())
-            .collect();
         let mut out = vec![];
         for s in solved {
-            let row = self.basis.remove(&s).unwrap();
+            let row = self.remove_row(&s).unwrap();
             let n = usize::from(s.len);
             if row.rhs.len() < n
                 || row.rhs[n..].iter().any(|&b| b != 0)
@@ -278,7 +305,7 @@ impl OnlineReceiver {
             self.known.insert(s.clone(), bytes.clone());
             // A newly admitted ordinary repair is a singleton equation. It
             // may unlock other rows but isn't itself reported as FEC repair.
-            if self.basis.values().any(|r| r.coeff.contains_key(&s)) {
+            if self.by_source.contains_key(&s) {
                 recovered.extend(self.eliminate(Row {
                     coeff: BTreeMap::from([(s, 1)]),
                     rhs: bytes,
@@ -306,13 +333,12 @@ impl OnlineReceiver {
         lookup: impl FnMut(&Source) -> Option<Vec<u8>>,
     ) -> Result<Vec<Recovered>, WireError> {
         self.expire(now);
-        let active: BTreeSet<_> = self
-            .basis
-            .values()
-            .flat_map(|r| r.coeff.keys())
-            .filter(|s| s.offset < admitted.end && s.end().is_some_and(|end| end > admitted.start))
-            .cloned()
-            .collect();
+        let lo = Source { offset: admitted.start.saturating_sub(self.max_source_len), len: 0, checksum: 0 };
+        let hi = Source { offset: admitted.end, len: 0, checksum: 0 };
+        let active: Vec<_> = if admitted.start < admitted.end {
+            self.by_source.range(lo..hi).map(|(s,_)| s)
+                .filter(|s| s.end().is_some_and(|end| end > admitted.start)).cloned().collect()
+        } else { vec![] };
         let result = self.refresh_inner(active, lookup);
         if result.is_err() {
             self.discard_optional_state();
@@ -418,10 +444,15 @@ mod tests {
             assert_eq!(r.expiry,expiry);
             assert!(r.known.keys().all(|s|r.source_refs.contains_key(&(s.offset,s.len))));
             assert!(r.basis.values().all(|row|row.coeff.keys().all(|s|r.source_refs.contains_key(&(s.offset,s.len)))));
+            let mut inverted = BTreeMap::<Source,BTreeSet<Source>>::new();
+            for (pivot,row) in &r.basis {
+                for source in row.coeff.keys() { inverted.entry(source.clone()).or_default().insert(pivot.clone()); }
+            }
+            assert_eq!(r.by_source,inverted);
         };
         for (at,id,lo,hi) in [(1,10,0,3),(2,12,2,5),(3,11,0,3),(5,13,1,5)] {
             let frame=encode_group(id,&refs(&data,lo,hi),1,1444).unwrap();
-            rx.accept(at,&frame[0], |_|true, |d| Some(data[(d.offset/1500) as usize].clone())).unwrap();
+            rx.accept(at,&frame[0], |_|true, |d| (d.offset % 3000 != 0).then(|| data[(d.offset/1500) as usize].clone())).unwrap();
             check(&rx);
         }
         rx.expire(102); check(&rx);
