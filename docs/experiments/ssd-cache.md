@@ -614,3 +614,56 @@ temporary private keys, fixture and UDP listener were removed and
 their absence verified. No production network or main-branch changes.
 A bridged Linux VM with direct LAN connectivity is a more useful
 next test environment.
+
+### Shared physical SSD headroom (two-seed short screen)
+
+A proposed Sandbox/FNOS split was abandoned after isolated test ICMP
+worked but TCP SYN reached the FNOS virtual NIC without reaching the
+isolated endpoint. No production routing/firewall changes were made.
+All newly created test namespaces, links, ports, private keys and
+directories on FNOS and Sandbox were removed and their absence
+verified. The two guest system disks are backed by the same Samsung
+860 EVO 500 GB physical SSD (PVE local-lvm); thin pool was ~53% full.
+
+The user chose to continue with both endpoints in Sandbox. Same
+two-vCPU four-namespace 2 Gbit/s / 300 ms RTT / 10% forward loss /
+5 ms jitter / 1% reorder experiment, same 128 MiB traditional-SACK
+span and actual direct-I/O storage binary. Rate targets 200 and
+1000 Mbit/s; respectively 512 MiB and 256 MiB full SHA per arm, seeds
+9271/9272 reversed. TX 1 MiB unconfirmed cache, hot and repair budget
+4+4 MiB or 16+16 MiB; RX 64 KiB blocks, 1 MiB read ahead, three spill
+slots. All eight checksums matched.
+
+| Target | Storage | Body Mbps seeds 9271 / 9272 | TX peak RSS MiB | RX peak RSS MiB |
+| --- | --- | ---: | ---: | ---: |
+| 200 | RAM/RAM | 163.96 / 166.15 | 146.6 / 147.3 | 265.2 / 265.1 |
+| 200 | direct/direct | 154.53 / 152.76 | 27.5 / 28.2 | 23.0 / 22.5 |
+| 1000 | RAM/RAM | 543.37 / 504.18 | 165.8 / 165.9 | 430.4 / 408.0 |
+| 1000 | direct/direct | 375.71 / 372.85 | 57.5 / 69.5 | 95.5 / 108.8 |
+
+One-second independent host PVE /proc/diskstats sampling of physical
+sdb (not guest page-cache counters), host CPU/memory/swap. Compare
+samples beginning four seconds after arm start through one second
+before end to exclude fixture/cert setup and most teardown; the
+high-tier arms only have six such samples each, so not steady-state.
+Weighted await uses completed read+write I/O counts; other host
+activity remains included, no attribution of every write to qtcp.
+
+| Target | Storage | Mean SSD busy % | Peak 1 s busy % | Read MB/s mean | Write MB/s mean | I/O weighted await ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 200 | RAM/RAM | 2.65 / 3.06 | 12.48 / 19.99 | 0.10 / 0.09 | 1.35 / 2.01 | 1.38 / 1.42 |
+| 200 | direct/direct | 17.53 / 18.11 | 25.99 / 30.19 | 28.65 / 28.52 | 31.07 / 30.74 | 0.99 / 1.00 |
+| 1000 | RAM/RAM | 6.10 / 1.45 | 16.39 / 2.30 | 0.20 / 0.00 | 13.90 / 0.09 | 6.21 / 1.57 |
+| 1000 | direct/direct | 32.53 / 36.97 | 49.98 / 51.02 | 55.20 / 57.82 | 60.31 / 71.17 | 1.08 / 1.45 |
+
+High-tier direct combined peak physical read/write per one-second
+sample ~95/115 MB/s (not necessarily simultaneous); host iowait
+mean ~6.8–7.8%, peak ~12%; no swapout during any arm. No saturated
+physical SSD at achieved 373–376 Mbps. The large remaining
+throughput gap is not explained by sustained physical disk busy
+time alone, though demand-read latency and shared CPU can still
+limit delivery. Do not extrapolate the utilization to true gigabit
+or assert gigabit capacity without actual full-rate measurement.
+All eight arms SHA verified; test queue, isolated namespaces and
+PVE sampler stopped, payload directory reclaimed, no production
+changes. Raw host/guest logs retained for later comparison.
