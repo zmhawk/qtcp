@@ -3161,6 +3161,14 @@ impl<'a> Socket<'a> {
     pub fn lab_repair_round_stats(&self) -> [[u64; 3]; 2] {
         self.lab_mature.as_ref().map_or([[0; 3]; 2], |m| m.repair_rounds)
     }
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn lab_fec_first_audit(&self) -> [u64; 8] {
+        self.lab_mature.as_ref().map_or([0; 8], |m| m.fec_first_audit)
+    }
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn lab_fec_retired_exposure(&self) -> [[u64; 5]; 2] {
+        self.lab_mature.as_ref().map_or([[0;5];2], |m| m.fec_retired_exposure)
+    }
 
     /// Receive segments dropped because the reassembly range table is full.
     pub fn lab_rx_assembler_drops(&self) -> u64 {

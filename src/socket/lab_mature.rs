@@ -39,6 +39,8 @@ struct Segment {
     sacked: bool,
     lost: bool,
     retries: u8,
+    #[cfg(feature = "repair-fec-experiment")]
+    first_fec_exposures: u16,
     feedback_sampled: u8,
     tail_probed: bool,
 }
@@ -350,6 +352,16 @@ pub(super) struct Engine {
     // skip this path; journal fallback invalidates round attribution.
     #[cfg(feature = "repair-fec-experiment")]
     pub(super) repair_rounds: [[u64; 3]; 2],
+    // first exposed records/bytes, second despite exposure records/bytes,
+    // second without exposure records/bytes, total source-row exposures,
+    // exposures after one measured RTT.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) fec_first_audit: [u64; 8],
+    // Cumulatively retired repaired records. Rows: exactly one ordinary
+    // repair versus two or more. Columns: 0,1–3,4–7,8–15,16+ exposures
+    // before the second ordinary attempt (if any).
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) fec_retired_exposure: [[u64; 5]; 2],
     // First fallback: reason, lo, hi, frontier, ack, record count,
     // first lo, last hi, timestamp. Kept for benchmark diagnosis.
     pub(super) first_fallback: Option<[i64; 9]>,
@@ -514,6 +526,25 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn next_exact_retransmit_number(&self,lo:TcpSeqNumber,len:usize)->Option<u8> {
         self.exact_repair_record(lo,len).map(|(attempt,_)|attempt)
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) fn audit_first_fec_exposure(&mut self, lo: TcpSeqNumber, len: usize, now: Instant) {
+        if self.until.is_some() { return; }
+        let Ok(i) = self.tx.binary_search_by(|s| {
+            if s.lo == lo { core::cmp::Ordering::Equal }
+            else if s.lo < lo { core::cmp::Ordering::Less }
+            else { core::cmp::Ordering::Greater }
+        }) else { return; };
+        let r = &mut self.tx[i];
+        if r.lo != lo || r.len() != len || r.sacked || r.retries != 1 { return; }
+        if r.first_fec_exposures == 0 {
+            self.fec_first_audit[0] += 1;
+            self.fec_first_audit[1] += len as u64;
+        }
+        r.first_fec_exposures = r.first_fec_exposures.saturating_add(1);
+        self.fec_first_audit[6] += 1;
+        if self.srtt.is_some_and(|rtt| now >= r.sent + rtt) { self.fec_first_audit[7] += 1; }
     }
 
     pub(super) fn exact_repair_record(&self,lo:TcpSeqNumber,len:usize)->Option<(u8,u64)> {
@@ -873,6 +904,8 @@ impl Engine {
                 first_sent: now,
                 sent: now,
                 retries: 0,
+                #[cfg(feature = "repair-fec-experiment")]
+                first_fec_exposures: 0,
                 feedback_sampled: 0,
                 tail_probed: false,
                 lost: false,
@@ -936,6 +969,11 @@ impl Engine {
                 let round = usize::from(tx.retries.saturating_sub(1)).min(2);
                 self.repair_rounds[0][round] += 1;
                 self.repair_rounds[1][round] += (hi-lo) as u64;
+                if round == 1 {
+                    let index = if tx.first_fec_exposures != 0 { 2 } else { 4 };
+                    self.fec_first_audit[index] += 1;
+                    self.fec_first_audit[index+1] += (hi-lo) as u64;
+                }
             }
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             if let Some(index)=self.rto_time_index.as_mut() { index.insert(tx); }
@@ -1067,6 +1105,11 @@ impl Engine {
         let mut feedback_sample = [0; 4];
         while self.tx.front().is_some_and(|x| x.lo.rack_whole_ack(x.hi,ack)) {
             let mut x = self.tx.pop_front().unwrap();
+            #[cfg(feature = "repair-fec-experiment")]
+            if x.retries != 0 {
+                let bin = match x.first_fec_exposures { 0 => 0, 1..=3 => 1, 4..=7 => 2, 8..=15 => 3, _ => 4 };
+                self.fec_retired_exposure[usize::from(x.retries >= 2)][bin] += 1;
+            }
             if let Some(queue) = &mut self.send_queue {
                 queue.front += 1;
             }
@@ -2179,11 +2222,19 @@ mod tests {
         assert_eq!(e.next_exact_retransmit_number(high, 100), None);
         e.sent(later, high, high, ms(300), head);
         assert_eq!(e.next_exact_retransmit_number(later, 100), Some(2));
+        #[cfg(feature = "repair-fec-experiment")]
+        {
+            e.audit_first_fec_exposure(later, 100, ms(310));
+            e.audit_first_fec_exposure(later, 100, ms(311));
+            e.audit_first_fec_exposure(head, 100, ms(311)); // never repaired
+        }
         e.sent(later, high, high, ms(600), head);
         assert_eq!(e.next_exact_retransmit_number(later, 100), Some(3));
         assert_eq!(e.next_exact_retransmit_number(head, 100), Some(1));
         #[cfg(feature = "repair-fec-experiment")]
         assert_eq!(e.repair_rounds, [[1,1,0],[100,100,0]]);
+        #[cfg(feature = "repair-fec-experiment")]
+        assert_eq!(e.fec_first_audit, [1,100,1,100,0,0,2,0]);
     }
 
     #[test]

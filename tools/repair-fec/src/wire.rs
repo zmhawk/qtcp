@@ -330,6 +330,12 @@ fn parse(buf: &[u8], limit: usize) -> Result<Frame<'_>, WireError> {
     })
 }
 
+/// Diagnostic inspection of an already emitted, unsealed parity frame.
+/// The returned descriptors are exposure evidence, not proof of decoding.
+pub fn parity_sources(buf: &[u8]) -> Result<Vec<Source>, WireError> {
+    parse(buf, buf.len()).map(|frame| frame.geometry.sources)
+}
+
 struct Pending {
     g: Geometry,
     created: u64,

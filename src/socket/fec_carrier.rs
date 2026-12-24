@@ -153,6 +153,7 @@ pub(super) struct Carrier {
     rx_errors: [u64; 7],
     storage_idle: bool,
     interleave: bool,
+    audit: bool,
     repair_since_optional: bool,
 }
 impl core::fmt::Debug for Carrier {
@@ -193,6 +194,7 @@ impl Carrier {
             rx_errors: [0; 7],
             storage_idle: false,
             interleave: false,
+            audit: false,
             repair_since_optional: false,
         }
     }
@@ -348,6 +350,28 @@ impl Socket<'_> {
     }
     pub fn lab_fec_decoder_stats(&self) -> Option<([u64; 7], [u64; 8])> {
         self.fec_carrier.as_ref().map(|c| (c.rx_errors, c.rx.stats()))
+    }
+    pub fn set_lab_fec_audit(&mut self, enabled: bool) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(c) = self.fec_carrier.as_mut() else { return false; };
+        c.audit = enabled;
+        true
+    }
+    fn fec_audit_emitted(&mut self, now: Instant, extra: &Extra) {
+        let Some(base) = self.fec_send.as_ref().and_then(|f| f.ack_offset) else { return; };
+        let una = self.local_seq_no;
+        let Some(m) = self.lab_mature.as_mut() else { return; };
+        let mut expose = |offset: u64, len: usize| {
+            if let Some(delta) = offset.checked_sub(base).and_then(|v| usize::try_from(v).ok()).filter(|&v| v <= i32::MAX as usize) {
+                m.audit_first_fec_exposure(una+delta, len, now);
+            }
+        };
+        match extra {
+            Extra::Parity{frame,..} => if let Ok(sources) = qtcp_repair_fec_experiment::wire::parity_sources(frame) {
+                for d in sources { expose(d.offset, usize::from(d.len)); }
+            },
+            Extra::Copy{offset,payload,..} => expose(*offset,payload.len()),
+        }
     }
     pub fn lab_fec_pending_stats(&self) -> Option<[u64; 4]> {
         self.fec_carrier.as_ref().map(|c| c.pending_stats)
@@ -715,6 +739,8 @@ impl Socket<'_> {
         c.pending_stats[0] += 1;
         c.pending_stats[1] += delay;
         c.pending_stats[2] = c.pending_stats[2].max(delay);
+        let audit = c.audit;
+        if audit { self.fec_audit_emitted(now, &p.extra); }
         if let Some(index) = p.index {
             if !self.confirm_lab_sliding_repair_fec_parity(p.generation, index) {
                 self.fec_carrier.as_mut().unwrap().pending_stats[3] += 1;
