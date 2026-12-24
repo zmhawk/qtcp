@@ -6524,8 +6524,8 @@ impl<'a> Socket<'a> {
             && !storage_wait
             && !pace_hold
             && !fin_probe
-            && multi.is_none()
-            && rack_repair.is_none()
+            && ((multi.is_none() && rack_repair.is_none())
+                || (self.fec_interleave_due() && !self.lab_pending_rto_first() && !self.lab_waiting_rto_head()))
             && head_copy.is_none()
             && repair_copy.is_none()
             && !tlp_due
@@ -7106,7 +7106,7 @@ impl<'a> Socket<'a> {
         if let Some(high) = fec_frontier {
             let headers = ip_header_len + repr.buffer_len() - repr.payload.len();
             if let Some(fec) = self.fec_send.as_mut() {
-                fec.capture(
+                if fec.capture(
                     cx.now(),
                     self.local_seq_no,
                     high,
@@ -7115,7 +7115,7 @@ impl<'a> Socket<'a> {
                     wire_mss,
                     headers,
                     fec_rtt_us,
-                );
+                ) && let Some(c) = self.fec_carrier.as_mut() { c.note_repair(); }
             }
         }
         #[cfg(feature = "std")]
@@ -14859,6 +14859,29 @@ mod test {
         assert_eq!(got, data);
         send!(s,time 703,TcpRepr{seq_number:peer,ack_number:Some(start+2880),window_len:8192,..SEND_TEMPL});
         assert_eq!(s.send_queue(), 0);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_interleave_in_traditional_sack_keeps_ordinary_first_and_does_not_wait_for_batch() {
+        use qtcp_repair_fec_experiment::sender::{Config,sliding::SlidingConfig};
+        for interleave in [false,true] {
+            let mut s=socket_established_with_buffer_sizes(8192,8192); s.state=State::Closed;
+            let c=SlidingConfig{batch:Config{max_sources:2,..Config::default()},window_sources:4,reference_sources:4};
+            assert!(s.set_lab_fec_carrier(c,[8;32],0.1)); assert!(s.set_lab_fec_interleave(interleave));
+            assert!(s.set_fixed_brutal(100_000_000,SmartBrutalConfig{repair_copies:false,..SmartBrutalConfig::default()}));
+            assert!(s.set_experimental_traditional_sack());
+            s.state=State::Established; s.fec_send.as_mut().unwrap().ack(true,0); s.remote_has_sack=true; s.remote_mss=960; s.remote_win_len=8192;
+            s.set_lab_tlp(false); s.set_nagle_enabled(false); s.set_lab_pacing(LabPacing::Disabled); s.rtte.sample(300);
+            let start=LOCAL_SEQ+1; let peer=REMOTE_SEQ+1; s.fec_carrier.as_mut().unwrap().start(start,peer);
+            s.send_slice(&[9;3840]).unwrap();
+            for (i,t) in [1,2,3,100].into_iter().enumerate(){recv(&mut s,Instant::from_millis(t),|r|assert_eq!(r.unwrap().seq_number,start+i*960));}
+            send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start),window_len:8192,sack_ranges:[Some(((start+2880).0 as u32,(start+3840).0 as u32)),None,None],..SEND_TEMPL});
+            for i in 0..2{recv(&mut s,Instant::from_millis(400),|r|{let p=r.unwrap();assert_eq!(p.seq_number,start+i*960);assert_ne!(p.control,TcpControl::Fec);});}
+            if interleave {recv(&mut s,Instant::from_millis(400),|r|assert_eq!(r.unwrap().control,TcpControl::Fec));}
+            // Even if more parity is ready, next normal repair is still dispatched.
+            recv(&mut s,Instant::from_millis(400),|r|{let p=r.unwrap();assert_eq!(p.seq_number,start+1920);assert_ne!(p.control,TcpControl::Fec);});
+        }
     }
 
     #[cfg(feature = "repair-fec-experiment")]

@@ -150,6 +150,8 @@ pub(super) struct Carrier {
     // because the geometry changed before wire dispatch
     pending_stats: [u64; 4],
     storage_idle: bool,
+    interleave: bool,
+    repair_since_optional: bool,
 }
 impl core::fmt::Debug for Carrier {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -187,8 +189,11 @@ impl Carrier {
             recent_gaps: None,
             pending_stats: [0; 4],
             storage_idle: false,
+            interleave: false,
+            repair_since_optional: false,
         }
     }
+    pub(super) fn note_repair(&mut self) { self.repair_since_optional = true; }
     pub(super) fn reset(&mut self) {
         self.origin = None;
         self.rx_read = 0;
@@ -203,6 +208,7 @@ impl Carrier {
         self.last_scheduling = None;
         self.source_lookups = [0; 5];
         self.pending_stats = [0; 4];
+        self.repair_since_optional = false;
         if let Some(cache) = &mut self.recent_gaps { cache.clear(); }
     }
     pub(super) fn start(&mut self, tx: TcpSeqNumber, rx: TcpSeqNumber) {
@@ -318,6 +324,18 @@ impl Socket<'_> {
     }
     pub(super) fn fec_storage_idle_enabled(&self) -> bool {
         self.fec_carrier.as_ref().is_some_and(|c| c.storage_idle)
+    }
+    /// Opt-in slot fairness experiment. At most one ready optional packet
+    /// after an already accepted ordinary repair. The next ordinary repair
+    /// never waits for batch formation; payer and flight credit unchanged.
+    pub fn set_lab_fec_interleave(&mut self, enabled: bool) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(c) = self.fec_carrier.as_mut() else { return false; };
+        c.interleave = enabled;
+        true
+    }
+    pub(super) fn fec_interleave_due(&self) -> bool {
+        self.fec_carrier.as_ref().is_some_and(|c| c.interleave && c.repair_since_optional)
     }
     pub fn lab_fec_pending_stats(&self) -> Option<[u64; 4]> {
         self.fec_carrier.as_ref().map(|c| c.pending_stats)
@@ -679,6 +697,7 @@ impl Socket<'_> {
         c.stats[2] += out.wire_bytes as u64;
         c.retry = None;
         let delay = if now >= p.prepared_at { (now-p.prepared_at).total_micros() as u64 } else { 0 };
+        c.repair_since_optional = false;
         c.pending_stats[0] += 1;
         c.pending_stats[1] += delay;
         c.pending_stats[2] = c.pending_stats[2].max(delay);

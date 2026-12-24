@@ -170,6 +170,9 @@ impl Tuning {
                 }
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 assert!(s.set_lab_fec_carrier(config, key, loss));
+                if std::env::var("QTCP_LAB_FEC_INTERLEAVE").as_deref() == Ok("1") {
+                    assert!(s.set_lab_fec_interleave(true));
+                }
                 if std::env::var("QTCP_LAB_FEC_STORAGE_IDLE").as_deref() == Ok("1") {
                     assert!(s.set_lab_fec_storage_idle(true));
                 }
