@@ -1084,6 +1084,10 @@ impl Reactor {
                         eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} rto_idle_us={} rtos={} brutal={:?}",
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        if let Some(stats) = s.lab_fec_carrier_stats() {
+                            eprintln!("FEC-STATS parity_copy_wire_rx_recovered={stats:?}");
+                        }
                         if storage_stats {
                             eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?} io_execution_peak={:?} io_priority_bypass={:?} rx_head_wait={:?} gap_prefetch={:?} bypassed_repair={:?}",
                                 s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),

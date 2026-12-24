@@ -1,0 +1,472 @@
+//! Explicit, PSK-authenticated laboratory carrier for the repair FEC branch.
+//! The wire marker does not consume TCP sequence space or carry an ACK.
+//! A production key must come from the authenticated tunnel/session, not an
+//! implicit default PSK. The lab key is supplied by the caller.
+use super::*;
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use qtcp_repair_fec_experiment::{
+    Budget,
+    sender::{
+        Extra,
+        sliding::{Prepared, SlidingConfig},
+    },
+    wire::sliding::{Limits, OnlineReceiver},
+};
+use ring::hmac;
+const TAG: usize = 32;
+#[derive(Debug)]
+pub(super) struct Pending {
+    extra: Extra,
+    index: Option<u8>,
+    generation: u64,
+}
+pub(super) struct Carrier {
+    key: hmac::Key,
+    loss: f64,
+    origin: Option<(TcpSeqNumber, TcpSeqNumber)>,
+    rx_read: u64,
+    rx: OnlineReceiver,
+    pending: VecDeque<Pending>,
+    flight: VecDeque<(Instant, usize)>,
+    pub(super) flight_bytes: usize,
+    retry: Option<Instant>,
+    stats: [u64; 5],
+}
+impl core::fmt::Debug for Carrier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FecCarrier")
+            .field("active", &self.origin.is_some())
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+impl Carrier {
+    fn receiver() -> OnlineReceiver {
+        OnlineReceiver::new(Limits {
+            max_groups: 32,
+            max_sources: 128,
+            ttl_ticks: 1_000_000,
+            max_frame: 65535,
+        })
+    }
+    fn new(key: &[u8; 32], loss: f64) -> Self {
+        Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, key),
+            loss,
+            origin: None,
+            rx_read: 0,
+            rx: Self::receiver(),
+            pending: VecDeque::new(),
+            flight: VecDeque::new(),
+            flight_bytes: 0,
+            retry: None,
+            stats: [0; 5],
+        }
+    }
+    pub(super) fn reset(&mut self) {
+        self.origin = None;
+        self.rx_read = 0;
+        self.rx = Self::receiver();
+        self.pending.clear();
+        self.flight.clear();
+        self.flight_bytes = 0;
+        self.retry = None;
+        self.stats = [0; 5];
+    }
+    pub(super) fn start(&mut self, tx: TcpSeqNumber, rx: TcpSeqNumber) {
+        self.reset();
+        self.origin = Some((tx, rx));
+    }
+    pub(super) fn read(&mut self, n: usize) {
+        if let Some(v) = self.rx_read.checked_add(n as u64) {
+            self.rx_read = v
+        } else {
+            self.reset();
+        }
+    }
+    pub(super) fn expire_flight(&mut self, now: Instant) {
+        while self.flight.front().is_some_and(|(t, _)| *t <= now) {
+            let (_, n) = self.flight.pop_front().unwrap();
+            self.flight_bytes = self.flight_bytes.saturating_sub(n);
+        }
+    }
+    fn auth_input(tx: TcpSeqNumber, rx: TcpSeqNumber, frame: &[u8]) -> Vec<u8> {
+        let mut message = Vec::with_capacity(24 + frame.len());
+        message.extend_from_slice(b"qtcp-fec-lab-v1");
+        message.extend_from_slice(&tx.0.to_be_bytes());
+        message.extend_from_slice(&rx.0.to_be_bytes());
+        message.extend_from_slice(frame);
+        message
+    }
+    fn seal(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        let (tx, rx) = self.origin?;
+        let tag = hmac::sign(&self.key, &Self::auth_input(tx, rx, frame));
+        let mut bytes = frame.to_vec();
+        bytes.extend_from_slice(tag.as_ref());
+        Some(bytes)
+    }
+    fn verify<'p>(&self, bytes: &'p [u8]) -> Option<&'p [u8]> {
+        let (tx, rx) = self.origin?;
+        let n = bytes.len().checked_sub(TAG)?;
+        let (frame, tag) = bytes.split_at(n);
+        hmac::verify(&self.key, &Self::auth_input(rx, tx, frame), tag).ok()?;
+        Some(frame)
+    }
+    fn queue(&mut self, p: Prepared) {
+        for (extra, index) in p.packets.into_iter().zip(p.indices) {
+            self.pending.push_back(Pending {
+                extra,
+                index,
+                generation: p.generation,
+            });
+        }
+    }
+}
+#[derive(Debug)]
+pub(super) struct Outgoing {
+    pub(super) payload: Vec<u8>,
+    pub(super) seq: TcpSeqNumber,
+    pub(super) parity: bool,
+    pub(super) wire_bytes: usize,
+}
+impl Socket<'_> {
+    /// Both lab endpoints must explicitly enable the same key. `loss` is a
+    /// configured test estimate until an authenticated feedback mechanism
+    /// has been validated. No existing default is changed.
+    pub fn set_lab_fec_carrier(&mut self, config: SlidingConfig, key: [u8; 32], loss: f64) -> bool {
+        if !loss.is_finite()
+            || !(0.0..1.0).contains(&loss)
+            || !self.set_lab_sliding_repair_fec_config(config)
+        {
+            return false;
+        }
+        self.fec_carrier = Some(Box::new(Carrier::new(&key, loss)));
+        true
+    }
+    pub fn lab_fec_carrier_stats(&self) -> Option<[u64; 5]> {
+        self.fec_carrier.as_ref().map(|c| c.stats)
+    }
+    pub(super) fn fec_mss(&self, mtu: usize, ip_header: usize) -> Option<usize> {
+        self.fec_carrier.as_ref()?;
+        let f = self.fec_send.as_ref()?.rolling.as_ref()?;
+        qtcp_repair_fec_experiment::wire::max_source_payload(
+            f.config().window_sources,
+            mtu.checked_sub(ip_header + TCP_HEADER_LEN + TAG)?,
+        )
+    }
+    pub(super) fn fec_receive(
+        &mut self,
+        cx: &mut Context,
+        ip: &IpRepr,
+        repr: &TcpRepr,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        if self.state != State::Established || !self.fec_sack_active() || repr.ack_number.is_some()
+        {
+            return None;
+        }
+        let mut c = self.fec_carrier.take()?;
+        let result = (|| {
+            let frame = c.verify(repr.payload)?;
+            let (_, origin) = c.origin?;
+            let consumed = c.rx_read;
+            let capacity = self.recv_capacity() as u64;
+            let end = consumed.checked_add(capacity)?;
+            let floor = consumed.saturating_sub(capacity);
+            let valid = |d: &qtcp_repair_fec_experiment::wire::Source| {
+                d.offset >= floor
+                    && d.offset
+                        .checked_add(u64::from(d.len))
+                        .is_some_and(|v| v <= end)
+            };
+            let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
+            let got =
+                c.rx.accept(cx.now().total_micros().max(0) as u64, frame, valid, |d| {
+                    if d.offset < consumed {
+                        return None;
+                    }
+                    self.fec_rx_source(seq(d.offset), usize::from(d.len))
+                })
+                .ok()?;
+            c.stats[3] += 1;
+            let mut reply = None;
+            for r in got {
+                if let Some((ip, ack, missing)) =
+                    self.admit_fec_recovered(cx.now(), ip, repr, seq(r.offset), &r.bytes)
+                {
+                    c.stats[4] += missing as u64;
+                    reply = Some((ip, ack));
+                }
+            }
+            reply
+        })();
+        self.fec_carrier = Some(c);
+        result
+    }
+    pub(super) fn fec_refresh(
+        &mut self,
+        cx: &mut Context,
+        ip: &IpRepr,
+        repr: &TcpRepr,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        if self.state != State::Established {
+            return None;
+        }
+        let mut c = self.fec_carrier.take()?;
+        let result = (|| {
+            let (_, origin) = c.origin?;
+            if c.rx.pending_rows() == 0 {
+                return None;
+            }
+            let consumed = c.rx_read;
+            let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
+            let got =
+                c.rx.refresh(cx.now().total_micros().max(0) as u64, |d| {
+                    if d.offset < consumed {
+                        return None;
+                    }
+                    self.fec_rx_source(seq(d.offset), usize::from(d.len))
+                })
+                .ok()?;
+            let mut reply = None;
+            for r in got {
+                if let Some((ip, ack, missing)) =
+                    self.admit_fec_recovered(cx.now(), ip, repr, seq(r.offset), &r.bytes)
+                {
+                    c.stats[4] += missing as u64;
+                    reply = Some((ip, ack));
+                }
+            }
+            reply
+        })();
+        self.fec_carrier = Some(c);
+        result
+    }
+    /// Poll readiness is independent of ordinary data/ACK timers. No wake
+    /// spins on exhausted optional flight credit; dispatch sets retry deadline.
+    pub(super) fn fec_poll(&self, now: Instant) -> PollAt {
+        let Some(c) = self.fec_carrier.as_ref() else {
+            return PollAt::Ingress;
+        };
+        if c.origin.is_none() || self.state != State::Established {
+            return PollAt::Ingress;
+        }
+        let Some(f) = self.fec_send.as_ref() else {
+            return PollAt::Ingress;
+        };
+        let pending = f.batches.pending_sources();
+        let t = if !c.pending.is_empty() || f.batches.has_ready() {
+            Some(now)
+        } else if pending > 0 {
+            f.batches
+                .deadline_us()
+                .map(|v| Instant::from_micros(v.min(i64::MAX as u64) as i64))
+        } else {
+            f.rolling
+                .as_ref()
+                .and_then(|r| r.idle_deadline_us())
+                .map(|v| Instant::from_micros(v.min(i64::MAX as u64) as i64))
+        };
+        let t = t.map(|t| c.retry.map_or(t, |retry| t.max(retry)));
+        let expiry = c.flight.front().map(|(t, _)| *t);
+        match (t, expiry) {
+            (None, None) => PollAt::Ingress,
+            (Some(t), None) | (None, Some(t)) => {
+                if t <= now {
+                    PollAt::Now
+                } else {
+                    PollAt::Time(t)
+                }
+            }
+            (Some(a), Some(b)) => {
+                if a.min(b) <= now {
+                    PollAt::Now
+                } else {
+                    PollAt::Time(a.min(b))
+                }
+            }
+        }
+    }
+    pub(super) fn fec_next(&mut self, cx: &mut Context, ip_header: usize) -> Option<Outgoing> {
+        if self.state != State::Established || !self.fec_sack_active() {
+            return None;
+        }
+        let c = self.fec_carrier.as_ref()?;
+        let now = cx.now();
+        if c.origin.is_none() || c.retry.is_some_and(|t| t > now) {
+            return None;
+        }
+        if c.pending.is_empty() {
+            let f = self.fec_send.as_ref()?;
+            let tick = now.total_micros().max(0) as u64;
+            let due = f.batches.has_ready()
+                || f.batches.deadline_us().is_some_and(|d| d <= tick)
+                || (f.batches.pending_sources() == 0
+                    && f.rolling
+                        .as_ref()
+                        .and_then(|r| r.idle_deadline_us())
+                        .is_some_and(|d| d <= tick));
+            if !due {
+                return None;
+            }
+        }
+        if let Some(deadline) = self.lab_pacer.deadline(false).filter(|&t| t > now) {
+            self.fec_carrier.as_mut().unwrap().retry = Some(deadline);
+            return None;
+        }
+        let credit = self.cwnd_remaining().saturating_sub(c.flight_bytes);
+        let rtt = Duration::from_millis(u64::from(self.rtte.srtt).max(1));
+        if credit < ip_header + TCP_HEADER_LEN + TAG + 1 {
+            let c = self.fec_carrier.as_mut().unwrap();
+            c.retry = Some(
+                c.flight
+                    .front()
+                    .map_or(now + rtt, |(t, _)| (*t).max(now + Duration::from_micros(1))),
+            );
+            return None;
+        }
+        let loss = c.loss;
+        if c.pending.is_empty() {
+            let budget = Budget {
+                extra_packets: 256,
+                extra_wire_bytes: credit,
+            };
+            let outer = ip_header + TCP_HEADER_LEN + TAG;
+            let prep = self
+                .take_lab_sliding_repair_fec_packets(now, loss, cx.ip_mtu(), outer, budget)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    self.finish_lab_sliding_repair_fec_idle(now, loss, cx.ip_mtu(), outer, budget)
+                        .ok()
+                        .flatten()
+                });
+            if let Some(p) = prep {
+                let c = self.fec_carrier.as_mut().unwrap();
+                c.queue(p);
+                if c.pending.is_empty() {
+                    c.retry = Some(now + rtt);
+                }
+            }
+        }
+        let tx_queued = self.tx_queued();
+        let c = self.fec_carrier.as_mut()?;
+        if tx_queued == 0 {
+            c.pending.clear();
+            return None;
+        }
+        while let Some(p) = c.pending.front() {
+            let out = match &p.extra {
+                Extra::Parity { frame, wire_bytes } => {
+                    if *wire_bytes > credit {
+                        c.retry =
+                            Some(c.flight.front().map_or(now + rtt, |(t, _)| {
+                                (*t).max(now + Duration::from_micros(1))
+                            }));
+                        return None;
+                    }
+                    let payload = c.seal(frame)?;
+                    Some(Outgoing {
+                        payload,
+                        seq: TcpSeqNumber(self.remote_last_seq.0.wrapping_add(i32::MIN)),
+                        parity: true,
+                        wire_bytes: *wire_bytes,
+                    })
+                }
+                Extra::Copy {
+                    offset, payload, ..
+                } => {
+                    let base = self.fec_send.as_ref()?.ack_offset?;
+                    let Some(delta) = offset
+                        .checked_sub(base)
+                        .and_then(|x| usize::try_from(x).ok())
+                        .filter(|&d| d <= i32::MAX as usize)
+                    else {
+                        c.pending.pop_front();
+                        continue;
+                    };
+                    let seq = self.local_seq_no + delta;
+                    // A copied source may have become ACKed/SACKed or no
+                    // longer fit the current advertised window. Never send
+                    // a different range from the one actually captured.
+                    if delta
+                        .checked_add(payload.len())
+                        .is_none_or(|end| end > self.remote_win_len || end > tx_queued)
+                        || if let Some(q) = self.experimental_tiered_tx.as_ref() {
+                            // Optional copies never request a read or block ordinary recovery.
+                            q.bytes(delta, payload.len()) != Some(payload.as_slice())
+                        } else if let Some(q) = self.lab_sparse_tx.as_ref() {
+                            q.bytes(delta, payload.len()) != payload.as_slice()
+                        } else if let Some(q) = self.lab_owned_tx.as_ref() {
+                            q.bytes(delta, payload.len()) != payload.as_slice()
+                        } else {
+                            self.tx_buffer.get_allocated(delta, payload.len()) != payload.as_slice()
+                        }
+                    {
+                        c.pending.pop_front();
+                        continue;
+                    }
+                    let wire_bytes = ip_header + TCP_HEADER_LEN + payload.len();
+                    if wire_bytes > credit {
+                        c.retry = Some(now + rtt);
+                        return None;
+                    }
+                    Some(Outgoing {
+                        payload: payload.clone(),
+                        seq,
+                        parity: false,
+                        wire_bytes,
+                    })
+                }
+            };
+            if out.as_ref().is_some_and(|o| o.wire_bytes > cx.ip_mtu()) {
+                c.pending.pop_front();
+                continue;
+            }
+            return out;
+        }
+        None
+    }
+    pub(super) fn fec_emitted(&mut self, now: Instant, out: &Outgoing) {
+        let rtt = Duration::from_millis(u64::from(self.rtte.srtt).max(1));
+        let Some(c) = self.fec_carrier.as_mut() else {
+            return;
+        };
+        let Some(p) = c.pending.pop_front() else {
+            return;
+        };
+        c.flight.push_back((now + rtt, out.wire_bytes));
+        c.flight_bytes += out.wire_bytes;
+        c.stats[usize::from(!out.parity)] += 1;
+        c.stats[2] += out.wire_bytes as u64;
+        c.retry = None;
+        if let Some(index) = p.index {
+            self.confirm_lab_sliding_repair_fec_parity(p.generation, index);
+        }
+        self.lab_pacer
+            .sent(now, out.wire_bytes, 0, self.rtte.srtt, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tag_is_bound_to_live_connection_and_direction() {
+        let mut a = Carrier::new(&[17; 32], 0.1);
+        let mut b = Carrier::new(&[17; 32], 0.1);
+        a.start(TcpSeqNumber(1), TcpSeqNumber(2));
+        b.start(TcpSeqNumber(2), TcpSeqNumber(1));
+        let sealed = a.seal(b"test parity payload").unwrap();
+        assert_eq!(b.verify(&sealed), Some(&b"test parity payload"[..]));
+        assert!(a.verify(&sealed).is_none()); // wrong direction
+        b.start(TcpSeqNumber(3), TcpSeqNumber(1));
+        assert!(b.verify(&sealed).is_none()); // different connection
+        let mut bad_key = Carrier::new(&[18; 32], 0.1);
+        bad_key.start(TcpSeqNumber(2), TcpSeqNumber(1));
+        assert!(bad_key.verify(&sealed).is_none());
+        let mut corrupt = sealed.clone();
+        corrupt[0] ^= 1;
+        b.start(TcpSeqNumber(2), TcpSeqNumber(1));
+        assert!(b.verify(&corrupt).is_none());
+    }
+}

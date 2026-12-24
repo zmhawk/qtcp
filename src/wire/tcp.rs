@@ -899,7 +899,13 @@ pub enum Control {
     Syn,
     Fin,
     Rst,
+    /// Opt-in laboratory control packet, not TCP sequence-space data.
+    #[cfg(feature = "repair-fec-experiment")]
+    Fec,
 }
+
+#[cfg(feature = "repair-fec-experiment")]
+const FEC_URGENT_MARKER: u16 = 0x5146;
 
 #[allow(clippy::len_without_is_empty)]
 impl Control {
@@ -995,6 +1001,15 @@ impl<'a> Repr<'a> {
             (false, true, false, _) => Control::Fin,
             (false, false, true, _) => Control::Rst,
             _ => return Err(Error),
+        };
+        #[cfg(feature = "repair-fec-experiment")]
+        let control = if packet.urg() && packet.urgent_at() == FEC_URGENT_MARKER {
+            if control != Control::None || packet.ack() || packet.payload().is_empty() {
+                return Err(Error);
+            }
+            Control::Fec
+        } else {
+            control
         };
         let ack_number = match packet.ack() {
             true => Some(packet.ack_number()),
@@ -1117,6 +1132,8 @@ impl<'a> Repr<'a> {
             Control::Syn => packet.set_syn(true),
             Control::Fin => packet.set_fin(true),
             Control::Rst => packet.set_rst(true),
+            #[cfg(feature = "repair-fec-experiment")]
+            Control::Fec => packet.set_urg(true),
         }
         packet.set_ack(self.ack_number.is_some());
         {
@@ -1149,6 +1166,13 @@ impl<'a> Repr<'a> {
                 TcpOption::EndOfList.emit(options);
             }
         }
+        #[cfg(feature = "repair-fec-experiment")]
+        packet.set_urgent_at(if self.control == Control::Fec {
+            FEC_URGENT_MARKER
+        } else {
+            0
+        });
+        #[cfg(not(feature = "repair-fec-experiment"))]
         packet.set_urgent_at(0);
         packet.payload_mut()[..self.payload.len()].copy_from_slice(self.payload);
 
@@ -1163,6 +1187,10 @@ impl<'a> Repr<'a> {
 
     /// Return the length of the segment, in terms of sequence space.
     pub const fn segment_len(&self) -> usize {
+        #[cfg(feature = "repair-fec-experiment")]
+        if matches!(self.control, Control::Fec) {
+            return 0;
+        }
         self.payload.len() + self.control.len()
     }
 
@@ -1172,6 +1200,8 @@ impl<'a> Repr<'a> {
             _ if !self.payload.is_empty() => false,
             Control::Syn | Control::Fin | Control::Rst => false,
             Control::None | Control::Psh => true,
+            #[cfg(feature = "repair-fec-experiment")]
+            Control::Fec => false,
         }
     }
 }
@@ -1242,6 +1272,8 @@ impl<'a> fmt::Display for Repr<'a> {
             Control::Syn => write!(f, " syn")?,
             Control::Fin => write!(f, " fin")?,
             Control::Rst => write!(f, " rst")?,
+            #[cfg(feature = "repair-fec-experiment")]
+            Control::Fec => write!(f, " fec")?,
             Control::Psh => write!(f, " psh")?,
             Control::None => (),
         }
@@ -1266,6 +1298,8 @@ impl<'a> defmt::Format for Repr<'a> {
             Control::Syn => defmt::write!(fmt, " syn"),
             Control::Fin => defmt::write!(fmt, " fin"),
             Control::Rst => defmt::write!(fmt, " rst"),
+            #[cfg(feature = "repair-fec-experiment")]
+            Control::Fec => defmt::write!(fmt, " fec"),
             Control::Psh => defmt::write!(fmt, " psh"),
             Control::None => (),
         }

@@ -123,9 +123,29 @@ impl Tuning {
 
     pub fn socket(self) -> Socket<'static> {
         let mut s = Socket::new_hosted(self.buffers);
+        let brutal = self.brutal;
+        #[cfg(feature = "repair-fec-experiment")]
+        let key = std::env::var("QTCP_LAB_FEC_KEY").ok().map(|hex| {
+            assert!(
+                self.experimental_traditional_sack,
+                "SSD FEC requires traditional SACK"
+            );
+            assert!(
+                hex.len() == 64 && hex.is_ascii(),
+                "expected a 32-byte hex key"
+            );
+            std::array::from_fn(|i| {
+                u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("invalid hex key")
+            })
+        });
+        #[cfg(feature = "repair-fec-experiment")]
+        let brutal = SmartBrutalConfig {
+            repair_copies: key.is_none() && brutal.repair_copies,
+            ..brutal
+        };
         assert!(match self.fixed_bps {
-            Some(rate) => s.set_fixed_brutal(rate, self.brutal),
-            None => s.set_smart_brutal(self.brutal),
+            Some(rate) => s.set_fixed_brutal(rate, brutal),
+            None => s.set_smart_brutal(brutal),
         });
         #[cfg(feature = "repair-fec-experiment")]
         if let Ok(mss) = std::env::var("QTCP_LAB_FEC_MSS") {
@@ -133,6 +153,14 @@ impl Tuning {
         }
         if self.experimental_traditional_sack {
             assert!(s.set_experimental_traditional_sack());
+            #[cfg(feature = "repair-fec-experiment")]
+            if let Some(key) = key {
+                let loss = std::env::var("QTCP_LAB_FEC_LOSS")
+                    .expect("FEC loss estimate required")
+                    .parse()
+                    .expect("invalid FEC loss");
+                assert!(s.set_lab_fec_carrier(Default::default(), key, loss));
+            }
         }
         if std::env::var("QTCP_LAB_STORAGE_AGE").as_deref() == Ok("1") {
             assert!(s.enable_experimental_rx_age());
@@ -141,11 +169,16 @@ impl Tuning {
             assert!(s.enable_experimental_repair_reads());
         }
         // Leave the standard path unchanged when defaults are used.
-        if self.brutal.repair_copies && (self.repair_target_ppm != SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM
-            || self.repair_spacing_ms != SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS
-            || self.repair_max_extra != SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA) {
-            assert!(s.set_brutal_repair_copy_policy(self.repair_target_ppm,
-                self.repair_spacing_ms, self.repair_max_extra));
+        if brutal.repair_copies
+            && (self.repair_target_ppm != SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM
+                || self.repair_spacing_ms != SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS
+                || self.repair_max_extra != SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA)
+        {
+            assert!(s.set_brutal_repair_copy_policy(
+                self.repair_target_ppm,
+                self.repair_spacing_ms,
+                self.repair_max_extra
+            ));
         }
         if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
             s.set_lab_pacing_clock(self.brutal.phase_pacing, true, false);

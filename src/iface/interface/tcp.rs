@@ -40,6 +40,10 @@ impl InterfaceInner {
             }
         }
 
+        #[cfg(feature = "repair-fec-experiment")]
+        if tcp_repr.control == TcpControl::Fec {
+            return None;
+        }
         if tcp_repr.control == TcpControl::Rst
             || ip_repr.dst_addr().is_unspecified()
             || ip_repr.src_addr().is_unspecified()

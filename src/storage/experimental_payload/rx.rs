@@ -380,6 +380,29 @@ impl RxQueue {
             || self.cfg.block_bytes.saturating_mul(2)>max.bytes.saturating_sub(pending.bytes){return None}
         self.cold_index.range(lo..hi).copied().find(|&k|!self.pending_read(k))
     }
+    /// The caller verifies full receipt in the assembler. A cold block is
+    /// an erasure for FEC, never a reason to enqueue synchronous disk work.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(crate) fn copy_resident(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
+        if self.failed || offset.checked_add(len)? > self.capacity() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let at = self.base.checked_add((offset + out.len()) as u64)?;
+            let pos = (at % self.cfg.block_bytes as u64) as usize;
+            let block = self.blocks.get(&(at - pos as u64))?;
+            let n = (len - out.len()).min(self.cfg.block_bytes - pos);
+            match &block.data {
+                Data::Hot(v) | Data::Writing(v, _, _) | Data::Loaded(_, v) => {
+                    out.extend_from_slice(&v[pos..pos + n])
+                }
+                Data::Cold(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
     pub fn bytes(&self, size: usize) -> &[u8] {
         if !self.readable() {
             return &[];

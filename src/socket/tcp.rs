@@ -19,6 +19,9 @@ use crate::wire::{
 };
 
 mod congestion;
+#[cfg(feature = "repair-fec-experiment")]
+#[path = "fec_carrier.rs"]
+mod fec_carrier;
 #[path = "../verified/rx_lifecycle.rs"]
 mod rx_lifecycle;
 
@@ -1059,6 +1062,96 @@ macro_rules! dispatch_tx_payload {
     }};
 }
 
+/// Per-live-connection absolute send coordinate. Never derive a 64-bit
+/// stream offset from the ISN alone (it aliases after 4 GiB).
+#[cfg(feature = "repair-fec-experiment")]
+#[derive(Debug)]
+struct FecSendState {
+    batches: qtcp_repair_fec_experiment::sender::Batcher,
+    rolling: Option<qtcp_repair_fec_experiment::sender::sliding::RollingSender>,
+    /// Number of cumulatively acknowledged payload bytes (not SYN/FIN).
+    ack_offset: Option<u64>,
+}
+#[cfg(feature = "repair-fec-experiment")]
+impl FecSendState {
+    fn reset(&mut self) {
+        self.batches.clear();
+        if let Some(r) = self.rolling.as_mut() {
+            r.reset();
+        }
+        self.ack_offset = None;
+    }
+    fn ack(&mut self, sent_syn: bool, payload_bytes: usize) {
+        if sent_syn {
+            self.ack_offset = Some(0);
+        } else if let Some(base) = self.ack_offset {
+            self.ack_offset = base.checked_add(payload_bytes as u64);
+            if let Some(offset) = self.ack_offset {
+                self.batches.prune_cumulative(offset);
+                if let Some(r) = self.rolling.as_mut() {
+                    r.prune_cumulative(offset);
+                }
+            } else {
+                self.reset();
+            }
+        }
+    }
+    // Validate in one SND.UNA-relative coordinate. A mixed GSO train can
+    // include retransmissions and genuinely new data; only exact on-wire
+    // segments wholly below the prior sent frontier are repair sources.
+    fn capture(
+        &mut self,
+        now: Instant,
+        una: TcpSeqNumber,
+        high: TcpSeqNumber,
+        seq: TcpSeqNumber,
+        payload: &[u8],
+        wire_mss: usize,
+        headers: usize,
+        rtt_us: Option<u64>,
+    ) -> bool {
+        let Some(base) = self.ack_offset else {
+            return false;
+        };
+        let Ok(start) = usize::try_from(seq.0.wrapping_sub(una.0)) else {
+            return false;
+        };
+        let Ok(frontier) = usize::try_from(high.0.wrapping_sub(una.0)) else {
+            return false;
+        };
+        let mut captured = false;
+        for (index, bytes) in payload.chunks(wire_mss.max(1)).enumerate() {
+            let Some(offset) = index
+                .checked_mul(wire_mss.max(1))
+                .and_then(|v| start.checked_add(v))
+            else {
+                break;
+            };
+            if offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > frontier)
+            {
+                break;
+            }
+            let Some(absolute) = base.checked_add(offset as u64) else {
+                break;
+            };
+            let Some(wire_bytes) = headers.checked_add(bytes.len()) else {
+                break;
+            };
+            self.batches.record_sent_with_rtt(
+                now.total_micros().max(0) as u64,
+                absolute,
+                bytes,
+                wire_bytes,
+                rtt_us,
+            );
+            captured = true;
+        }
+        captured
+    }
+}
+
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
 /// Note that, for listening sockets, there is no "backlog"; to be able to simultaneously
 /// accept several connections, as many sockets must be allocated, or any new connection
@@ -1179,6 +1272,10 @@ pub struct Socket<'a> {
     lab_window_update_evidence: u64,
     lab_recovery_end: Option<TcpSeqNumber>,
     lab_pending_repair: usize,
+    #[cfg(feature = "repair-fec-experiment")]
+    fec_send: Option<alloc::boxed::Box<FecSendState>>,
+    #[cfg(feature = "repair-fec-experiment")]
+    fec_carrier: Option<alloc::boxed::Box<fec_carrier::Carrier>>,
     lab_recovery_counts: [u64; 3], // fast loss, timeout, follow-up sent
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
@@ -1325,6 +1422,10 @@ impl<'a> Socket<'a> {
             lab_window_update_evidence: 0,
             lab_recovery_end: None,
             lab_pending_repair: 0,
+            #[cfg(feature = "repair-fec-experiment")]
+            fec_send: None,
+            #[cfg(feature = "repair-fec-experiment")]
+            fec_carrier: None,
             lab_recovery_counts: [0; 3],
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
@@ -1723,6 +1824,14 @@ impl<'a> Socket<'a> {
         self.last_remote_tsval = 0;
         self.lab_recovery_end = None;
         self.lab_pending_repair = 0;
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(fec) = self.fec_send.as_mut() {
+            fec.reset();
+        }
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(c) = self.fec_carrier.as_mut() {
+            c.reset();
+        }
         self.lab_recovery_counts = [0; 3];
         self.lab_sack_starts = 0;
         self.lab_board_extra = [0; 2];
@@ -2715,6 +2824,10 @@ impl<'a> Socket<'a> {
         let _old_length = self.rx_len();
         let (size, result) = f(&mut self.rx_buffer);
         self.remote_seq_no = self.remote_seq_no.after_receive_read(_old_length, size);
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(c) = self.fec_carrier.as_mut() {
+            c.read(size);
+        }
         #[cfg(feature = "std")]
         if let Some(age) = &mut self.experimental_rx_age { age.consume(size); }
         if size > 0 {
@@ -2745,11 +2858,21 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "std")]
         if self.experimental_tiered_rx.is_some(){
             self.recv_error_check()?;
-            let old=self.rx_len();
-            let (n,result)=self.experimental_tiered_rx.as_mut().unwrap().dequeue_with(f);
-            self.remote_seq_no=self.remote_seq_no.after_receive_read(old,n);
-            if let Some(age)=&mut self.experimental_rx_age{age.consume(n);}
-            return Ok(result)
+            let old = self.rx_len();
+            let (n, result) = self
+                .experimental_tiered_rx
+                .as_mut()
+                .unwrap()
+                .dequeue_with(f);
+            self.remote_seq_no = self.remote_seq_no.after_receive_read(old, n);
+            #[cfg(feature = "repair-fec-experiment")]
+            if let Some(c) = self.fec_carrier.as_mut() {
+                c.read(n);
+            }
+            if let Some(age) = &mut self.experimental_rx_age {
+                age.consume(n);
+            }
+            return Ok(result);
         }
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
     }
@@ -2822,6 +2945,148 @@ impl<'a> Socket<'a> {
     #[inline]
     fn tx_sent_frontier(&self) -> TcpSeqNumber {
         self.local_seq_no.sent_frontier(self.remote_last_seq, self.tx_saved_high)
+    }
+
+    /// Experimental sender staging. Set before connecting/listening. This
+    /// only collects already-dispatched ordinary repair packets; no parity
+    /// packet is emitted until the future authenticated carrier is attached.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn set_lab_repair_fec_config(
+        &mut self,
+        config: qtcp_repair_fec_experiment::sender::Config,
+    ) -> bool {
+        if self.state != State::Closed {
+            return false;
+        }
+        let Ok(batches) = qtcp_repair_fec_experiment::sender::Batcher::new(config) else {
+            return false;
+        };
+        self.fec_send = Some(alloc::boxed::Box::new(FecSendState {
+            batches,
+            rolling: None,
+            ack_offset: None,
+        }));
+        true
+    }
+
+    /// Opt into the cumulative rolling sender rather than fixed batches.
+    /// Only staging/preparation is implemented: a real authenticated carrier
+    /// must supply the actual available wire budget and confirm each emit.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn set_lab_sliding_repair_fec_config(
+        &mut self,
+        config: qtcp_repair_fec_experiment::sender::sliding::SlidingConfig,
+    ) -> bool {
+        use qtcp_repair_fec_experiment::sender::{Batcher, sliding::RollingSender};
+        if self.state != State::Closed {
+            return false;
+        }
+        let Ok(rolling) = RollingSender::new(config) else {
+            return false;
+        };
+        let Ok(batches) = Batcher::new(config.batch) else {
+            return false;
+        };
+        self.fec_send = Some(alloc::boxed::Box::new(FecSendState {
+            batches,
+            rolling: Some(rolling),
+            ack_offset: None,
+        }));
+        true
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn take_lab_sliding_repair_fec_packets(
+        &mut self,
+        now: Instant,
+        loss: f64,
+        max_wire: usize,
+        outer: usize,
+        budget: qtcp_repair_fec_experiment::Budget,
+    ) -> Result<
+        Option<qtcp_repair_fec_experiment::sender::sliding::Prepared>,
+        qtcp_repair_fec_experiment::sender::PrepareError,
+    > {
+        if !self.state.payload_tx() || self.tuple.is_none() {
+            return Ok(None);
+        }
+        let Some(f) = self.fec_send.as_mut() else {
+            return Ok(None);
+        };
+        let Some(rolling) = f.rolling.as_mut() else {
+            return Ok(None);
+        };
+        let Some(batch) = f.batches.take_ready(now.total_micros().max(0) as u64) else {
+            return Ok(None);
+        };
+        rolling
+            .advance(batch, loss, max_wire, outer, budget)
+            .map(Some)
+    }
+
+    /// The carrier calls this only when a parity packet is accepted by the
+    /// device, never simply because a plan was prepared.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn confirm_lab_sliding_repair_fec_parity(&mut self, generation: u64, index: u8) -> bool {
+        self.fec_send
+            .as_mut()
+            .and_then(|f| f.rolling.as_mut())
+            .is_some_and(|r| r.confirm_emitted(generation, index))
+    }
+
+    /// Caller drives this after the repair cohort is idle; no ordinary data
+    /// or recovery packet waits for optional tail protection.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn finish_lab_sliding_repair_fec_idle(
+        &mut self,
+        now: Instant,
+        loss: f64,
+        max_wire: usize,
+        outer: usize,
+        budget: qtcp_repair_fec_experiment::Budget,
+    ) -> Result<
+        Option<qtcp_repair_fec_experiment::sender::sliding::Prepared>,
+        qtcp_repair_fec_experiment::sender::PrepareError,
+    > {
+        if !self.state.payload_tx() || self.tuple.is_none() {
+            return Ok(None);
+        }
+        let Some(f) = self.fec_send.as_mut() else {
+            return Ok(None);
+        };
+        if f.batches.pending_sources() != 0 {
+            return Ok(None);
+        }
+        let Some(rolling) = f.rolling.as_mut() else {
+            return Ok(None);
+        };
+        let now_us = now.total_micros().max(0) as u64;
+        if rolling.idle_deadline_us().is_some_and(|d| now_us < d) {
+            return Ok(None);
+        }
+        if rolling.close_idle_if_protected(loss) {
+            return Ok(None);
+        }
+        rolling
+            .finish_idle(now_us, loss, max_wire, outer, budget)
+            .map(Some)
+    }
+
+    /// Take a sealed optional batch, without changing ordinary retry state.
+    /// The future carrier owns the real pacing/flight budget and deadline.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn take_lab_repair_fec_batch(
+        &mut self,
+        now: Instant,
+    ) -> Option<qtcp_repair_fec_experiment::sender::Batch> {
+        if !self.state.payload_tx() || self.tuple.is_none() {
+            return None;
+        }
+        let f = self.fec_send.as_mut()?;
+        if f.rolling.is_some() {
+            return None;
+        }
+        f.batches.take_ready(now.total_micros().max(0) as u64)
     }
 
     /// Select opt-in pacing and clear the scheduling state.
@@ -4531,6 +4796,10 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+        #[cfg(feature = "repair-fec-experiment")]
+        if repr.control == TcpControl::Fec {
+            return self.fec_receive(cx, ip_repr, repr);
+        }
 
         let was_payload_tx = self.state.payload_tx();
         // Consider how much the sequence number space differs from the transmit buffer space.
@@ -5240,6 +5509,16 @@ impl<'a> Socket<'a> {
                     self.remote_last_seq, self.tx_saved_high, ack_number,
                 );
             }
+            #[cfg(feature = "repair-fec-experiment")]
+            if let Some(fec) = self.fec_send.as_mut() {
+                fec.ack(sent_syn, ack_len);
+            }
+            #[cfg(feature = "repair-fec-experiment")]
+            if sent_syn && self.state == State::Established {
+                if let Some(c) = self.fec_carrier.as_mut() {
+                    c.start(ack_number, self.remote_seq_no);
+                }
+            }
             self.local_seq_no = ack_number;
         }
 
@@ -5329,110 +5608,12 @@ impl<'a> Socket<'a> {
             return Some(self.ack_reply(ip_repr, repr));
         }
 
-        let assembler_was_empty = self.assembler.is_empty();
-        #[cfg(feature = "std")]
-        let tiered_rx=self.experimental_tiered_rx.is_some();
-        #[cfg(not(feature = "std"))]
-        let tiered_rx=false;
-        #[cfg(feature = "std")]
-        let mut tiered_holes=Vec::new();
-        #[cfg(feature = "std")]
-        if tiered_rx{
-            self.assembler.visit_missing(payload_offset,payload_offset+payload_len,|lo,hi|tiered_holes.push((lo,hi)));
-        }
-
-        // The controlled receipt contract preserves the actual accepted
-        // bytes, not merely their sequence positions. Write only old holes
-        // before committing the updated assembler; a rejected new range
-        // never becomes readable or SACKed even if its free slots were written.
-        #[cfg(feature="alloc")]
-        let preserve_receipts=self.controlled_peer_sack_active()&&!assembler_was_empty;
-        #[cfg(not(feature="alloc"))]
-        let preserve_receipts=false;
-        if preserve_receipts && !tiered_rx {
-            let rx=&mut self.rx_buffer;
-            self.assembler.visit_missing(payload_offset,payload_offset+payload_len,|lo,hi| {
-                let written=rx.write_unallocated(lo,&payload[lo-payload_offset..hi-payload_offset]);
-                debug_assert_eq!(written,hi-lo);
-            });
-        }
-
-        // Try adding payload octets to the assembler.
-        let Ok(contig_len) = self
-            .assembler
-            .add_then_remove_front(payload_offset, payload_len)
-        else {
-            #[cfg(feature = "std")]
-            if let Some(q)=self.experimental_tiered_rx.as_mut(){q.discard_empty();}
-            #[cfg(feature = "repair-fec-experiment")]
-            crate::rx_trace::event(
-                'D',
-                (self.remote_seq_no + self.rx_len() + payload_offset).0 as u32,
-                payload_len,
-                payload_offset,
-            );
-            self.lab_rx_assembler_drops += 1;
-            net_debug!(
-                "assembler: too many holes to add {} octets at offset {}",
-                payload_len,
-                payload_offset
-            );
-            return None;
-        };
-
-        #[cfg(feature = "std")]
-        {let offset=self.rx_len()+payload_offset;
-        if let Some(age) = &mut self.experimental_rx_age {
-            age.admit(offset,payload_len,cx.now().total_micros());
-        }}
-
-        // Place payload octets into the buffer.
-        tcp_trace!(
-            "rx buffer: receiving {} octets at offset {}",
-            payload_len,
-            payload_offset
-        );
-        #[cfg(feature = "std")]
-        if tiered_rx {
-            let q=self.experimental_tiered_rx.as_mut().unwrap();
-            for (lo,hi) in tiered_holes{
-                if !q.write_missing(lo,&payload[lo-payload_offset..hi-payload_offset],cx.now().total_micros()){
-                    self.abort();return None;
-                }
-            }
-        }
-        if !tiered_rx && !preserve_receipts {
-            let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
-            debug_assert!(len_written == payload_len);
-        }
-
+        let assembler_was_empty = self
+            .admit_clipped_payload(cx.now(), payload_offset, payload, false)
+            .ok()?;
         #[cfg(feature = "repair-fec-experiment")]
-        crate::rx_trace::event(
-            'I',
-            (self.remote_seq_no + self.rx_len() + payload_offset).0 as u32,
-            payload_len,
-            self.assembler.iter_data().count(),
-        );
-        if contig_len != 0 {
-            // Enqueue the contiguous data octets in front of the buffer.
-            tcp_trace!(
-                "rx buffer: enqueueing {} octets (now {})",
-                contig_len,
-                self.rx_len() + contig_len
-            );
-            #[cfg(feature = "std")]
-            if let Some(q)=self.experimental_tiered_rx.as_mut(){q.enqueue(contig_len);}else{self.rx_buffer.enqueue_unallocated(contig_len);}
-            #[cfg(not(feature = "std"))]
-            self.rx_buffer.enqueue_unallocated(contig_len);
-
-            // There's new data in rx_buffer, notify waiting task if any.
-            #[cfg(feature = "async")]
-            self.rx_waker.wake();
-        }
-
-        if !self.assembler.is_empty() {
-            // Print the ranges recorded in the assembler.
-            tcp_trace!("assembler: {}", self.assembler);
+        if let Some(reply) = self.fec_refresh(cx, ip_repr, repr) {
+            return Some(reply);
         }
 
         // In a controlled Brutal connection, a contiguous data-only batch
@@ -5474,6 +5655,259 @@ impl<'a> Socket<'a> {
         } else {
             None
         }
+    }
+
+    /// Both callers clip to the advertised window and reserve storage first.
+    fn admit_clipped_payload(
+        &mut self,
+        now: Instant,
+        payload_offset: usize,
+        payload: &[u8],
+        recovered: bool,
+    ) -> Result<bool, ()> {
+        #[cfg(not(feature = "std"))]
+        let _ = now;
+        #[cfg(not(feature = "alloc"))]
+        let _ = recovered;
+        let payload_len = payload.len();
+        let assembler_was_empty = self.assembler.is_empty();
+        #[cfg(feature = "std")]
+        let tiered_rx = self.experimental_tiered_rx.is_some();
+        #[cfg(not(feature = "std"))]
+        let tiered_rx = false;
+        #[cfg(feature = "std")]
+        let mut tiered_holes = Vec::new();
+        #[cfg(feature = "std")]
+        if tiered_rx {
+            self.assembler
+                .visit_missing(payload_offset, payload_offset + payload_len, |lo, hi| {
+                    tiered_holes.push((lo, hi))
+                });
+        }
+
+        // The controlled receipt contract preserves the actual accepted
+        // bytes, not merely their sequence positions. Write only old holes
+        // before committing the updated assembler; a rejected new range
+        // never becomes readable or SACKed even if its free slots were written.
+        #[cfg(feature = "alloc")]
+        let preserve_receipts =
+            (recovered || self.controlled_peer_sack_active()) && !assembler_was_empty;
+        #[cfg(not(feature = "alloc"))]
+        let preserve_receipts = false;
+        if preserve_receipts && !tiered_rx {
+            let rx = &mut self.rx_buffer;
+            self.assembler
+                .visit_missing(payload_offset, payload_offset + payload_len, |lo, hi| {
+                    let written = rx
+                        .write_unallocated(lo, &payload[lo - payload_offset..hi - payload_offset]);
+                    debug_assert_eq!(written, hi - lo);
+                });
+        }
+
+        // Try adding payload octets to the assembler.
+        let Ok(contig_len) = self
+            .assembler
+            .add_then_remove_front(payload_offset, payload_len)
+        else {
+            #[cfg(feature = "std")]
+            if let Some(q) = self.experimental_tiered_rx.as_mut() {
+                q.discard_empty();
+            }
+            #[cfg(feature = "repair-fec-experiment")]
+            crate::rx_trace::event(
+                'D',
+                (self.remote_seq_no + self.rx_len() + payload_offset).0 as u32,
+                payload_len,
+                payload_offset,
+            );
+            self.lab_rx_assembler_drops += 1;
+            net_debug!(
+                "assembler: too many holes to add {} octets at offset {}",
+                payload_len,
+                payload_offset
+            );
+            return Err(());
+        };
+
+        #[cfg(feature = "std")]
+        {
+            let offset = self.rx_len() + payload_offset;
+            if let Some(age) = &mut self.experimental_rx_age {
+                age.admit(offset, payload_len, now.total_micros());
+            }
+        }
+
+        // Place payload octets into the buffer.
+        tcp_trace!(
+            "rx buffer: receiving {} octets at offset {}",
+            payload_len,
+            payload_offset
+        );
+        #[cfg(feature = "std")]
+        if tiered_rx {
+            let q = self.experimental_tiered_rx.as_mut().unwrap();
+            for (lo, hi) in tiered_holes {
+                if !q.write_missing(
+                    lo,
+                    &payload[lo - payload_offset..hi - payload_offset],
+                    now.total_micros(),
+                ) {
+                    self.abort();
+                    return Err(());
+                }
+            }
+        }
+        if !tiered_rx && !preserve_receipts {
+            let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+            debug_assert!(len_written == payload_len);
+        }
+
+        #[cfg(feature = "repair-fec-experiment")]
+        crate::rx_trace::event(
+            'I',
+            (self.remote_seq_no + self.rx_len() + payload_offset).0 as u32,
+            payload_len,
+            self.assembler.iter_data().count(),
+        );
+        if contig_len != 0 {
+            // Enqueue the contiguous data octets in front of the buffer.
+            tcp_trace!(
+                "rx buffer: enqueueing {} octets (now {})",
+                contig_len,
+                self.rx_len() + contig_len
+            );
+            #[cfg(feature = "std")]
+            if let Some(q) = self.experimental_tiered_rx.as_mut() {
+                q.enqueue(contig_len);
+            } else {
+                self.rx_buffer.enqueue_unallocated(contig_len);
+            }
+            #[cfg(not(feature = "std"))]
+            self.rx_buffer.enqueue_unallocated(contig_len);
+
+            // There's new data in rx_buffer, notify waiting task if any.
+            #[cfg(feature = "async")]
+            self.rx_waker.wake();
+        }
+
+        if !self.assembler.is_empty() {
+            // Print the ranges recorded in the assembler.
+            tcp_trace!("assembler: {}", self.assembler);
+        }
+
+        Ok(assembler_was_empty)
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    fn fec_sack_active(&self) -> bool {
+        self.controlled_peer_sack_active()
+            || (self.remote_has_sack
+                && self
+                    .lab_mature
+                    .as_ref()
+                    .is_some_and(|m| m.renegable_replay_on_rto))
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    fn fec_rx_source(&mut self, seq: TcpSeqNumber, len: usize) -> Option<alloc::vec::Vec<u8>> {
+        if !self.fec_sack_active() || self.rx_lifetime.finished || len == 0 {
+            return None;
+        }
+        // Caller resolves the unwrapped stream position against this live
+        // connection first. The ring itself fits in the TCP half-space.
+        let offset = usize::try_from(seq.0.wrapping_sub(self.remote_seq_no.0)).ok()?;
+        let end = offset.checked_add(len)?;
+        if end > self.recv_capacity() {
+            return None;
+        }
+        let queued = self.rx_len();
+        let lo = offset.saturating_sub(queued);
+        let hi = end.saturating_sub(queued);
+        if hi > lo {
+            let mut missing = false;
+            self.assembler.visit_missing(lo, hi, |_, _| missing = true);
+            if missing {
+                return None;
+            }
+        }
+        if let Some(q) = &self.experimental_tiered_rx {
+            return q.copy_resident(offset, len);
+        }
+        let mut bytes = alloc::vec![0; len];
+        let allocated = queued.saturating_sub(offset).min(len);
+        if allocated > 0
+            && self
+                .rx_buffer
+                .read_allocated(offset, &mut bytes[..allocated])
+                != allocated
+        {
+            return None;
+        }
+        let mut copied = allocated;
+        while copied < len {
+            let chunk = self
+                .rx_buffer
+                .get_unallocated(lo + copied - allocated, len - copied);
+            if chunk.is_empty() {
+                return None;
+            }
+            bytes[copied..copied + chunk.len()].copy_from_slice(chunk);
+            copied += chunk.len();
+        }
+        Some(bytes)
+    }
+
+    /// Accept only the still-missing part of an authenticated repair.
+    #[cfg(feature = "repair-fec-experiment")]
+    fn admit_fec_recovered(
+        &mut self,
+        now: Instant,
+        ip: &IpRepr,
+        control: &TcpRepr,
+        seq: TcpSeqNumber,
+        bytes: &[u8],
+    ) -> Option<(IpRepr, TcpRepr<'static>, usize)> {
+        if !matches!(
+            self.state,
+            State::Established | State::FinWait1 | State::FinWait2
+        ) || self.rx_lifetime.finished
+            || !self.fec_sack_active()
+            || bytes.is_empty()
+        {
+            return None;
+        }
+        let tuple = self.tuple?;
+        if ip.src_addr() != tuple.remote.addr
+            || ip.dst_addr() != tuple.local.addr
+            || control.src_port != tuple.remote.port
+            || control.dst_port != tuple.local.port
+        {
+            return None;
+        }
+        let next = self.remote_seq_no + self.rx_len();
+        let right =
+            self.remote_last_ack? + ((self.remote_last_win as usize) << self.remote_win_shift);
+        let (lo, hi, offset, _) = next.receive_clip(right, seq, bytes.len())?;
+        let payload = &bytes[lo..hi];
+        if payload.is_empty() || !receive_fits(self.rx_window(), offset, payload.len()) {
+            return None;
+        }
+        let mut missing = 0;
+        self.assembler
+            .visit_missing(offset, offset + payload.len(), |lo, hi| missing += hi - lo);
+        if missing == 0 {
+            return None;
+        }
+        if !self.rx_reserve_experimental(offset, payload.len()) {
+            return None;
+        }
+        self.admit_clipped_payload(now, offset, payload, true)
+            .ok()?;
+        self.local_rx_last_seq = Some(seq + lo);
+        // Immediately report only the actual admitted ranges, using existing
+        // cumulative ACK/SACK construction. Do not process the parity ACK.
+        let (ip, ack) = self.ack_reply(ip, control);
+        Some((ip, ack, missing))
     }
 
     fn timeout_deadline(&self) -> Option<i64> {
@@ -5535,8 +5969,14 @@ impl<'a> Socket<'a> {
         };
 
         // compare max bytes allowed by cwnd with max bytes allowed by remote
-        let max_send = capped_send_seq.min(self.cwnd_remaining())
-            .min(self.lab_sparse_new_segment_budget().saturating_mul(effective_mss));
+        let new_credit = self.cwnd_remaining();
+        #[cfg(feature = "repair-fec-experiment")]
+        let new_credit =
+            new_credit.saturating_sub(self.fec_carrier.as_ref().map_or(0, |c| c.flight_bytes));
+        let max_send = capped_send_seq.min(new_credit).min(
+            self.lab_sparse_new_segment_budget()
+                .saturating_mul(effective_mss),
+        );
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
@@ -5712,6 +6152,10 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .pre_transmit(cx.now());
 
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(c) = self.fec_carrier.as_mut() {
+            c.expire_flight(cx.now());
+        }
         let pace_hold = self
             .lab_pace_data_deadline()
             .is_some_and(|at| at > cx.now());
@@ -6004,13 +6448,62 @@ impl<'a> Socket<'a> {
         let repair_copy: Option<(TcpSeqNumber, usize)> = None;
         let fin_probe = self.lab_fin_probe_deadline().is_some_and(|at| at <= cx.now())
             && !self.timer.should_retransmit(cx.now());
-        let data_ready = !storage_wait && (fin_probe
-            || multi.is_some()
-            || head_copy.is_some()
-            || repair_copy.is_some()
-            || rack_repair.is_some()
-            || tlp_due
-            || (!data_gated && self.seq_to_transmit(cx)));
+        #[cfg(feature = "repair-fec-experiment")]
+        if !storage_special_blocked
+            && !storage_wait
+            && !pace_hold
+            && !fin_probe
+            && multi.is_none()
+            && rack_repair.is_none()
+            && head_copy.is_none()
+            && repair_copy.is_none()
+            && !tlp_due
+            && !self.pending_fast_retransmit
+            && self.lab_pending_repair == 0
+            && !(self.ack_to_transmit() && self.delayed_ack_expired(cx.now()))
+            && !self.window_to_update()
+            && !self.timer.should_zero_window_probe(cx.now())
+        {
+            let mut ip = IpRepr::new(
+                tuple.local.addr,
+                tuple.remote.addr,
+                IpProtocol::Tcp,
+                0,
+                self.hop_limit.unwrap_or(64),
+            );
+            if let Some(out) = self.fec_next(cx, ip.header_len()) {
+                let repr = TcpRepr {
+                    src_port: tuple.local.port,
+                    dst_port: tuple.remote.port,
+                    control: if out.parity {
+                        TcpControl::Fec
+                    } else {
+                        TcpControl::None
+                    },
+                    seq_number: out.seq,
+                    ack_number: (!out.parity).then(|| self.remote_seq_no + self.rx_len()),
+                    window_len: if out.parity { 0 } else { self.scaled_window() },
+                    window_scale: None,
+                    max_seg_size: None,
+                    sack_permitted: false,
+                    sack_ranges: [None, None, None],
+                    timestamp: None,
+                    payload: &out.payload,
+                };
+                ip.set_payload_len(repr.buffer_len());
+                emit(cx, PacketMeta::default(), (ip, repr))?;
+                self.fec_emitted(cx.now(), &out);
+                return Ok(());
+            }
+        }
+        let data_ready = !storage_wait
+            && (fin_probe
+                || multi.is_some()
+                || head_copy.is_some()
+                || repair_copy.is_some()
+                || rack_repair.is_some()
+                || tlp_due
+                || (!data_gated && self.seq_to_transmit(cx)));
         if !data_ready && !pace_hold {
             if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
                 self.lab_pacer.idle_reason = self.pacing_idle_reason();
@@ -6346,8 +6839,20 @@ impl<'a> Socket<'a> {
                         let journal_mss = offload_mss;
                         #[cfg(not(feature = "segmentation-offload"))]
                         let journal_mss = effective_mss;
-                        win_limit.min(device_limit).min(self.cwnd_remaining())
-                            .min(self.lab_sparse_new_segment_budget().saturating_mul(journal_mss))
+                        win_limit
+                            .min(device_limit)
+                            .min({
+                                let c = self.cwnd_remaining();
+                                #[cfg(feature = "repair-fec-experiment")]
+                                let c = c.saturating_sub(
+                                    self.fec_carrier.as_ref().map_or(0, |f| f.flight_bytes),
+                                );
+                                c
+                            })
+                            .min(
+                                self.lab_sparse_new_segment_budget()
+                                    .saturating_mul(journal_mss),
+                            )
                     };
 
                     let offset = self.flight_size();
@@ -6428,6 +6933,8 @@ impl<'a> Socket<'a> {
                 (TcpControl::Fin, Some(_)) => "FIN|ACK",
                 (TcpControl::Rst, Some(_)) => "RST|ACK",
                 (TcpControl::Psh, Some(_)) => "PSH|ACK",
+                #[cfg(feature = "repair-fec-experiment")]
+                (TcpControl::Fec, _) => "FEC",
                 (TcpControl::None, Some(_)) => "ACK",
                 _ => "<unreachable>",
             };
@@ -6437,6 +6944,10 @@ impl<'a> Socket<'a> {
         if repr.control == TcpControl::Syn {
             // Fill the MSS option. See RFC 6691 for an explanation of this calculation.
             let max_segment_size = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
+            #[cfg(feature = "repair-fec-experiment")]
+            let max_segment_size = self
+                .fec_mss(cx.ip_mtu(), ip_repr.header_len())
+                .map_or(max_segment_size, |n| n.min(max_segment_size));
             #[cfg(feature = "repair-fec-experiment")]
             let max_segment_size =
                 max_segment_size.min(self.fec_mss_override.unwrap_or(usize::MAX));
@@ -6471,7 +6982,51 @@ impl<'a> Socket<'a> {
             let first = verified_pacing::elapsed_base(first.total_micros(), now.total_micros(), self.lab_pacer.credit_idle);
             packet_meta.tx_pacing = Some((first, rate));
         }
+        #[cfg(feature = "repair-fec-experiment")]
+        let fec_capture = self.fec_send.is_some()
+            && self.fec_sack_active()
+            && self.state.payload_tx()
+            && !is_zero_window_probe
+            && !is_keep_alive
+            && head_copy.is_none()
+            && repair_copy.is_none()
+            && matches!(repr.control, TcpControl::None | TcpControl::Psh)
+            && !repr.payload.is_empty();
+        #[cfg(feature = "repair-fec-experiment")]
+        let fec_frontier = fec_capture.then(|| self.tx_sent_frontier());
+        #[cfg(feature = "repair-fec-experiment")]
+        let fec_rtt_us = if fec_capture && self.rtte.have_measurement {
+            // SRTT is millisecond-resolution; preserve a measured sub-ms
+            // path sample rather than imposing a 1ms RTT on a LAN.
+            let srtt = u64::from(self.rtte.srtt) * 1000;
+            if srtt <= 1000 {
+                self.rtte
+                    .min_sample_us
+                    .filter(|&v| v != 0 && v < 1000)
+                    .or(Some(srtt.max(1)))
+            } else {
+                Some(srtt)
+            }
+        } else {
+            None
+        };
         emit(cx, packet_meta, (ip_repr, repr))?;
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(high) = fec_frontier {
+            let headers = ip_header_len + repr.buffer_len() - repr.payload.len();
+            if let Some(fec) = self.fec_send.as_mut() {
+                fec.capture(
+                    cx.now(),
+                    self.local_seq_no,
+                    high,
+                    repr.seq_number,
+                    repr.payload,
+                    wire_mss,
+                    headers,
+                    fec_rtt_us,
+                );
+            }
+        }
         #[cfg(feature = "std")]
         if skipped_storage_repair && !repr.payload.is_empty() && !is_keep_alive && !is_zero_window_probe {
             if let Some(q)=self.experimental_tiered_tx.as_ref(){
@@ -6942,6 +7497,8 @@ impl<'a> Socket<'a> {
                 rack_poll_at,
                 self.lab_fin_probe_deadline().map_or(PollAt::Ingress, PollAt::Time),
                 gated(self.lab_mature_poll(cx.now())),
+                #[cfg(feature = "repair-fec-experiment")]
+                gated(self.fec_poll(cx.now())),
                 #[cfg(feature = "alloc")]
                 gated(self.lab_brutal_head_copy(cx.now()).map_or(PollAt::Ingress, |(_, at)| PollAt::Time(at))),
                 #[cfg(feature = "alloc")]
@@ -9430,6 +9987,11 @@ mod test {
             assert!(std::time::Instant::now()<deadline);std::thread::yield_now();
         }
         assert_eq!(s.experimental_tiered_rx_stats().unwrap(),[0,0,8,8,0,8]);
+        #[cfg(feature = "repair-fec-experiment")]
+        {
+            assert!(s.fec_rx_source(base + 8, 8).is_none());
+            assert_eq!(s.experimental_tiered_rx_stats().unwrap()[4], 0);
+        }
         // Duplicate conflicting data must not overwrite bytes on the SSD.
         let _=send(&mut s,Instant::from_millis(21),&TcpRepr{seq_number:base+8,ack_number:ack,payload:b"XXXXXXXX",..SEND_TEMPL});
         let _=send(&mut s,Instant::from_millis(22),&TcpRepr{seq_number:base,ack_number:ack,payload:b"12345678",..SEND_TEMPL});
@@ -12847,6 +13409,8 @@ mod test {
         s.state=State::Closed;
         assert!(s.set_fixed_brutal(80_000_000,SmartBrutalConfig::default()));
         assert!(s.set_experimental_traditional_sack());
+        #[cfg(feature = "repair-fec-experiment")]
+        assert!(s.set_lab_sliding_repair_fec_config(Default::default()));
         s.listen(LISTEN_END).unwrap();
         send!(s,TcpRepr{control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,sack_permitted:true,..SEND_TEMPL});
         recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
@@ -12883,6 +13447,8 @@ mod test {
         assert_eq!(s.tx_sent_frontier(),start+24);
         s.cx.set_now(Instant::from_millis(4));
         assert_ne!(s.socket.poll_at(&mut s.cx),PollAt::Now);
+        #[cfg(feature = "repair-fec-experiment")]
+        assert_eq!(s.fec_send.as_ref().unwrap().batches.pending_sources(), 0);
         open.store(true,Ordering::Release);
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
         let mut repaired=false;
@@ -12895,6 +13461,8 @@ mod test {
             assert!(result.is_ok());assert!(std::time::Instant::now()<deadline);std::thread::yield_now();
         }
         assert_eq!(s.tx_sent_frontier(),start+24);
+        #[cfg(feature = "repair-fec-experiment")]
+        assert_eq!(s.fec_send.as_ref().unwrap().batches.pending_sources(), 1);
     }
 
     #[cfg(all(feature = "std",unix))]
@@ -13433,6 +14001,772 @@ mod test {
         assert!(s.lab_second_copy_probability_inputs().is_none());
         assert!(s.lab_mature.as_ref().unwrap().copy_loss_feedback.is_none());
         assert_eq!(s.lab_brutal_snap().unwrap()[0], 35_000_000);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_wire_recovery_enters_only_real_socket_receive_holes() {
+        use qtcp_repair_fec_experiment::wire::{Receiver, encode_group};
+        for base in [REMOTE_SEQ + 1, TcpSeqNumber(-3), TcpSeqNumber(i32::MAX - 3)] {
+            let mut s = socket_established();
+            s.state = State::Closed;
+            assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+            s.state = State::Established;
+            s.remote_has_sack = true;
+            let cap = s.send_capacity();
+            assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+            s.remote_seq_no = base;
+            s.remote_last_ack = Some(base);
+            let ack = s.local_seq_no;
+            // Normal repair for source 1 arrives, source 0 is lost again.
+            let normal = send(
+                &mut s,
+                Instant::ZERO,
+                &TcpRepr {
+                    seq_number: base + 4,
+                    ack_number: Some(ack),
+                    payload: b"efgh",
+                    ..SEND_TEMPL
+                },
+            )
+            .unwrap();
+            assert_eq!(normal.ack_number, Some(base));
+            let frames = encode_group(1, &[(0, b"abcd"), (4, b"efgh")], 1, 1460).unwrap();
+            let mut rx = Receiver::new(2, 10, 1460);
+            rx.accept(0, &frames[0], |d| d.offset < 8).unwrap();
+            assert_eq!(s.fec_rx_source(base, 8), None); // hole must not read uninitialized storage
+            assert_eq!(s.fec_rx_source(base + 4, 4), Some(b"efgh".to_vec()));
+            let candidate = rx
+                .recover(0, 1, |d| {
+                    s.fec_rx_source(base + d.offset as usize, usize::from(d.len))
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(candidate.len(), 1);
+            let control = TcpRepr {
+                seq_number: base + 1000,
+                ack_number: Some(ack + 1000),
+                payload: &frames[0],
+                ..SEND_TEMPL
+            };
+            let ip = IpReprIpvX(IpvXRepr {
+                src_addr: REMOTE_ADDR,
+                dst_addr: LOCAL_ADDR,
+                next_header: IpProtocol::Tcp,
+                payload_len: control.buffer_len(),
+                hop_limit: 64,
+            });
+            let tx_before = s.local_seq_no;
+            let out = s
+                .admit_fec_recovered(
+                    Instant::ZERO,
+                    &ip,
+                    &control,
+                    base + candidate[0].offset as usize,
+                    &candidate[0].bytes,
+                )
+                .unwrap()
+                .1;
+            assert_eq!(out.ack_number, Some(base + 8));
+            assert_eq!(s.local_seq_no, tx_before); // never processed the parity's forged ACK
+            assert_eq!(s.fec_rx_source(base + 2, 6), Some(b"cdefgh".to_vec()));
+            assert!(
+                s.admit_fec_recovered(Instant::ZERO, &ip, &control, base, b"WXYZ")
+                    .is_none()
+            );
+            let mut got = [0; 8];
+            assert_eq!(s.recv_slice(&mut got), Ok(8));
+            assert_eq!(&got, b"abcdefgh");
+            assert_eq!(s.fec_rx_source(base, 8), None); // already consumed
+            // Partial overlap must not overwrite irrevocably SACKed data.
+            send(
+                &mut s,
+                Instant::from_millis(1),
+                &TcpRepr {
+                    seq_number: base + 12,
+                    ack_number: Some(ack),
+                    payload: b"mnop",
+                    ..SEND_TEMPL
+                },
+            );
+            let out = s
+                .admit_fec_recovered(Instant::ZERO, &ip, &control, base + 8, b"ijklWXYZ")
+                .unwrap()
+                .1;
+            assert_eq!(out.ack_number, Some(base + 16));
+            assert_eq!(s.recv_slice(&mut got), Ok(8));
+            assert_eq!(&got, b"ijklmnop");
+            // Out-of-window and finished streams are ineligible.
+            assert!(
+                s.admit_fec_recovered(Instant::ZERO, &ip, &control, base + 1000, b"bad")
+                    .is_none()
+            );
+            s.finish_receive();
+            assert!(
+                s.admit_fec_recovered(Instant::ZERO, &ip, &control, base + 17, b"bad")
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_sender_captures_successful_ordinary_repairs_not_new_or_optional_copies() {
+        use qtcp_repair_fec_experiment::{Budget, Redundancy, sender::Config};
+        let mut s = socket_established();
+        let cap = s.send_capacity();
+        s.state = State::Closed;
+        let config = Config::default();
+        assert!(s.set_lab_repair_fec_config(config));
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state = State::Established;
+        // TestSocket starts after the handshake; production initializes this
+        // at the validated SYN ACK in process().
+        s.fec_send.as_mut().unwrap().ack(true, 0);
+        s.remote_has_sack = true;
+        s.remote_mss = 8;
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+        let start = LOCAL_SEQ + 1;
+        s.send_slice(b"12345678").unwrap();
+        let expect = |s: &mut TestSocket, ms| {
+            recv(s, Instant::from_millis(ms), |r| {
+                let p = r.unwrap();
+                assert_eq!(p.seq_number, start);
+                assert_eq!(p.payload, b"12345678");
+            })
+        };
+        expect(&mut s, 1);
+        assert_eq!(s.fec_send.as_ref().unwrap().batches.pending_sources(), 0);
+        // First failed device dispatch is not a source and does not move the
+        // ordinary timer merely to wait for a batch.
+        s.cx.set_now(Instant::from_millis(1001));
+        assert_eq!(
+            s.socket.dispatch(&mut s.cx, |_, _, (_, p)| {
+                assert_eq!(p.payload, b"12345678");
+                Err(())
+            }),
+            Err(())
+        );
+        assert_eq!(s.fec_send.as_ref().unwrap().batches.pending_sources(), 0);
+        expect(&mut s, 1001);
+        let timer_after = s.timer;
+        assert!(
+            s.take_lab_repair_fec_batch(Instant::from_millis(1009))
+                .is_none()
+        );
+        let b = s
+            .take_lab_repair_fec_batch(Instant::from_millis(1010))
+            .unwrap();
+        assert_eq!(b.sources[0].offset, 0);
+        assert_eq!(b.sources[0].payload, b"12345678");
+        let (p, _) = b
+            .prepare(
+                config,
+                0.1,
+                1500,
+                56,
+                Budget {
+                    extra_packets: 8,
+                    extra_wire_bytes: 8000,
+                },
+            )
+            .unwrap();
+        assert!(p.meets_goals);
+        assert_eq!(p.redundancy, Redundancy::Copies(vec![3]));
+        assert_eq!(s.timer, timer_after);
+        expect(&mut s, 3001);
+        expect(&mut s, 3009); // legacy optional copy is NOT another source
+        assert_eq!(s.fec_send.as_ref().unwrap().batches.pending_sources(), 1);
+        let b = s
+            .take_lab_repair_fec_batch(Instant::from_millis(3010))
+            .unwrap();
+        let (p, _) = b
+            .prepare(
+                config,
+                0.1,
+                1500,
+                56,
+                Budget {
+                    extra_packets: 8,
+                    extra_wire_bytes: 8000,
+                },
+            )
+            .unwrap();
+        assert_eq!(p.redundancy, Redundancy::Copies(vec![3])); // same target again
+        assert_eq!(s.fec_send.as_ref().unwrap().batches.pending_sources(), 0);
+        send!(s,time 3309,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(start+8),..SEND_TEMPL});
+        assert_eq!(s.fec_send.as_ref().unwrap().ack_offset, Some(8));
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_sender_batches_two_actual_rack_repairs_without_waiting() {
+        use qtcp_repair_fec_experiment::{
+            Budget, Redundancy,
+            sender::{Config, Extra},
+            wire::Receiver,
+        };
+        let mut s = socket_established_with_buffer_sizes(8192, 8192);
+        let cap = s.send_capacity();
+        s.state = State::Closed;
+        let config = Config {
+            max_sources: 2,
+            ..Config::default()
+        };
+        assert!(s.set_lab_repair_fec_config(config));
+        assert!(s.set_fixed_brutal(100_000_000, SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.fec_send.as_mut().unwrap().ack(true, 0);
+        s.remote_has_sack = true;
+        s.remote_mss = 1200;
+        s.remote_win_len = 8192;
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.rtte.sample(300);
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+        s.lab_sparse_tx.as_mut().unwrap().set_block_size(1200);
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        let bytes: alloc::vec::Vec<u8> = (0..3600)
+            .map(|i| ((i * 71 + i / 1200 * 13) % 251) as u8)
+            .collect();
+        s.send_slice(&bytes).unwrap();
+        for (i, t) in [1, 2, 100].into_iter().enumerate() {
+            recv(&mut s, Instant::from_millis(t), |r| {
+                let p = r.unwrap();
+                assert_eq!(p.seq_number, start + i * 1200);
+                assert_eq!(p.payload, &bytes[i * 1200..(i + 1) * 1200]);
+            });
+        }
+        assert_eq!(s.fec_send.as_ref().unwrap().batches.pending_sources(), 0);
+        send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start),window_len:8192,
+            sack_ranges:[Some(((start+2400).0 as u32,(start+3600).0 as u32)),None,None],..SEND_TEMPL});
+        for i in 0..2 {
+            recv(&mut s, Instant::from_millis(400), |r| {
+                let p = r.unwrap();
+                assert_eq!(p.seq_number, start + i * 1200);
+                assert_eq!(p.payload, &bytes[i * 1200..(i + 1) * 1200]);
+            });
+        }
+        let b = s
+            .take_lab_repair_fec_batch(Instant::from_millis(400))
+            .unwrap();
+        assert_eq!(b.sources.len(), 2);
+        let id = b.id;
+        assert_eq!(b.sources[0].payload, &bytes[..1200]);
+        assert_eq!(b.sources[1].payload, &bytes[1200..2400]);
+        assert_eq!(b.sources[1].offset, 1200);
+        let (plan, extra) = b
+            .prepare(
+                config,
+                0.1,
+                1500,
+                56,
+                Budget {
+                    extra_packets: 16,
+                    extra_wire_bytes: 24000,
+                },
+            )
+            .unwrap();
+        assert!(plan.meets_goals);
+        assert!(matches!(plan.redundancy, Redundancy::ClassicGf8 { .. }));
+        // Peer receives the earlier SACKed original and the second normal
+        // repair; the first repair is lost again. Exercise serialized GF8
+        // parity and the real socket RX ring, without a network carrier yet.
+        let mut r = socket_established_with_buffer_sizes(8192, 8192);
+        r.state = State::Closed;
+        assert!(r.set_smart_brutal(SmartBrutalConfig::default()));
+        r.state = State::Established;
+        r.remote_has_sack = true;
+        assert!(r.lab_confirm_irrevocable_sack(8192, 16384, true));
+        r.remote_seq_no = start;
+        r.remote_last_ack = Some(start);
+        r.remote_last_win = 8192;
+        let rack = r.local_seq_no;
+        send(
+            &mut r,
+            Instant::from_millis(400),
+            &TcpRepr {
+                seq_number: start + 2400,
+                ack_number: Some(rack),
+                payload: &bytes[2400..],
+                ..SEND_TEMPL
+            },
+        );
+        send(
+            &mut r,
+            Instant::from_millis(700),
+            &TcpRepr {
+                seq_number: start + 1200,
+                ack_number: Some(rack),
+                payload: &bytes[1200..2400],
+                ..SEND_TEMPL
+            },
+        );
+        let mut rx = Receiver::new(2, 100, 1444);
+        let mut report = None;
+        for item in &extra {
+            if let Extra::Parity { frame, .. } = item {
+                rx.accept(0, frame, |d| d.offset + u64::from(d.len) <= 3600)
+                    .unwrap();
+                if let Some(recovered) = rx
+                    .recover(1, id, |d| {
+                        r.fec_rx_source(start + d.offset as usize, usize::from(d.len))
+                    })
+                    .unwrap()
+                {
+                    for got in recovered {
+                        let ctrl = TcpRepr {
+                            seq_number: start + 1_000_000,
+                            ack_number: Some(rack + 1_000_000),
+                            payload: frame,
+                            ..SEND_TEMPL
+                        };
+                        let ip = IpReprIpvX(IpvXRepr {
+                            src_addr: REMOTE_ADDR,
+                            dst_addr: LOCAL_ADDR,
+                            next_header: IpProtocol::Tcp,
+                            payload_len: ctrl.buffer_len(),
+                            hop_limit: 64,
+                        });
+                        report = r
+                            .admit_fec_recovered(
+                                Instant::ZERO,
+                                &ip,
+                                &ctrl,
+                                start + got.offset as usize,
+                                &got.bytes,
+                            )
+                            .map(|(_, p, _)| p);
+                    }
+                    break;
+                }
+            }
+        }
+        assert_eq!(report.unwrap().ack_number, Some(start + 3600));
+        let mut got = alloc::vec![0;3600];
+        assert_eq!(r.recv_slice(&mut got), Ok(3600));
+        assert_eq!(got, bytes);
+        send!(s,time 701,TcpRepr{seq_number:peer,ack_number:Some(start+3600),window_len:8192,..SEND_TEMPL});
+        assert_eq!(s.send_queue(), 0);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_sliding_socket_stages_actual_rack_and_online_receiver_recovers() {
+        use qtcp_repair_fec_experiment::{
+            Budget,
+            sender::{Config, Extra, sliding::SlidingConfig},
+            wire::sliding::{Limits, OnlineReceiver},
+        };
+        let mut s = socket_established_with_buffer_sizes(8192, 8192);
+        let cap = s.send_capacity();
+        s.state = State::Closed;
+        let config = SlidingConfig {
+            batch: Config {
+                max_sources: 2,
+                ..Config::default()
+            },
+            window_sources: 4,
+            reference_sources: 4,
+        };
+        assert!(s.set_lab_sliding_repair_fec_config(config));
+        assert!(s.set_fixed_brutal(100_000_000, SmartBrutalConfig::default()));
+        s.state = State::Established;
+        s.fec_send.as_mut().unwrap().ack(true, 0);
+        s.remote_has_sack = true;
+        s.remote_mss = 960;
+        s.remote_win_len = 8192;
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.rtte.sample(300);
+        assert!(s.lab_confirm_irrevocable_sack(cap, cap * 2, true));
+        s.lab_sparse_tx.as_mut().unwrap().set_block_size(960);
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        let data: alloc::vec::Vec<u8> = (0..2880)
+            .map(|i| ((i * 71 + i / 960 * 13) % 251) as u8)
+            .collect();
+        s.send_slice(&data).unwrap();
+        for (i, t) in [1, 2, 100].into_iter().enumerate() {
+            recv(&mut s, Instant::from_millis(t), |r| {
+                assert_eq!(r.unwrap().payload, &data[i * 960..(i + 1) * 960])
+            });
+        }
+        send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start),window_len:8192,sack_ranges:[Some(((start+1920).0 as u32,(start+2880).0 as u32)),None,None],..SEND_TEMPL});
+        for i in 0..2 {
+            recv(&mut s, Instant::from_millis(400), |r| {
+                assert_eq!(r.unwrap().payload, &data[i * 960..(i + 1) * 960])
+            });
+        }
+        let budget = Budget {
+            extra_packets: 12,
+            extra_wire_bytes: 18000,
+        };
+        assert!(
+            s.take_lab_repair_fec_batch(Instant::from_millis(400))
+                .is_none()
+        );
+        let prepared = s
+            .take_lab_sliding_repair_fec_packets(Instant::from_millis(400), 0.1, 1500, 56, budget)
+            .unwrap()
+            .unwrap();
+        assert!(!prepared.packets.is_empty());
+        assert_eq!(
+            s.fec_send
+                .as_ref()
+                .unwrap()
+                .rolling
+                .as_ref()
+                .unwrap()
+                .confirmed_rows(),
+            0
+        );
+        // Simulate first ordinary repair lost; second and third sources live
+        // in real RX ring/assembler. Feed real encoded parity through online
+        // decoder and gap-only socket admission, not through TCP ACK parsing.
+        let mut r = socket_established_with_buffer_sizes(8192, 8192);
+        r.state = State::Closed;
+        assert!(r.set_smart_brutal(SmartBrutalConfig::default()));
+        r.state = State::Established;
+        r.remote_has_sack = true;
+        assert!(r.lab_confirm_irrevocable_sack(8192, 16384, true));
+        r.remote_seq_no = start;
+        r.remote_last_ack = Some(start);
+        r.remote_last_win = 8192;
+        let rack = r.local_seq_no;
+        send(
+            &mut r,
+            Instant::from_millis(700),
+            &TcpRepr {
+                seq_number: start + 960,
+                ack_number: Some(rack),
+                payload: &data[960..],
+                ..SEND_TEMPL
+            },
+        );
+        let mut rx = OnlineReceiver::new(Limits {
+            max_groups: 8,
+            max_sources: 32,
+            ttl_ticks: 100,
+            max_frame: 1444,
+        });
+        let mut report = None;
+        for (extra, index) in prepared.packets.iter().zip(&prepared.indices) {
+            let Extra::Parity { frame, .. } = extra else {
+                panic!("expected parity")
+            };
+            assert!(s.confirm_lab_sliding_repair_fec_parity(prepared.generation, index.unwrap()));
+            for got in rx
+                .accept(
+                    1,
+                    frame,
+                    |d| d.offset + u64::from(d.len) <= 2880,
+                    |d| r.fec_rx_source(start + d.offset as usize, usize::from(d.len)),
+                )
+                .unwrap()
+            {
+                let ctrl = TcpRepr {
+                    seq_number: start + 1_000_000,
+                    ack_number: Some(rack + 1_000_000),
+                    payload: frame,
+                    ..SEND_TEMPL
+                };
+                let ip = IpReprIpvX(IpvXRepr {
+                    src_addr: REMOTE_ADDR,
+                    dst_addr: LOCAL_ADDR,
+                    next_header: IpProtocol::Tcp,
+                    payload_len: ctrl.buffer_len(),
+                    hop_limit: 64,
+                });
+                report = r
+                    .admit_fec_recovered(
+                        Instant::ZERO,
+                        &ip,
+                        &ctrl,
+                        start + got.offset as usize,
+                        &got.bytes,
+                    )
+                    .map(|(_, p, _)| p);
+            }
+        }
+        assert_eq!(report.unwrap().ack_number, Some(start + 2880));
+        let mut got = alloc::vec![0;2880];
+        assert_eq!(r.recv_slice(&mut got), Ok(2880));
+        assert_eq!(got, data);
+        send!(s,time 701,TcpRepr{seq_number:peer,ack_number:Some(start+2880),window_len:8192,..SEND_TEMPL});
+        assert_eq!(s.send_queue(), 0);
+        assert_eq!(
+            s.fec_send
+                .as_ref()
+                .unwrap()
+                .rolling
+                .as_ref()
+                .unwrap()
+                .window_len(),
+            0
+        );
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_authenticated_carrier_serialized_packets_recover_real_rack_gap() {
+        use crate::phy::ChecksumCapabilities;
+        use crate::wire::TcpPacket;
+        use qtcp_repair_fec_experiment::sender::{Config, sliding::SlidingConfig};
+        let key = [0x77; 32];
+        let config = SlidingConfig {
+            batch: Config {
+                max_sources: 2,
+                ..Config::default()
+            },
+            window_sources: 4,
+            reference_sources: 4,
+        };
+        let start = LOCAL_SEQ + 1;
+        let peer = REMOTE_SEQ + 1;
+        let make = || {
+            let mut s = socket_established_with_buffer_sizes(8192, 8192);
+            s.state = State::Closed;
+            assert!(s.set_lab_fec_carrier(config, key, 0.1));
+            assert!(s.set_fixed_brutal(
+                100_000_000,
+                SmartBrutalConfig {
+                    repair_copies: false,
+                    ..SmartBrutalConfig::default()
+                }
+            ));
+            assert!(s.set_experimental_traditional_sack());
+            s.state = State::Established;
+            s.fec_send.as_mut().unwrap().ack(true, 0);
+            s.remote_has_sack = true;
+            s.remote_mss = 960;
+            s.remote_win_len = 8192;
+            s.set_lab_tlp(false);
+            s.set_nagle_enabled(false);
+            s.set_lab_pacing(LabPacing::Disabled);
+            s.rtte.sample(300);
+            assert!(!s.controlled_peer_sack_active());
+            s
+        };
+        let mut s = make();
+        s.fec_carrier.as_mut().unwrap().start(start, peer);
+        let mut r = make();
+        r.local_seq_no = peer;
+        r.remote_last_seq = peer;
+        r.remote_seq_no = start;
+        r.remote_last_ack = Some(start);
+        r.remote_last_win = 8192;
+        r.fec_carrier.as_mut().unwrap().start(peer, start);
+        use crate::storage::experimental_payload::{
+            RamBackend, Store, rx, tx,
+            worker::{Pending, Worker},
+        };
+        let worker = || {
+            Worker::spawn(
+                Store::new(RamBackend::new(16384).unwrap()),
+                Pending {
+                    ops: 4,
+                    bytes: 16384,
+                },
+            )
+            .unwrap()
+        };
+        assert!(
+            s.enable_experimental_tiered_tx(
+                tx::TxQueue::new(
+                    tx::Config {
+                        logical_bytes: 8192,
+                        hot_bytes: 8192,
+                        block_bytes: 4096,
+                        delay_threshold_ms: 10
+                    },
+                    worker()
+                )
+                .unwrap()
+            )
+        );
+        assert!(
+            r.enable_experimental_tiered_rx(
+                rx::RxQueue::new(
+                    rx::Config {
+                        logical_bytes: 8192,
+                        block_bytes: 1024,
+                        delay_ms: 10
+                    },
+                    worker()
+                )
+                .unwrap()
+            )
+        );
+        let data: alloc::vec::Vec<u8> = (0..2880)
+            .map(|i| ((i * 71 + i / 960 * 13) % 251) as u8)
+            .collect();
+        s.send_slice(&data).unwrap();
+        for (i, t) in [1, 2, 100].into_iter().enumerate() {
+            recv(&mut s, Instant::from_millis(t), |r| {
+                assert_eq!(r.unwrap().payload, &data[i * 960..(i + 1) * 960])
+            });
+        }
+        send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start),window_len:8192,sack_ranges:[Some(((start+1920).0 as u32,(start+2880).0 as u32)),None,None],..SEND_TEMPL});
+        for i in 0..2 {
+            recv(&mut s, Instant::from_millis(400), |r| {
+                assert_eq!(r.unwrap().payload, &data[i * 960..(i + 1) * 960])
+            });
+        }
+        send(
+            &mut r,
+            Instant::from_millis(700),
+            &TcpRepr {
+                seq_number: start + 960,
+                ack_number: Some(peer),
+                payload: &data[960..],
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(r.fec_rx_source(start + 960, 960).unwrap(), data[960..1920]);
+        assert!(r.fec_rx_source(start + 959, 961).is_none());
+        assert_eq!(s.send_queue(), 2880);
+        let timer_before = s.timer;
+        let sent_before = s.remote_last_seq;
+        let mut payload = alloc::vec![];
+        let mut seq = TcpSeqNumber(0);
+        recv(&mut s, Instant::from_millis(401), |p| {
+            let p = p.unwrap();
+            assert_eq!(p.control, TcpControl::Fec);
+            assert_eq!(p.ack_number, None);
+            assert_eq!(p.segment_len(), 0);
+            payload = p.payload.to_vec();
+            seq = p.seq_number;
+        });
+        assert_eq!(s.timer, timer_before);
+        assert_eq!(s.remote_last_seq, sent_before);
+        assert_eq!(s.lab_fec_carrier_stats().unwrap()[0], 1);
+        let ctrl = TcpRepr {
+            control: TcpControl::Fec,
+            seq_number: seq,
+            ack_number: None,
+            window_len: 0,
+            payload: &payload,
+            ..SEND_TEMPL
+        };
+        let src: IpAddress = REMOTE_ADDR.into();
+        let dst: IpAddress = LOCAL_ADDR.into();
+        let caps = ChecksumCapabilities::default();
+        let mut wire = alloc::vec![0;ctrl.buffer_len()];
+        ctrl.emit(&mut TcpPacket::new_unchecked(&mut wire), &src, &dst, &caps);
+        // Recompute checksum after corrupting a tag byte: authentication, not
+        // the TCP checksum, must still reject it without acknowledging data.
+        let mut bad = payload.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let invalid = TcpRepr {
+            payload: &bad,
+            ..ctrl
+        };
+        assert!(send(&mut r, Instant::from_millis(701), &invalid).is_none());
+        assert_eq!(r.recv_queue(), 0);
+        // A middlebox stripping the reserved marker still cannot turn an
+        // ACK-less control packet into ordinary established stream data.
+        let stripped = TcpRepr {
+            control: TcpControl::None,
+            ..ctrl
+        };
+        assert!(send(&mut r, Instant::from_millis(701), &stripped).is_none());
+        assert_eq!(r.recv_queue(), 0);
+        let packet = TcpPacket::new_checked(&wire).unwrap();
+        let parsed = TcpRepr::parse(&packet, &src, &dst, &caps).unwrap();
+        assert_eq!(parsed.control, TcpControl::Fec);
+        assert_eq!(parsed.segment_len(), 0);
+        let ack = send(&mut r, Instant::from_millis(702), &parsed).unwrap();
+        assert_eq!(ack.ack_number, Some(start + 2880));
+        assert_eq!(r.lab_fec_carrier_stats().unwrap()[4], 960);
+        let mut got = alloc::vec![0;2880];
+        for chunk in got.chunks_mut(1024) {
+            assert_eq!(r.recv_slice(chunk), Ok(chunk.len()));
+        }
+        assert_eq!(got, data);
+        send!(s,time 703,TcpRepr{seq_number:peer,ack_number:Some(start+2880),window_len:8192,..SEND_TEMPL});
+        assert_eq!(s.send_queue(), 0);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_sender_origin_initializes_only_after_valid_handshake_and_reuse() {
+        use qtcp_repair_fec_experiment::sender::Config;
+        let mut s = socket();
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        assert!(s.set_lab_repair_fec_config(Config::default()));
+        s.listen(LISTEN_END).unwrap();
+        assert!(s.fec_send.as_ref().unwrap().ack_offset.is_none());
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.fec_send.as_ref().unwrap().ack_offset.is_none());
+        recv(&mut s, Instant::ZERO, |r| {
+            assert_eq!(r.unwrap().control, TcpControl::Syn)
+        });
+        send!(s,time 1,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        assert_eq!(s.state(), State::Established);
+        assert_eq!(s.fec_send.as_ref().unwrap().ack_offset, Some(0));
+        s.reset();
+        assert!(s.fec_send.as_ref().unwrap().ack_offset.is_none());
+        assert_eq!(
+            s.fec_send
+                .as_ref()
+                .unwrap()
+                .batches
+                .config()
+                .repair_success_probability,
+            0.9999
+        );
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_sender_train_split_and_absolute_offset_across_wrap() {
+        use qtcp_repair_fec_experiment::sender::{Batcher, Config};
+        let mut f = FecSendState {
+            batches: Batcher::new(Config {
+                max_sources: 2,
+                ..Config::default()
+            })
+            .unwrap(),
+            rolling: None,
+            ack_offset: Some((1u64 << 32) + 8),
+        };
+        let base = TcpSeqNumber(-2);
+        f.capture(
+            Instant::ZERO,
+            base,
+            base + 8,
+            base,
+            b"abcdefghijkl",
+            4,
+            40,
+            Some(300_000),
+        );
+        let b = f.batches.take_ready(0).unwrap();
+        assert_eq!(b.sources.len(), 2);
+        assert_eq!(b.sources[0].offset, (1u64 << 32) + 8);
+        assert_eq!(b.sources[1].offset, (1u64 << 32) + 12);
+        assert_eq!(b.sources[1].payload, b"efgh");
+        assert_eq!(b.sources[0].wire_bytes, 44);
+        f.ack(false, 8);
+        assert_eq!(f.ack_offset, Some((1u64 << 32) + 16));
+        f.reset();
+        assert!(f.ack_offset.is_none());
+        assert_eq!(f.batches.pending_sources(), 0);
     }
 
     #[cfg(feature = "alloc")]
