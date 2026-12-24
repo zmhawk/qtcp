@@ -84,6 +84,7 @@ pub struct LinuxTcpTxStats {
     pub dropped_segments: u64,
     pub invalid_trains: u64,
     pub backpressure_events: u64,
+    /// Datagrams staged for batching or deferred due to TX backpressure.
     pub deferred_segments: u64,
     pub deferred_sent: u64,
     pub deferred_batch_calls: u64,
@@ -98,6 +99,7 @@ pub struct LinuxTcpTxStats {
 
 #[derive(Default)]
 struct LinuxTcpTx {
+    ingress_ack_batch: bool,
     unconnected: bool,
     stats: LinuxTcpTxStats,
     pending: VecDeque<(Vec<u8>, Option<u64>)>,
@@ -247,6 +249,28 @@ impl NativeGso {
             return Err(error);
         }
     }
+}
+
+// A generated pure TCP ACK carrying no application data and no control
+// flags except ACK. Only these responses are eligible for syscall batching.
+fn ingress_pure_ack(bytes: &[u8]) -> bool {
+    let tcp = match bytes.first().map(|x| x >> 4) {
+        Some(4) if bytes.len() >= 20 && bytes[9] == 6
+            && bytes[6] & 0x3f == 0 && bytes[7] == 0
+            && usize::from(u16::from_be_bytes([bytes[2], bytes[3]])) == bytes.len() => {
+                let h = usize::from(bytes[0] & 15) * 4;
+                if h < 20 { return false; }
+                bytes.get(h..)
+            }
+        Some(6) if bytes.len() >= 40 && bytes[6] == 6
+            && usize::from(u16::from_be_bytes([bytes[4],bytes[5]])) + 40 == bytes.len() => {
+                bytes.get(40..)
+            }
+        _ => None,
+    };
+    let Some(tcp) = tcp else { return false; };
+    tcp.len() >= 20 && tcp[13] == 0x10 && tcp[12] & 0xf == 0
+        && usize::from(tcp[12] >> 4) * 4 == tcp.len()
 }
 
 impl LinuxTcpTx {
@@ -950,6 +974,22 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     }
 
     pub fn tx_pending(&self) -> bool { !self.tx.pending.is_empty() }
+    /// Only within a caller's synchronous ingress poll, stage pure
+    /// ACK datagrams for sendmmsg. Call end_ingress_ack_syscall_batch before
+    /// returning or yielding the device. Single-packet polling is immediate.
+    pub fn begin_ingress_ack_syscall_batch(&mut self) {
+        self.tx.ingress_ack_batch = true;
+    }
+
+    /// End the scoped optimization and flush the already generated packets.
+    /// In case of kernel backpressure the normal pending/retry path retains
+    /// the unaccepted suffix; the caller must continue polling TX.
+    pub fn end_ingress_ack_syscall_batch(&mut self) {
+        self.tx.ingress_ack_batch = false;
+        if !self.tx.pending.is_empty() {
+            self.tx.flush_pending(self.fd.as_raw_fd());
+        }
+    }
 
     pub fn tx_retry_delay(&self) -> Option<std::time::Duration> {
         self.tx.retry_at.map(|at| at.saturating_duration_since(std::time::Instant::now()))
@@ -1169,6 +1209,7 @@ pub struct Inbound<'a>(&'a [u8], bool);
 pub struct Outbound<'a, const MTU: usize> {
     fd: RawFd,
     tx: &'a mut LinuxTcpTx,
+    ingress: bool,
     #[cfg(feature = "segmentation-offload")]
     mss: Option<u16>,
     #[cfg(feature = "segmentation-offload")]
@@ -1176,10 +1217,11 @@ pub struct Outbound<'a, const MTU: usize> {
 }
 
 impl<const MTU: usize> LinuxTcpDevice<MTU> {
-    fn outbound_for(fd: RawFd, tx: &mut LinuxTcpTx) -> Outbound<'_, MTU> {
+    fn outbound_for(fd: RawFd, tx: &mut LinuxTcpTx, ingress: bool) -> Outbound<'_, MTU> {
         Outbound {
             fd,
             tx,
+            ingress,
             #[cfg(feature = "segmentation-offload")]
             mss: None,
             #[cfg(feature = "segmentation-offload")]
@@ -1240,9 +1282,23 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
         let due = self.pace.map(|mut plan| plan.next(len));
         #[cfg(not(feature = "segmentation-offload"))]
         let due = None;
-        if due.is_some() {
+        if self.ingress && self.tx.ingress_ack_batch && due.is_none()
+            && ingress_pure_ack(&bytes[..len]) {
+            // Keep every ACK distinct and ordered. No waiting to fill:
+            // flush before another receive syscall or in poll_tx.
+            self.tx.defer(&bytes[..len],None);
+            if self.tx.pending.len() >= TX_BATCH {
+                self.tx.flush_pending(self.fd);
+            }
+        } else if due.is_some() {
+            if self.ingress && self.tx.ingress_ack_batch {
+                self.tx.flush_pending(self.fd);
+            }
             self.tx.send_one_at(self.fd, &bytes[..len], due);
         } else {
+            if self.ingress && self.tx.ingress_ack_batch {
+                self.tx.flush_pending(self.fd);
+            }
             self.tx.send_one(self.fd, &bytes[..len]);
         }
         result
@@ -1272,7 +1328,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                 self.rx_segments += 1;
                 return Some((
                     Inbound(&self.rx_segment[14..end], true),
-                    Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
+                    Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
                 ));
             }
             self.rx_gro_cursor = None;
@@ -1283,9 +1339,14 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
             // Preserve the compatibility backend's limited scan of unrelated
             // packets, but never strand records already read from the kernel.
             if inspected >= 64 && self.rx_batch.next == self.rx_batch.count {
+                if self.tx.ingress_ack_batch { self.tx.flush_pending(self.fd.as_raw_fd()); }
                 return None;
             }
             inspected += 1;
+            // Do not wait for new RX work while an already generated ACK is queued.
+            if self.tx.ingress_ack_batch && self.rx_batch.next == self.rx_batch.count {
+                self.tx.flush_pending(self.fd.as_raw_fd());
+            }
             let (start, n) = self.rx_batch.advance(fd)?;
             let record = &mut self.rx_batch.records[start..start + n];
             if self.rx.is_none() {
@@ -1321,7 +1382,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                     self.rx_gro_cursor = Some((split, start + VNET_LEN, n - VNET_LEN));
                     return Some((
                         Inbound(&self.rx_segment[14..end], true),
-                        Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
+                        Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
                     ));
                 }
             } else {
@@ -1336,12 +1397,12 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
         // The TX token borrows only the disjoint transmit state.
         Some((
             Inbound(&self.rx_batch.records[offset..offset + len], checksum_prevalidated),
-            Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx),
+            Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
         ))
     }
     fn transmit(&mut self, _: Instant) -> Option<Outbound<'_, MTU>> {
         if !self.tx.flush_pending(self.fd.as_raw_fd()) { return None; }
-        Some(Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx))
+        Some(Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, false))
     }
     fn poll_tx(&mut self) -> bool {
         self.tx.flush_pending(self.fd.as_raw_fd())
@@ -1432,6 +1493,89 @@ mod tx_tests {
         assert!(matches!(packet_destination(&packet).unwrap(), RawAddress::V6(v) if v.sin6_addr.s6_addr == local.octets()));
         packet[42..44].copy_from_slice(&41001u16.to_be_bytes());
         assert!(!LinuxTcpDevice::<1400>::accepts(local.into(), None, ports, &packet));
+    }
+
+    fn pure_v4_ack(marker: u32, flags: u8) -> [u8;40] {
+        let mut b=[0u8;40];
+        b[0]=0x45; b[2..4].copy_from_slice(&40u16.to_be_bytes());
+        b[6]=0x40; b[9]=6; b[12..20].copy_from_slice(&[192,0,2,1,192,0,2,2]);
+        b[28..32].copy_from_slice(&marker.to_be_bytes()); b[32]=0x50; b[33]=flags;
+        b
+    }
+
+    #[test]
+    fn ingress_ack_classifier_rejects_payload_control_and_fragmentation() {
+        let base=pure_v4_ack(123,0x10);
+        assert!(ingress_pure_ack(&base));
+        for flags in [0,0x11,0x12,0x14,0x18,0x30,0x50,0x90] {
+            assert!(!ingress_pure_ack(&pure_v4_ack(123,flags)));
+        }
+        let mut b=base;
+        b[6]=0x20; assert!(!ingress_pure_ack(&b));
+        b=base; b[7]=1; assert!(!ingress_pure_ack(&b));
+        b=base; b[32]=0x51; assert!(!ingress_pure_ack(&b));
+        for n in 0..40 { assert!(!ingress_pure_ack(&base[..n])); }
+        let mut b=base.to_vec(); b.push(17); b[2..4].copy_from_slice(&41u16.to_be_bytes());
+        assert!(!ingress_pure_ack(&b));
+        let mut options=base.to_vec(); options.extend_from_slice(&[1,1,1,1]);
+        options[2..4].copy_from_slice(&44u16.to_be_bytes()); options[32]=0x60;
+        assert!(ingress_pure_ack(&options));
+        let mut v6=[0u8;60]; v6[0]=0x60; v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        v6[6]=6; v6[52]=0x50; v6[53]=0x10;
+        assert!(ingress_pure_ack(&v6));
+        v6[6]=44; assert!(!ingress_pure_ack(&v6));
+    }
+
+    #[test]
+    fn scoped_ingress_ack_batch_preserves_datagrams_order_and_control_priority() {
+        let mut pair=[-1;2];
+        assert_eq!(unsafe{libc::socketpair(libc::AF_UNIX,libc::SOCK_DGRAM|libc::SOCK_NONBLOCK,0,pair.as_mut_ptr())},0);
+        let src=unsafe{OwnedFd::from_raw_fd(pair[0])};
+        let dst=unsafe{OwnedFd::from_raw_fd(pair[1])};
+        let local=Ipv4Addr::new(192,0,2,1);
+        let peer=Ipv4Addr::new(192,0,2,2);
+        let mut dev=LinuxTcpDevice::<1500>{
+            fd:src,tx:LinuxTcpTx::default(),rx:None,rx_batch:RxBatch::new(),
+            rx_gro_cursor:None,rx_segment:vec![0;1514],rx_gro:0,rx_segments:0,
+            rx_coalesced:0,rx_rejected:0,rx_queue_stats:LinuxPacketRxQueueStats::default(),
+            local:local.into(),peer:Some(peer.into()),ports:LinuxTcpPorts::Accept{local_port:443},
+            interface:String::new(),local_addresses:vec![local.into()],addresses_checked:std::time::Instant::now(),
+            history_key:String::from("test"),
+        };
+        let mut buf=[0u8;64];
+        let mut recv=|| unsafe{libc::recv(dst.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len(),0)};
+        // Without an active scope a pure ACK is immediately accepted.
+        let fd=dev.fd.as_raw_fd();
+        let first=pure_v4_ack(1,0x10);
+        LinuxTcpDevice::<1500>::outbound_for(fd,&mut dev.tx,true).consume(40,|b|b.copy_from_slice(&first));
+        assert_eq!(recv(),40); assert_eq!(dev.tx.pending.len(),0);
+        // The scope keeps distinct datagrams in arrival order and flushes
+        // a partial batch as soon as the poll ends.
+        dev.begin_ingress_ack_syscall_batch();
+        for n in [2,3] {
+            let ack=pure_v4_ack(n,0x10);
+            LinuxTcpDevice::<1500>::outbound_for(fd,&mut dev.tx,true).consume(40,|b|b.copy_from_slice(&ack));
+        }
+        assert_eq!(dev.tx.pending.len(),2); assert_eq!(recv(),-1);
+        dev.end_ingress_ack_syscall_batch();
+        assert!(dev.tx.pending.is_empty());
+        for expected in [2,3] {
+            let n=unsafe{libc::recv(dst.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len(),0)};
+            assert_eq!(n,40); assert_eq!(&buf[..40],&pure_v4_ack(expected,0x10));
+        }
+        dev.begin_ingress_ack_syscall_batch();
+        for (n,flags) in [(4,0x10),(5,0x14)] {
+            let wire=pure_v4_ack(n,flags);
+            LinuxTcpDevice::<1500>::outbound_for(fd,&mut dev.tx,true).consume(40,|b|b.copy_from_slice(&wire));
+        }
+        assert!(dev.tx.pending.is_empty());
+        for (n,flags) in [(4,0x10),(5,0x14)] {
+            assert_eq!(unsafe{libc::recv(dst.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len(),0)},40);
+            assert_eq!(&buf[..40],&pure_v4_ack(n,flags));
+        }
+        dev.end_ingress_ack_syscall_batch();
+        assert!(!dev.tx.ingress_ack_batch);
+        assert_eq!(dev.tx.stats.dropped_segments,0);
     }
 
     #[test]
