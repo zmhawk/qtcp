@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Byte-interval analysis of actual sender RACK round and receiver admission.
+Same-host clock. J=successful device acceptance, I/F=actual socket admission;
+not wire packet identity. Receiver timestamps are metadata only. Excludes
+untracked/fallback records, final partial trace buffers may censor late events.
+"""
+import argparse, collections, json, pathlib, unittest
+
+def read(p):
+    for line in pathlib.Path(p).read_text().splitlines():
+        try:
+            t,k,s,n,r=line.split();yield int(t),k,int(s),int(n),int(r)
+        except ValueError:continue
+
+def analyze(tx,rx):
+    tx=[e for e in tx if e[1]=='J' and e[3]>0]
+    if not tx:raise ValueError('missing sender J events')
+    origin=next(e[2] for e in tx if e[4]==0)
+    cv=lambda s:(s-origin)&0xffffffff
+    limit=max(cv(e[2])+e[3] for e in tx)
+    if limit>=2**31:raise ValueError('outside half-space')
+    rx=[e for e in rx if e[1] in ('I','F') and e[3]>0 and cv(e[2])+e[3]<=limit]
+    events=sorted(tx+rx,key=lambda e:(e[0],{'J':0,'F':1,'I':2}[e[1]]))
+    cuts=sorted({0,limit}|{x for e in events for x in (cv(e[2]),cv(e[2])+e[3])});idx={x:i for i,x in enumerate(cuts)}
+    admitted=[None]*(len(cuts)-1);kind=[None]*len(admitted);repair1=[None]*len(admitted);c=collections.Counter();ages=collections.Counter()
+    for t,k,seq,n,round_no in events:
+        lo=cv(seq);hi=lo+n
+        for i in range(idx[lo],idx[hi]):
+            size=cuts[i+1]-cuts[i]
+            if k in ('I','F'):
+                if admitted[i] is None:admitted[i]=t;kind[i]=k
+            elif round_no==1:
+                c['first_repair_bytes']+=size
+                if repair1[i] is None:repair1[i]=t
+            elif round_no==2:
+                c['second_repair_bytes']+=size
+                if admitted[i] is not None and admitted[i]<t:
+                    c['second_after_admission_bytes']+=size
+                    c['second_after_'+('fec' if kind[i]=='F' else 'ordinary')+'_admission_bytes']+=size
+                    delta=(t-admitted[i])/1e6
+                    ages[next((f'<{v}ms' for v in (10,50,100,150,250,300,450,600,1000) if delta<v),'>=1000ms')]+=size
+                else:c['second_before_admission_bytes']+=size
+            elif round_no>=3:c['third_plus_repair_bytes']+=size
+    return {'counts':dict(c),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages)}
+
+class Tests(unittest.TestCase):
+    def test_partial_and_fec_precedes_second(self):
+        tx=[(0,'J',0xfffffff8,16,0),(100,'J',0xfffffff8,16,1),(300,'J',0xfffffff8,16,2)]
+        rx=[(200,'F',0xfffffff8,4,0),(201,'I',0xfffffff8,4,0),(220,'I',0xfffffffc,4,0),(400,'I',0,8,0)]
+        a=analyze(tx,rx);self.assertEqual(a['second_after_admission_pct'],50);self.assertEqual(a['counts']['second_after_fec_admission_bytes'],4);self.assertEqual(a['counts']['second_before_admission_bytes'],8)
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('directory',nargs='?');p.add_argument('--test',action='store_true');a=p.parse_args()
+    if a.test:unittest.main(argv=['repair_timeline'])
+    else:
+        d=pathlib.Path(a.directory);print(json.dumps(analyze(read(d/'sender-events'),read(d/'events')),indent=2))

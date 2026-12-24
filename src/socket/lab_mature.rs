@@ -896,6 +896,8 @@ impl Engine {
             }
             if let Some(bits) = self.unsacked_bits.as_mut() { bits.push(self.tx.len()); }
             let identity=rack_record::allocate_identity(&mut self.identity_counter);
+            #[cfg(feature = "repair-fec-experiment")]
+            crate::rx_trace::event('J',lo.0 as u32,hi-lo,0);
             self.tx.push_back(Segment {
                 lo,
                 hi,
@@ -964,6 +966,8 @@ impl Engine {
             tx.sent = now;
             tx.attempt_id=rack_record::allocate_identity(&mut self.identity_counter);
             tx.retries = rack_record::next_retry(tx.retries);
+            #[cfg(feature = "repair-fec-experiment")]
+            crate::rx_trace::event('J',lo.0 as u32,hi-lo,usize::from(tx.retries));
             #[cfg(feature = "repair-fec-experiment")]
             {
                 let round = usize::from(tx.retries.saturating_sub(1)).min(2);

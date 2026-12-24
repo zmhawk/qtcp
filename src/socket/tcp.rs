@@ -5834,12 +5834,13 @@ impl<'a> Socket<'a> {
         }
 
         #[cfg(feature = "repair-fec-experiment")]
-        crate::rx_trace::event(
-            'I',
-            (self.remote_seq_no + self.rx_len() + payload_offset).0 as u32,
-            payload_len,
-            self.assembler.iter_data().count(),
-        );
+        if crate::rx_trace::enabled() {
+            let seq=(self.remote_seq_no+self.rx_len()+payload_offset).0 as u32;
+            if recovered {crate::rx_trace::event('F',seq,payload_len,0);}
+            // Counting all assembler ranges is diagnostic work, and must
+            // not run on every ingress packet with tracing disabled.
+            crate::rx_trace::event('I',seq,payload_len,self.assembler.iter_data().count());
+        }
         if contig_len != 0 {
             // Enqueue the contiguous data octets in front of the buffer.
             tcp_trace!(

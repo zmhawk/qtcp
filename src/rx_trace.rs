@@ -10,6 +10,8 @@ std::thread_local! {
         }));
 }
 
+pub(crate) fn enabled() -> bool {LOG.with(|log| log.borrow().is_some())}
+
 pub(crate) fn event(kind: char, seq: u32, a: usize, b: usize) {
     LOG.with(|log| {
         if let Some(out) = log.borrow_mut().as_mut() {
