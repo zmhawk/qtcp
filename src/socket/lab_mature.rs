@@ -437,6 +437,13 @@ impl Engine {
     pub(super) fn has_head(&self, ack: TcpSeqNumber) -> bool {
         self.until.is_none() && self.tx.front().is_some_and(|x| x.lo == ack)
     }
+    pub(super) fn tracked_head_len(&self, ack: TcpSeqNumber) -> Option<usize> {
+        self.tx
+            .front()
+            .filter(|x| self.until.is_none() && x.lo == ack)
+            .map(Segment::len)
+    }
+
     /// If recovery has no declared loss work left, a silent head repair
     /// can need a probe before the coarse RTO. Use its last wire send time.
     pub(super) fn recovery_tail_head(&self, ack: TcpSeqNumber, win: usize)

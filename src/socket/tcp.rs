@@ -6658,6 +6658,15 @@ impl<'a> Socket<'a> {
 
                 let offset = if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_queued());
+                    // A fast retry can outlive its original ACK during a cold
+                    // read. Respect the current journal boundary even when
+                    // the advertised window disables model-based selection.
+                    #[cfg(feature = "alloc")]
+                    let size = self
+                        .lab_mature
+                        .as_ref()
+                        .and_then(|m| m.tracked_head_len(self.local_seq_no))
+                        .map_or(size, |len| size.min(len));
                     repr.seq_number = self.local_seq_no;
                     repr.payload = dispatch_tx_payload!(self, 0, size);
 
@@ -13563,6 +13572,32 @@ mod test {
         recv!(s,time 1351,Ok(TcpRepr{seq_number:LOCAL_SEQ+1,ack_number:Some(REMOTE_SEQ+1),payload:b"abcdef",..RECV_TEMPL}));
         assert!(s.lab_mature_head(),"SYN timeout must not hide first payload records");
         assert_eq!(s.lab_mature.as_ref().unwrap().pipe(),6);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn delayed_fast_repair_respects_short_journal_head() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.remote_mss = 8;
+        s.set_lab_mature(true);
+        s.set_nagle_enabled(false);
+        let start = s.local_seq_no;
+        for (time, bytes) in [(1, &b"abc"[..]), (2, &b"defghijk"[..])] {
+            s.send_slice(bytes).unwrap();
+            recv(&mut s, Instant::from_millis(time), |r| {
+                assert_eq!(r.unwrap().payload, bytes);
+            });
+        }
+        // A fast retransmit can remain pending while storage is blocked.
+        s.pending_fast_retransmit = true;
+        recv(&mut s, Instant::from_millis(3), |r| {
+            let r = r.unwrap();
+            assert_eq!(r.seq_number, start);
+            assert_eq!(r.payload, b"abc");
+        });
+        assert_eq!(s.lab_mature_first_fallback(), None);
+        assert_eq!(s.remote_last_seq, start + 11);
     }
 
     #[cfg(feature = "alloc")]
