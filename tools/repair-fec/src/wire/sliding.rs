@@ -13,6 +13,7 @@ struct Group {
     geometry: Geometry,
     first_seen: u64,
     parity_fingerprints: Vec<Option<u32>>,
+    peel_parity: Option<Vec<Option<Vec<u8>>>>,
 }
 #[derive(Debug, Default)]
 struct Row {
@@ -45,6 +46,12 @@ pub struct OnlineReceiver {
     // retained reordering horizon in the socket reactor.
     by_source: BTreeMap<Source, BTreeSet<Source>>,
     max_source_len: u64,
+    // Experimental group-at-a-time GF8 fast path. Recovered sources are
+    // propagated to overlapping groups; unlike exact global elimination it
+    // cannot solve two individually underdetermined windows jointly.
+    peeling: bool,
+    peel_groups: BTreeMap<Source,BTreeSet<u64>>,
+    peel_pending: usize,
     highest_group: Option<u64>,
     // RS row coefficients depend on K/R, not payload width or group ID.
     row_cache: BTreeMap<(usize, usize), Vec<Vec<u8>>>,
@@ -64,14 +71,21 @@ impl OnlineReceiver {
             basis: BTreeMap::new(),
             by_source: BTreeMap::new(),
             max_source_len: 0,
+            peeling: false,
+            peel_groups: BTreeMap::new(),
+            peel_pending: 0,
             highest_group: None,
             row_cache: BTreeMap::new(),
             stats: [0; 8],
         }
     }
     pub fn stats(&self) -> [u64; 8] { self.stats }
+    pub fn enable_peeling(&mut self) -> bool {
+        if !self.groups.is_empty() {return false;}
+        self.peeling=true; true
+    }
     pub fn pending_rows(&self) -> usize {
-        self.basis.len()
+        if self.peeling { self.peel_pending } else { self.basis.len() }
     }
     pub fn known_sources(&self) -> usize {
         self.known.len()
@@ -82,8 +96,12 @@ impl OnlineReceiver {
     fn remove_group(&mut self, id: u64) -> bool {
         let Some(g) = self.groups.remove(&id) else { return false; };
         self.expiry.remove(&(g.first_seen, id));
+        if g.peel_parity.is_some() {self.peel_pending-=1;}
         let mut lost_source = false;
         for s in &g.geometry.sources {
+            if self.peeling && let Some(ids)=self.peel_groups.get_mut(s) {
+                ids.remove(&id); if ids.is_empty(){self.peel_groups.remove(s);}
+            }
             let key = (s.offset, s.len);
             let entry = self.source_refs.get_mut(&key).expect("live group source reference");
             debug_assert_eq!(entry.0, s.checksum);
@@ -138,6 +156,8 @@ impl OnlineReceiver {
         self.known.clear();
         self.basis.clear();
         self.by_source.clear();
+        self.peel_groups.clear();
+        self.peel_pending=0;
         self.max_source_len = 0;
         // Preserve highest group for bounded stale/replay filtering.
     }
@@ -185,7 +205,9 @@ impl OnlineReceiver {
         for source in &frame.geometry.sources {
             self.max_source_len = self.max_source_len.max(u64::from(source.len));
             self.source_refs.entry((source.offset,source.len)).or_insert((source.checksum,0)).1 += 1;
+            if self.peeling {self.peel_groups.entry(source.clone()).or_default().insert(id);}
         }
+        if self.peeling {self.peel_pending+=1;}
         self.expiry.insert((now,id));
         self.groups.insert(
             id,
@@ -193,6 +215,7 @@ impl OnlineReceiver {
                 geometry: frame.geometry.clone(),
                 first_seen: now,
                 parity_fingerprints,
+                peel_parity: self.peeling.then(||vec![None;usize::from(frame.geometry.r)]),
             },
         );
         let mut trimmed = false;
@@ -289,6 +312,53 @@ impl OnlineReceiver {
         }
         Ok(out)
     }
+    fn peel_mark_known(&mut self, source: Source, bytes: Vec<u8>, work: &mut BTreeSet<u64>) {
+        if self.known.contains_key(&source) {return;}
+        if let Some(ids)=self.peel_groups.get(&source) {work.extend(ids.iter().copied());}
+        self.known.insert(source,bytes);
+    }
+    fn peel_done(&mut self,id:u64) {
+        if let Some(g)=self.groups.get_mut(&id) && g.peel_parity.take().is_some(){self.peel_pending-=1;}
+    }
+    fn peel_solve(&mut self,mut work:BTreeSet<u64>) -> Result<Vec<Recovered>,WireError> {
+        let mut out=vec![];
+        while let Some(id)=work.pop_first() {
+            let Some(g)=self.groups.get(&id) else {continue;};
+            let Some(parity)=g.peel_parity.as_ref() else {continue;};
+            let missing:Vec<_>=g.geometry.sources.iter().enumerate().filter_map(|(i,s)|(!self.known.contains_key(s)).then_some(i)).collect();
+            if missing.is_empty(){self.peel_done(id);continue;}
+            if parity.iter().flatten().count()<missing.len(){continue;}
+            let k=g.geometry.sources.len(); let r=usize::from(g.geometry.r); let width=usize::from(g.geometry.width);
+            // The optimized classic GF8 decoder solves all missing data in
+            // one batch; every candidate is checked before propagating.
+            let mut shards:Vec<_>=g.geometry.sources.iter().map(|s|self.known.get(s).map(|b|{let mut b=b.clone();b.resize(width,0);b})).collect();
+            shards.extend(parity.iter().cloned());
+            Gf8Codec::new(k,r,width)?.recover_data(&mut shards)?;
+            let mut solved=Vec::with_capacity(missing.len());
+            for i in missing {
+                let source=g.geometry.sources[i].clone();
+                let data=shards[i].take().ok_or(WireError::Integrity)?;
+                let n=usize::from(source.len);
+                if data.len()!=width || data[n..].iter().any(|&b|b!=0) || !source.matches(&data[..n]) {return Err(WireError::Integrity);}
+                solved.push((source,data[..n].to_vec()));
+            }
+            self.peel_done(id);
+            for (source,data) in solved {
+                if !self.known.contains_key(&source) {
+                    out.push(Recovered{offset:source.offset,bytes:data.clone()});
+                    self.peel_mark_known(source,data,&mut work);
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn peel_refresh(&mut self, active:impl IntoIterator<Item=Source>,mut lookup:impl FnMut(&Source)->Option<Vec<u8>>,mut work:BTreeSet<u64>)->Result<Vec<Recovered>,WireError>{
+        for s in active {
+            if self.known.contains_key(&s){continue;}
+            if let Some(bytes)=lookup(&s).filter(|b|s.matches(b)){self.peel_mark_known(s,bytes,&mut work);}
+        }
+        self.peel_solve(work)
+    }
     fn refresh_inner(
         &mut self,
         active: impl IntoIterator<Item = Source>,
@@ -336,10 +406,10 @@ impl OnlineReceiver {
         let lo = Source { offset: admitted.start.saturating_sub(self.max_source_len), len: 0, checksum: 0 };
         let hi = Source { offset: admitted.end, len: 0, checksum: 0 };
         let active: Vec<_> = if admitted.start < admitted.end {
-            self.by_source.range(lo..hi).map(|(s,_)| s)
-                .filter(|s| s.end().is_some_and(|end| end > admitted.start)).cloned().collect()
+            if self.peeling {self.peel_groups.range(lo..hi).map(|(s,_)|s).filter(|s|s.end().is_some_and(|end|end>admitted.start)).cloned().collect()}
+            else {self.by_source.range(lo..hi).map(|(s,_)| s).filter(|s| s.end().is_some_and(|end| end > admitted.start)).cloned().collect()}
         } else { vec![] };
-        let result = self.refresh_inner(active, lookup);
+        let result = if self.peeling {self.peel_refresh(active,lookup,BTreeSet::new())} else {self.refresh_inner(active, lookup)};
         if result.is_err() {
             self.discard_optional_state();
         }
@@ -361,6 +431,14 @@ impl OnlineReceiver {
         }
         if !self.register(now, &frame)? {
             return Ok(vec![]);
+        }
+        if self.peeling {
+            let id=frame.geometry.group;
+            let Some(p)=self.groups.get_mut(&id).and_then(|g|g.peel_parity.as_mut()) else {return Ok(vec![]);};
+            p[frame.index]=Some(frame.payload.to_vec());
+            let result=self.peel_refresh(frame.geometry.sources.iter().cloned(),lookup,BTreeSet::from([id]));
+            if result.is_err(){self.discard_optional_state();}
+            return result;
         }
         let result = (|| {
             let g = &frame.geometry;
@@ -457,6 +535,20 @@ mod tests {
         }
         rx.expire(102); check(&rx);
         rx.expire(200); check(&rx); assert!(rx.source_refs.is_empty());
+    }
+    #[test]
+    fn peeling_group_decodes_and_propagates_into_overlapping_group() {
+        let data=fixture();
+        let a=encode_group(10,&refs(&data,0,3),2,1444).unwrap();
+        let b=encode_group(11,&refs(&data,1,4),1,1444).unwrap();
+        let mut rx=OnlineReceiver::new(limits());assert!(rx.enable_peeling());
+        let lookup=|s:&Source| {let i=(s.offset/1500) as usize;(i==0).then(||data[i].clone())};
+        assert!(rx.accept(1,&b[0], |_|true,lookup).unwrap().is_empty());
+        assert!(rx.accept(2,&a[0], |_|true,lookup).unwrap().is_empty());
+        let mut got=rx.accept(3,&a[1], |_|true,lookup).unwrap();got.sort_by_key(|r|r.offset);
+        assert_eq!(got,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()},Recovered{offset:4500,bytes:data[3].clone()}]);
+        assert_eq!(rx.pending_rows(),0);
+        rx.expire(1000);assert!(rx.peel_groups.is_empty());assert!(rx.source_refs.is_empty());
     }
     #[test]
     fn real_variable_width_overlapping_groups_jointly_decode() {

@@ -172,6 +172,7 @@ pub(super) struct Carrier {
     rx_read: u64,
     rx: OnlineReceiver,
     rx_limits: Limits,
+    peeling_rx: bool,
     deferred_rx: Option<DeferredRx>,
     pending: VecDeque<Pending>,
     flight: VecDeque<(Instant, usize)>,
@@ -222,6 +223,7 @@ impl Carrier {
             rx_read: 0,
             rx: OnlineReceiver::new(Self::default_receiver_limits()),
             rx_limits: Self::default_receiver_limits(),
+            peeling_rx: false,
             deferred_rx: None,
             pending: VecDeque::new(),
             flight: VecDeque::new(),
@@ -246,6 +248,7 @@ impl Carrier {
         self.origin = None;
         self.rx_read = 0;
         self.rx = OnlineReceiver::new(self.rx_limits);
+        if self.peeling_rx {self.rx.enable_peeling();}
         if let Some(q)=&mut self.deferred_rx {q.reset();}
         self.pending.clear();
         self.flight.clear();
@@ -392,11 +395,18 @@ impl Socket<'_> {
     pub(super) fn fec_interleave_due(&self) -> bool {
         self.fec_carrier.as_ref().is_some_and(|c| c.interleave && c.repair_since_optional)
     }
+    pub fn set_lab_fec_peeling_receiver(&mut self, enabled:bool)->bool {
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut() else{return false;};
+        c.peeling_rx=enabled;c.rx=OnlineReceiver::new(c.rx_limits);
+        if enabled {c.rx.enable_peeling()} else {true}
+    }
     pub fn set_lab_fec_receiver_limits(&mut self, max_groups: usize, max_sources: usize, ttl_us: u64) -> bool {
         if self.state != State::Closed || max_groups == 0 || max_sources < 2 || ttl_us == 0 { return false; }
         let Some(c) = self.fec_carrier.as_mut() else { return false; };
         c.rx_limits = Limits { max_groups, max_sources, ttl_ticks: ttl_us, ..Carrier::default_receiver_limits() };
         c.rx = OnlineReceiver::new(c.rx_limits);
+        if c.peeling_rx {c.rx.enable_peeling();}
         true
     }
     pub fn set_lab_fec_rx_defer(&mut self, delay_us: u64, age_us: u64, bytes: usize, work_us:u64) -> bool {
