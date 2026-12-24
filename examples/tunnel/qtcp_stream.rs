@@ -194,6 +194,35 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     Ok(())
 }
 
+// Separate RX backing store. It must be installed immediately after the
+// listen/connect reset, before the first ingress packet is processed.
+fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
+    use smoltcp::storage::experimental_payload::{FileBackend,Store,
+        rx::{Config as RxConfig,RxQueue},worker::{Worker,Pending}};
+    let Some(dir)=std::env::var_os("QTCP_LAB_TIERED_RX_DIR") else{return Ok(())};
+    let number=|name:&str,default:usize|->io::Result<usize>{
+        match std::env::var(name){Ok(v)=>v.parse().map_err(io::Error::other),
+            Err(std::env::VarError::NotPresent)=>Ok(default),Err(e)=>Err(io::Error::other(e))}
+    };
+    let block=number("QTCP_LAB_TIERED_RX_BLOCK_KIB",64)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let delay=number("QTCP_LAB_TIERED_RX_DELAY_MS",10)? as u64;
+    let logical=s.recv_capacity();
+    static ID:AtomicUsize=AtomicUsize::new(0);
+    let id=ID.fetch_add(1,Ordering::Relaxed);
+    let path=std::path::PathBuf::from(dir).join(format!("qtcp-rx-payload-{}-{}",std::process::id(),id));
+    let capacity=logical.checked_add(block).ok_or(io::ErrorKind::InvalidInput)?;
+    let direct=std::env::var("QTCP_LAB_TIERED_RX_DIRECT").as_deref()==Ok("1");
+    if direct && (block%4096!=0||capacity%4096!=0){return Err(io::Error::other("RX direct storage requires 4 KiB alignment"))}
+    let notify=notify.clone();
+    let worker=Worker::spawn_factory(move||{
+        let b=if direct{FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
+        b.map(Store::new)
+    },Pending{ops:4,bytes:block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?},move||notify.wake())?;
+    let q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
+    if !s.enable_experimental_tiered_rx(q){return Err(io::Error::other("tiered RX requires a fresh traditional SACK socket"))}
+    Ok(())
+}
+
 type Reply = oneshot::Sender<io::Result<QStream>>;
 
 /// When an application cancels its pending connect, close the reply
@@ -447,7 +476,7 @@ impl QStream {
                 let r = local.try_write(data);
                 (r.as_ref().copied().unwrap_or(0), r)
             }).map_err(io::Error::other)?;
-            let update_due = socket.receive_window_update_due();
+            let update_due = socket.receive_window_update_due() || socket.experimental_rx_service_due();
             drop(shared);
             if update_due { self.notify.wake(); }
             match result {
@@ -518,7 +547,7 @@ impl AsyncRead for QStream {
                     buf.put_slice(&data[..n]);
                     (n,())
                 }).map_err(io::Error::other)?;
-                let update_due=socket.receive_window_update_due();
+                let update_due=socket.receive_window_update_due() || socket.experimental_rx_service_due();
                 drop(shared);
                 if update_due {this.notify.wake();}
                 Poll::Ready(Ok(()))
@@ -828,6 +857,7 @@ impl Reactor {
                 {
                     let mut s = self.tuning.socket();
                     s.listen(self.port).map_err(io::Error::other)?;
+                    install_tiered_rx(&mut s,&self.notify)?;
                     awaiting.push(sockets.add(s));
                 }
 
@@ -874,6 +904,7 @@ impl Reactor {
                         let mut s = tuning.socket();
                         match s.connect(self.iface.context(), (IpAddress::from(self.peer.expect("dial peer validated")), self.port), port) {
                             Ok(()) => {
+                                if let Err(e)=install_tiered_rx(&mut s,&self.notify){replies.push((reply,Err(e)));continue}
                                 let handle = sockets.add(s);
                                 register_dial(active,handle,reply);
                             }
@@ -891,6 +922,7 @@ impl Reactor {
                 if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
                 for i in (0..awaiting.len()).rev() {
                     let h = awaiting[i];
+                    if sockets.get::<Socket>(h).experimental_rx_storage_failed(){return Err(io::Error::other("experimental RX storage worker failed"));}
                     match sockets.get::<Socket>(h).state() {
                         State::Established | State::CloseWait => {
                             if let Err(e)=install_tiered_tx(sockets.get_mut::<Socket>(h),&self.notify){
@@ -916,6 +948,7 @@ impl Reactor {
                 let mut retired = Vec::new();
                 for (&h, rec) in active.iter_mut() {
                     let s = sockets.get_mut::<Socket>(h);
+                    s.service_experimental_rx(qtcp_now());
                     if rec.dial_reply.as_ref().is_some_and(|r|!r.is_closed())
                         && matches!(s.state(),State::Established|State::CloseWait)
                         && let Err(e)=install_tiered_tx(s,&self.notify)
@@ -978,9 +1011,9 @@ impl Reactor {
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                         if storage_stats {
-                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?}",
+                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?}",
                                 s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),
-                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats());
+                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats(),s.experimental_tiered_rx_stats());
                         }
                     }
                 }

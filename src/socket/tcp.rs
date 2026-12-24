@@ -1076,6 +1076,8 @@ pub struct Socket<'a> {
     experimental_repair_reads: Option<crate::storage::experimental_payload::repair::RepairReads>,
     #[cfg(feature = "std")]
     experimental_tiered_tx: Option<crate::storage::experimental_payload::tx::TxQueue>,
+    #[cfg(feature = "std")]
+    experimental_tiered_rx: Option<crate::storage::experimental_payload::rx::RxQueue>,
     rx_buffer: SocketBuffer<'a>,
     rx_lifetime: rx_lifecycle::Lifecycle,
     tx_buffer: SocketBuffer<'a>,
@@ -1249,6 +1251,8 @@ impl<'a> Socket<'a> {
             experimental_repair_reads: None,
             #[cfg(feature = "std")]
             experimental_tiered_tx: None,
+            #[cfg(feature = "std")]
+            experimental_tiered_rx: None,
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
@@ -1482,7 +1486,7 @@ impl<'a> Socket<'a> {
     /// Used in internal calculations as well as packet generation.
     #[inline]
     fn scaled_window(&self) -> u16 {
-        u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
+        u16::try_from(self.rx_window() >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
     /// Return the last window field value, including scaling according to RFC 1323.
@@ -1496,7 +1500,7 @@ impl<'a> Socket<'a> {
     #[inline]
     fn last_scaled_window(&self) -> Option<u16> {
         let last_ack = self.remote_last_ack?;
-        let next_ack = self.remote_seq_no + self.rx_buffer.len();
+        let next_ack = self.remote_seq_no + self.rx_len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
         let last_win_adjusted = last_win.saturating_sub(next_ack - last_ack);
@@ -1666,7 +1670,7 @@ impl<'a> Socket<'a> {
 
     fn reset(&mut self) {
         let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+            mem::size_of::<usize>() * 8 - self.recv_capacity().leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -1700,6 +1704,11 @@ impl<'a> Socket<'a> {
         {
             self.lab_bbr_head_credit_after = None;
             self.lab_bbr_head_credit_sends = 0;
+        }
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_rx.as_ref().is_some_and(|q|!q.pristine()){
+            let q=self.experimental_tiered_rx.take().unwrap();
+            self.rx_buffer=SocketBuffer::new(alloc::vec![0;q.capacity()]);
         }
         self.rx_buffer.clear();
         self.rx_lifetime = rx_lifecycle::new();
@@ -1848,7 +1857,7 @@ impl<'a> Socket<'a> {
 
     /// Negotiate every peer option afresh from this SYN and local policy.
     fn apply_syn_options(&mut self,repr:&TcpRepr<'_>) {
-        let bits=mem::size_of::<usize>()*8-self.rx_buffer.capacity().leading_zeros() as usize;
+        let bits=mem::size_of::<usize>()*8-self.recv_capacity().leading_zeros() as usize;
         #[cfg(feature="alloc")]
         let controlled=self.qtcp_sack_span.is_some();
         #[cfg(not(feature="alloc"))]
@@ -2109,12 +2118,19 @@ impl<'a> Socket<'a> {
 
     #[inline]
     fn receive_status(&self) -> rx_lifecycle::ReadStatus {
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_rx.as_ref().is_some_and(|q|q.failed()){return rx_lifecycle::ReadStatus::InvalidState}
         rx_lifecycle::read_status(&self.rx_lifetime, self.state, self.can_recv())
     }
 
     /// Readiness for a nonblocking stream adapter, including persistent EOF
     /// after transport retirement; valid buffered data precedes EOF or reset.
     pub fn stream_read_action(&self)->StreamReadAction {
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_rx{
+            if q.failed(){return StreamReadAction::Reset}
+            if q.len()!=0 && !q.readable(){return StreamReadAction::Wait}
+        }
         rx_lifecycle::stream_read_action(&self.rx_lifetime,self.state,self.can_recv())
     }
 
@@ -2168,8 +2184,23 @@ impl<'a> Socket<'a> {
     /// Return the maximum number of bytes inside the recv buffer.
     #[inline]
     pub fn recv_capacity(&self) -> usize {
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_rx{return q.capacity()}
         self.rx_buffer.capacity()
     }
+    #[inline]
+    fn rx_len(&self)->usize{
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_rx{return q.len()}
+        self.rx_buffer.len()
+    }
+    #[inline]
+    fn rx_window(&self)->usize{
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_rx{return q.window()}
+        self.rx_buffer.window()
+    }
+
 
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
@@ -2184,7 +2215,7 @@ impl<'a> Socket<'a> {
     /// Check whether the receive buffer is not empty.
     #[inline]
     pub fn can_recv(&self) -> bool {
-        !self.rx_buffer.is_empty()
+        self.rx_len()!=0
     }
 
     fn send_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
@@ -2269,6 +2300,39 @@ impl<'a> Socket<'a> {
         self.experimental_tiered_tx.as_ref().map(|q|q.io_stats())
     }
 
+
+    /// Enable the hosted receive experiment before any network payload.
+    #[cfg(feature = "std")]
+    pub fn enable_experimental_tiered_rx(&mut self,q:crate::storage::experimental_payload::rx::RxQueue)->bool {
+        if !matches!(self.state,State::Listen|State::SynSent|State::Established) || self.rx_len()!=0
+            || !self.assembler.is_empty() || self.experimental_tiered_rx.is_some()
+            || q.capacity()!=self.rx_buffer.capacity()
+            || !self.lab_mature.as_ref().is_some_and(|m|m.renegable_replay_on_rto)
+        {return false}
+        self.rx_buffer=SocketBuffer::new(alloc::vec::Vec::new());
+        self.experimental_tiered_rx=Some(q);true
+    }
+    #[cfg(feature = "std")]
+    pub fn experimental_tiered_rx_stats(&self)->Option<[u64;6]>{self.experimental_tiered_rx.as_ref().map(|q|q.stats())}
+    #[cfg(feature = "std")]
+    pub fn experimental_rx_storage_failed(&self)->bool{self.experimental_tiered_rx.as_ref().is_some_and(|q|q.failed())}
+    #[cfg(feature = "std")]
+    pub fn experimental_rx_service_due(&self)->bool{self.experimental_tiered_rx.as_ref().is_some_and(|q|q.needs_read())}
+    #[cfg(feature = "std")]
+    pub fn service_experimental_rx(&mut self,now:Instant){
+        if let Some(q)=self.experimental_tiered_rx.as_mut(){
+            let before=q.readable();q.service(now.total_micros());
+            #[cfg(feature = "async")]
+            if !before && q.readable(){self.rx_waker.wake();}
+            if q.failed(){self.abort();}
+        }
+    }
+    #[inline]
+    fn rx_reserve_experimental(&mut self,offset:usize,len:usize)->bool{
+        #[cfg(feature = "std")]
+        if let Some(q)=self.experimental_tiered_rx.as_mut(){return q.reserve(offset,len)}
+        let _=(offset,len);true
+    }
 
     /// Whether early SACK-based send-cache reclamation is active on this connection.
     #[cfg(feature = "alloc")]
@@ -2580,7 +2644,7 @@ impl<'a> Socket<'a> {
     {
         self.recv_error_check()?;
 
-        let _old_length = self.rx_buffer.len();
+        let _old_length = self.rx_len();
         let (size, result) = f(&mut self.rx_buffer);
         self.remote_seq_no = self.remote_seq_no.after_receive_read(_old_length, size);
         #[cfg(feature = "std")]
@@ -2610,6 +2674,15 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_rx.is_some(){
+            self.recv_error_check()?;
+            let old=self.rx_len();
+            let (n,result)=self.experimental_tiered_rx.as_mut().unwrap().dequeue_with(f);
+            self.remote_seq_no=self.remote_seq_no.after_receive_read(old,n);
+            if let Some(age)=&mut self.experimental_rx_age{age.consume(n);}
+            return Ok(result)
+        }
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
     }
 
@@ -2628,6 +2701,10 @@ impl<'a> Socket<'a> {
     ///
     /// See also [recv](#method.recv).
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_rx.is_some(){
+            return self.recv(|buf|{let n=buf.len().min(data.len());data[..n].copy_from_slice(&buf[..n]);(n,n)})
+        }
         self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
@@ -2641,6 +2718,8 @@ impl<'a> Socket<'a> {
     pub fn peek(&mut self, size: usize) -> Result<&[u8], RecvError> {
         self.recv_error_check()?;
 
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_rx{return Ok(q.bytes(size))}
         let buffer = self.rx_buffer.get_allocated(0, size);
         if !buffer.is_empty() {
             #[cfg(any(test, feature = "verbose"))]
@@ -2655,6 +2734,8 @@ impl<'a> Socket<'a> {
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
         self.recv_error_check()?;
+        #[cfg(feature = "std")]
+        if let Some(q)=&self.experimental_tiered_rx{let b=q.bytes(data.len());data[..b.len()].copy_from_slice(b);return Ok(b.len())}
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
@@ -3039,7 +3120,7 @@ impl<'a> Socket<'a> {
         let mut ranges=0;
         let mut ooo=0;
         for (lo,hi) in self.assembler.iter_data() { ranges+=1; ooo+=hi-lo; }
-        let contiguous=self.rx_buffer.len();
+        let contiguous=self.rx_len();
         let age=self.experimental_rx_age.as_ref().and_then(|x|
             x.snapshot(now.total_micros(),contiguous+ooo));
         (emitted,self.rtte.have_measurement.then_some(self.rtte.srtt),contiguous,ooo,ranges,age)
@@ -3179,7 +3260,7 @@ impl<'a> Socket<'a> {
     ///
     /// Note that the Berkeley sockets interface does not have an equivalent of this API.
     pub fn recv_queue(&self) -> usize {
-        self.rx_buffer.len()
+        self.rx_len()
     }
 
     fn set_state(&mut self, state: State) {
@@ -3265,7 +3346,7 @@ impl<'a> Socket<'a> {
         // and an acknowledgment indicating the next sequence number expected
         // to be received.
         reply_repr.seq_number = self.remote_last_seq;
-        reply_repr.ack_number = Some(self.remote_seq_no + self.rx_buffer.len());
+        reply_repr.ack_number = Some(self.remote_seq_no + self.rx_len());
         self.remote_last_ack = reply_repr.ack_number;
         // An immediate ACK (gap, gap-fill, or challenge) also services the
         // pending cumulative ACK, just like the normal dispatch path.
@@ -3288,7 +3369,7 @@ impl<'a> Socket<'a> {
             reply_repr.sack_ranges[0] = self.assembler.sack_report(
                 ack.0 as u32,
                 self.local_rx_last_seq.map(|seq| seq.0 as u32),
-                self.rx_buffer.window(),
+                self.rx_window(),
             );
         }
 
@@ -3346,7 +3427,7 @@ impl<'a> Socket<'a> {
     /// and control traffic retain the per-segment path.
     #[cfg(feature = "alloc")]
     pub(crate) fn accepts_coalesced_data(&self, repr: &TcpRepr) -> bool {
-        let next = self.remote_seq_no + self.rx_buffer.len();
+        let next = self.remote_seq_no + self.rx_len();
         let Some(last_ack) = self.remote_last_ack else { return false; };
         let end = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
         self.state == State::Established
@@ -3360,7 +3441,7 @@ impl<'a> Socket<'a> {
             && repr.seq_number == next
             && next.receive_clip(end, repr.seq_number, repr.payload.len())
                 .is_some_and(|(lo, hi, offset, _)| lo == 0 && hi == repr.payload.len() && offset == 0)
-            && repr.payload.len() <= self.rx_buffer.window()
+            && repr.payload.len() <= self.rx_window()
     }
 
     /// Lab-only: try one oldest-hole repair per advancing ACK during fast recovery.
@@ -4482,7 +4563,7 @@ impl<'a> Socket<'a> {
             return None;
         }
 
-        let window_start = self.remote_seq_no + self.rx_buffer.len();
+        let window_start = self.remote_seq_no + self.rx_len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
         } else {
@@ -4564,8 +4645,9 @@ impl<'a> Socket<'a> {
         let requested_fin = control == TcpControl::Fin;
         let eligible_fin = requested_fin
             && fin_eligible
-            && receive_fits(self.rx_buffer.window(), payload_offset, payload.len())
-            && !self.assembler.has_data_after(payload.len());
+            && receive_fits(self.rx_window(), payload_offset, payload.len())
+            && !self.assembler.has_data_after(payload.len())
+            && self.rx_reserve_experimental(payload_offset,payload.len());
         let (admit_payload, accept_fin) =
             rx_lifecycle::plan(&self.rx_lifetime, requested_fin, eligible_fin);
         if requested_fin && !accept_fin {
@@ -5127,11 +5209,22 @@ impl<'a> Socket<'a> {
         // the advertised receive window already imposes this bound, but use
         // the actual current storage as the last authority before modifying
         // the assembler (and advertising any SACK blocks).
-        if !receive_fits(self.rx_buffer.window(), payload_offset, payload_len) {
+        if !receive_fits(self.rx_window(), payload_offset, payload_len)
+            || !self.rx_reserve_experimental(payload_offset,payload_len) {
             return Some(self.ack_reply(ip_repr, repr));
         }
 
         let assembler_was_empty = self.assembler.is_empty();
+        #[cfg(feature = "std")]
+        let tiered_rx=self.experimental_tiered_rx.is_some();
+        #[cfg(not(feature = "std"))]
+        let tiered_rx=false;
+        #[cfg(feature = "std")]
+        let mut tiered_holes=Vec::new();
+        #[cfg(feature = "std")]
+        if tiered_rx{
+            self.assembler.visit_missing(payload_offset,payload_offset+payload_len,|lo,hi|tiered_holes.push((lo,hi)));
+        }
 
         // The controlled receipt contract preserves the actual accepted
         // bytes, not merely their sequence positions. Write only old holes
@@ -5141,7 +5234,7 @@ impl<'a> Socket<'a> {
         let preserve_receipts=self.controlled_peer_sack_active()&&!assembler_was_empty;
         #[cfg(not(feature="alloc"))]
         let preserve_receipts=false;
-        if preserve_receipts {
+        if preserve_receipts && !tiered_rx {
             let rx=&mut self.rx_buffer;
             self.assembler.visit_missing(payload_offset,payload_offset+payload_len,|lo,hi| {
                 let written=rx.write_unallocated(lo,&payload[lo-payload_offset..hi-payload_offset]);
@@ -5154,6 +5247,8 @@ impl<'a> Socket<'a> {
             .assembler
             .add_then_remove_front(payload_offset, payload_len)
         else {
+            #[cfg(feature = "std")]
+            if let Some(q)=self.experimental_tiered_rx.as_mut(){q.discard_empty();}
             self.lab_rx_assembler_drops += 1;
             net_debug!(
                 "assembler: too many holes to add {} octets at offset {}",
@@ -5164,9 +5259,10 @@ impl<'a> Socket<'a> {
         };
 
         #[cfg(feature = "std")]
+        {let offset=self.rx_len()+payload_offset;
         if let Some(age) = &mut self.experimental_rx_age {
-            age.admit(self.rx_buffer.len()+payload_offset,payload_len,cx.now().total_micros());
-        }
+            age.admit(offset,payload_len,cx.now().total_micros());
+        }}
 
         // Place payload octets into the buffer.
         tcp_trace!(
@@ -5174,7 +5270,16 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
-        if !preserve_receipts {
+        #[cfg(feature = "std")]
+        if tiered_rx {
+            let q=self.experimental_tiered_rx.as_mut().unwrap();
+            for (lo,hi) in tiered_holes{
+                if !q.write_missing(lo,&payload[lo-payload_offset..hi-payload_offset],cx.now().total_micros()){
+                    self.abort();return None;
+                }
+            }
+        }
+        if !tiered_rx && !preserve_receipts {
             let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
             debug_assert!(len_written == payload_len);
         }
@@ -5184,8 +5289,11 @@ impl<'a> Socket<'a> {
             tcp_trace!(
                 "rx buffer: enqueueing {} octets (now {})",
                 contig_len,
-                self.rx_buffer.len() + contig_len
+                self.rx_len() + contig_len
             );
+            #[cfg(feature = "std")]
+            if let Some(q)=self.experimental_tiered_rx.as_mut(){q.enqueue(contig_len);}else{self.rx_buffer.enqueue_unallocated(contig_len);}
+            #[cfg(not(feature = "std"))]
             self.rx_buffer.enqueue_unallocated(contig_len);
 
             // There's new data in rx_buffer, notify waiting task if any.
@@ -5338,7 +5446,7 @@ impl<'a> Socket<'a> {
 
     fn ack_to_transmit(&self) -> bool {
         if let Some(remote_last_ack) = self.remote_last_ack {
-            remote_last_ack < self.remote_seq_no + self.rx_buffer.len()
+            remote_last_ack < self.remote_seq_no + self.rx_len()
         } else {
             false
         }
@@ -5356,7 +5464,7 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.11.4/source/net/ipv4/tcp_input.c#L5747>.
     fn immediate_ack_to_transmit(&self) -> bool {
         if let Some(remote_last_ack) = self.remote_last_ack {
-            remote_last_ack + self.remote_mss < self.remote_seq_no + self.rx_buffer.len()
+            remote_last_ack + self.remote_mss < self.remote_seq_no + self.rx_len()
         } else {
             false
         }
@@ -5421,6 +5529,8 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
+        #[cfg(feature = "std")]
+        self.service_experimental_rx(cx.now());
         if self.tuple.is_none() {
             return Ok(());
         }
@@ -5800,7 +5910,7 @@ impl<'a> Socket<'a> {
             dst_port: tuple.remote.port,
             control: TcpControl::None,
             seq_number: self.remote_last_seq,
-            ack_number: Some(self.remote_seq_no + self.rx_buffer.len()),
+            ack_number: Some(self.remote_seq_no + self.rx_len()),
             window_len: self.scaled_window(),
             window_scale: None,
             max_seg_size: None,
@@ -5840,7 +5950,7 @@ impl<'a> Socket<'a> {
                 repr.control = TcpControl::Syn;
                 repr.seq_number = self.local_seq_no;
                 // window len must NOT be scaled in SYNs.
-                repr.window_len = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX);
+                repr.window_len = u16::try_from(self.rx_window()).unwrap_or(u16::MAX);
                 if self.state == State::SynSent {
                     repr.ack_number = None;
                     repr.window_scale = Some(self.remote_win_shift);
@@ -6573,6 +6683,11 @@ impl<'a> Socket<'a> {
 
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
+        #[cfg(feature = "std")]
+        let storage_poll=self.experimental_tiered_rx.as_ref().and_then(|q|q.service_deadline(cx.now().total_micros()))
+            .map_or(PollAt::Ingress,|at|if at<=cx.now().total_micros(){PollAt::Now}else{PollAt::Time(Instant::from_micros(at))});
+        #[cfg(not(feature = "std"))]
+        let storage_poll=PollAt::Ingress;
         // The logic here mirrors the beginning of dispatch() closely.
         #[cfg(feature = "alloc")]
         if self.tuple.is_some() && self.lab_mature.as_ref().is_some_and(|m| m.ack_mark_pending()) {
@@ -6593,10 +6708,10 @@ impl<'a> Socket<'a> {
                     (_,p)=>p,
                 }
             }else{PollAt::Ingress};
-            return ack.min(rto).min(self.timeout_deadline().map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t))));
+            return storage_poll.min(ack.min(rto).min(self.timeout_deadline().map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t)))));
         }
         let pace_hold = self.lab_pace_data_deadline().filter(|&at| at > cx.now());
-        if self.tuple.is_none() {
+        let ordinary=if self.tuple.is_none() {
             // No one to talk to, nothing to transmit.
             PollAt::Ingress
         } else if self.remote_last_ts.is_none() {
@@ -6672,7 +6787,8 @@ impl<'a> Socket<'a> {
             .iter()
             .min()
             .unwrap_or(&PollAt::Ingress)
-        }
+        };
+        ordinary.min(storage_poll)
     }
 }
 
@@ -9113,6 +9229,55 @@ mod test {
         assert_eq!(s.state(), State::Established);
         assert_eq!(reply.ack_number, Some(base));
         assert_eq!(s.recv_queue(), 0);
+    }
+
+    #[cfg(all(feature="std",unix))]
+    #[test]
+    fn experimental_tiered_rx_spills_hole_tail_then_delivers_original_bytes_before_fin(){
+        use crate::storage::experimental_payload::{FileBackend,Store,rx::{Config,RxQueue},worker::{Worker,Pending}};
+        let mut s=socket_established_with_buffer_sizes(64,64);
+        s.state=State::Closed;
+        assert!(s.set_fixed_brutal(80_000_000,SmartBrutalConfig::default()));
+        assert!(s.set_experimental_traditional_sack());
+        s.listen(LISTEN_END).unwrap();
+        let path=std::env::temp_dir().join(format!("qtcp-rx-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let worker=Worker::spawn(Store::new(FileBackend::create(&path,72).unwrap()),Pending{ops:4,bytes:32}).unwrap();
+        assert!(s.enable_experimental_tiered_rx(RxQueue::new(Config{logical_bytes:64,block_bytes:8,delay_ms:5},worker).unwrap()));
+        assert!(!path.exists());
+        send!(s,TcpRepr{control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,sack_permitted:true,..SEND_TEMPL});
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        send!(s,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        let base=TcpSeqNumber(-8);
+        s.remote_seq_no=base;s.remote_last_ack=Some(base);
+        let ack=Some(LOCAL_SEQ+1);
+        let _=send(&mut s,Instant::from_millis(1),&TcpRepr{seq_number:base+8,ack_number:ack,payload:b"abcdefgh",..SEND_TEMPL});
+        assert_eq!(s.recv_queue(),0);
+        assert_eq!(s.experimental_tiered_rx_stats().unwrap()[1],8);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while s.experimental_tiered_rx_stats().unwrap()[3]<8{
+            s.service_experimental_rx(Instant::from_millis(20));
+            assert!(std::time::Instant::now()<deadline);std::thread::yield_now();
+        }
+        assert_eq!(s.experimental_tiered_rx_stats().unwrap(),[0,0,8,8,0,8]);
+        // Duplicate conflicting data must not overwrite bytes on the SSD.
+        let _=send(&mut s,Instant::from_millis(21),&TcpRepr{seq_number:base+8,ack_number:ack,payload:b"XXXXXXXX",..SEND_TEMPL});
+        let _=send(&mut s,Instant::from_millis(22),&TcpRepr{seq_number:base,ack_number:ack,payload:b"12345678",..SEND_TEMPL});
+        assert_eq!(s.recv_queue(),16);
+        let _=send(&mut s,Instant::from_millis(23),&TcpRepr{control:TcpControl::Fin,seq_number:base+16,ack_number:ack,..SEND_TEMPL});
+        assert_eq!(s.stream_read_action(),StreamReadAction::Data);
+        let mut first=[0;8];
+        assert_eq!(s.recv_slice(&mut first),Ok(8));assert_eq!(&first,b"12345678");
+        assert_eq!(s.stream_read_action(),StreamReadAction::Wait);
+        let mut second=[0;8];assert_eq!(s.recv_slice(&mut second),Ok(0));
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while s.stream_read_action()==StreamReadAction::Wait{
+            s.service_experimental_rx(Instant::from_millis(24));assert!(std::time::Instant::now()<deadline);std::thread::yield_now();
+        }
+        assert_eq!(s.stream_read_action(),StreamReadAction::Data);
+        assert_eq!(s.recv_slice(&mut second),Ok(8));assert_eq!(&second,b"abcdefgh");
+        assert_eq!(s.recv_queue(),0);
+        assert_eq!(s.stream_read_action(),StreamReadAction::Eof);
+        assert_eq!(s.recv_slice(&mut second),Err(RecvError::Finished));
     }
 
     #[cfg(feature = "std")]

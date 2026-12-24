@@ -454,3 +454,50 @@ RAM, keeping the unresolved repair payload. The authoritative file extent
 is unchanged, a later reneging can demand another read, and no fixed timer
 or changed loss decision is involved. Tests verify unresolved/then resolved
 trim, late demand re-read, and disposition across wrap and ordinary RTO.
+
+The two-stage temporary whole-cache trim pair passed all 128 MiB SHA
+checks: 138.45→156.97 and 140.55→148.78 Mbit/s body goodput. Logical
+reads decreased from 258–266 MB to 132 MB, demand waits from 0.86–1.00 s
+to 0.42–0.46 s, sampled sender peak RSS from 29–30 MB to 25–26 MB.
+Guest page cache was zero for both arms. This is the requested
+read-immediately then trim-after-disposition strategy; not a fixed-time
+wait or a bandwidth gate.
+
+### Receive side real cold storage
+
+The 512 MiB no-I/O age telemetry shows eligible contiguous unread payload
+at 10 ms, 16/64/256 KiB thresholds: 200 loss ~80/46/20%, 1000 loss
+~84/58/37% (8 high-tier snapshots only, not steady throughput).
+
+The opt-in hosted `RxQueue` variant uses the same bounded Store/Worker
+RAM/file backend and separate absolute byte coordinates. The socket's
+assembler still owns actual contiguous/SACK receipt metadata. Reserve
+hot payload blocks before admitting packets, and write only holes of
+the *old* assembler after the new admission succeeds, so even a late
+conflicting duplicate cannot replace accepted bytes on disk. The logical
+receive window stays unchanged. Hot allocations are demand based and
+bounded by logical window plus block alignment, not a hard small hot
+quota that could deadlock gap-filling packets. Consequently the hot
+memory result is measured rather than guaranteed under arbitrary loss.
+Full stable non-head blocks age before asynchronous spill; keep RAM until
+successful write. In-flight application mutable access retains the hot
+copy; completion of a cold head reads asynchronously before delivering,
+and FIN/reset never manufactures EOF while accepted cold bytes remain.
+File I/O failure is explicit error. The app callback may return a borrow,
+so full consumed allocations are reclaimed only on the next mutable
+operation. Worker notification and next RX service deadline wake the
+reactor without artificially delaying ACKs or application reads.
+
+Use `QTCP_LAB_TIERED_RX_DIR` private directory, RX_BLOCK_KIB (16/64
+candidate), RX_DELAY_MS (10 candidate), RX_DIRECT=1 for explicit physical
+guest I/O. Both peers traditional SACK, TX storage independently opt-in.
+Socket test covers actual file spill of an out-of-order block across wire
+wrap, conflicting duplicate, gap fill, FIN before read, byte-exact delivery
+and EOF; queue tests cover partial consumption during pending spill and
+failed reads. Native 1098 passed + 3 ignored, hosted and irrevocable 3 each,
+both no_std checks. 64 MiB 200 loss direct RX-only smoke RAM/16KiB/64KiB
+body 170.78/170.21/171.02 Mbps, all SHA verified; receiver VmHWM
+75320/26172/22708 KiB. 64KiB CPU 19.22 seconds/GiB vs baseline 14.73
+and 16KiB 27.39. Guest file pages resident zero. These are short one-seed
+smokes, not steady-state gates. RX direct read currently demand-driven
+(one block), so sequential read-ahead remains a promising optimization.

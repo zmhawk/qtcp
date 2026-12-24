@@ -1,0 +1,605 @@
+//! Hosted cold receive payload queue. The protocol assembler continues to
+//! decide which bytes have been admitted; this queue owns their payload.
+//! Hot memory is demand allocated and a soft measured target, not a hard
+//! receive-window cap: a gap-filling packet must not be deadlocked by a
+//! quota full of incomplete out-of-order blocks.
+use super::{
+    ExtentId,
+    worker::{Operation, Outcome, RequestId, SubmitError, Worker},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+    sync::{Arc, mpsc},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub logical_bytes: usize,
+    pub block_bytes: usize,
+    pub delay_ms: u64,
+}
+enum Data {
+    Hot(Vec<u8>),
+    Writing(Vec<u8>, RequestId, bool),
+    Cold(ExtentId),
+    Loaded(ExtentId, Vec<u8>),
+}
+struct Block {
+    data: Data,
+    filled: usize,
+    youngest_ms: i64,
+}
+pub struct RxQueue {
+    cfg: Config,
+    worker: Worker,
+    base: u64,
+    ready: usize,
+    blocks: BTreeMap<u64, Block>,
+    candidates: BTreeSet<(i64, u64)>,
+    hot: usize,
+    peak: usize,
+    cold: usize,
+    releases: VecDeque<ExtentId>,
+    writing: Option<(RequestId, u64)>,
+    reading: Option<(RequestId, u64, ExtentId)>,
+    failed: bool,
+    spill_bytes: u64,
+    read_bytes: u64,
+}
+impl std::fmt::Debug for RxQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RxQueue")
+            .field("base", &self.base)
+            .field("ready", &self.ready)
+            .field("hot", &self.hot)
+            .field("cold", &self.cold)
+            .finish()
+    }
+}
+impl RxQueue {
+    pub fn new(cfg: Config, worker: Worker) -> io::Result<Self> {
+        if cfg.block_bytes == 0
+            || cfg.logical_bytes < cfg.block_bytes
+            || cfg.logical_bytes > i32::MAX as usize / 2
+            || cfg.delay_ms > i64::MAX as u64
+            || worker.max_pending().bytes < cfg.block_bytes
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            cfg,
+            worker,
+            base: 0,
+            ready: 0,
+            blocks: BTreeMap::new(),
+            candidates: BTreeSet::new(),
+            hot: 0,
+            peak: 0,
+            cold: 0,
+            releases: VecDeque::new(),
+            writing: None,
+            reading: None,
+            failed: false,
+            spill_bytes: 0,
+            read_bytes: 0,
+        })
+    }
+    pub fn capacity(&self) -> usize {
+        self.cfg.logical_bytes
+    }
+    pub fn len(&self) -> usize {
+        self.ready
+    }
+    pub fn window(&self) -> usize {
+        self.capacity() - self.ready
+    }
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    pub fn pristine(&self) -> bool {
+        self.base == 0
+            && self.ready == 0
+            && self.blocks.is_empty()
+            && self.writing.is_none()
+            && self.reading.is_none()
+            && !self.failed
+    }
+    pub fn stats(&self) -> [u64; 6] {
+        [
+            self.ready as u64,
+            (self.hot * self.cfg.block_bytes) as u64,
+            (self.cold * self.cfg.block_bytes) as u64,
+            self.spill_bytes,
+            self.read_bytes,
+            (self.peak * self.cfg.block_bytes) as u64,
+        ]
+    }
+    fn key(&self, pos: u64) -> u64 {
+        pos / (self.cfg.block_bytes as u64) * (self.cfg.block_bytes as u64)
+    }
+    fn head(&self) -> u64 {
+        self.key(self.base)
+    }
+    fn hot_added(&mut self) {
+        self.hot += 1;
+        self.peak = self.peak.max(self.hot)
+    }
+    // Allocate before modifying protocol receipt metadata. A rejected
+    // assembler update can discard these unfilled blocks.
+    pub fn reserve(&mut self, offset: usize, len: usize) -> bool {
+        self.collect_retired();
+        if self.failed
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > self.window())
+        {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let Some(lo) = self
+            .base
+            .checked_add(self.ready as u64)
+            .and_then(|x| x.checked_add(offset as u64))
+        else {
+            return false;
+        };
+        let Some(hi) = lo.checked_add(len as u64) else {
+            return false;
+        };
+        let mut k = self.key(lo);
+        loop {
+            if !self.blocks.contains_key(&k) {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(self.cfg.block_bytes).is_err() {
+                    self.discard_empty();
+                    return false;
+                }
+                v.resize(self.cfg.block_bytes, 0);
+                self.blocks.insert(
+                    k,
+                    Block {
+                        data: Data::Hot(v),
+                        filled: 0,
+                        youngest_ms: i64::MIN,
+                    },
+                );
+                self.hot_added();
+            }
+            if hi - k <= self.cfg.block_bytes as u64 {
+                break;
+            }
+            k += self.cfg.block_bytes as u64;
+        }
+        true
+    }
+    pub fn discard_empty(&mut self) {
+        let before = self.blocks.len();
+        self.blocks.retain(|_, b| b.filled != 0);
+        self.hot -= before - self.blocks.len();
+    }
+    // Caller supplies only holes from the old assembler. No previously
+    // admitted byte may be overwritten by a late conflicting retransmit.
+    pub fn write_missing(&mut self, offset: usize, mut bytes: &[u8], now_us: i64) -> bool {
+        let Some(mut pos) = self
+            .base
+            .checked_add(self.ready as u64)
+            .and_then(|x| x.checked_add(offset as u64))
+        else {
+            return false;
+        };
+        let ms = now_us
+            .div_euclid(1000)
+            .saturating_add((now_us.rem_euclid(1000) != 0) as i64);
+        while !bytes.is_empty() {
+            let k = self.key(pos);
+            let inner = (pos - k) as usize;
+            let n = bytes.len().min(self.cfg.block_bytes - inner);
+            let Some(b) = self.blocks.get_mut(&k) else {
+                return false;
+            };
+            let Data::Hot(v) = &mut b.data else {
+                return false;
+            };
+            if b.filled
+                .checked_add(n)
+                .is_none_or(|v| v > self.cfg.block_bytes)
+            {
+                return false;
+            }
+            v[inner..inner + n].copy_from_slice(&bytes[..n]);
+            b.filled += n;
+            b.youngest_ms = b.youngest_ms.max(ms);
+            if b.filled == self.cfg.block_bytes {
+                self.candidates.insert((b.youngest_ms, k));
+            }
+            pos += n as u64;
+            bytes = &bytes[n..];
+        }
+        true
+    }
+    pub fn enqueue(&mut self, n: usize) {
+        assert!(n <= self.window());
+        self.ready += n;
+    }
+    pub fn readable(&self) -> bool {
+        self.ready != 0
+            && !self.failed
+            && self
+                .blocks
+                .get(&self.head())
+                .is_some_and(|b| !matches!(b.data, Data::Cold(_)))
+    }
+    pub fn needs_read(&self) -> bool {
+        self.ready != 0
+            && !self.failed
+            && self.reading.is_none()
+            && self
+                .blocks
+                .get(&self.head())
+                .is_some_and(|b| matches!(b.data, Data::Cold(_)))
+    }
+    pub fn bytes(&self, size: usize) -> &[u8] {
+        if !self.readable() {
+            return &[];
+        }
+        let k = self.head();
+        let pos = (self.base - k) as usize;
+        let n = size.min(self.ready).min(self.cfg.block_bytes - pos);
+        match &self.blocks[&k].data {
+            Data::Hot(v) | Data::Writing(v, _, _) | Data::Loaded(_, v) => &v[pos..pos + n],
+            Data::Cold(_) => &[],
+        }
+    }
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        if !self.readable() {
+            return &mut [];
+        }
+        let k = self.head();
+        let pos = (self.base - k) as usize;
+        let n = self.ready.min(self.cfg.block_bytes - pos);
+        match &mut self.blocks.get_mut(&k).unwrap().data {
+            Data::Hot(v) | Data::Loaded(_, v) => &mut v[pos..pos + n],
+            // The worker owns an immutable spill copy. Keep this hot
+            // copy if the application has accessed the mutable slice.
+            Data::Writing(v, _, touched) => {
+                *touched = true;
+                &mut v[pos..pos + n]
+            }
+            Data::Cold(_) => &mut [],
+        }
+    }
+    pub fn consume(&mut self, n: usize) {
+        assert!(n <= self.ready);
+        self.ready -= n;
+        self.base += n as u64;
+        self.collect_retired();
+    }
+    // A recv callback may return a reference into the consumed bytes.
+    // Retire only logical coordinates until the next mutable operation.
+    pub fn dequeue_with<'b, F, R>(&'b mut self, f: F) -> (usize, R)
+    where
+        F: FnOnce(&'b mut [u8]) -> (usize, R),
+    {
+        self.collect_retired();
+        if !self.readable() {
+            let (n, result) = f(&mut []);
+            assert_eq!(n, 0);
+            return (0, result);
+        }
+        let k = self.head();
+        let pos = (self.base - k) as usize;
+        let max = self.ready.min(self.cfg.block_bytes - pos);
+        let data = match &mut self.blocks.get_mut(&k).unwrap().data {
+            Data::Hot(v) | Data::Loaded(_, v) => v,
+            Data::Writing(v, _, touched) => {
+                *touched = true;
+                v
+            }
+            Data::Cold(_) => unreachable!(),
+        };
+        let (n, result) = f(&mut data[pos..pos + max]);
+        assert!(n <= max);
+        self.ready -= n;
+        self.base += n as u64;
+        (n, result)
+    }
+    fn collect_retired(&mut self) {
+        while self
+            .blocks
+            .first_key_value()
+            .is_some_and(|(&k, _)| k + self.cfg.block_bytes as u64 <= self.base)
+        {
+            let (k, b) = self.blocks.pop_first().unwrap();
+            self.candidates.remove(&(b.youngest_ms, k));
+            match b.data {
+                Data::Hot(_) | Data::Writing(_, _, _) => self.hot -= 1,
+                Data::Cold(id) => {
+                    self.cold -= 1;
+                    self.releases.push_back(id);
+                }
+                Data::Loaded(id, _) => {
+                    self.hot -= 1;
+                    self.cold -= 1;
+                    self.releases.push_back(id);
+                }
+            }
+        }
+    }
+    pub fn service_deadline(&self, now_us: i64) -> Option<i64> {
+        if self.failed {
+            return None;
+        }
+        let pending = self.worker.pending();
+        let max = self.worker.max_pending();
+        if (!self.releases.is_empty() && pending.ops < max.ops)
+            || (self.needs_read()
+                && pending.ops < max.ops
+                && self.cfg.block_bytes <= max.bytes.saturating_sub(pending.bytes))
+        {
+            return Some(now_us);
+        }
+        if pending.ops != 0 || self.reading.is_some() || self.writing.is_some() {
+            return None;
+        }
+        self.candidates
+            .iter()
+            .find(|(_, k)| *k > self.base)
+            .map(|(ms, _)| {
+                ms.saturating_add(self.cfg.delay_ms as i64)
+                    .saturating_mul(1000)
+            })
+    }
+    pub fn service(&mut self, now_us: i64) {
+        self.collect_retired();
+        if self.failed {
+            return;
+        }
+        loop {
+            match self.worker.try_complete() {
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.failed = true;
+                    return;
+                }
+                Ok(c) => match c.outcome {
+                    Outcome::Spilled { result, .. } => {
+                        let Some((req, k)) = self.writing.take() else {
+                            self.failed = true;
+                            return;
+                        };
+                        if req != c.id {
+                            self.failed = true;
+                            return;
+                        }
+                        match result {
+                            Ok(id) => {
+                                self.spill_bytes =
+                                    self.spill_bytes.saturating_add(self.cfg.block_bytes as u64);
+                                if let Some(b) = self.blocks.get_mut(&k) {
+                                    let Data::Writing(v, wr, touched) =
+                                        std::mem::replace(&mut b.data, Data::Cold(id))
+                                    else {
+                                        self.failed = true;
+                                        return;
+                                    };
+                                    if wr != req {
+                                        self.failed = true;
+                                        return;
+                                    }
+                                    if touched {
+                                        b.data = Data::Hot(v);
+                                        self.releases.push_back(id)
+                                    } else {
+                                        self.hot -= 1;
+                                        self.cold += 1;
+                                    }
+                                } else {
+                                    self.releases.push_back(id)
+                                }
+                            }
+                            Err(_) => {
+                                self.failed = true;
+                                return;
+                            }
+                        }
+                    }
+                    Outcome::Read { extent, result } => {
+                        let Some((req, k, id)) = self.reading.take() else {
+                            self.failed = true;
+                            return;
+                        };
+                        if req != c.id || id != extent {
+                            self.failed = true;
+                            return;
+                        }
+                        match result {
+                            Ok(v) => {
+                                if v.len() != self.cfg.block_bytes {
+                                    self.failed = true;
+                                    return;
+                                }
+                                self.read_bytes = self.read_bytes.saturating_add(v.len() as u64);
+                                if let Some(b) = self.blocks.get_mut(&k) {
+                                    if !matches!(b.data,Data::Cold(x) if x==id) {
+                                        self.failed = true;
+                                        return;
+                                    }
+                                    b.data = Data::Loaded(id, v);
+                                    self.hot_added();
+                                }
+                            }
+                            Err(_) => {
+                                self.failed = true;
+                                return;
+                            }
+                        }
+                    }
+                    Outcome::Released { result, .. } => {
+                        if result.is_err() {
+                            self.failed = true;
+                            return;
+                        }
+                    }
+                    _ => {
+                        self.failed = true;
+                        return;
+                    }
+                },
+            }
+        }
+        while let Some(&extent) = self.releases.front() {
+            match self.worker.try_submit(Operation::Release { extent }) {
+                Ok(_) => {
+                    self.releases.pop_front();
+                }
+                Err(SubmitError::Full(_)) => return,
+                Err(_) => {
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        // The contiguous head read always has precedence over new spill.
+        if self.needs_read() {
+            let k = self.head();
+            let Data::Cold(id) = self.blocks[&k].data else {
+                unreachable!()
+            };
+            match self.worker.try_submit(Operation::Read {
+                extent: id,
+                offset: 0,
+                len: self.cfg.block_bytes,
+            }) {
+                Ok(req) => self.reading = Some((req, k, id)),
+                Err(SubmitError::Full(_)) => (),
+                Err(_) => self.failed = true,
+            }
+            return;
+        }
+        if self.reading.is_some() || self.writing.is_some() || self.worker.pending().ops != 0 {
+            return;
+        }
+        // Keep the application head hot. Behind it, only fully admitted
+        // stable blocks with no younger bytes are candidates.
+        let cutoff = now_us
+            .div_euclid(1000)
+            .saturating_sub(self.cfg.delay_ms as i64);
+        let Some((age, k)) = self
+            .candidates
+            .iter()
+            .copied()
+            .take_while(|(age, _)| *age <= cutoff)
+            .find(|(_, k)| *k > self.base)
+        else {
+            return;
+        };
+        let b = self.blocks.get_mut(&k).unwrap();
+        let Data::Hot(v) = &mut b.data else {
+            self.failed = true;
+            return;
+        };
+        let arc: Arc<[u8]> = v.as_slice().into();
+        match self.worker.try_submit(Operation::Spill { data: arc }) {
+            Ok(req) => {
+                let v = std::mem::take(v);
+                b.data = Data::Writing(v, req, false);
+                self.candidates.remove(&(age, k));
+                self.writing = Some((req, k));
+            }
+            Err(SubmitError::Full(_)) => (),
+            Err(_) => self.failed = true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::experimental_payload::{Backend, RamBackend, Store, worker::Pending};
+    fn queue<B: Backend + Send + 'static>(backend: B) -> RxQueue {
+        RxQueue::new(
+            Config {
+                logical_bytes: 32,
+                block_bytes: 8,
+                delay_ms: 5,
+            },
+            Worker::spawn(Store::new(backend), Pending { ops: 4, bytes: 32 }).unwrap(),
+        )
+        .unwrap()
+    }
+    fn until(q: &mut RxQueue, mut f: impl FnMut(&RxQueue) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !f(q) {
+            q.service(20_000);
+            assert!(!q.failed());
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    fn fill(q: &mut RxQueue) {
+        assert!(q.reserve(8, 8));
+        assert!(q.write_missing(8, b"abcdefgh", 1));
+        assert!(q.reserve(0, 8));
+        assert!(q.write_missing(0, b"12345678", 1));
+        q.enqueue(16)
+    }
+    #[test]
+    fn application_access_while_spill_in_flight_preserves_remaining_hot_data() {
+        let mut q = queue(RamBackend::new(40).unwrap());
+        fill(&mut q);
+        q.service(20_000);
+        assert!(q.writing.is_some());
+        q.consume(8);
+        assert_eq!(q.bytes_mut(), b"abcdefgh");
+        q.bytes_mut().copy_from_slice(b"ABCDEFGH");
+        q.consume(4);
+        until(&mut q, |q| q.writing.is_none());
+        assert_eq!(q.bytes(4), b"EFGH");
+        assert_eq!(q.stats()[2], 0);
+        q.consume(4);
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.stats()[1], 0);
+    }
+    #[test]
+    fn reserve_rejects_outside_window_and_uncommitted_blocks_can_be_discarded() {
+        let mut q = queue(RamBackend::new(40).unwrap());
+        assert!(!q.reserve(30, 3));
+        assert_eq!(q.stats()[1], 0);
+        assert!(q.reserve(7, 2));
+        assert_eq!(q.stats()[1], 16);
+        q.discard_empty();
+        assert_eq!(q.stats()[1], 0);
+        assert_eq!(q.len(), 0);
+    }
+    #[test]
+    fn failed_read_does_not_convert_accepted_tail_to_eof() {
+        struct BrokenRead(RamBackend);
+        impl Backend for BrokenRead {
+            fn capacity(&self) -> u64 {
+                self.0.capacity()
+            }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+                self.0.write_at(offset, data)
+            }
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> io::Result<()> {
+                Err(io::ErrorKind::Other.into())
+            }
+        }
+        let mut q = queue(BrokenRead(RamBackend::new(40).unwrap()));
+        fill(&mut q);
+        until(&mut q, |q| q.stats()[3] == 8);
+        q.consume(8);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !q.failed() {
+            q.service(20_000);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(q.len(), 8);
+        assert!(!q.readable());
+        assert!(q.bytes(8).is_empty());
+    }
+}
