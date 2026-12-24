@@ -46,7 +46,10 @@ impl Retry {
 struct RecentGapCache {
     limit: usize,
     age_us: u64,
+    min_gap_age_us: u64,
     high: u64,
+    mature_high: u64,
+    high_age: VecDeque<(u64, u64)>,
     bytes: usize,
     entries: BTreeMap<u64, Vec<u8>>,
     order: VecDeque<(u64, u64)>,
@@ -54,10 +57,10 @@ struct RecentGapCache {
     stats: [u64; 5],
 }
 impl RecentGapCache {
-    fn new(limit: usize, age_us: u64) -> Self {
-        Self { limit, age_us, high: 0, bytes: 0, entries: BTreeMap::new(), order: VecDeque::new(), stats: [0; 5] }
+    fn new(limit: usize, age_us: u64, min_gap_age_us: u64) -> Self {
+        Self { limit, age_us, min_gap_age_us, high: 0, mature_high: 0, high_age: VecDeque::new(), bytes: 0, entries: BTreeMap::new(), order: VecDeque::new(), stats: [0; 5] }
     }
-    fn clear(&mut self) { *self = Self::new(self.limit, self.age_us); }
+    fn clear(&mut self) { *self = Self::new(self.limit, self.age_us, self.min_gap_age_us); }
     fn evict_one(&mut self) {
         if let Some((_, offset)) = self.order.pop_front() {
             if let Some(bytes) = self.entries.remove(&offset) {
@@ -74,8 +77,22 @@ impl RecentGapCache {
         let Some(end) = start.checked_add(payload.len() as u64) else { return; };
         // Only bytes filling an earlier hole are candidates; the usual
         // forward-growing stream is still written/consumed normally.
-        let previous_high = self.high;
-        self.high = previous_high.max(end);
+        // A delayed high-water mark filters ordinary short-term reordering.
+        // Coalesce frontier updates within a millisecond using the latest
+        // timestamp (conservative: never mature a younger frontier early).
+        while self.high_age.front().is_some_and(|&(t, _)| now.saturating_sub(t) >= self.min_gap_age_us) {
+            let (_, high) = self.high_age.pop_front().unwrap();
+            self.mature_high = self.mature_high.max(high);
+        }
+        let previous_high = if self.min_gap_age_us == 0 { self.high } else { self.mature_high };
+        if end > self.high {
+            self.high = end;
+            if self.min_gap_age_us != 0 {
+                if self.high_age.back().is_some_and(|&(t, _)| t / 1000 == now / 1000) {
+                    *self.high_age.back_mut().unwrap() = (now, end);
+                } else { self.high_age.push_back((now, end)); }
+            }
+        }
         for &(lo, hi) in holes {
             let Some(offset) = start.checked_add((lo - payload_offset) as u64) else { continue; };
             let len = (hi - lo).min(previous_high.saturating_sub(offset) as usize);
@@ -294,10 +311,10 @@ impl Socket<'_> {
     pub fn lab_fec_source_stats(&self) -> Option<[u64; 5]> {
         self.fec_carrier.as_ref().map(|c| c.source_lookups)
     }
-    pub fn set_lab_fec_recent_gap_cache(&mut self, limit: usize, age_us: u64) -> bool {
+    pub fn set_lab_fec_recent_gap_cache(&mut self, limit: usize, age_us: u64, min_gap_age_us: u64) -> bool {
         if self.state != State::Closed || limit == 0 || age_us == 0 { return false; }
         let Some(c) = &mut self.fec_carrier else { return false; };
-        c.recent_gaps = Some(RecentGapCache::new(limit, age_us));
+        c.recent_gaps = Some(RecentGapCache::new(limit, age_us, min_gap_age_us));
         true
     }
     pub fn lab_fec_recent_gap_stats(&self) -> Option<([u64; 5], usize)> {
@@ -662,7 +679,7 @@ mod tests {
     use super::*;
     #[test]
     fn recent_gap_cache_only_copies_admitted_earlier_holes_and_expires() {
-        let mut cache = RecentGapCache::new(8, 20);
+        let mut cache = RecentGapCache::new(8, 20, 0);
         cache.note(1, 8, 8, b"abcd", &[(8, 12)]); // new high water: no cache
         assert_eq!(cache.bytes, 0);
         cache.note(2, 0, 0, b"ABCDEFGH", &[(0, 4), (6, 8)]);
@@ -672,6 +689,16 @@ mod tests {
         assert_eq!(cache.lookup(5, 0, 8, true), Some(b"ABCDEFGH".to_vec()));
         assert_eq!(cache.lookup(25, 0, 4, true), None);
         assert_eq!(cache.bytes, 0);
+    }
+    #[test]
+    fn young_reordering_does_not_fill_recent_gap_cache() {
+        let mut cache = RecentGapCache::new(32, 100_000, 30_000);
+        cache.note(1000, 16, 16, b"abcd", &[(16, 20)]);
+        cache.note(5000, 8, 8, b"EFGH", &[(8, 12)]);
+        assert_eq!(cache.bytes, 0);
+        cache.note(31_000, 0, 0, b"ABCD", &[(0, 4)]);
+        assert_eq!(cache.lookup(32_000, 0, 4, false), Some(b"ABCD".to_vec()));
+        assert_eq!(cache.lookup(32_000, 8, 4, false), None);
     }
     #[test]
     fn credit_wait_ends_when_ack_opens_room_but_pacing_is_independent() {

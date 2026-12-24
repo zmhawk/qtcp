@@ -170,7 +170,8 @@ impl Tuning {
                 if let Ok(kib) = std::env::var("QTCP_LAB_FEC_RECENT_GAP_KIB") {
                     let bytes = kib.parse::<usize>().expect("invalid FEC recent gap cache").checked_mul(1024).unwrap();
                     let age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_AGE_US").expect("FEC recent gap age required").parse().expect("invalid FEC recent gap age");
-                    assert!(s.set_lab_fec_recent_gap_cache(bytes, age));
+                    let min_gap_age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_MIN_AGE_US").ok().map(|v| v.parse().expect("invalid FEC minimum gap age")).unwrap_or(0);
+                    assert!(s.set_lab_fec_recent_gap_cache(bytes, age, min_gap_age));
                 }
             }
         }
