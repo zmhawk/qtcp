@@ -32,7 +32,7 @@ def analyze(tx,rx):
         else:points.update((cv(s),cv(s)+n))
     cuts=sorted(points);idx={x:i for i,x in enumerate(cuts)}
     admitted=[None]*(len(cuts)-1);kind=[None]*len(admitted);repair1=[None]*len(admitted);c=collections.Counter();ages=collections.Counter()
-    reports={k:[None]*len(admitted) for k in ('A','B','W','K')};acked={k:0 for k in reports};report_age=collections.Counter()
+    reports={k:[None]*len(admitted) for k in ('A','B','W','K')};acked={k:0 for k in reports};report_age=collections.Counter();wire_age=collections.Counter();wire_to_process=collections.Counter();second_at=[None]*len(admitted)
     have_phase={k:any(e[1]==k for e in sender_acks+receiver_acks) for k in ('A','B','W','K')}
     for t,k,seq,n,round_no in events:
         lo=cv(seq);hi=lo+n
@@ -54,6 +54,7 @@ def analyze(tx,rx):
                 if admitted[i] is not None and admitted[i]<t:c['first_after_admission_bytes']+=size
             elif round_no==2:
                 c['second_repair_bytes']+=size
+                second_at[i]=t
                 if admitted[i] is not None and admitted[i]<t:
                     c['second_after_admission_bytes']+=size
                     c['second_after_'+('fec' if kind[i]=='F' else 'ordinary')+'_admission_bytes']+=size
@@ -71,6 +72,14 @@ def analyze(tx,rx):
                     ages[next((f'<{v}ms' for v in (10,50,100,150,250,300,450,600,1000) if delta<v),'>=1000ms')]+=size
                 else:c['second_before_admission_bytes']+=size
             elif round_no>=3:c['third_plus_repair_bytes']+=size
+    for i,t in enumerate(second_at):
+        if t is None:continue
+        w=reports['W'][i];k=reports['K'][i];size=cuts[i+1]-cuts[i]
+        if w is not None and w<t:
+            ms=(t-w)/1e6;wire_age[next((f'<{v}ms' for v in (1,5,10,20,50,100,150,250) if ms<v),'>=250ms')]+=size
+            if k is not None:
+                ms=(k-w)/1e6;wire_to_process[next((f'<{v}ms' for v in (1,5,10,20,50,100,150,250,500) if ms<v),'>=500ms')]+=size
+            else:wire_to_process['censored']+=size
     first_age=collections.Counter()
     for i,t in enumerate(repair1):
         if t is None:continue
@@ -81,7 +90,7 @@ def analyze(tx,rx):
         label=next((f'<{v}ms' for v in (150,200,250,300,450,600,900) if delta<v),'>=900ms')
         first_age[label]+=size
         c['first_resolved_by_'+('fec' if kind[i]=='F' else 'ordinary')+'_bytes']+=size
-    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages),'receiver_report_age_hist_bytes':dict(report_age),'sender_ack_trace_present':have_phase['K'],'wire_ack_trace_present':have_phase['B'] and have_phase['W']}
+    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages),'receiver_report_age_hist_bytes':dict(report_age),'sender_wire_ack_before_second_age_bytes':dict(wire_age),'sender_wire_to_valid_ack_processing_bytes':dict(wire_to_process),'sender_ack_trace_present':have_phase['K'],'wire_ack_trace_present':have_phase['B'] and have_phase['W']}
 
 def wire_acks(path,kind):
     from trace_analysis import read as read_wire, ACK
