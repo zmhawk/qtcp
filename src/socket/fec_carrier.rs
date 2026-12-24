@@ -19,6 +19,7 @@ pub(super) struct Pending {
     extra: Extra,
     index: Option<u8>,
     generation: u64,
+    prepared_at: Instant,
 }
 #[derive(Clone, Copy)]
 enum Retry {
@@ -128,6 +129,9 @@ pub(super) struct Carrier {
     // available, consumed, missing gap, known nonresident, invalid
     source_lookups: [u64; 5],
     recent_gaps: Option<RecentGapCache>,
+    // emitted packets, plan-to-emit sum/max us, parity rows not credited
+    // because the geometry changed before wire dispatch
+    pending_stats: [u64; 4],
 }
 impl core::fmt::Debug for Carrier {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -163,6 +167,7 @@ impl Carrier {
             last_scheduling: None,
             source_lookups: [0; 5],
             recent_gaps: None,
+            pending_stats: [0; 4],
         }
     }
     pub(super) fn reset(&mut self) {
@@ -178,6 +183,7 @@ impl Carrier {
         self.scheduling_us = [0; 9];
         self.last_scheduling = None;
         self.source_lookups = [0; 5];
+        self.pending_stats = [0; 4];
         if let Some(cache) = &mut self.recent_gaps { cache.clear(); }
     }
     pub(super) fn start(&mut self, tx: TcpSeqNumber, rx: TcpSeqNumber) {
@@ -219,12 +225,13 @@ impl Carrier {
         hmac::verify(&self.key, &Self::auth_input(rx, tx, frame), tag).ok()?;
         Some(frame)
     }
-    fn queue(&mut self, p: Prepared) {
+    fn queue(&mut self, p: Prepared, now: Instant) {
         for (extra, index) in p.packets.into_iter().zip(p.indices) {
             self.pending.push_back(Pending {
                 extra,
                 index,
                 generation: p.generation,
+                prepared_at: now,
             });
         }
     }
@@ -280,6 +287,9 @@ impl Socket<'_> {
         }
         c.scheduling_counts[reason] = c.scheduling_counts[reason].saturating_add(1);
         c.last_scheduling = Some((now, reason));
+    }
+    pub fn lab_fec_pending_stats(&self) -> Option<[u64; 4]> {
+        self.fec_carrier.as_ref().map(|c| c.pending_stats)
     }
     pub fn lab_fec_source_stats(&self) -> Option<[u64; 5]> {
         self.fec_carrier.as_ref().map(|c| c.source_lookups)
@@ -531,7 +541,7 @@ impl Socket<'_> {
             });
             if let Some(p) = prep {
                 let c = self.fec_carrier.as_mut().unwrap();
-                c.queue(p);
+                c.queue(p, now);
                 // An empty advance consumed a batch. Let the next batch run.
                 // Only an unchanged idle tail needs a guard against spinning.
                 if idle && c.pending.is_empty() {
@@ -633,8 +643,14 @@ impl Socket<'_> {
         c.stats[usize::from(!out.parity)] += 1;
         c.stats[2] += out.wire_bytes as u64;
         c.retry = None;
+        let delay = if now >= p.prepared_at { (now-p.prepared_at).total_micros() as u64 } else { 0 };
+        c.pending_stats[0] += 1;
+        c.pending_stats[1] += delay;
+        c.pending_stats[2] = c.pending_stats[2].max(delay);
         if let Some(index) = p.index {
-            self.confirm_lab_sliding_repair_fec_parity(p.generation, index);
+            if !self.confirm_lab_sliding_repair_fec_parity(p.generation, index) {
+                self.fec_carrier.as_mut().unwrap().pending_stats[3] += 1;
+            }
         }
         self.lab_pacer
             .sent(now, out.wire_bytes, 0, self.rtte.srtt, false);
