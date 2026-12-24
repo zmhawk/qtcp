@@ -24,6 +24,9 @@ pub struct Config {
     /// Maximum ready batches awaiting the optional scheduler. On pressure,
     /// decline new optional work rather than blocking ordinary transmission.
     pub max_ready_batches: usize,
+    /// Optional laboratory freshness bound from the first source's ordinary
+    /// emit. Expired work is discarded, never holding ordinary repairs.
+    pub max_ready_age_us: Option<u64>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -34,6 +37,7 @@ impl Default for Config {
             max_sources: 16,
             max_batch_bytes: 32 * 1024,
             max_ready_batches: 4,
+            max_ready_age_us: None,
         }
     }
 }
@@ -58,6 +62,7 @@ impl Config {
             || !(1..=255).contains(&self.max_sources)
             || self.max_batch_bytes == 0
             || self.max_ready_batches == 0
+            || self.max_ready_age_us == Some(0)
         {
             return Err(InvalidInput);
         }
@@ -189,6 +194,10 @@ pub struct StagingStats {
     pub queue_full: u64,
     pub cumulative_pruned: u64,
     pub handed_to_planner: u64,
+    pub expired: u64,
+    pub planned_batches: u64,
+    pub planner_age_sum_us: u64,
+    pub planner_age_max_us: u64,
 }
 
 #[derive(Debug)]
@@ -242,9 +251,18 @@ impl Batcher {
             }
         }
     }
+    fn evict_expired(&mut self, now: u64) {
+        let Some(limit) = self.config.max_ready_age_us else { return; };
+        while self.ready.front().is_some_and(|b| now.saturating_sub(b.opened_us) > limit) {
+            let b = self.ready.pop_front().unwrap();
+            self.stats.expired += b.payload_bytes as u64;
+        }
+    }
     fn flush_due(&mut self, now: u64) {
+        self.evict_expired(now);
         if self.deadline_us().is_some_and(|d| now >= d) {
-            self.flush()
+            self.flush();
+            self.evict_expired(now);
         }
     }
     /// Observe one exact on-wire ordinary repair after successful dispatch.
@@ -336,6 +354,10 @@ impl Batcher {
         self.flush_due(now);
         let batch = self.ready.pop_front()?;
         self.stats.handed_to_planner += batch.payload_bytes as u64;
+        let age = now.saturating_sub(batch.opened_us);
+        self.stats.planned_batches += 1;
+        self.stats.planner_age_sum_us += age;
+        self.stats.planner_age_max_us = self.stats.planner_age_max_us.max(age);
         Some(batch)
     }
 }
@@ -438,10 +460,25 @@ mod tests {
                 queue_full: 8,
                 cumulative_pruned: 4,
                 handed_to_planner: 3,
+                planned_batches: 1,
+                planner_age_sum_us: 9999,
+                planner_age_max_us: 9999,
+                ..StagingStats::default()
             }
         );
         b.clear();
         assert_eq!(b.stats(), StagingStats::default());
+    }
+    #[test]
+    fn freshness_bound_drops_expired_batches_without_displacing_fresh_work() {
+        let mut b = Batcher::new(Config { max_sources: 1, max_ready_batches: 1,
+            max_ready_age_us: Some(10), ..Config::default() }).unwrap();
+        b.record_sent(0, 0, &[1; 4], 44);
+        b.record_sent(11, 4, &[2; 4], 44);
+        assert_eq!(b.stats().expired, 4);
+        assert_eq!(b.stats().queue_full, 0);
+        assert_eq!(b.take_ready(15).unwrap().sources[0].offset, 4);
+        assert_eq!(b.stats().planner_age_max_us, 4);
     }
     #[test]
     fn full_mss_uses_copies_and_budget_shortfall_is_reported() {

@@ -159,7 +159,14 @@ impl Tuning {
                     .expect("FEC loss estimate required")
                     .parse()
                     .expect("invalid FEC loss");
-                assert!(s.set_lab_fec_carrier(Default::default(), key, loss));
+                let mut config = qtcp_repair_fec_experiment::sender::sliding::SlidingConfig::default();
+                if let Ok(depth) = std::env::var("QTCP_LAB_FEC_READY_BATCHES") {
+                    config.batch.max_ready_batches = depth.parse().expect("invalid FEC batch queue depth");
+                }
+                if let Ok(age) = std::env::var("QTCP_LAB_FEC_READY_AGE_US") {
+                    config.batch.max_ready_age_us = Some(age.parse().expect("invalid FEC batch queue age"));
+                }
+                assert!(s.set_lab_fec_carrier(config, key, loss));
             }
         }
         if std::env::var("QTCP_LAB_STORAGE_AGE").as_deref() == Ok("1") {
