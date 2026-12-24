@@ -1090,6 +1090,7 @@ impl Reactor {
                         if let Some(stats) = s.lab_fec_carrier_stats() {
                             eprintln!("FEC-STATS parity_copy_wire_rx_recovered={stats:?}");
                             eprintln!("FEC-STAGING {:?}", s.lab_fec_staging_stats());
+                            eprintln!("FEC-SCHED {:?}", s.lab_fec_scheduling_stats());
                         }
                         if storage_stats {
                             eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?} io_execution_peak={:?} io_priority_bypass={:?} rx_head_wait={:?} gap_prefetch={:?} bypassed_repair={:?}",

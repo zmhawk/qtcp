@@ -50,6 +50,11 @@ pub(super) struct Carrier {
     pub(super) flight_bytes: usize,
     retry: Option<Retry>,
     stats: [u64; 5],
+    // Dispatch observations, not exclusive wall-clock measurements. The
+    // interval to the next dispatch is attributed to the last observed gate.
+    scheduling_counts: [u64; 9],
+    scheduling_us: [u64; 9],
+    last_scheduling: Option<(Instant, usize)>,
 }
 impl core::fmt::Debug for Carrier {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -80,6 +85,9 @@ impl Carrier {
             flight_bytes: 0,
             retry: None,
             stats: [0; 5],
+            scheduling_counts: [0; 9],
+            scheduling_us: [0; 9],
+            last_scheduling: None,
         }
     }
     pub(super) fn reset(&mut self) {
@@ -91,6 +99,9 @@ impl Carrier {
         self.flight_bytes = 0;
         self.retry = None;
         self.stats = [0; 5];
+        self.scheduling_counts = [0; 9];
+        self.scheduling_us = [0; 9];
+        self.last_scheduling = None;
     }
     pub(super) fn start(&mut self, tx: TcpSeqNumber, rx: TcpSeqNumber) {
         self.reset();
@@ -161,6 +172,37 @@ impl Socket<'_> {
         }
         self.fec_carrier = Some(Box::new(Carrier::new(&key, loss)));
         true
+    }
+    /// Order: not due, storage, pacing, ordinary repair, ACK/control,
+    /// flight credit, idle backoff, no plan, ready to emit.
+    pub fn lab_fec_scheduling_stats(&self) -> Option<([u64; 9], [u64; 9])> {
+        self.fec_carrier.as_ref().map(|c| (c.scheduling_counts, c.scheduling_us))
+    }
+    pub(super) fn fec_schedule_observe(&mut self, now: Instant, gate: usize) {
+        let Some(c) = self.fec_carrier.as_mut() else { return; };
+        if c.origin.is_none() || self.state != State::Established { return; }
+        let Some(f) = self.fec_send.as_ref() else { return; };
+        let tick = now.total_micros().max(0) as u64;
+        let due = !c.pending.is_empty() || f.batches.has_ready()
+            || f.batches.deadline_us().is_some_and(|d| d <= tick)
+            || (f.batches.pending_sources() == 0 && f.rolling.as_ref()
+                .and_then(|r| r.idle_deadline_us()).is_some_and(|d| d <= tick));
+        let reason = if !due && gate != 8 { 0 } else if gate == 7 {
+            match c.retry {
+                Some(Retry::Pacer(t)) if t > now => 2,
+                Some(Retry::Credit { until, .. }) if until > now => 5,
+                Some(Retry::Idle(t)) if t > now => 6,
+                _ => 7,
+            }
+        } else { gate };
+        if let Some((last, prior)) = c.last_scheduling {
+            if now >= last {
+                c.scheduling_us[prior] = c.scheduling_us[prior]
+                    .saturating_add((now - last).total_micros() as u64);
+            }
+        }
+        c.scheduling_counts[reason] = c.scheduling_counts[reason].saturating_add(1);
+        c.last_scheduling = Some((now, reason));
     }
     pub fn lab_fec_carrier_stats(&self) -> Option<[u64; 5]> {
         self.fec_carrier.as_ref().map(|c| c.stats)

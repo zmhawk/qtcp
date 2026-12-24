@@ -6460,7 +6460,7 @@ impl<'a> Socket<'a> {
         let fin_probe = self.lab_fin_probe_deadline().is_some_and(|at| at <= cx.now())
             && !self.timer.should_retransmit(cx.now());
         #[cfg(feature = "repair-fec-experiment")]
-        if !storage_special_blocked
+        let fec_allowed = !storage_special_blocked
             && !storage_wait
             && !pace_hold
             && !fin_probe
@@ -6473,8 +6473,9 @@ impl<'a> Socket<'a> {
             && self.lab_pending_repair == 0
             && !(self.ack_to_transmit() && self.delayed_ack_expired(cx.now()))
             && !self.window_to_update()
-            && !self.timer.should_zero_window_probe(cx.now())
-        {
+            && !self.timer.should_zero_window_probe(cx.now());
+        #[cfg(feature = "repair-fec-experiment")]
+        if fec_allowed {
             let mut ip = IpRepr::new(
                 tuple.local.addr,
                 tuple.remote.addr,
@@ -6483,6 +6484,7 @@ impl<'a> Socket<'a> {
                 self.hop_limit.unwrap_or(64),
             );
             if let Some(out) = self.fec_next(cx, ip.header_len()) {
+                self.fec_schedule_observe(cx.now(), 8);
                 let repr = TcpRepr {
                     src_port: tuple.local.port,
                     dst_port: tuple.remote.port,
@@ -6506,6 +6508,15 @@ impl<'a> Socket<'a> {
                 self.fec_emitted(cx.now(), &out);
                 return Ok(());
             }
+            self.fec_schedule_observe(cx.now(), 7);
+        } else {
+            let gate = if storage_special_blocked || storage_wait { 1 }
+                else if pace_hold { 2 }
+                else if multi.is_some() || rack_repair.is_some() || head_copy.is_some()
+                    || repair_copy.is_some() || tlp_due || self.pending_fast_retransmit
+                    || self.lab_pending_repair != 0 { 3 }
+                else { 4 };
+            self.fec_schedule_observe(cx.now(), gate);
         }
         let data_ready = !storage_wait
             && (fin_probe
