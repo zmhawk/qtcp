@@ -516,6 +516,19 @@ impl Engine {
             .map(|attempt|(attempt,r.record_id))
     }
 
+    /// Snapshot only losses already declared in the selected storage block.
+    /// The read completion does not authorize a retransmit; dispatch always
+    /// selects again against the current RACK/SACK state.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_repair_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize)->Vec<(usize,usize)>{
+        if self.until.is_some() || lo>=hi{return Vec::new()}
+        let left=ack+lo;let right=ack+hi;
+        self.tx.iter().skip(self.tx.partition_point(|s|s.hi<=left))
+            .take_while(|s|s.lo<right)
+            .filter(|s|s.lost&&!s.sacked)
+            .map(|s|(s.lo.max(left)-ack,s.hi.min(right)-ack)).collect()
+    }
+
     pub(super) fn repair_record_matches(&self,lo:TcpSeqNumber,len:usize,id:u64)->bool {
         self.exact_repair_record(lo,len)
             .is_some_and(|(_,current)|rack_record::identity_matches(current,id))

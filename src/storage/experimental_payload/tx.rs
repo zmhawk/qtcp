@@ -35,7 +35,9 @@ pub struct TxQueue {
     hot_blocks: usize,
     releases: VecDeque<ExtentId>,
     read: Option<(RequestId, u64, ExtentId)>,
-    cache: Option<(u64, Vec<u8>)>,
+    cache: BTreeMap<u64, Vec<(usize, Vec<u8>)>>,
+    cache_fifo: VecDeque<u64>,
+    cache_bytes: usize,
     waiting: bool,
     failed: bool,
     spill_bytes: u64,
@@ -58,7 +60,7 @@ impl TxQueue {
             || cfg.logical_bytes > i32::MAX as usize / 2
             || cfg.hot_bytes < cfg.block_bytes
             || cfg.hot_bytes > cfg.logical_bytes
-            || worker.max_pending().bytes < cfg.block_bytes
+            || worker.max_pending().bytes < cfg.block_bytes.saturating_mul(2)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -71,7 +73,9 @@ impl TxQueue {
             hot_blocks: 0,
             releases: VecDeque::new(),
             read: None,
-            cache: None,
+            cache: BTreeMap::new(),
+            cache_fifo: VecDeque::new(),
+            cache_bytes: 0,
             waiting: false,
             failed: false,
             spill_bytes: 0,
@@ -94,7 +98,7 @@ impl TxQueue {
         [
             self.len() as u64,
             (self.hot_blocks * self.cfg.block_bytes) as u64,
-            self.cache.as_ref().map_or(0, |(_, b)| b.len() as u64),
+            self.cache_bytes as u64,
             self.spill_bytes,
             self.read_bytes,
         ]
@@ -171,22 +175,37 @@ impl TxQueue {
         match &b.data {
             Data::Hot(data) => Some(&data[p..end]),
             Data::Writing(data, _) => Some(&data[p..end]),
-            Data::Cold(_) => self
-                .cache
-                .as_ref()
-                .filter(|(k, _)| *k == start)
-                .map(|(_, v)| &v[p..end]),
+            Data::Cold(_) => self.cache.get(&start).and_then(|pieces| {
+                let i = pieces.partition_point(|(lo, _)| *lo <= p).checked_sub(1)?;
+                let (lo, bytes) = &pieces[i];
+                (end - *lo <= bytes.len()).then(|| &bytes[p - *lo..end - *lo])
+            }),
         }
     }
-    pub fn request(&mut self, offset: usize, len: usize) {
-        if self.bytes(offset, len).is_some() {
+    // Range relative to current cumulative ACK; a partially ACKed block
+    // can start before that coordinate but still exists in storage.
+    pub fn block_bounds(&self, offset: usize) -> Option<(usize, usize)> {
+        let (start, _, b) = self.position(offset)?;
+        Some((
+            start.saturating_sub(self.base) as usize,
+            (start + b.len as u64 - self.base) as usize,
+        ))
+    }
+    fn evict(&mut self, start: u64) {
+        if let Some(pieces) = self.cache.remove(&start) {
+            self.cache_bytes -= pieces.iter().map(|(_, p)| p.len()).sum::<usize>();
+        }
+        self.cache_fifo.retain(|&k| k != start);
+    }
+    pub fn request(&mut self, offset: usize, requested: usize, others: &[(usize, usize)]) {
+        if self.bytes(offset, requested).is_some() {
             return;
         }
         self.waiting = true;
         if self.read.is_some() {
             return;
         }
-        let Some((start, _, b)) = self.position(offset) else {
+        let Some((start, p, b)) = self.position(offset) else {
             self.failed = true;
             return;
         };
@@ -195,13 +214,29 @@ impl TxQueue {
             return;
         };
         let len = b.len;
-        match self.worker.try_submit(Operation::Read {
+        let mut ranges = vec![(p, p + requested.min(len - p))];
+        for &(lo, hi) in others {
+            let left = (self.base + lo.min(self.len()) as u64).max(start);
+            let right = (self.base + hi.min(self.len()) as u64).min(start + len as u64);
+            if left < right {
+                ranges.push(((left - start) as usize, (right - start) as usize))
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some((_, end)) = merged.last_mut().filter(|(_, end)| lo <= *end) {
+                *end = (*end).max(hi);
+            } else {
+                merged.push((lo, hi))
+            }
+        }
+        match self.worker.try_submit(Operation::ReadSelected {
             extent,
-            offset: 0,
             len,
+            ranges: merged,
         }) {
             Ok(id) => {
-                self.cache = None;
                 self.read = Some((id, start, extent));
             }
             Err(SubmitError::Full(_)) => (),
@@ -221,9 +256,7 @@ impl TxQueue {
                 Data::Hot(_) | Data::Writing(_, _) => self.hot_blocks -= 1,
                 Data::Cold(id) => self.releases.push_back(id),
             }
-            if self.cache.as_ref().is_some_and(|(start, _)| *start == k) {
-                self.cache = None;
-            }
+            self.evict(k);
         }
     }
     pub fn service(&mut self, emitted: usize, rtt: Option<u64>) {
@@ -253,7 +286,11 @@ impl TxQueue {
                             Err(_) => self.failed = true,
                         }
                     }
-                    Outcome::Read { extent, result } => {
+                    Outcome::Selected {
+                        extent,
+                        len,
+                        result,
+                    } => {
                         let Some((id, start, want)) = self.read.take() else {
                             self.failed = true;
                             return;
@@ -263,14 +300,23 @@ impl TxQueue {
                             return;
                         }
                         match result {
-                            Ok(bytes) => {
-                                self.read_bytes =
-                                    self.read_bytes.saturating_add(bytes.len() as u64);
+                            Ok(pieces) => {
+                                self.read_bytes = self.read_bytes.saturating_add(len as u64);
                                 if self.blocks.get(&start).is_some_and(|b| {
-                                    matches!(b.data,Data::Cold(x) if x==extent)
-                                        && b.len == bytes.len()
+                                    matches!(b.data,Data::Cold(x) if x==extent) && b.len == len
                                 }) {
-                                    self.cache = Some((start, bytes));
+                                    let n = pieces.iter().map(|(_, p)| p.len()).sum::<usize>();
+                                    self.evict(start);
+                                    while self.cache_bytes + n > self.cfg.hot_bytes {
+                                        let Some(k) = self.cache_fifo.front().copied() else {
+                                            self.failed = true;
+                                            return;
+                                        };
+                                        self.evict(k);
+                                    }
+                                    self.cache_bytes += n;
+                                    self.cache.insert(start, pieces);
+                                    self.cache_fifo.push_back(start);
                                 }
                             }
                             Err(_) => self.failed = true,
@@ -402,16 +448,35 @@ mod tests {
         until(&mut q, |q| q.stats()[3] >= 16 && q.hot_blocks == 0);
         assert_eq!(q.len(), 8);
         assert!(q.bytes(0, 8).is_none());
-        q.request(0, 8);
+        q.request(0, 8, &[]);
         assert!(q.waiting());
         // Cumulative ACK before the worker completion is consumed.
         q.retire(8);
         assert_eq!(q.append(b"third---"), 8);
         until(&mut q, |q| !q.waiting() && q.hot_blocks == 0);
         assert!(q.bytes(0, 8).is_none());
-        q.request(0, 8);
+        q.request(0, 8, &[]);
         until(&mut q, |q| !q.waiting());
         assert_eq!(q.bytes(0, 8), Some(&b"third---"[..]));
+    }
+    #[test]
+    fn one_read_keeps_only_declared_ranges_and_demand() {
+        let mut q = queue();
+        assert_eq!(q.append(b"abcdefgh"), 8);
+        until(&mut q, |q| q.hot_blocks == 0);
+        q.request(1, 1, &[(4, 6), (5, 7)]);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(1, 1), Some(&b"b"[..]));
+        assert_eq!(q.bytes(4, 3), Some(&b"efg"[..]));
+        assert_eq!(q.bytes(0, 1), None);
+        assert_eq!(q.bytes(2, 1), None);
+        assert_eq!(q.stats(), [8, 0, 4, 8, 8]);
+        // New evidence can require a formerly cold byte; no stale
+        // receipt is assumed to keep it permanently out of the repair set.
+        q.request(2, 1, &[]);
+        until(&mut q, |q| !q.waiting());
+        assert_eq!(q.bytes(2, 1), Some(&b"c"[..]));
+        assert_eq!(q.stats(), [8, 0, 1, 8, 16]);
     }
     #[test]
     fn unsent_and_low_rtt_stay_hot() {

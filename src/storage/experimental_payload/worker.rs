@@ -26,6 +26,12 @@ pub enum Operation {
         offset: u64,
         len: usize,
     },
+    /// Read the physical extent once, return only the selected byte slices.
+    ReadSelected {
+        extent: ExtentId,
+        len: usize,
+        ranges: Vec<(usize,usize)>,
+    },
     Release {
         extent: ExtentId,
     },
@@ -35,6 +41,7 @@ impl Operation {
         match self {
             Self::Write { data, .. } | Self::Spill { data } => data.len(),
             Self::Read { len, .. } => *len,
+            Self::ReadSelected {len,..} => len.saturating_mul(2),
             _ => 0,
         }
     }
@@ -55,6 +62,11 @@ pub enum Outcome {
     Read {
         extent: ExtentId,
         result: io::Result<Vec<u8>>,
+    },
+    Selected {
+        extent: ExtentId,
+        len: usize,
+        result: io::Result<Vec<(usize,Vec<u8>)>>,
     },
     Released {
         extent: ExtentId,
@@ -174,6 +186,22 @@ impl Worker {
                                 Ok(out)
                             })();
                             Outcome::Read { extent, result }
+                        }
+                        Operation::ReadSelected{extent,len,ranges}=>{
+                            let result=(||{
+                                let mut end=0;
+                                for &(lo,hi) in &ranges {
+                                    if lo<end || lo>=hi || hi>len{return Err(io::ErrorKind::InvalidInput.into())}
+                                    end=hi;
+                                }
+                                if ranges.is_empty(){return Err(io::ErrorKind::InvalidInput.into())}
+                                let mut full=Vec::new();
+                                full.try_reserve_exact(len).map_err(io::Error::other)?;
+                                full.resize(len,0);
+                                store.read(extent,0,&mut full)?;
+                                Ok(ranges.into_iter().map(|(lo,hi)|(lo,full[lo..hi].to_vec())).collect())
+                            })();
+                            Outcome::Selected{extent,len,result}
                         }
                         Operation::Release { extent } => Outcome::Released {
                             extent,

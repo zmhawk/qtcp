@@ -305,3 +305,26 @@ actual temporary file and verifies every returned byte and cumulative retirement
 Additional queue tests cover ACK during pending write/read and low-RTT/unsent
 retention. The next step is a small end-to-end smoke trial and selected-range
 batch reads based on currently declared loss, keeping only repair bytes hot.
+
+The first real tunnel smoke trials used 64 MiB, 200 Mbit/s target, 300 ms
+RTT, 64 KiB blocks and 4 MiB hot staging. File-backed clean/loss trials
+both verified SHA (body 193.82/125.43 Mbit/s); the same-binary RAM
+control was 193.83/171.22 Mbit/s. The loss trial stored about 67 MB and
+read about 274 MB, with approximately 19 MiB logical sender occupancy
+and 4 MiB staging at the sampled busy points. This is a short smoke
+comparison, not a long-flow benchmark. The OS page cache was not
+controlled, so these numbers count queue-owned payload and logical file
+I/O, not total machine RAM or physical SSD I/O.
+
+The follow-up selected-read prototype takes the demanded sequence slice and
+other already-declared lost segments in the same block from the current
+RACK journal. The worker reads that block once, merges overlapping or
+adjacent requested slices, and returns only those bytes. Already selected
+repair payload can remain in a separate FIFO cache whose payload budget
+equals the configured hot-staging budget; new misses evict old copies
+rather than removing the authoritative file extent. ACK releases the
+authoritative extent only after the entire block is retired. No fixed
+millisecond batching delay is introduced, and all repair selection is
+revalidated on completion. A unit test demonstrates one full read returning
+only four selected bytes of an eight-byte extent, and subsequent new loss
+requiring a fresh read; a real file-backed socket RTO test remains covered.

@@ -1044,7 +1044,10 @@ macro_rules! dispatch_tx_payload {
         #[cfg(feature = "std")]
         if $s.experimental_tiered_tx.is_some(){
             if $s.experimental_tiered_tx.as_ref().unwrap().bytes(offset,len).is_none(){
-                $s.experimental_tiered_tx.as_mut().unwrap().request(offset,len);
+                let extra=$s.experimental_tiered_tx.as_ref().unwrap().block_bounds(offset)
+                    .and_then(|(lo,hi)|$s.lab_mature.as_ref().map(|m|m.storage_repair_ranges($s.local_seq_no,lo,hi)))
+                    .unwrap_or_default();
+                $s.experimental_tiered_tx.as_mut().unwrap().request(offset,len,&extra);
                 return Ok(());
             }
             $s.experimental_tiered_tx.as_ref().unwrap().bytes(offset,len).unwrap()
