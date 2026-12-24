@@ -404,3 +404,12 @@ goodput was 104.79/115.13 and 101.85/109.51 Mbit/s; all SHA verified.
 Logical reads fell from 179–180 MB to 83–87 MB, and sampled sender RSS
 rose from ~23–24 MiB to ~27 MiB. This is a bounded memory/read-latency
 tradeoff, not proof that whole blocks should be the default.
+
+One-seed direct I/O block size screen (64 MiB SHA verified): with an equal
+4 MiB completed repair cache and 4 MiB hot staging, whole-cache 64 KiB,
+256 KiB and 1 MiB body goodput was 109.51, 122.43 and 151.09 Mbit/s.
+256 KiB selected-only was 97.83 Mbit/s. Whole mode cut request counts
+from roughly 1,266 (64 KiB) to 449 (256 KiB) to 112 (1 MiB); logical
+read bytes actually increased (~83, 118, 117 MB) rather than decreasing.
+Demand wait fell to ~0.41 s at 1 MiB. These are short one-seed screening
+results, not a performance gate; paired longer controls are required.
