@@ -166,8 +166,8 @@ and page-cache residency is not yet controlled or measured. Caller-owned
 read output is usable only after successful I/O.
 
 This is not integrated into a socket; no transport hot path can call it.
-Both the I/O worker adapter and socket-side RAM/pending accounting, cold
-extent telemetry, partial extent reclamation, and prefetch scheduling remain
+The socket-side RAM accounting, cold extent telemetry, partial extent
+reclamation, and prefetch scheduling remain
 to be implemented before any end-to-end SSD benchmark. Tests exercise both
 backends using tiny fixtures, reservation/reuse/fragmentation across 5,000
 random operations, ID exhaustion, threshold boundaries and partial-write
@@ -194,3 +194,19 @@ eligible to spill at each delay/size pair, and the fraction that would be
 read again before cumulative release or application consumption. Report
 both total physical bytes and I/O operation counts; SSD and HDD may have
 very different read-latency tradeoffs.
+
+### Nonblocking I/O worker prototype
+
+The worker owns the backend and serializes reserve/write/read/release
+requests. The reactor-side handle uses only nonblocking try_submit and
+try_complete, and a completion notification callback can wake the reactor
+instead of polling. Separate configurable operation and pending-byte
+budgets include requests and unconsumed completions; rejected operations
+return their input ownership. A failed write returns the original payload
+along with its error and cannot publish an extent. A successful read transfers
+its allocated output back to the caller, which must charge it to its own
+resident quota. A disconnected worker is an explicit storage fault.
+This is a worker prototype only: integration must choose a bounded shared
+worker arrangement, handle connection cancellation and late completion, and
+reserve actual resident capacity before submitting reads. It does not yet
+replace either TCP buffer.

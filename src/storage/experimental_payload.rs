@@ -6,6 +6,8 @@
 //! adapter submits requests and returns their results to that reactor.
 //! No transport path calls this prototype yet.
 
+pub mod worker;
+
 use std::{
     collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom, Write},

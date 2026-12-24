@@ -1,0 +1,370 @@
+//! Nonblocking submission boundary for the experimental payload store.
+//! The caller owns the hot TCP copy and metadata until the corresponding
+//! completion is consumed. The worker serializes I/O and extent release.
+
+use super::{Backend, ExtentId, Store};
+use std::{
+    io,
+    sync::{Arc, mpsc},
+};
+
+#[derive(Debug)]
+pub enum Operation {
+    Reserve {
+        len: usize,
+    },
+    Write {
+        extent: ExtentId,
+        data: Arc<[u8]>,
+    },
+    Read {
+        extent: ExtentId,
+        offset: u64,
+        len: usize,
+    },
+    Release {
+        extent: ExtentId,
+    },
+}
+impl Operation {
+    fn charge(&self) -> usize {
+        match self {
+            Self::Write { data, .. } => data.len(),
+            Self::Read { len, .. } => *len,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Reserved(io::Result<ExtentId>),
+    Written {
+        extent: ExtentId,
+        data: Arc<[u8]>,
+        result: io::Result<()>,
+    },
+    Read {
+        extent: ExtentId,
+        result: io::Result<Vec<u8>>,
+    },
+    Released {
+        extent: ExtentId,
+        result: io::Result<()>,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId(u64);
+#[derive(Debug)]
+pub struct Completion {
+    pub id: RequestId,
+    pub outcome: Outcome,
+    charge: usize,
+}
+struct Request {
+    id: RequestId,
+    op: Operation,
+    charge: usize,
+}
+
+#[derive(Debug)]
+pub enum SubmitError {
+    Full(Operation),
+    Exhausted(Operation),
+    Disconnected(Operation),
+}
+
+/// A per-worker bound on total outstanding operations and bytes retained
+/// by pending operations AND ready-but-unconsumed completions. It is
+/// distinct from backend capacity and socket-side resident memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub ops: usize,
+    pub bytes: usize,
+}
+pub struct Worker {
+    requests: mpsc::SyncSender<Request>,
+    completions: mpsc::Receiver<Completion>,
+    max: Pending,
+    pending: Pending,
+    next: u64,
+}
+impl Worker {
+    pub fn spawn<B: Backend + Send + 'static>(store: Store<B>, max: Pending) -> io::Result<Self> {
+        Self::spawn_notifying(store, max, || {})
+    }
+
+    /// Wake the caller's reactor after a completion is queued. The callback
+    /// must not block or panic; it may signal the hosted reactor's notifier.
+    pub fn spawn_notifying<B: Backend + Send + 'static>(
+        mut store: Store<B>,
+        max: Pending,
+        notify: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        if max.ops == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (tx, rx) = mpsc::sync_channel::<Request>(max.ops);
+        let (complete_tx, complete_rx) = mpsc::sync_channel(max.ops);
+        std::thread::Builder::new()
+            .name("qtcp-payload-io".into())
+            .spawn(move || {
+                while let Ok(Request { id, op, charge }) = rx.recv() {
+                    let outcome = match op {
+                        Operation::Reserve { len } => Outcome::Reserved(store.reserve(len)),
+                        Operation::Write { extent, data } => {
+                            let result = store.write(extent, &data);
+                            // The data comes back on failures too; do not make a
+                            // failed disk write the last owner of accepted bytes.
+                            Outcome::Written {
+                                extent,
+                                data,
+                                result,
+                            }
+                        }
+                        Operation::Read {
+                            extent,
+                            offset,
+                            len,
+                        } => {
+                            let result = (|| {
+                                let mut out = Vec::new();
+                                out.try_reserve_exact(len).map_err(io::Error::other)?;
+                                out.resize(len, 0);
+                                store.read(extent, offset, &mut out)?;
+                                Ok(out)
+                            })();
+                            Outcome::Read { extent, result }
+                        }
+                        Operation::Release { extent } => Outcome::Released {
+                            extent,
+                            result: store.release(extent),
+                        },
+                    };
+                    if complete_tx
+                        .send(Completion {
+                            id,
+                            outcome,
+                            charge,
+                        })
+                        .is_err()
+                    {
+                        break; // caller/connection is gone
+                    }
+                    notify();
+                }
+            })?;
+        Ok(Self {
+            requests: tx,
+            completions: complete_rx,
+            max,
+            pending: Pending { ops: 0, bytes: 0 },
+            next: 0,
+        })
+    }
+
+    pub fn pending(&self) -> Pending {
+        self.pending
+    }
+
+    /// Nonblocking. Rejected requests retain all input ownership. Charge
+    /// before returning a successful submission, retire only when the
+    /// reactor consumes its completion (not when the worker finishes I/O).
+    pub fn try_submit(&mut self, op: Operation) -> Result<RequestId, SubmitError> {
+        let charge = op.charge();
+        if self.pending.ops == self.max.ops
+            || charge > self.max.bytes.saturating_sub(self.pending.bytes)
+        {
+            return Err(SubmitError::Full(op));
+        }
+        let Some(next) = self.next.checked_add(1) else {
+            return Err(SubmitError::Exhausted(op));
+        };
+        let id = RequestId(self.next);
+        match self.requests.try_send(Request { id, op, charge }) {
+            Ok(()) => {
+                self.next = next;
+                self.pending.ops += 1;
+                self.pending.bytes += charge;
+                Ok(id)
+            }
+            Err(mpsc::TrySendError::Full(req)) => Err(SubmitError::Full(req.op)),
+            Err(mpsc::TrySendError::Disconnected(req)) => Err(SubmitError::Disconnected(req.op)),
+        }
+    }
+
+    /// Nonblocking. The returned buffers now belong to the caller and must
+    /// be included in its independent resident memory budget. Disconnection
+    /// is a connection/storage fault, never a successful completion.
+    pub fn try_complete(&mut self) -> Result<Completion, mpsc::TryRecvError> {
+        let completion = self.completions.try_recv()?;
+        self.pending.ops -= 1;
+        self.pending.bytes -= completion.charge;
+        Ok(completion)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::experimental_payload::RamBackend;
+
+    fn complete(w: &mut Worker) -> Completion {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match w.try_complete() {
+                Ok(c) => return c,
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("worker stopped: {e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_counts_include_ready_completions_and_rejected_ops_keep_data() {
+        let mut w = Worker::spawn(
+            Store::new(RamBackend::new(16).unwrap()),
+            Pending { ops: 2, bytes: 8 },
+        )
+        .unwrap();
+        let id = w.try_submit(Operation::Reserve { len: 8 }).unwrap();
+        let c = complete(&mut w);
+        assert_eq!(c.id, id);
+        let Outcome::Reserved(Ok(extent)) = c.outcome else {
+            panic!("reserve failed");
+        };
+        let original: Arc<[u8]> = Arc::from(&b"abcdefgh"[..]);
+        let id = w
+            .try_submit(Operation::Write {
+                extent,
+                data: original.clone(),
+            })
+            .unwrap();
+        assert_eq!(w.pending(), Pending { ops: 1, bytes: 8 });
+        let err = w
+            .try_submit(Operation::Write {
+                extent,
+                data: original.clone(),
+            })
+            .unwrap_err();
+        let SubmitError::Full(Operation::Write { data, .. }) = err else {
+            panic!("wrong rejection");
+        };
+        assert_eq!(&*data, &*original);
+        let c = complete(&mut w);
+        assert_eq!(c.id, id);
+        let Outcome::Written {
+            result: Ok(()),
+            data,
+            ..
+        } = c.outcome
+        else {
+            panic!("write failed");
+        };
+        assert_eq!(&*data, &*original);
+        assert_eq!(w.pending(), Pending { ops: 0, bytes: 0 });
+        let read = w
+            .try_submit(Operation::Read {
+                extent,
+                offset: 2,
+                len: 4,
+            })
+            .unwrap();
+        let release = w.try_submit(Operation::Release { extent }).unwrap();
+        assert_eq!(w.pending(), Pending { ops: 2, bytes: 4 });
+        assert!(matches!(
+            w.try_submit(Operation::Reserve { len: 1 }),
+            Err(SubmitError::Full(_))
+        ));
+        let c = complete(&mut w);
+        assert_eq!(c.id, read);
+        let Outcome::Read {
+            result: Ok(data), ..
+        } = c.outcome
+        else {
+            panic!("read failed");
+        };
+        assert_eq!(&data, b"cdef");
+        let c = complete(&mut w);
+        assert_eq!(c.id, release);
+        assert!(matches!(
+            c.outcome,
+            Outcome::Released { result: Ok(()), .. }
+        ));
+        assert_eq!(w.pending(), Pending { ops: 0, bytes: 0 });
+    }
+
+    #[test]
+    fn reactor_is_notified_after_completion_is_available() {
+        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+        let mut w = Worker::spawn_notifying(
+            Store::new(RamBackend::new(16).unwrap()),
+            Pending { ops: 1, bytes: 16 },
+            move || {
+                let _ = wake_tx.try_send(());
+            },
+        )
+        .unwrap();
+        let expected = w.try_submit(Operation::Reserve { len: 8 }).unwrap();
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let c = w.try_complete().unwrap();
+        assert_eq!(c.id, expected);
+        assert!(matches!(c.outcome, Outcome::Reserved(Ok(_))));
+    }
+
+    #[test]
+    fn failed_write_returns_original_bytes_and_cannot_publish() {
+        struct Failing;
+        impl Backend for Failing {
+            fn capacity(&self) -> u64 {
+                8
+            }
+            fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> io::Result<()> {
+                panic!("unpublished range read")
+            }
+        }
+        let mut w = Worker::spawn(Store::new(Failing), Pending { ops: 2, bytes: 8 }).unwrap();
+        w.try_submit(Operation::Reserve { len: 8 }).unwrap();
+        let Outcome::Reserved(Ok(extent)) = complete(&mut w).outcome else {
+            panic!("reserve");
+        };
+        w.try_submit(Operation::Write {
+            extent,
+            data: Arc::from(&b"payload!"[..]),
+        })
+        .unwrap();
+        let Outcome::Written {
+            data,
+            result: Err(error),
+            ..
+        } = complete(&mut w).outcome
+        else {
+            panic!("write");
+        };
+        assert_eq!(&*data, b"payload!");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        w.try_submit(Operation::Read {
+            extent,
+            offset: 0,
+            len: 8,
+        })
+        .unwrap();
+        assert!(matches!(
+            complete(&mut w).outcome,
+            Outcome::Read { result: Err(_), .. }
+        ));
+        w.try_submit(Operation::Release { extent }).unwrap();
+        assert!(matches!(
+            complete(&mut w).outcome,
+            Outcome::Released { result: Ok(()), .. }
+        ));
+    }
+}
