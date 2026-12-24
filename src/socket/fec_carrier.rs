@@ -173,6 +173,7 @@ pub(super) struct Carrier {
     rx: OnlineReceiver,
     rx_limits: Limits,
     peeling_rx: bool,
+    async_rx_jobs: Option<usize>,
     deferred_rx: Option<DeferredRx>,
     pending: VecDeque<Pending>,
     flight: VecDeque<(Instant, usize)>,
@@ -224,6 +225,7 @@ impl Carrier {
             rx: OnlineReceiver::new(Self::default_receiver_limits()),
             rx_limits: Self::default_receiver_limits(),
             peeling_rx: false,
+            async_rx_jobs: None,
             deferred_rx: None,
             pending: VecDeque::new(),
             flight: VecDeque::new(),
@@ -249,6 +251,7 @@ impl Carrier {
         self.rx_read = 0;
         self.rx = OnlineReceiver::new(self.rx_limits);
         if self.peeling_rx {self.rx.enable_peeling();}
+        if let Some(jobs)=self.async_rx_jobs{self.rx.enable_async_peeling(jobs);}
         if let Some(q)=&mut self.deferred_rx {q.reset();}
         self.pending.clear();
         self.flight.clear();
@@ -401,12 +404,37 @@ impl Socket<'_> {
         c.peeling_rx=enabled;c.rx=OnlineReceiver::new(c.rx_limits);
         if enabled {c.rx.enable_peeling()} else {true}
     }
+    pub fn set_lab_fec_async_receiver(&mut self, jobs:usize)->bool {
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        if !c.peeling_rx || !c.rx.enable_async_peeling(jobs){return false;}
+        c.async_rx_jobs=Some(jobs);true
+    }
+    pub fn lab_fec_async_stats(&self)->Option<([u64;11],[u64;6],usize,usize)>{self.fec_carrier.as_ref()?.rx.async_stats()}
+    pub(super) fn fec_service_async_rx(&mut self,now:Instant)->Option<(IpRepr,TcpRepr<'static>)>{
+        if self.state!=State::Established{return None;}
+        let mut c=self.fec_carrier.take()?;
+        let result=(||{
+            if !c.rx.async_pending(){return None;}
+            let got=match c.rx.service_async_peeling(now.total_micros().max(0) as u64){Ok(v)=>v,Err(e)=>{c.note_rx_error(e);return None;}};
+            let (_,origin)=c.origin?;let tuple=self.tuple?;
+            let ip=IpRepr::new(tuple.remote.addr,tuple.local.addr,IpProtocol::Tcp,TCP_HEADER_LEN,self.hop_limit.unwrap_or(64));
+            let repr=TcpRepr{src_port:tuple.remote.port,dst_port:tuple.local.port,control:TcpControl::Fec,seq_number:TcpSeqNumber(0),ack_number:None,window_len:0,window_scale:None,max_seg_size:None,sack_permitted:false,sack_ranges:[None,None,None],timestamp:None,payload:&[]};
+            let mut admitted=false;
+            for r in got {
+                let seq=TcpSeqNumber(origin.0.wrapping_add(r.offset as u32 as i32));
+                if let Some(bytes)=self.admit_fec_recovered_range(now,&ip,&repr,seq,&r.bytes){c.stats[4]+=bytes as u64;admitted=true;}
+            }
+            admitted.then(||self.ack_reply(&ip,&repr))
+        })();self.fec_carrier=Some(c);result
+    }
     pub fn set_lab_fec_receiver_limits(&mut self, max_groups: usize, max_sources: usize, ttl_us: u64) -> bool {
         if self.state != State::Closed || max_groups == 0 || max_sources < 2 || ttl_us == 0 { return false; }
         let Some(c) = self.fec_carrier.as_mut() else { return false; };
         c.rx_limits = Limits { max_groups, max_sources, ttl_ticks: ttl_us, ..Carrier::default_receiver_limits() };
         c.rx = OnlineReceiver::new(c.rx_limits);
         if c.peeling_rx {c.rx.enable_peeling();}
+        if let Some(jobs)=c.async_rx_jobs {if !c.rx.enable_async_peeling(jobs){return false;}}
         true
     }
     pub fn set_lab_fec_rx_defer(&mut self, delay_us: u64, age_us: u64, bytes: usize, work_us:u64) -> bool {
@@ -419,9 +447,11 @@ impl Socket<'_> {
     }
     pub(super) fn fec_rx_poll(&self, now: Instant) -> PollAt {
         if self.state != State::Established {return PollAt::Ingress;}
-        match self.fec_carrier.as_ref().and_then(|c|c.deferred_rx.as_ref()).and_then(|q|q.deadline()) {
+        let deferred=match self.fec_carrier.as_ref().and_then(|c|c.deferred_rx.as_ref()).and_then(|q|q.deadline()) {
             Some(t) if t<=now => PollAt::Now, Some(t)=>PollAt::Time(t), None=>PollAt::Ingress
-        }
+        };
+        let pending=if self.fec_carrier.as_ref().is_some_and(|c|c.rx.async_pending()) {PollAt::Time(now+Duration::from_micros(200))}else{PollAt::Ingress};
+        deferred.min(pending)
     }
     pub(super) fn fec_service_deferred_rx(&mut self, now: Instant) -> Option<(IpRepr,TcpRepr<'static>)> {
         if self.state != State::Established {return None;}

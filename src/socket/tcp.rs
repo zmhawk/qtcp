@@ -6606,6 +6606,9 @@ impl<'a> Socket<'a> {
         if !data_ready && !(self.ack_to_transmit() && self.delayed_ack_expired(cx.now()))
             && !self.window_to_update() && !self.timer.should_keep_alive(cx.now())
             && !self.timer.should_zero_window_probe(cx.now()) {
+            if let Some((ip,ack))=self.fec_service_async_rx(cx.now()) {
+                emit(cx,PacketMeta::default(),(ip,ack))?;return Ok(());
+            }
             if let Some((ip,ack))=self.fec_service_deferred_rx(cx.now()) {
                 emit(cx,PacketMeta::default(),(ip,ack))?;return Ok(());
             }
