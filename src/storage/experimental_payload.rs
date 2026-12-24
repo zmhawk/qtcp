@@ -89,24 +89,50 @@ impl Backend for RamBackend {
 pub struct FileBackend {
     file: std::fs::File,
     capacity: u64,
+    direct: bool,
+    scratch: Vec<u8>,
 }
 #[cfg(unix)]
 impl FileBackend {
     pub fn create(path: &std::path::Path, capacity: u64) -> io::Result<Self> {
+        Self::open(path,capacity,0,false)
+    }
+    /// Explicit Linux experiment: bypass the guest page cache. Reject
+    /// unaligned extents and unsupported filesystems; do not silently fall
+    /// back to buffered reads while claiming direct storage.
+    #[cfg(target_os = "linux")]
+    pub fn create_direct(path:&std::path::Path,capacity:u64)->io::Result<Self>{
+        if capacity%4096!=0{return Err(io::ErrorKind::InvalidInput.into())}
+        Self::open(path,capacity,libc::O_DIRECT,true)
+    }
+    fn open(path:&std::path::Path,capacity:u64,flags:i32,direct:bool)->io::Result<Self>{
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(flags)
             .open(path)?;
         // Never overwrite a pre-existing file. The caller must supply a
         // path in a private owned directory.
         std::fs::remove_file(path)?;
         file.set_len(capacity)?;
-        Ok(Self { file, capacity })
+        Ok(Self { file, capacity, direct, scratch:Vec::new() })
+    }
+    fn aligned_scratch(scratch:&mut Vec<u8>,len:usize)->io::Result<&mut [u8]>{
+        let allocation=len.checked_add(4095).ok_or(io::ErrorKind::InvalidInput)?;
+        if scratch.len()<allocation{
+            scratch.try_reserve_exact(allocation-scratch.len()).map_err(io::Error::other)?;
+            scratch.resize(allocation,0);
+        }
+        let skip=(4096-(scratch.as_ptr() as usize)%4096)%4096;
+        Ok(&mut scratch[skip..skip+len])
     }
     fn check_range(&self, offset: u64, len: usize) -> io::Result<()> {
+        if self.direct && (offset%4096!=0 || len%4096!=0){
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"unaligned direct extent"));
+        }
         offset
             .checked_add(len as u64)
             .filter(|&end| end <= self.capacity)
@@ -122,12 +148,21 @@ impl Backend for FileBackend {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.check_range(offset, data.len())?;
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(data)
+        if self.direct {
+            let aligned=Self::aligned_scratch(&mut self.scratch,data.len())?;
+            aligned.copy_from_slice(data);
+            self.file.write_all(aligned)
+        }else{self.file.write_all(data)}
     }
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         self.check_range(offset, out.len())?;
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(out)
+        if self.direct {
+            let aligned=Self::aligned_scratch(&mut self.scratch,out.len())?;
+            self.file.read_exact(aligned)?;
+            out.copy_from_slice(aligned);
+            Ok(())
+        }else{self.file.read_exact(out)}
     }
 }
 
@@ -302,6 +337,18 @@ mod tests {
         assert_eq!(store.usage().published, 0);
         let whole = store.reserve(8).unwrap(); // coalesced both neighbors
         store.release(whole).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_scratch_is_aligned_and_reusable() {
+        let mut scratch=Vec::new();
+        for len in [4096,65536,8192]{
+            let s=FileBackend::aligned_scratch(&mut scratch,len).unwrap();
+            assert_eq!(s.len(),len);
+            assert_eq!(s.as_ptr() as usize%4096,0);
+            s.fill(0xa5);
+        }
     }
 
     #[test]

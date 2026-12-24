@@ -365,3 +365,23 @@ allocated, allowing light flows to remain in RAM. The eager policy
 remains the comparison default until pressure results are verified.
 Tests cover the transition under pressure and a partially filled block,
 along with existing failure, multiple pending, and real socket RTO tests.
+
+Pressure-only vs eager (same binary, 128 MiB loss smoke, two seeds):
+130.87→131.96 and 123.89→128.38 Mbit/s, all full SHA; pressure mode
+spilled 130.35 MB vs 134.41 MB. No strong throughput claim. A low-rate
+flow that never fills hot staging can now remain entirely in RAM. Linux
+sampling of sender RSS and the unlinked file's resident pages with fincore:
+peak sampled sender RSS around 24 MiB, file resident about 18–20 MB.
+Process read_bytes remained zero in these buffered trials, i.e. all logical
+file reads served from the guest page cache; this is not proof of physical
+SSD throughput. Write_bytes is guest block-accounted writes, not device wear.
+
+For a separate worst-case storage control, the Linux opt-in
+`QTCP_LAB_TIERED_TX_DIRECT=1` opens the same private/unlinked file with
+O_DIRECT. Explicit aligned 4 KiB-multiple extents and reusable aligned
+scratch are required; unsupported/unaligned I/O fails the connection
+rather than silently falling back to buffered I/O. This bypasses the guest
+page cache, not necessarily the VM host cache or physical drive cache.
+One serial worker retains at most an additional block-sized scratch plus
+alignment bytes; selected payload staging remains separately bounded.
+Default remains buffered. No production or main branch changes.

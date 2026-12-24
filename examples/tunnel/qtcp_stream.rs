@@ -175,7 +175,12 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     let default_kib=block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?/1024;
     let pending_bytes=number("QTCP_LAB_TIERED_TX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
     let pending_ops=number("QTCP_LAB_TIERED_TX_IO_OPS",4)?;
-    let worker=Worker::spawn_factory(move || FileBackend::create(&path,capacity as u64).map(Store::new),
+    let direct=std::env::var("QTCP_LAB_TIERED_TX_DIRECT").as_deref()==Ok("1");
+    if direct && (block%4096!=0 || capacity%4096!=0){return Err(io::Error::other("direct storage requires 4 KiB alignment"))}
+    let worker=Worker::spawn_factory(move || {
+        let backend=if direct {FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
+        backend.map(Store::new)
+    },
         Pending{ops:pending_ops,bytes:pending_bytes},move||notify.wake())?;
     let mut q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
     q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
