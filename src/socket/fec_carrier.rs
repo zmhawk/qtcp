@@ -331,6 +331,10 @@ impl Socket<'_> {
         c.recent_gaps = Some(RecentGapCache::new(limit, age_us, min_gap_age_us));
         true
     }
+    #[cfg(test)]
+    pub(super) fn fec_test_recent_gap_bytes(&mut self, now: u64, offset: u64, len: usize) -> Option<Vec<u8>> {
+        self.fec_carrier.as_mut()?.recent_gaps.as_mut()?.lookup(now, offset, len, false)
+    }
     pub fn lab_fec_recent_gap_stats(&self) -> Option<([u64; 5], usize)> {
         let cache = self.fec_carrier.as_ref()?.recent_gaps.as_ref()?;
         Some((cache.stats, cache.bytes))

@@ -10006,6 +10006,44 @@ mod test {
         assert_eq!(s.recv_queue(), 0);
     }
 
+    #[cfg(all(feature = "std", feature = "repair-fec-experiment", unix))]
+    #[test]
+    fn fec_recent_gap_cache_observes_only_actual_tiered_admission_across_wrap() {
+        use crate::storage::experimental_payload::{RamBackend,Store,rx::{Config,RxQueue},worker::{Worker,Pending}};
+        let mut s=socket_established_with_buffer_sizes(64,64);
+        s.state=State::Closed;
+        assert!(s.set_fixed_brutal(80_000_000,SmartBrutalConfig::default()));
+        assert!(s.set_experimental_traditional_sack());
+        assert!(s.set_lab_fec_carrier(Default::default(), [17;32], 0.1));
+        assert!(s.set_lab_fec_recent_gap_cache(32, 100_000, 0));
+        s.listen(LISTEN_END).unwrap();
+        let worker=Worker::spawn(Store::new(RamBackend::new(72).unwrap()),Pending{ops:4,bytes:32}).unwrap();
+        assert!(s.enable_experimental_tiered_rx(RxQueue::new(Config{logical_bytes:64,block_bytes:8,delay_ms:5},worker).unwrap()));
+        send!(s,TcpRepr{control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,sack_permitted:true,..SEND_TEMPL});
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        send!(s,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        let base=TcpSeqNumber(-4);
+        s.remote_seq_no=base; s.remote_last_ack=Some(base);
+        s.fec_carrier.as_mut().unwrap().start(LOCAL_SEQ+1,base);
+        let ack=Some(LOCAL_SEQ+1);
+        let _=send(&mut s,Instant::from_millis(1),&TcpRepr{seq_number:base+8,ack_number:ack,payload:b"abcdefgh",..SEND_TEMPL});
+        assert_eq!(s.lab_fec_recent_gap_stats().unwrap().0[0],0);
+        // Old admitted bytes in the overlap may not enter cache from a
+        // conflicting retransmission. The gap itself is genuinely accepted.
+        let _=send(&mut s,Instant::from_millis(2),&TcpRepr{seq_number:base,ack_number:ack,payload:b"12345678XXXXXXXX",..SEND_TEMPL});
+        assert_eq!(s.lab_fec_recent_gap_stats().unwrap().0[0],8);
+        assert_eq!(s.fec_test_recent_gap_bytes(2000,0,8),Some(b"12345678".to_vec()));
+        assert_eq!(s.fec_test_recent_gap_bytes(2000,8,8),None);
+        let mut got=[0;16];
+        let mut n=0;
+        while n<got.len() { let k=s.recv_slice(&mut got[n..]).unwrap(); assert!(k>0); n+=k; }
+        assert_eq!(&got,b"12345678abcdefgh");
+        // The original admitted gap survives application consumption for
+        // optional decoder lookups, but expires without protocol effects.
+        assert_eq!(s.fec_test_recent_gap_bytes(3000,0,8),Some(b"12345678".to_vec()));
+        assert_eq!(s.fec_test_recent_gap_bytes(103001,0,8),None);
+    }
+
     #[cfg(all(feature="std",unix))]
     #[test]
     fn experimental_tiered_rx_spills_hole_tail_then_delivers_original_bytes_before_fin(){
