@@ -1049,6 +1049,8 @@ pub struct Socket<'a> {
     rtte: RttEstimator,
     assembler: Assembler,
     lab_rx_assembler_drops: u64,
+    #[cfg(feature = "std")]
+    experimental_rx_age: Option<crate::storage::experimental_payload::age::AgeRanges>,
     rx_buffer: SocketBuffer<'a>,
     rx_lifetime: rx_lifecycle::Lifecycle,
     tx_buffer: SocketBuffer<'a>,
@@ -1216,6 +1218,8 @@ impl<'a> Socket<'a> {
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
             lab_rx_assembler_drops: 0,
+            #[cfg(feature = "std")]
+            experimental_rx_age: None,
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
@@ -1644,6 +1648,8 @@ impl<'a> Socket<'a> {
         self.set_congestion_control(congestion_control);
         self.assembler = Assembler::new();
         self.lab_rx_assembler_drops = 0;
+        #[cfg(feature = "std")]
+        if self.experimental_rx_age.is_some() { self.experimental_rx_age = Some(Default::default()); }
         self.tx_buffer.clear();
         #[cfg(feature = "alloc")]
         if let Some(q) = self.lab_owned_tx.as_mut() { *q = LabOwnedTx::default(); }
@@ -2482,6 +2488,8 @@ impl<'a> Socket<'a> {
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
         self.remote_seq_no = self.remote_seq_no.after_receive_read(_old_length, size);
+        #[cfg(feature = "std")]
+        if let Some(age) = &mut self.experimental_rx_age { age.consume(size); }
         if size > 0 {
             #[cfg(any(test, feature = "verbose"))]
             tcp_trace!(
@@ -2903,6 +2911,31 @@ impl<'a> Socket<'a> {
     /// Isolated probe: amortize wake-up across one GSO record instead of a global time grid.
     pub fn lab_set_credit_train(&mut self) {
         self.lab_pacer.lab_credit_train = true;
+    }
+
+    /// Experiment only: track actual receive admission/consumption times.
+    /// This instrumentation is intentionally independent of receipt semantics.
+    #[cfg(feature = "std")]
+    pub fn enable_experimental_rx_age(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        self.experimental_rx_age = Some(Default::default());
+        true
+    }
+
+    /// Logical TX emitted span (not physical RAM under irrevocable SACK),
+    /// measured RTT, actual contiguous/OOO RX bytes, and age-qualified
+    /// receive bytes by delay [5,10,20]ms and min [256KiB,1MiB,4MiB].
+    #[cfg(feature = "std")]
+    pub fn experimental_storage_snapshot(&self, now: Instant)
+        -> (usize, Option<u32>, usize, usize, usize, Option<[[u64;3];3]>) {
+        let emitted = (self.tx_sent_frontier()-self.local_seq_no).min(self.tx_queued());
+        let mut ranges=0;
+        let mut ooo=0;
+        for (lo,hi) in self.assembler.iter_data() { ranges+=1; ooo+=hi-lo; }
+        let contiguous=self.rx_buffer.len();
+        let age=self.experimental_rx_age.as_ref().and_then(|x|
+            x.snapshot(now.total_micros(),contiguous+ooo));
+        (emitted,self.rtte.have_measurement.then_some(self.rtte.srtt),contiguous,ooo,ranges,age)
     }
 
     /// Bytes queued by the application but not yet emitted by TCP.
@@ -5010,6 +5043,11 @@ impl<'a> Socket<'a> {
             );
             return None;
         };
+
+        #[cfg(feature = "std")]
+        if let Some(age) = &mut self.experimental_rx_age {
+            age.admit(self.rx_buffer.len()+payload_offset,payload_len,cx.now().total_micros());
+        }
 
         // Place payload octets into the buffer.
         tcp_trace!(
@@ -8903,6 +8941,48 @@ mod test {
         assert_eq!(s.state(), State::Established);
         assert_eq!(reply.ack_number, Some(base));
         assert_eq!(s.recv_queue(), 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn experimental_rx_age_follows_real_admission_and_read_across_wrap() {
+        let mut s=socket_established_with_buffer_sizes(64,64);
+        s.state=State::Closed;
+        assert!(s.enable_experimental_rx_age());
+        s.state=State::Established;
+        let base=TcpSeqNumber(-4);
+        s.remote_seq_no=base;
+        s.remote_last_ack=Some(base);
+        s.remote_has_sack=true;
+        let ack=Some(LOCAL_SEQ+1);
+        send(&mut s,Instant::from_millis(1),&TcpRepr{
+            seq_number:base+4,ack_number:ack,payload:b"efgh",..SEND_TEMPL
+        });
+        let (_,_,ready,ooo,_,age)=s.experimental_storage_snapshot(Instant::from_millis(20));
+        assert_eq!((ready,ooo),(0,4));
+        assert!(age.is_some());
+        send(&mut s,Instant::from_millis(21),&TcpRepr{
+            seq_number:base+6,ack_number:ack,payload:b"ghij",..SEND_TEMPL
+        });
+        let (_,_,ready,ooo,_,age)=s.experimental_storage_snapshot(Instant::from_millis(22));
+        assert_eq!((ready,ooo),(0,6));
+        assert!(age.is_some());
+        send(&mut s,Instant::from_millis(23),&TcpRepr{
+            seq_number:base,ack_number:ack,payload:b"abcd",..SEND_TEMPL
+        });
+        let (_,_,ready,ooo,_,age)=s.experimental_storage_snapshot(Instant::from_millis(24));
+        assert_eq!((ready,ooo),(10,0));
+        assert!(age.is_some());
+        let mut out=[0;7];
+        assert_eq!(s.recv_slice(&mut out).unwrap(),7);
+        assert_eq!(&out,b"abcdefg");
+        let (_,_,ready,ooo,_,age)=s.experimental_storage_snapshot(Instant::from_millis(25));
+        assert_eq!((ready,ooo),(3,0));
+        assert!(age.is_some());
+        s.reset();
+        let (_,_,ready,ooo,_,age)=s.experimental_storage_snapshot(Instant::from_millis(26));
+        assert_eq!((ready,ooo),(0,0));
+        assert!(age.is_some());
     }
 
     #[test]

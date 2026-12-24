@@ -210,3 +210,19 @@ This is a worker prototype only: integration must choose a bounded shared
 worker arrangement, handle connection cancellation and late completion, and
 reserve actual resident capacity before submitting reads. It does not yet
 replace either TCP buffer.
+
+The isolated diagnostic flags `QTCP_LAB_STORAGE_STATS=1` (with TX stats)
+and `QTCP_LAB_STORAGE_AGE=1` now expose once-per-second snapshots. The
+latter tracks admitted versus consumed application byte positions, preserving
+arrival age across overlapping retransmissions, without depending on TCP
+sequence rollover. Arrival time is rounded conservatively upward to 1 ms.
+The RX result is a matrix of *currently eligible unread bytes*, by
+delay [5,10,20] ms and minimum continuous extent [256KiB,1MiB,4MiB].
+A hole or young byte breaks a run; adjacent older ranges can merge. If the
+tracker diverges from actual admitted bytes or exhausts its independent
+diagnostic range budget, the age result is unavailable, not an estimate.
+TX reports the logical emitted-retained span and measured RTT separately;
+for irrevocable SACK this is not a physical RAM measurement. No disk writes
+or changes to congestion/loss behavior are introduced by the telemetry.
+Age tracking is disabled during normal throughput comparisons because
+per-packet instrumentation can itself distort the result.

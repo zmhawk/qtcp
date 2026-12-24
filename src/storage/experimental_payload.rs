@@ -6,6 +6,7 @@
 //! adapter submits requests and returns their results to that reactor.
 //! No transport path calls this prototype yet.
 
+pub mod age;
 pub mod worker;
 
 use std::{
