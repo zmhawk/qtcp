@@ -208,6 +208,7 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
     q.set_prime(std::env::var("QTCP_LAB_TIERED_TX_PRIME").as_deref()==Ok("1"));
     q.set_gap_prefetch(number("QTCP_LAB_TIERED_TX_GAP_PREFETCH_MS",0)? as u64);
+    q.set_nonblocking_repair(std::env::var("QTCP_LAB_TIERED_TX_NONBLOCKING_REPAIR").as_deref()!=Ok("0"));
     q.set_pressure_only(std::env::var("QTCP_LAB_TIERED_TX_PRESSURE").as_deref()==Ok("1"));
     let repair=number("QTCP_LAB_TIERED_TX_REPAIR_KIB",hot/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
     q.configure_repair_cache(repair,std::env::var("QTCP_LAB_TIERED_TX_CACHE_WHOLE").as_deref()==Ok("1"))?;
@@ -1084,9 +1085,9 @@ impl Reactor {
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
                         if storage_stats {
-                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?} io_execution_peak={:?} io_priority_bypass={:?} rx_head_wait={:?} gap_prefetch={:?}",
+                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?} io_execution_peak={:?} io_priority_bypass={:?} rx_head_wait={:?} gap_prefetch={:?} bypassed_repair={:?}",
                                 s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),
-                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats(),s.experimental_tiered_rx_stats(),s.experimental_storage_execution_peak(),s.experimental_storage_priority_bypasses(),s.experimental_storage_rx_head_wait(),s.experimental_storage_gap_prefetch());
+                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats(),s.experimental_tiered_rx_stats(),s.experimental_storage_execution_peak(),s.experimental_storage_priority_bypasses(),s.experimental_storage_rx_head_wait(),s.experimental_storage_gap_prefetch(),s.experimental_storage_bypassed_repair());
                         }
                     }
                 }

@@ -2370,6 +2370,27 @@ impl<'a> Socket<'a> {
             if q.failed(){self.abort();}
         }
     }
+    #[cfg(feature = "std")]
+    fn storage_can_bypass_repair(&self)->bool{
+        matches!(self.state,State::Established|State::CloseWait)
+            && !self.pending_fast_retransmit && self.lab_pending_repair==0
+            && self.experimental_tiered_tx.as_ref().is_some_and(|q|q.nonblocking_repair())
+            && self.lab_mature_head()
+            && self.lab_mature.as_ref().is_some_and(|m|m.storage_regular_recovery())
+            && self.lab_recovery_window().is_some()
+    }
+    #[cfg(feature = "std")]
+    fn storage_has_resident_repair(&self)->bool{
+        if !self.storage_can_bypass_repair(){return false}
+        let (Some(m),Some(q),Some(window))=(self.lab_mature.as_ref(),self.experimental_tiered_tx.as_ref(),self.lab_recovery_window()) else{return false;};
+        let ack=self.local_seq_no;
+        m.next_resident_with_credit(ack,self.remote_win_len,window.saturating_sub(m.pipe()),|seq,len|
+            q.bytes(seq-ack,len).is_some_and(|bytes|bytes.len()==len)).is_some()
+    }
+    #[cfg(feature = "std")]
+    pub fn experimental_storage_bypassed_repair(&self)->Option<[u64;2]>{
+        self.experimental_tiered_tx.as_ref().map(|q|q.bypassed_repair_stats())
+    }
     #[inline]
     fn rx_reserve_experimental(&mut self,offset:usize,len:usize)->bool{
         #[cfg(feature = "std")]
@@ -5763,6 +5784,12 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        #[cfg(feature = "std")]
+        let storage_async=self.storage_can_bypass_repair();
+        #[cfg(not(feature = "std"))]
+        let storage_async=false;
+        let storage_pending=storage_wait;
+        let storage_wait=storage_wait && !storage_async;
         let data_gated = storage_wait || pace_hold
             && !self.lab_pace_fin_only()
             && !self.timer.should_zero_window_probe(cx.now());
@@ -5780,7 +5807,7 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "alloc")]
         let mut borrowed_head = false;
         #[cfg(feature = "alloc")]
-        let multi = if !pace_hold && self.lab_mature_head() {
+        let mut multi = if !pace_hold && self.lab_mature_head() {
             let data_end = self.remote_last_seq.min(self.local_seq_no + self.tx_queued());
             let m = self.lab_mature.as_mut().unwrap();
             if m.due().is_some_and(|due| due <= cx.now()) {
@@ -5831,14 +5858,45 @@ impl<'a> Socket<'a> {
         #[cfg(not(feature = "alloc"))]
         let multi: Option<(TcpSeqNumber, usize)> = None;
 
+        // A cold ordinary RACK candidate requests its payload immediately,
+        // but does not exclude other resident repairs or new data that fit
+        // the same model credit and remote window. Keep special recovery
+        // (RTO head/legacy/TLP) on its established path.
+        #[cfg(feature = "std")]
+        let mut skipped_storage_repair=false;
+        #[cfg(not(feature = "std"))]
+        let skipped_storage_repair=false;
+        #[cfg(feature = "std")]
+        if storage_async && let Some((seq,len))=multi {
+            let ack=self.local_seq_no;
+            let offset=seq-ack;
+            let q=self.experimental_tiered_tx.as_mut().unwrap();
+            if !q.bytes(offset,len).is_some_and(|bytes|bytes.len()==len) {
+                let m=self.lab_mature.as_ref().unwrap();
+                if !q.waiting() {
+                    q.trim_resolved_blocks(|lo,hi|m.storage_resolved_ranges(ack,lo,hi));
+                    q.request_batch(offset,len,|lo,hi,unconfirmed|m.storage_read_ranges(ack,lo,hi,unconfirmed));
+                }
+                skipped_storage_repair=true;
+                borrowed_head=false;
+                multi=model_window.and_then(|window|
+                    m.next_resident_with_credit(ack,self.remote_win_len,window.saturating_sub(m.pipe()),|seq,len|
+                        q.bytes(seq-ack,len).is_some_and(|bytes|bytes.len()==len)));
+            }
+        }
+
+        // A read still pending must not invite optional copies or tail
+        // probes to supersede an ordinary lost record.
+        let storage_special_blocked=skipped_storage_repair || (storage_async && storage_pending);
         let rack_repair = self
             .lab_rack_deadline()
+            .filter(|_| !storage_special_blocked)
             .filter(|_| !pace_hold)
             .filter(|&(at, _)| at <= cx.now())
             .map(|(_, len)| len);
 
         #[cfg(feature = "alloc")]
-        let head_copy = (!data_gated && multi.is_none() && rack_repair.is_none())
+        let head_copy = (!storage_special_blocked && !data_gated && multi.is_none() && rack_repair.is_none())
             .then(|| self.lab_brutal_head_copy(cx.now())).flatten()
             .filter(|&(_, at)| at <= cx.now()).map(|(len, _)| len);
         #[cfg(not(feature = "alloc"))]
@@ -5854,7 +5912,7 @@ impl<'a> Socket<'a> {
             {
                 self.lab_tlp.recovery_probes.pop_front();
             }
-            if !pace_hold && multi.is_none() && rack_repair.is_none()
+            if !storage_special_blocked && !pace_hold && multi.is_none() && rack_repair.is_none()
                 && self.lab_tlp.recovery_probes.is_empty()
                 && let Some((seq, _, at)) = self.lab_recovery_tail_probe()
                 && at <= cx.now()
@@ -5867,13 +5925,13 @@ impl<'a> Socket<'a> {
         }
 
         // Decide whether we're sending a packet.
-        let tlp_due = !pace_hold
+        let tlp_due = !storage_special_blocked && !pace_hold
             && multi.is_none()
             && rack_repair.is_none()
             && self.lab_tlp_deadline().is_some_and(|at| at <= cx.now());
         #[cfg(feature = "alloc")]
         let repair_copy = lab_brutal::repair_budget::may_select_copy(
-            data_gated, multi.is_some(), rack_repair.is_some(), tlp_due, self.lab_pending_repair,
+            data_gated || storage_special_blocked, multi.is_some(), rack_repair.is_some(), tlp_due, self.lab_pending_repair,
         )
             .then(|| self.lab_pending_repair_copy(cx.now(), self.remote_mss)).flatten()
             .filter(|t| t.due <= cx.now()).map(|t| (t.seq, t.len));
@@ -6347,6 +6405,13 @@ impl<'a> Socket<'a> {
         }
         emit(cx, packet_meta, (ip_repr, repr))?;
         #[cfg(feature = "std")]
+        if skipped_storage_repair && !repr.payload.is_empty() && !is_keep_alive && !is_zero_window_probe {
+            if let Some(q)=self.experimental_tiered_tx.as_ref(){
+                let n=repr.payload.len();
+                if multi.is_some(){q.note_bypassed_repair(0,n);} else{q.note_bypassed_repair(n,0);}
+            }
+        }
+        #[cfg(feature = "std")]
         if let (Some(r), Some(high)) = (&mut self.experimental_repair_reads, trace_high) {
             if !is_keep_alive && !is_zero_window_probe && !repr.payload.is_empty()
                 && repr.control != TcpControl::Syn && repr.seq_number >= self.local_seq_no {
@@ -6743,7 +6808,10 @@ impl<'a> Socket<'a> {
                     (_,p)=>p,
                 }
             }else{PollAt::Ingress};
-            return storage_poll.min(ack.min(rto).min(self.timeout_deadline().map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t)))));
+            let send=if self.storage_can_bypass_repair() && (self.seq_to_transmit(cx)||self.storage_has_resident_repair()){
+                self.lab_pace_data_deadline().filter(|&t|t>cx.now()).map_or(PollAt::Now,PollAt::Time)
+            }else{PollAt::Ingress};
+            return storage_poll.min(send.min(ack.min(rto).min(self.timeout_deadline().map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t))))));
         }
         let pace_hold = self.lab_pace_data_deadline().filter(|&at| at > cx.now());
         let ordinary=if self.tuple.is_none() {
@@ -12687,6 +12755,78 @@ mod test {
             #[cfg(feature = "std")]
             assert_eq!(s.experimental_repair_reads().unwrap()[0], [16,0,0,0]);
         }
+    }
+
+    #[cfg(feature="std")]
+    #[test]
+    fn experimental_storage_wait_allows_new_payload_in_model_credit() {
+        use crate::storage::experimental_payload::{Backend,RamBackend,Store,tx::{Config,TxQueue},worker::{Worker,Pending}};
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        struct GatedRead { ram:RamBackend, open:Arc<AtomicBool> }
+        impl Backend for GatedRead {
+            fn capacity(&self)->u64{self.ram.capacity()}
+            fn write_at(&mut self,o:u64,b:&[u8])->std::io::Result<()>{self.ram.write_at(o,b)}
+            fn read_at(&mut self,o:u64,b:&mut[u8])->std::io::Result<()>{
+                let until=std::time::Instant::now()+std::time::Duration::from_secs(2);
+                while !self.open.load(Ordering::Acquire) {
+                    if std::time::Instant::now()>=until{return Err(std::io::ErrorKind::TimedOut.into());}
+                    std::thread::yield_now();
+                }
+                self.ram.read_at(o,b)
+            }
+        }
+        let mut s=socket_established();
+        s.state=State::Closed;
+        assert!(s.set_fixed_brutal(80_000_000,SmartBrutalConfig::default()));
+        assert!(s.set_experimental_traditional_sack());
+        s.listen(LISTEN_END).unwrap();
+        send!(s,TcpRepr{control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,sack_permitted:true,..SEND_TEMPL});
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        send!(s,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        s.remote_mss=8;s.set_lab_tlp(false);s.set_lab_pacing(LabPacing::Disabled);s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        let open=Arc::new(AtomicBool::new(false));
+        let worker=Worker::spawn(Store::new(GatedRead{ram:RamBackend::new(72).unwrap(),open:open.clone()}),Pending{ops:4,bytes:64}).unwrap();
+        let q=TxQueue::new(Config{logical_bytes:64,hot_bytes:16,block_bytes:8,delay_threshold_ms:1},worker).unwrap();
+        assert!(q.nonblocking_repair());
+        assert!(s.enable_experimental_tiered_tx(q));
+        let start=LOCAL_SEQ+1;let peer=REMOTE_SEQ+1;
+        assert_eq!(s.send_slice(b"12345678abcdefgh").unwrap(),16);
+        recv!(s,time 1,Ok(TcpRepr{seq_number:start,ack_number:Some(peer),payload:b"12345678",..RECV_TEMPL}));
+        recv!(s,time 2,Ok(TcpRepr{seq_number:start+8,ack_number:Some(peer),payload:b"abcdefgh",..RECV_TEMPL}));
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while s.experimental_tiered_tx_stats().unwrap()[3]<16 {
+            recv_nothing(&mut s,Instant::from_millis(3));
+            assert!(std::time::Instant::now()<deadline);std::thread::yield_now();
+        }
+        assert_eq!(s.send_slice(b"IJKLMNOP").unwrap(),8);
+        assert!(s.lab_mature.as_mut().unwrap().force_head());
+        assert!(s.storage_can_bypass_repair());
+        // The oldest repair cannot be read until we release the worker.
+        // The new send consumes normal model/window credit, not a fabricated
+        // retransmission of the missing payload.
+        recv(&mut s,Instant::from_millis(4),|r|{
+            let r=r.expect("new data while storage read is blocked");
+            assert_eq!(r.seq_number,start+16); assert_eq!(r.payload,b"IJKLMNOP");
+        });
+        assert!(s.experimental_tiered_tx.as_ref().unwrap().waiting());
+        assert_eq!(s.experimental_storage_bypassed_repair(),Some([8,0]));
+        assert!(s.lab_mature.as_ref().unwrap().has_loss());
+        assert_eq!(s.tx_sent_frontier(),start+24);
+        s.cx.set_now(Instant::from_millis(4));
+        assert_ne!(s.socket.poll_at(&mut s.cx),PollAt::Now);
+        open.store(true,Ordering::Release);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        let mut repaired=false;
+        while !repaired {
+            s.cx.set_now(Instant::from_millis(5));
+            let result:Result<(),()>=s.socket.dispatch(&mut s.cx,|_,_,(_,r)|{
+                assert_eq!(r.seq_number,start);assert_eq!(r.payload,b"12345678");repaired=true;
+                Ok(())
+            });
+            assert!(result.is_ok());assert!(std::time::Instant::now()<deadline);std::thread::yield_now();
+        }
+        assert_eq!(s.tx_sent_frontier(),start+24);
     }
 
     #[cfg(all(feature = "std",unix))]

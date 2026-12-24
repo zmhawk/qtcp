@@ -57,6 +57,8 @@ pub struct TxQueue {
     trim_resolved: bool,
     untrimmed: BTreeSet<u64>,
     waiting: bool,
+    nonblocking_repair: bool,
+    bypassed_repair: std::cell::Cell<[u64;2]>,
     failed: bool,
     spill_bytes: u64,
     read_bytes: u64,
@@ -113,6 +115,8 @@ impl TxQueue {
             trim_resolved: false,
             untrimmed: BTreeSet::new(),
             waiting: false,
+            nonblocking_repair: true,
+            bypassed_repair: std::cell::Cell::new([0;2]),
             failed: false,
             spill_bytes: 0,
             read_bytes: 0,
@@ -127,6 +131,14 @@ impl TxQueue {
     pub fn waiting(&self) -> bool {
         self.waiting
     }
+    pub fn set_nonblocking_repair(&mut self,enabled:bool){self.nonblocking_repair=enabled;}
+    pub fn nonblocking_repair(&self)->bool{self.nonblocking_repair}
+    pub fn bypassed_repair_stats(&self)->[u64;2]{self.bypassed_repair.get()}
+    pub fn note_bypassed_repair(&self,new_bytes:usize,repair_bytes:usize){
+        let [a,b]=self.bypassed_repair.get();
+        self.bypassed_repair.set([a.saturating_add(new_bytes as u64),b.saturating_add(repair_bytes as u64)]);
+    }
+
     pub fn failed(&self) -> bool {
         self.failed
     }

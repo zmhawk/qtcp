@@ -1110,3 +1110,95 @@ checks passed. Both targeted no-delivery/no-wait and farther
 cold-extent tests passed. All twelve isolated Linux H2 checksums
 passed; payloads/namespaces reclaimed and read-only host samplers
 stopped. Main/production unchanged.
+
+### Do not globally block payload on one unavailable cold repair
+
+The original experimental socket had a global `storage_wait`
+gate in dispatch and poll scheduling. One cold repair read
+therefore stopped both other ready repairs and new payload,
+despite available pacing/model/window credit.
+
+`QTCP_LAB_TIERED_TX_NONBLOCKING_REPAIR=1` (initial A/B opt-in;
+enabled by default in this SSD experiment after the paired confirmation;
+set to 0 for the old control) removes this global suppression for ordinary model-window
+RACK recovery in Established/CloseWait. The oldest eligible
+cold repair still immediately requests storage. If it is not
+resident, select another exact lost, unsacked record with
+resident bytes and ordinary rwnd/model credit, without
+changing the skipped record's loss/attempt state. If none
+is ready, eligible new data can use the same remaining
+congestion, remote-window and pacing budgets. Do not borrow
+head repair credit for a different record. Optional
+head copies/repair copies/tail probes do not overtake the
+unavailable ordinary repair. RTO head exceptions, legacy
+fast repair, PRR and closing paths keep their previous
+ordering. With no eligible ready repair/new data, existing
+ACK/timer/worker wake behavior remains; no busy polling.
+`bypassed_repair=[new_payload_bytes,resident_repair_bytes]`
+counts emitted payload on this bypass path.
+
+Deterministic socket test holds a worker read blocked, emits
+new payload at the real send frontier within model credit,
+checks the original loss is still recorded and no busy poll
+occurs, then releases I/O and retransmits the original
+bytes at their exact original sequence. Journal unit test
+checks later ready record selection, rwnd/credit and RTO
+protection. Native full 1114 passed/3 ignored; hosted
+defaults and irrevocable-SACK integration 3 each; no_std
+with and without alloc checks passed.
+
+First screen: same binary, 512 MiB full checksums, two
+seeds 9271 off/on and 9272 on/off. 1000 Mbit/s target,
+300ms RTT/10% loss/5ms jitter/1% reorder; QD4 dual direct,
+TX 1 MiB hot16+repair16, RX64 KiB ahead1MiB, read priority
+and read-ready yield enabled, gap prefetch off and detailed
+traces off. Both seed pairs verified.
+
+| Seed | Body Mbit/s off/on | Full Mbit/s off/on | Pair CPU s/GiB off/on | TX wait s off/on | RX wait s off/on | New/repair bytes sent despite blocked repair (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9271 | 377.33 / 416.09 | 322.69 / 338.93 | 30.08 / 27.42 | 1.392 / 1.269 | 1.006 / 1.696 | 109.20 / 2.91 |
+| 9272 | 371.34 / 432.47 | 295.86 / 361.65 | 29.68 / 26.30 | 1.627 / .950 | 1.673 / 1.276 | 90.21 / 2.15 |
+
+TX/RX peak RSS MiB seed 9271 82.2/77.2 → 95.8/163.9;
+seed 9272 74.4/75.7 → 87.9/122.3. This is the tradeoff:
+more useful new data crosses while an earlier gap remains,
+but the receiver may temporarily hold more out-of-order
+data. The original storage limits and remote window still
+apply; no new hard receive cache quota. The 512 MiB screen
+was ~10–11s of body data, not a full steady-state gate.
+1 GiB confirmation follows below.
+
+#### 1 GiB no-trace confirmation
+
+Identical binary and controls, seed 9271 off/on and 9272 on/off;
+four 1 GiB full SHA checks passed. The later interval is measured
+from 10 seconds to end (~9–12 seconds), not a full 60-second
+steady-state test.
+
+| Seed | Body Mbit/s off/on | 10s-to-end Mbit/s off/on | Full Mbit/s off/on | Pair CPU s/GiB off/on | TX wait s off/on | RX wait s off/on | Bypass new/repair MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9271 | 383.14 / 443.83 | 410.39 / 503.98 | 335.22 / 402.78 | 30.21 / 26.42 | 2.556 / 2.026 | 2.886 / 3.482 | 182.02 / 3.79 |
+| 9272 | 377.56 / 441.06 | 395.97 / 489.62 | 348.89 / 394.24 | 30.54 / 27.02 | 2.525 / 1.904 | 2.208 / 3.606 | 181.91 / 4.58 |
+
+Body goodput improved 15.8%/16.8%; 10s-to-end 22.8%/23.7%.
+TX/RX RSS MiB 80.6/74.8 → 88.1/161.6 and
+82.1/86.0 → 86.5/178.3; RX peak live hot payload 47.0/55.8
+→ 128.0/139.4 MiB. The expected tradeoff is more out-of-order
+pending bytes and potentially slower receiver spill/consumption
+while the missing head is being repaired. Physical SSD average
+busy ~34–39%, QD ~3.86–5.39. No claim that the configured 1000
+Mbit/s sent budget is fully utilized; this removes a direct
+idle dependency but more bottlenecks remain.
+
+The consistently higher short and longer goodput and reduced
+CPU/GiB justify enabling bypass for the **experimental tiered
+TX** by default, with 0 explicitly selecting the old behavior
+for A/B comparison. No change to non-storage sockets, main, or
+production deployment. Default configuration smoke checks: 200 Mbit/s target, 64 MiB
+SHA verified, 193.92 Mbit/s clean and 154.71 Mbit/s at 10%
+loss with jitter/reorder. Bypass sent zero bytes while clean,
+7.44 MB new payload waiting for a repair in the lossy arm.
+The new default binary passed native 1114 tests (3 ignored),
+hosted/irrevocable integration 3 each, both no_std checks.
+All ten isolated H2 SHA tests passed; namespaces and transient
+payloads reclaimed, host monitors stopped. No production changes.

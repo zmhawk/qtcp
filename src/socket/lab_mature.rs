@@ -1531,6 +1531,24 @@ impl Engine {
         }).map(|x| (x.lo, x.len()))
     }
 
+    /// Only the ordinary model-window recovery path may skip a lost
+    /// record whose payload is not resident. RTO head exceptions and PRR
+    /// retain their ordering; this is a read-only candidate selection.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_regular_recovery(&self)->bool{
+        self.until.is_none() && self.rto_head_end.is_none() && self.rto_first_repair.is_none()
+            && self.lost && self.episode.as_ref().is_none_or(|p|!p.prr)
+    }
+    #[cfg(feature = "std")]
+    pub(super) fn next_resident_with_credit(
+        &self,ack:TcpSeqNumber,win:usize,credit:usize,
+        mut ready:impl FnMut(TcpSeqNumber,usize)->bool,
+    )->Option<(TcpSeqNumber,usize)>{
+        if !self.storage_regular_recovery() || !self.in_recovery() || credit==0{return None;}
+        self.tx.range(self.repair_floor..)
+            .filter(|x|x.lost&&!x.sacked&&ack.rack_window(x.lo,x.len(),win)&&x.len()<=credit)
+            .find(|x|ready(x.lo,x.len())).map(|x|(x.lo,x.len()))
+    }
     pub(super) fn next(&self, ack: TcpSeqNumber, win: usize) -> Option<(TcpSeqNumber, usize)> {
         self.next_with_credit(ack, win, self.budget()?)
     }
@@ -3406,6 +3424,29 @@ mod tests {
         assert!(engine.tx.iter().skip(66).all(|s| s.sacked && !s.lost));
     }
 
+    #[cfg(feature="std")]
+    #[test]
+    fn resident_repair_selection_skips_cold_record_without_retiring_it() {
+        let start=TcpSeqNumber(100);
+        let hi=start+600;
+        let mut m=Engine::default();
+        let mut board=LabSackBoard::default();
+        for i in 0..6 {let lo=start+i*100;m.sent(lo,lo+100,lo,ms(i as i64),start);}
+        let sack=[Some((200,300)),Some((400,700)),None];
+        board.observe(start,hi,sack);
+        m.acknowledge(start,start,ms(305),&board,sack,100);
+        m.mark(ms(377));m.enter_model_window(hi);
+        assert_eq!(m.next_with_credit(start,600,200),Some((start,100)));
+        assert_eq!(m.next_resident_with_credit(start,600,200,|seq,_|seq!=start),Some((start+200,100)));
+        assert_eq!(m.next_resident_with_credit(start,250,200,|seq,_|seq!=start),None);
+        assert_eq!(m.next_resident_with_credit(start,600,99,|_,_|true),None);
+        // Selection left the oldest record lost and its exact retry budget unchanged.
+        assert_eq!(m.next_with_credit(start,600,200),Some((start,100)));
+        m.sent(start+200,start+300,hi,ms(378),start);
+        assert_eq!(m.next_with_credit(start,600,100),Some((start,100)));
+        m.rto_first_repair=Some(start+100);
+        assert_eq!(m.next_resident_with_credit(start,600,200,|_,_|true),None);
+    }
     #[test]
     fn bbr_window_pays_for_two_repairs_before_any_new_ack() {
         let start = TcpSeqNumber(100);
