@@ -14,8 +14,8 @@ def read(p):
 
 def analyze(tx,rx):
     tx=list(tx);rx=list(rx)
-    sender_acks=[e for e in tx if e[1]=='K']
-    receiver_acks=[e for e in rx if e[1]=='A']
+    sender_acks=[e for e in tx if e[1] in ('K','W')]
+    receiver_acks=[e for e in rx if e[1] in ('A','B')]
     tx=[e for e in tx if e[1]=='J' and e[3]>0]
     if not tx:raise ValueError('missing sender J events')
     origin=next(e[2] for e in tx if e[4]==0)
@@ -23,19 +23,20 @@ def analyze(tx,rx):
     limit=max(cv(e[2])+e[3] for e in tx)
     if limit>=2**31:raise ValueError('outside half-space')
     rx=[e for e in rx if e[1] in ('I','F') and e[3]>0 and cv(e[2])+e[3]<=limit]
-    events=sorted(tx+rx+receiver_acks+sender_acks,key=lambda e:(e[0],{'J':0,'F':1,'I':2,'A':3,'K':4}[e[1]]))
+    events=sorted(tx+rx+receiver_acks+sender_acks,key=lambda e:(e[0],{'J':0,'F':1,'I':2,'A':3,'B':4,'W':5,'K':6}[e[1]]))
     points={0,limit}
     for _,k,s,n,r in events:
-        if k in ('A','K'):
+        if k in ('A','B','W','K'):
             if cv(s)<=limit:points.add(cv(s))
             if (n or r) and cv(n)<cv(r)<=limit:points.update((cv(n),cv(r)))
         else:points.update((cv(s),cv(s)+n))
     cuts=sorted(points);idx={x:i for i,x in enumerate(cuts)}
     admitted=[None]*(len(cuts)-1);kind=[None]*len(admitted);repair1=[None]*len(admitted);c=collections.Counter();ages=collections.Counter()
-    reports={'A':[None]*len(admitted),'K':[None]*len(admitted)};acked={'A':0,'K':0};report_age=collections.Counter()
+    reports={k:[None]*len(admitted) for k in ('A','B','W','K')};acked={k:0 for k in reports};report_age=collections.Counter()
+    have_phase={k:any(e[1]==k for e in sender_acks+receiver_acks) for k in ('A','B','W','K')}
     for t,k,seq,n,round_no in events:
         lo=cv(seq);hi=lo+n
-        if k in ('A','K'):
+        if k in ('A','B','W','K'):
             ranges=[]
             if lo<=limit and lo>acked[k]:ranges.append((acked[k],lo));acked[k]=lo
             if (n or round_no) and cv(n)<cv(round_no)<=limit:ranges.append((cv(n),cv(round_no)))
@@ -62,8 +63,10 @@ def analyze(tx,rx):
                         c['second_admitted_reported_bytes']+=size
                         gap=(t-rt)/1e6
                         report_age[next((f'<{v}ms' for v in (50,100,150,200,250,300,450) if gap<v),'>=450ms')]+=size
-                    if sender_acks:
+                    if have_phase['K']:
                         c['second_admitted_sender_saw_ack_bytes' if st is not None else 'second_admitted_sender_no_ack_bytes']+=size
+                    for phase,label in [('B','receiver_wire'),('W','sender_wire')]:
+                        if have_phase[phase]:c['second_admitted_'+label+('_ack_bytes' if reports[phase][i] is not None else '_no_ack_bytes')]+=size
                     delta=(t-admitted[i])/1e6
                     ages[next((f'<{v}ms' for v in (10,50,100,150,250,300,450,600,1000) if delta<v),'>=1000ms')]+=size
                 else:c['second_before_admission_bytes']+=size
@@ -78,7 +81,18 @@ def analyze(tx,rx):
         label=next((f'<{v}ms' for v in (150,200,250,300,450,600,900) if delta<v),'>=900ms')
         first_age[label]+=size
         c['first_resolved_by_'+('fec' if kind[i]=='F' else 'ordinary')+'_bytes']+=size
-    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages),'receiver_report_age_hist_bytes':dict(report_age),'sender_ack_trace_present':bool(sender_acks)}
+    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages),'receiver_report_age_hist_bytes':dict(report_age),'sender_ack_trace_present':have_phase['K'],'wire_ack_trace_present':have_phase['B'] and have_phase['W']}
+
+def wire_acks(path,kind):
+    from trace_analysis import read as read_wire, ACK
+    if not path.exists(): return []
+    out=[]
+    for r in read_wire(path):
+        if r[7]!=41000 or not r[10]&ACK:continue
+        if r[11]==0:out.append((r[0],kind,r[2],0,0))
+        else:
+            for i in range(r[11]):out.append((r[0],kind,r[2],r[12+2*i],r[13+2*i]))
+    return out
 
 class Tests(unittest.TestCase):
     def test_partial_and_fec_precedes_second(self):
@@ -89,4 +103,4 @@ if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('directory',nargs='?');p.add_argument('--test',action='store_true');a=p.parse_args()
     if a.test:unittest.main(argv=['repair_timeline'])
     else:
-        d=pathlib.Path(a.directory);print(json.dumps(analyze(read(d/'sender-events'),read(d/'events')),indent=2))
+        d=pathlib.Path(a.directory);print(json.dumps(analyze(list(read(d/'sender-events'))+wire_acks(d/'sender.bin','W'),list(read(d/'events'))+wire_acks(d/'receiver.bin','B')),indent=2))
