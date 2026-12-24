@@ -14,7 +14,7 @@ def read(p):
 
 def analyze(tx,rx):
     tx=list(tx);rx=list(rx)
-    sender_acks=[e for e in tx if e[1] in ('K','W')]
+    sender_acks=[e for e in tx if e[1] in ('K','W','L')]
     receiver_acks=[e for e in rx if e[1] in ('A','B')]
     tx=[e for e in tx if e[1]=='J' and e[3]>0]
     if not tx:raise ValueError('missing sender J events')
@@ -23,20 +23,20 @@ def analyze(tx,rx):
     limit=max(cv(e[2])+e[3] for e in tx)
     if limit>=2**31:raise ValueError('outside half-space')
     rx=[e for e in rx if e[1] in ('I','F') and e[3]>0 and cv(e[2])+e[3]<=limit]
-    events=sorted(tx+rx+receiver_acks+sender_acks,key=lambda e:(e[0],{'J':0,'F':1,'I':2,'A':3,'B':4,'W':5,'K':6}[e[1]]))
+    events=sorted(tx+rx+receiver_acks+sender_acks,key=lambda e:(e[0],{'J':0,'F':1,'I':2,'A':3,'B':4,'W':5,'L':6,'K':7}[e[1]]))
     points={0,limit}
     for _,k,s,n,r in events:
-        if k in ('A','B','W','K'):
+        if k in ('A','B','W','L','K'):
             if cv(s)<=limit:points.add(cv(s))
             if (n or r) and cv(n)<cv(r)<=limit:points.update((cv(n),cv(r)))
         else:points.update((cv(s),cv(s)+n))
     cuts=sorted(points);idx={x:i for i,x in enumerate(cuts)}
     admitted=[None]*(len(cuts)-1);kind=[None]*len(admitted);repair1=[None]*len(admitted);c=collections.Counter();ages=collections.Counter()
-    reports={k:[None]*len(admitted) for k in ('A','B','W','K')};acked={k:0 for k in reports};report_age=collections.Counter();wire_age=collections.Counter();wire_to_process=collections.Counter();second_at=[None]*len(admitted)
-    have_phase={k:any(e[1]==k for e in sender_acks+receiver_acks) for k in ('A','B','W','K')}
+    reports={k:[None]*len(admitted) for k in ('A','B','W','L','K')};acked={k:0 for k in reports};report_age=collections.Counter();wire_age=collections.Counter();wire_to_process=collections.Counter();second_at=[None]*len(admitted)
+    have_phase={k:any(e[1]==k for e in sender_acks+receiver_acks) for k in ('A','B','W','L','K')}
     for t,k,seq,n,round_no in events:
         lo=cv(seq);hi=lo+n
-        if k in ('A','B','W','K'):
+        if k in ('A','B','W','L','K'):
             ranges=[]
             if lo<=limit and lo>acked[k]:ranges.append((acked[k],lo));acked[k]=lo
             if (n or round_no) and cv(n)<cv(round_no)<=limit:ranges.append((cv(n),cv(round_no)))
@@ -66,7 +66,7 @@ def analyze(tx,rx):
                         report_age[next((f'<{v}ms' for v in (50,100,150,200,250,300,450) if gap<v),'>=450ms')]+=size
                     if have_phase['K']:
                         c['second_admitted_sender_saw_ack_bytes' if st is not None else 'second_admitted_sender_no_ack_bytes']+=size
-                    for phase,label in [('B','receiver_wire'),('W','sender_wire')]:
+                    for phase,label in [('B','receiver_wire'),('W','sender_wire'),('L','sender_raw_process')]:
                         if have_phase[phase]:c['second_admitted_'+label+('_ack_bytes' if reports[phase][i] is not None else '_no_ack_bytes')]+=size
                     delta=(t-admitted[i])/1e6
                     ages[next((f'<{v}ms' for v in (10,50,100,150,250,300,450,600,1000) if delta<v),'>=1000ms')]+=size

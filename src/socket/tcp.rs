@@ -4865,6 +4865,12 @@ impl<'a> Socket<'a> {
             return self.fec_receive(cx, ip_repr, repr);
         }
 
+        #[cfg(feature = "repair-fec-experiment")]
+        if crate::rx_trace::enabled() && self.state.payload_tx() && let Some(ack)=repr.ack_number {
+            let mut any=false;
+            for (lo,hi) in repr.sack_ranges.iter().flatten(){any=true;crate::rx_trace::event('L',ack.0 as u32,*lo as usize,*hi as usize);}
+            if !any{crate::rx_trace::event('L',ack.0 as u32,0,0);}
+        }
         let was_payload_tx = self.state.payload_tx();
         // Consider how much the sequence number space differs from the transmit buffer space.
         let (sent_syn, sent_fin) = match self.state {
