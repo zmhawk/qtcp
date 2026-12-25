@@ -92,8 +92,63 @@ impl DeliveryTrace {
         }
     }
 }
-async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin) -> Result<(), Error> {
+/// Snapshot only on a pending write or its eventual completion. Kernel
+/// readiness can change between observations; do not label every Pending
+/// as actual backpressure (Tokio's cooperative budget can also yield).
+#[derive(Clone,Copy,Debug)]
+struct LocalWriteState { writable: i32, outq: i32 }
+impl LocalWriteState {
+    fn sample(fd:std::os::fd::RawFd)->Self {
+        let mut p=libc::pollfd{fd,events:libc::POLLOUT,revents:0};
+        let ready=unsafe{libc::poll(&mut p,1,0)};
+        let writable=if ready<0 {-1} else {i32::from(p.revents&libc::POLLOUT!=0)};
+        let mut outq=0i32;
+        if unsafe{libc::ioctl(fd,libc::TIOCOUTQ,&mut outq)}<0 {outq=-1;}
+        Self{writable,outq}
+    }
+}
+async fn traced_local_write(dst:&mut (impl AsyncWrite+Unpin),data:&[u8],trace:&DeliveryTrace,fd:std::os::fd::RawFd)->io::Result<usize> {
+    use std::io::Write;
+    let start=std::time::Instant::now();
+    let mut prior=start;
+    let mut polls=0u64;
+    let mut max_gap=0u128;
+    let mut max_poll=0u128;
+    let mut first_pending=None;
+    let mut last_pending=None;
+    let result=poll_fn(|cx|{
+        let now=std::time::Instant::now();
+        max_gap=max_gap.max(now.duration_since(prior).as_micros());
+        polls+=1;
+        let result=Pin::new(&mut *dst).poll_write(cx,data);
+        prior=std::time::Instant::now();
+        max_poll=max_poll.max(prior.duration_since(now).as_micros());
+        if result.is_pending() {
+            let state=LocalWriteState::sample(fd);
+            first_pending.get_or_insert(state);
+            last_pending=Some(state);
+        }
+        result
+    }).await;
+    if let (Some(log),Some(first),Some(last))=(trace.log,first_pending,last_pending) {
+        let elapsed=start.elapsed().as_micros();
+        if elapsed>=10_000 {
+            let end=LocalWriteState::sample(fd);
+            let ns=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            // B completion, stream id, byte frontier before write, elapsed,
+            // polls, max inter-poll gap, max execution time, first/last/end
+            // (POLLOUT 0/1/-1, SIOCOUTQ bytes/-1).
+            writeln!(log.lock().unwrap(),"{ns} B {} {} {elapsed} {polls} {max_gap} {max_poll} {} {} {} {} {} {}",
+                trace.id,trace.written,first.writable,first.outq,last.writable,last.outq,end.writable,end.outq)
+                .expect("write local TCP probe");
+        }
+    }
+    result
+}
+
+async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin, local_fd:Option<std::os::fd::RawFd>) -> Result<(), Error> {
     let mut trace=DeliveryTrace::new();
+    let probe=local_fd.filter(|_|trace.log.is_some() && std::env::var("QTCP_LAB_LOCAL_WRITE_PROBE").as_deref()==Ok("1"));
     loop {
         let start=trace.start();
         let Some(chunk)=src.data().await else { trace.advance(true,0,start); break; };
@@ -102,7 +157,7 @@ async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin) -> Resu
         let mut offset=0;
         while offset<chunk.len() {
             let start=trace.start();
-            let written=dst.write(&chunk[offset..]).await?;
+            let written=if let Some(fd)=probe {traced_local_write(&mut dst,&chunk[offset..],&trace,fd).await?} else {dst.write(&chunk[offset..]).await?};
             trace.advance(false,written,start);
             let Some((next,credit))=flow::commit_written(chunk.len(),offset,written) else {
                 return Err(io::Error::from(if written==0 {io::ErrorKind::WriteZero} else {io::ErrorKind::InvalidData}).into());
@@ -118,8 +173,10 @@ async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin) -> Resu
 }
 
 async fn bridge(io: &mut TcpStream, rx: RecvStream, tx: SendStream<Bytes>) -> Result<(), Error> {
+    use std::os::fd::AsRawFd;
+    let fd=io.as_raw_fd();
     let (read, write) = io.split();
-    tokio::try_join!(upload(read, tx), download(rx, write))?;
+    tokio::try_join!(upload(read, tx), download(rx, write,Some(fd)))?;
     Ok(())
 }
 
@@ -657,7 +714,7 @@ mod tests {
         let mut recv=response.await.unwrap().into_body();
         let flow=recv.flow_control().clone();
         let progress=std::sync::Arc::new(tokio::sync::Notify::new());
-        let task=tokio::spawn(download(recv,PartialSink{accepted:false,progress:progress.clone()}));
+        let task=tokio::spawn(download(recv,PartialSink{accepted:false,progress:progress.clone()},None));
         remote.send_data(Bytes::from(vec![7;8192]),false).unwrap();
         tokio::time::timeout(Duration::from_secs(1),progress.notified()).await.unwrap();
         let held=flow.used_capacity();

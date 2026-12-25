@@ -14,6 +14,15 @@ use qtcp_repair_fec_experiment::{
 };
 use ring::hmac;
 const TAG: usize = 32;
+/// Validate full absolute stream range before converting to wrapping TCP
+/// sequence. A stale asynchronous result must never alias a later epoch.
+fn recovered_range_current(consumed:u64,capacity:usize,offset:u64,len:usize)->bool {
+    if len==0{return false;}
+    let capacity=capacity as u64;
+    offset>=consumed.saturating_sub(capacity)
+        && offset.checked_add(len as u64).is_some_and(|end|end>consumed && consumed.checked_add(capacity).is_some_and(|limit|end<=limit))
+}
+
 #[derive(Debug)]
 pub(super) struct Pending {
     extra: Extra,
@@ -175,6 +184,7 @@ pub(super) struct Carrier {
     peeling_rx: bool,
     cache_confirmed_gaps: bool,
     async_rx_jobs: Option<usize>,
+    retain_evicted_peel: bool,
     joint_rx_limit: Option<usize>,
     joint_rx_grace_us: u64,
     joint_rx_coalesce: bool,
@@ -244,6 +254,7 @@ impl Carrier {
             peeling_rx: false,
             cache_confirmed_gaps: false,
             async_rx_jobs: None,
+            retain_evicted_peel:false,
             joint_rx_limit: None,
             joint_rx_grace_us: 0,
             joint_rx_coalesce: false,
@@ -280,6 +291,7 @@ impl Carrier {
         self.rx = Self::receiver(self.rx_limits);
         if self.peeling_rx {self.rx.enable_peeling();}
         if let Some(jobs)=self.async_rx_jobs{self.rx.enable_async_peeling(jobs);}
+        if self.retain_evicted_peel {self.rx.retain_evicted_peel_results();}
         if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);self.rx.set_joint_grace(self.joint_rx_grace_us);self.rx.set_joint_coalesce(self.joint_rx_coalesce);self.rx.set_joint_partial(self.joint_rx_partial);self.rx.set_joint_quiet(self.joint_rx_quiet);}
         if let Some(q)=&mut self.deferred_rx {q.reset();}
         self.pending.clear();
@@ -451,6 +463,13 @@ impl Socket<'_> {
         if !c.peeling_rx || !c.rx.enable_async_peeling(jobs){return false;}
         c.async_rx_jobs=Some(jobs);true
     }
+    pub fn set_lab_fec_retain_evicted_peel(&mut self)->bool {
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        if !c.rx.retain_evicted_peel_results(){return false;}
+        c.retain_evicted_peel=true;true
+    }
+    pub fn lab_fec_evicted_peel_stats(&self)->Option<[u64;2]>{self.fec_carrier.as_ref().map(|c|c.rx.evicted_peel_stats())}
     pub fn set_lab_fec_joint_rescue(&mut self,limit:usize)->bool{
         if self.state!=State::Closed{return false;}
         let Some(c)=self.fec_carrier.as_mut()else{return false;};
@@ -504,6 +523,7 @@ impl Socket<'_> {
             let repr=TcpRepr{src_port:tuple.remote.port,dst_port:tuple.local.port,control:TcpControl::Fec,seq_number:TcpSeqNumber(0),ack_number:None,window_len:0,window_scale:None,max_seg_size:None,sack_permitted:false,sack_ranges:[None,None,None],timestamp:None,payload:&[]};
             let mut admitted=false;
             for r in got {
+                if !recovered_range_current(c.rx_read,self.recv_capacity(),r.offset,r.bytes.len()){continue;}
                 let seq=TcpSeqNumber(origin.0.wrapping_add(r.offset as u32 as i32));
                 if let Some(bytes)=self.admit_fec_recovered_range(now,&ip,&repr,seq,&r.bytes){c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));c.stats[4]+=bytes as u64;admitted=true;}
             }
@@ -517,6 +537,7 @@ impl Socket<'_> {
         c.rx = Carrier::receiver(c.rx_limits);
         if c.peeling_rx {c.rx.enable_peeling();}
         if let Some(jobs)=c.async_rx_jobs {if !c.rx.enable_async_peeling(jobs){return false;}}
+        if c.retain_evicted_peel && !c.rx.retain_evicted_peel_results(){return false;}
         true
     }
     pub fn set_lab_fec_rx_defer(&mut self, delay_us: u64, age_us: u64, bytes: usize, work_us:u64) -> bool {
@@ -745,6 +766,7 @@ impl Socket<'_> {
             c.stats[3] += 1;
             let mut admitted = false;
             for r in got {
+                if !recovered_range_current(c.rx_read,self.recv_capacity(),r.offset,r.bytes.len()){continue;}
                 if let Some(missing) = self.admit_fec_recovered_range(now, ip, repr, seq(r.offset), &r.bytes) {
                     c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));
                     c.stats[4] += missing as u64;
@@ -779,6 +801,7 @@ impl Socket<'_> {
         let got=match c.rx.service_async_peeling_budget(now.total_micros().max(0) as u64,50){Ok(v)=>v,Err(e)=>{c.note_rx_error(e);return false;}};
         let mut admitted=false;
         for r in got {
+            if !recovered_range_current(c.rx_read,self.recv_capacity(),r.offset,r.bytes.len()){continue;}
             let seq=TcpSeqNumber(origin.0.wrapping_add(r.offset as u32 as i32));
             if let Some(bytes)=self.admit_fec_recovered_range(now,ip,repr,seq,&r.bytes){c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));c.stats[4]+=bytes as u64;admitted=true;}
         }
@@ -813,6 +836,7 @@ impl Socket<'_> {
             let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
             let mut admitted = false;
             for r in got {
+                if !recovered_range_current(c.rx_read,self.recv_capacity(),r.offset,r.bytes.len()){continue;}
                 if let Some(missing) = self.admit_fec_recovered_range(cx.now(), ip, repr, seq(r.offset), &r.bytes) {
                     c.rx.invalidate_gap_range(r.offset..r.offset.saturating_add(r.bytes.len() as u64));
                     c.stats[4] += missing as u64;
@@ -1081,6 +1105,15 @@ impl Socket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovered_absolute_range_cannot_alias_after_tcp_wrap() {
+        let consumed=(1u64<<32)+100;
+        assert!(!recovered_range_current(consumed,4096,100,960));
+        assert!(recovered_range_current(consumed,4096,consumed-12,24));
+        assert!(!recovered_range_current(consumed,4096,consumed-12,12));
+        assert!(!recovered_range_current(consumed,4096,consumed+4095,2));
+        assert!(!recovered_range_current(u64::MAX-1,4096,u64::MAX-1,2));
+    }
     #[test]
     fn deferred_rx_respects_delay_budget_age_and_one_job_per_poll_epoch() {
         let mut q=DeferredRx::new(Duration::from_millis(5),Duration::from_millis(30),8,200);

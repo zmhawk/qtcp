@@ -195,6 +195,11 @@ pub struct OnlineReceiver {
     peel_pending: usize,
     peel_worker: Option<PeelWorker>,
     peel_waiting: BTreeSet<u64>,
+    // Optional immutable ordinary-job tickets. Lifetime is bounded by the
+    // worker's in-flight limit, not the retained row/source cache.
+    retain_evicted_peel: bool,
+    ordinary_tickets: BTreeMap<u64,(u64,u64)>, // nonce -> (group, first_seen)
+    evicted_peel_stats: [u64;2], // accepted completed jobs, emitted sources
     joint_limit: usize,
     joint_grace_ticks: u64,
     joint_coalesce: bool,
@@ -231,6 +236,9 @@ impl OnlineReceiver {
             peel_pending: 0,
             peel_worker: None,
             peel_waiting: BTreeSet::new(),
+            retain_evicted_peel:false,
+            ordinary_tickets:BTreeMap::new(),
+            evicted_peel_stats:[0;2],
             joint_limit:0,
             joint_grace_ticks:0,
             joint_coalesce:false,
@@ -275,6 +283,11 @@ impl OnlineReceiver {
         if !self.groups.is_empty()||!self.peeling{return false;}
         self.peel_worker=PeelWorker::new(limit);self.peel_worker.is_some()
     }
+    pub fn retain_evicted_peel_results(&mut self)->bool {
+        if !self.groups.is_empty()||self.peel_worker.is_none(){return false;}
+        self.retain_evicted_peel=true;true
+    }
+    pub fn evicted_peel_stats(&self)->[u64;2]{self.evicted_peel_stats}
     pub fn async_result_ready(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.ready.load(Ordering::Acquire)!=0)}
     pub fn enable_joint_rescue(&mut self,limit:usize)->bool {
         if !self.groups.is_empty()||self.peel_worker.is_none()||limit<2{return false;}
@@ -398,6 +411,7 @@ impl OnlineReceiver {
         self.peel_groups.clear();
         self.peel_pending=0;
         self.peel_waiting.clear();
+        self.ordinary_tickets.clear();
         self.joint_waiting.clear();
         self.max_source_len = 0;
         // Preserve highest group for bounded stale/replay filtering.
@@ -591,6 +605,34 @@ impl OnlineReceiver {
         }
         Ok(())
     }
+    fn merge_evicted_peel(&mut self,now:u64,solved:Vec<(Source,Vec<u8>)>,work:&mut BTreeSet<u64>,out:&mut Vec<Recovered>)->Result<(),WireError>{
+        // A job owns its authenticated geometry, parity and known shards.
+        // Capacity eviction removes cache references, not those immutable
+        // inputs. A reset or expired ticket cannot reach this path. Verify
+        // against any *current* geometry before returning a candidate to
+        // the caller's real absolute-range admission.
+        for (source,data) in &solved {
+            if !source.matches(data)||self.known.get(source).is_some_and(|old|old!=data)
+                || self.source_refs.get(&(source.offset,source.len)).is_some_and(|&(crc,_)|crc!=source.checksum) {
+                return Err(WireError::Integrity);
+            }
+        }
+        self.evicted_peel_stats[0]+=1;
+        for (source,data) in solved {
+            if self.known.contains_key(&source){continue;}
+            self.evicted_peel_stats[1]+=1;
+            // No orphan known entries: only retain data associated with
+            // currently live descriptors. A candidate with no live group
+            // is still useful to the transport if its gap remains valid.
+            if self.source_refs.contains_key(&(source.offset,source.len)){
+                out.push(Recovered{offset:source.offset,bytes:data.clone()});
+                self.peel_mark_known(now,source,data,work);
+            }else{
+                out.push(Recovered{offset:source.offset,bytes:data});
+            }
+        }
+        Ok(())
+    }
     fn try_joint_rescue(&mut self,now:u64,seed:u64) {
         if self.joint_limit==0||self.peel_worker.as_ref().is_none_or(|w|!w.room()){return;}
         self.joint_search_stats[0]+=1;
@@ -704,7 +746,10 @@ impl OnlineReceiver {
             shards.extend(parity.iter().cloned());
             let job=PeelJob{id,nonce:0,geometry:g.geometry.clone(),missing,shards,enqueued:std::time::Instant::now(),joint:None};
             if let Some(w)=self.peel_worker.as_mut(){
-                if let Some(nonce)=w.try_submit(job){self.trace('S',id,nonce as usize,0);self.groups.get_mut(&id).unwrap().peel_job=Some(nonce);self.peel_waiting.remove(&id);}
+                if let Some(nonce)=w.try_submit(job){
+                    if self.retain_evicted_peel{self.ordinary_tickets.insert(nonce,(id,self.groups[&id].first_seen));}
+                    self.trace('S',id,nonce as usize,0);self.groups.get_mut(&id).unwrap().peel_job=Some(nonce);self.peel_waiting.remove(&id);
+                }
                 else{self.peel_waiting.insert(id);}
             }else{
                 let solved=solve_peel(job,&mut self.sync_profiles).solved?;self.merge_peel(now,id,solved,&mut work,&mut out)?;
@@ -723,8 +768,12 @@ impl OnlineReceiver {
             while let Some(result)=self.peel_worker.as_mut().unwrap().try_complete(){
                 if result.joint_ids.is_empty(){
                     let current=self.groups.get(&result.id).is_some_and(|g|g.peel_job==Some(result.nonce)&&g.peel_parity.is_some());
+                    let ticket=self.ordinary_tickets.remove(&result.nonce);
                     if current {self.trace('D',result.id,result.nonce as usize,result.solved.as_ref().map_or(0,Vec::len));self.groups.get_mut(&result.id).unwrap().peel_job=None;self.merge_peel(now,result.id,result.solved?,&mut work,&mut out)?;}
-                    else{self.peel_worker.as_mut().unwrap().stats[3]+=1;}
+                    else if ticket.is_some_and(|(id,at)|id==result.id && now.saturating_sub(at)<self.limits.ttl_ticks) {
+                        self.trace('e',result.id,result.nonce as usize,result.solved.as_ref().map_or(0,Vec::len));
+                        self.merge_evicted_peel(now,result.solved?,&mut work,&mut out)?;
+                    }else{self.peel_worker.as_mut().unwrap().stats[3]+=1;}
                 }else{
                     let mut current=false;
                     for id in result.joint_ids {
@@ -1227,6 +1276,31 @@ mod tests {
         out.sort_by_key(|r|r.offset);
         assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()},Recovered{offset:4500,bytes:data[3].clone()}]);
         assert_eq!(rx.joint_stats()[0],1);
+    }
+    #[test]
+    fn evicted_ordinary_job_is_salvaged_only_with_live_ticket() {
+        let data=fixture();
+        let a=encode_group(10,&refs(&data,0,2),1,1444).unwrap();
+        let b=encode_group(11,&refs(&data,2,4),1,1444).unwrap();
+        for (enabled,clear,expired) in [(false,false,false),(true,false,false),(true,true,false),(true,false,true)] {
+            let mut rx=OnlineReceiver::new(Limits{max_groups:1,..limits()});
+            assert!(rx.enable_peeling());assert!(rx.enable_async_peeling(1));
+            if enabled {assert!(rx.retain_evicted_peel_results());}
+            let lookup=|s:&Source| (s.offset==0).then(||data[0].clone());
+            assert!(rx.accept(1,&a[0], |_|true,lookup).unwrap().is_empty());
+            assert!(rx.accept(2,&b[0], |_|true, |_|None).unwrap().is_empty());
+            assert!(!rx.groups.contains_key(&10));
+            if clear {rx.discard_optional_state();}
+            let until=std::time::Instant::now()+std::time::Duration::from_secs(2);
+            let mut out=vec![];
+            while rx.async_pending(){out.extend(rx.service_async_peeling(if expired{1000}else{3}).unwrap());assert!(std::time::Instant::now()<until);std::thread::yield_now();}
+            if enabled&&!clear&&!expired {
+                assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()}]);
+                assert_eq!(rx.evicted_peel_stats(),[1,1]);
+            } else {assert!(out.is_empty());}
+            assert!(rx.ordinary_tickets.is_empty());
+            assert!(rx.known.keys().all(|s|rx.source_refs.contains_key(&(s.offset,s.len))));
+        }
     }
     #[test]
     fn async_peeling_propagates_decoding_without_blocking_parity_accept() {

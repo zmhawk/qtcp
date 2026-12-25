@@ -195,6 +195,7 @@ impl Tuning {
                     assert!(s.set_lab_fec_audit(true));
                 }
                 if let Ok(jobs)=std::env::var("QTCP_LAB_FEC_RX_ASYNC_JOBS") {assert!(s.set_lab_fec_async_receiver(jobs.parse().expect("invalid FEC async queue")));}
+                if std::env::var("QTCP_LAB_FEC_RETAIN_EVICTED_PEEL").as_deref()==Ok("1"){assert!(s.set_lab_fec_retain_evicted_peel());}
                 if let Ok(limit)=std::env::var("QTCP_LAB_FEC_RX_JOINT_SOURCES") {assert!(s.set_lab_fec_joint_rescue(limit.parse().expect("invalid FEC joint rescue bound")));}
                 if let Ok(us)=std::env::var("QTCP_LAB_FEC_RX_JOINT_GRACE_US") {assert!(s.set_lab_fec_joint_grace(us.parse().expect("invalid joint grace")));}
                 if std::env::var("QTCP_LAB_FEC_RX_JOINT_COALESCE").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_coalesce(true));}

@@ -587,6 +587,10 @@ struct RxBatch {
     count: usize,
     #[cfg(feature = "repair-fec-experiment")]
     timestamp_sample: bool,
+    #[cfg(feature = "repair-fec-experiment")]
+    timestamp_controls: Option<Box<[[usize;8];RX_BATCH]>>,
+    #[cfg(feature = "repair-fec-experiment")]
+    timestamps: [Option<u64>;RX_BATCH],
 }
 impl RxBatch {
     fn new() -> Self {
@@ -597,7 +601,17 @@ impl RxBatch {
             count: 0,
             #[cfg(feature = "repair-fec-experiment")]
             timestamp_sample: std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1"),
+            #[cfg(feature = "repair-fec-experiment")]
+            timestamp_controls: (std::env::var("QTCP_LAB_PACKET_RX_EXACT").as_deref()==Ok("1"))
+                .then(||Box::new([[0usize;8];RX_BATCH])),
+            #[cfg(feature = "repair-fec-experiment")]
+            timestamps: [None;RX_BATCH],
         }
+    }
+    #[cfg(feature = "repair-fec-experiment")]
+    fn last_timestamp(&self)->Option<u64> {
+        self.timestamp_controls.as_ref()?;
+        self.next.checked_sub(1).and_then(|i|self.timestamps.get(i).copied().flatten())
     }
     fn advance(&mut self, fd: RawFd) -> Option<(usize, usize)> {
         if self.next == self.count {
@@ -616,7 +630,12 @@ impl RxBatch {
             #[cfg(feature = "repair-fec-experiment")]
             let mut timestamp_control=[0usize; 8];
             #[cfg(feature = "repair-fec-experiment")]
-            if self.timestamp_sample {
+            if let Some(controls)=self.timestamp_controls.as_mut() {
+                for (msg,control) in msgs.iter_mut().zip(controls.iter_mut()) {
+                    msg.msg_hdr.msg_control=control.as_mut_ptr().cast();
+                    msg.msg_hdr.msg_controllen=core::mem::size_of_val(control) as _;
+                }
+            } else if self.timestamp_sample {
                 msgs[0].msg_hdr.msg_control=timestamp_control.as_mut_ptr().cast();
                 msgs[0].msg_hdr.msg_controllen=core::mem::size_of_val(&timestamp_control) as _;
             }
@@ -641,6 +660,12 @@ impl RxBatch {
                     if age>=1000 {crate::rx_trace::phase_event('U',0,age,n);}
                 }
             }
+            #[cfg(feature = "repair-fec-experiment")]
+            if self.timestamp_controls.is_some() {
+                for (slot,msg) in self.timestamps.iter_mut().zip(&msgs[..n]) {
+                    *slot=packet_arrival_ns(&msg.msg_hdr);
+                }
+            }
             self.next = 0;
             self.count = n;
             for (len, msg) in self.lengths.iter_mut().zip(&msgs[..n]) {
@@ -663,6 +688,11 @@ impl RxBatch {
 /// truncated or malformed control messages rather than inventing an age.
 #[cfg(feature = "repair-fec-experiment")]
 fn packet_queue_age_us(msg:&libc::msghdr)->Option<usize> {
+    let arrived=std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(packet_arrival_ns(msg)?))?;
+    usize::try_from(std::time::SystemTime::now().duration_since(arrived).ok()?.as_micros()).ok()
+}
+#[cfg(feature = "repair-fec-experiment")]
+fn packet_arrival_ns(msg:&libc::msghdr)->Option<u64> {
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {return None;}
     let mut cmsg=unsafe{libc::CMSG_FIRSTHDR(msg)};
     while !cmsg.is_null() {
@@ -672,9 +702,7 @@ fn packet_queue_age_us(msg:&libc::msghdr)->Option<usize> {
         {
             let ts=unsafe{libc::CMSG_DATA(cmsg).cast::<libc::timespec>().read_unaligned()};
             if ts.tv_sec<0 || !(0..1_000_000_000).contains(&ts.tv_nsec){return None;}
-            let arrived=std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(ts.tv_sec as u64,ts.tv_nsec as u32))?;
-            let age=std::time::SystemTime::now().duration_since(arrived).ok()?.as_micros();
-            return usize::try_from(age).ok();
+            return (ts.tv_sec as u64).checked_mul(1_000_000_000)?.checked_add(ts.tv_nsec as u64);
         }
         cmsg=unsafe{libc::CMSG_NXTHDR(msg,cmsg)};
     }
@@ -1152,7 +1180,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             Err(_)=>request,
         };
         #[cfg(feature = "repair-fec-experiment")]
-        if std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1") {
+        if std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1")
+            || std::env::var("QTCP_LAB_PACKET_RX_EXACT").as_deref()==Ok("1") {
             set(libc::SOL_SOCKET,libc::SO_TIMESTAMPNS,1)?;
         }
         set(libc::SOL_SOCKET, libc::SO_RCVBUF, request)?;
@@ -1267,7 +1296,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
 
 }
 #[doc(hidden)]
-pub struct Inbound<'a>(&'a [u8], bool);
+pub struct Inbound<'a>(&'a [u8], bool, #[cfg(feature = "repair-fec-experiment")] Option<u64>);
 #[doc(hidden)]
 pub struct Outbound<'a, const MTU: usize> {
     fd: RawFd,
@@ -1295,6 +1324,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
 impl RxToken for Inbound<'_> {
     fn tcp_checksum_prevalidated(&self) -> bool { self.1 }
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        #[cfg(feature = "repair-fec-experiment")]
+        let _arrival=crate::rx_trace::PacketArrivalGuard::new(self.2);
         f(self.0)
     }
 }
@@ -1392,7 +1423,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
             ) {
                 self.rx_segments += 1;
                 return Some((
-                    Inbound(&self.rx_segment[14..end], true),
+                    Inbound(&self.rx_segment[14..end], true, #[cfg(feature = "repair-fec-experiment")] None),
                     Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
                 ));
             }
@@ -1446,7 +1477,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                     // segment has been consumed. No per-segment heap buffer.
                     self.rx_gro_cursor = Some((split, start + VNET_LEN, n - VNET_LEN));
                     return Some((
-                        Inbound(&self.rx_segment[14..end], true),
+                        Inbound(&self.rx_segment[14..end], true, #[cfg(feature = "repair-fec-experiment")] None),
                         Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
                     ));
                 }
@@ -1461,7 +1492,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
         // The RX token borrows the slot until protocol processing finishes.
         // The TX token borrows only the disjoint transmit state.
         Some((
-            Inbound(&self.rx_batch.records[offset..offset + len], checksum_prevalidated),
+            Inbound(&self.rx_batch.records[offset..offset + len], checksum_prevalidated, #[cfg(feature = "repair-fec-experiment")] self.rx_batch.last_timestamp()),
             Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
         ))
     }
@@ -1671,9 +1702,11 @@ mod tx_tests {
             libc::CMSG_DATA(header).cast::<libc::timespec>().write_unaligned(ts);
             msg.msg_controllen=libc::CMSG_SPACE(size) as _;
         }
+        assert_eq!(packet_arrival_ns(&msg),Some(arrived.as_nanos() as u64));
         assert!(packet_queue_age_us(&msg).is_some_and(|us|us>=5000));
         msg.msg_flags|=libc::MSG_CTRUNC;
         assert!(packet_queue_age_us(&msg).is_none());
+        assert!(packet_arrival_ns(&msg).is_none());
     }
     #[test]
     fn receive_batch_preserves_datagram_order_without_waiting_to_fill() {

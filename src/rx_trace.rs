@@ -9,8 +9,10 @@ std::thread_local! {
     static REPAIR_ONLY: bool = std::env::var("QTCP_LAB_RX_TRACE_REPAIR_ONLY").as_deref() == Ok("1");
     static PHASE_ONLY: bool = std::env::var("QTCP_LAB_RX_TRACE_PHASE_ONLY").as_deref() == Ok("1");
     static FEC_SCHEDULE: bool = std::env::var("QTCP_LAB_FEC_SCHEDULE_TRACE").as_deref() == Ok("1");
+    static FEC_LATENCY_ONLY: bool = std::env::var("QTCP_LAB_FEC_LATENCY_ONLY").as_deref() == Ok("1");
     static FEC_ROWS: bool = std::env::var("QTCP_LAB_RX_TRACE_FEC_ROWS").as_deref() == Ok("1");
     static LAST_TX_GROUP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static PACKET_ARRIVAL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FIRST_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     static LOG: std::cell::RefCell<Option<BufWriter<std::fs::File>>> =
@@ -82,7 +84,7 @@ pub(crate) fn fec_row_tx(frame: &[u8], origin: u32, age_us: u64) {
     LOG.with(|log| {
         let mut log = log.borrow_mut();
         let Some(out) = log.as_mut() else { return; };
-        if LAST_TX_GROUP.with(|p| p.replace(Some(id))) != Some(id) {
+        if !FEC_LATENCY_ONLY.with(|v|*v) && LAST_TX_GROUP.with(|p| p.replace(Some(id))) != Some(id) {
             if let Ok(sources) = parity_sources(frame) {
                 write!(out, "{ns} G {id} {r} {}", sources.len()).expect("write FEC geometry");
                 for s in sources {
@@ -94,6 +96,17 @@ pub(crate) fn fec_row_tx(frame: &[u8], origin: u32, age_us: u64) {
         writeln!(out, "{ns} T {id} {index} {age_us}").expect("write FEC send");
     });
 }
+/// Restore the thread-local record context even if the token's consumer
+/// returns early. No timestamp is carried across a packet or async solve.
+#[cfg(target_os="linux")]
+pub(crate) struct PacketArrivalGuard(Option<u64>);
+#[cfg(target_os="linux")]
+impl PacketArrivalGuard {
+    pub(crate) fn new(t:Option<u64>)->Self {Self(PACKET_ARRIVAL.with(|a|a.replace(t)))}
+}
+#[cfg(target_os="linux")]
+impl Drop for PacketArrivalGuard {fn drop(&mut self){PACKET_ARRIVAL.with(|a|a.set(self.0));}}
+
 pub(crate) fn fec_row_rx(frame: &[u8], status: usize) {
     use qtcp_repair_fec_experiment::wire::parity_row_identity;
     if !fec_rows_enabled() { return; }
@@ -102,6 +115,9 @@ pub(crate) fn fec_row_rx(frame: &[u8], status: usize) {
     LOG.with(|log| {
         if let Some(out) = log.borrow_mut().as_mut() {
             writeln!(out, "{ns} P {id} {index} {status}").expect("write FEC receive");
+            if status==0 && let Some(arrival)=PACKET_ARRIVAL.with(|a|a.get()) {
+                writeln!(out,"{ns} Y {id} {index} {arrival}").expect("write exact FEC arrival");
+            }
         }
     });
 }
