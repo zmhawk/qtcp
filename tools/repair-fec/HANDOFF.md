@@ -360,3 +360,20 @@ done
   - All 16GiB exact byte verified; physical forward loss still ~10%; throughput baseline ~97% target wire and ~96–98% practical body ceiling. HMAC reuse marginal +0.2% goodput, CPU mixed and one local drop episode; not enabled. No third ordinary retransmission in 4x4GiB, second ordinary dispatch ~29–40MB/4GiB, not necessarily actual unrepaired source bytes. Some rare app tails >300ms remain; user priority now bandwidth, later validate actual admission/ACK timelines and memory pressure.
 - Total40GiB verified across 4GiB profiled SHA, 8GiB SHA/exact matched, 6GiB native/topology exact, 6GiB wide, 16GiB long exact. No SSD, CRC or metadata changes. Final Linux core1164 passed/3 ignored, tunnel59/2 ignored, direct example60/2 ignored (includes exact oracle test); Mac core1147/3 ignored, no_std passed. All test namespaces empty and exact temporary test binaries removed. Main and SSD base untouched; no public traffic or production changes.
 - Near-saturation depends on explicit existing native link GSO and asymmetric 128/16MiB buffers in a two-hop simulated lab (not default routed QTCP guarantee). User wants pure RAM before SSD: next focus make near-full result robust on existing routed path, reduce actual residual head-of-line stall and memory span, validate comparable real endpoint topology when authorized. No need inflate fixed wire target or change fec checksum/description to claim speed.
+
+### 2026-12-25 19:10 isolated direct QStream TLS comparison
+
+Same tested binary from 4afd1fda; 8 matched 4GiB direct-stream rounds, exact byte oracle (32GiB total), Sandbox 2 vCPU, pure RAM, explicit Native GSO, two-stage/two-veth netem, 300ms RTT, 2Gbps simulated bottleneck, 1000Mbps target, data TX/RX 128MiB and reverse 16MiB, traditional SACK, gain2, same repair FEC and auth-reuse OFF. TCP mode here means direct QStream with mutual TLS 1.3 using ring/rustls, no HTTP, forwarding, or H2. Both clean (zero jitter/reordering) and impaired (10% physical forward loss, 5ms jitter, 1% reorder) paired by seed in reverse run order. All exact verified, zero local RX drops; no source or settings changes. Raw logs and summaries on Mac /tmp/qtcp-tlswide25; namespaces clean. Sender wire rate from last periodic cumulative sender counter / body elapsed is approximate.
+
+| Loss | Seed | Mode | body Mbps | approx wire Mbps | TX CPU s/GiB | RX CPU s/GiB | P99.9 ms | max gap ms | gaps >=300ms |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 0% |9271|plain|966.2|986.1|4.55|6.81|7.92|32.35|0|
+| 0% |9271|mTLS|961.9|971.7|4.96|7.41|6.83|33.56|0|
+| 0% |9272|plain|964.0|983.6|4.63|6.79|7.88|54.61|0|
+| 0% |9272|mTLS|963.3|975.0|4.86|7.45|8.98|55.28|0|
+|10%|9271|plain|795.2|977.2|8.15|7.95|130.08|507.83|2|
+|10%|9271|mTLS|770.6|942.3|8.76|9.34|125.09|534.33|13|
+|10%|9272|plain|791.0|970.0|8.19|8.09|126.89|533.09|5|
+|10%|9272|mTLS|770.3|942.8|8.88|9.19|127.49|638.44|6|
+
+Clean body mean 965.1 -> 962.6Mbps (-0.26%), combined CPU 11.39 -> 12.34 s/GiB (+8.3%); impaired 793.1 -> 770.4Mbps (-2.9%), combined CPU 16.19 ->18.09 s/GiB (+11.7%), rare >=300ms stalls 7 -> 19 across 8GiB while P99.9 remains 125–130ms. Do not conflate TLS overhead with FEC metadata or claim H2 has these rates; this is isolated direct QStream and only explicit native topology. Current next step if requested is matched H2+mTLS entrypoint comparison. SSD and FEC description remain deferred.
