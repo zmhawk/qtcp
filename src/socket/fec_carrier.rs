@@ -179,6 +179,8 @@ impl DeferredRx {
 
 pub(super) struct Carrier {
     key: hmac::Key,
+    reuse_auth: bool,
+    auth_scratch: Vec<u8>,
     loss: f64,
     origin: Option<(TcpSeqNumber, TcpSeqNumber)>,
     rx_read: u64,
@@ -259,6 +261,8 @@ impl Carrier {
     fn new(key: &[u8; 32], loss: f64) -> Self {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, key),
+            reuse_auth: std::env::var("QTCP_LAB_FEC_AUTH_REUSE").as_deref()==Ok("1"),
+            auth_scratch: Vec::new(),
             loss,
             origin: None,
             rx_read: 0,
@@ -373,26 +377,45 @@ impl Carrier {
             self.flight_bytes = self.flight_bytes.saturating_sub(n);
         }
     }
-    fn auth_input(tx: TcpSeqNumber, rx: TcpSeqNumber, frame: &[u8]) -> Vec<u8> {
-        let mut message = Vec::with_capacity(24 + frame.len());
+    fn auth_input_into(message:&mut Vec<u8>,tx:TcpSeqNumber,rx:TcpSeqNumber,frame:&[u8]) {
+        message.clear();
         message.extend_from_slice(b"qtcp-fec-lab-v1");
         message.extend_from_slice(&tx.0.to_be_bytes());
         message.extend_from_slice(&rx.0.to_be_bytes());
         message.extend_from_slice(frame);
+    }
+    fn auth_input(tx: TcpSeqNumber, rx: TcpSeqNumber, frame: &[u8]) -> Vec<u8> {
+        let mut message = Vec::with_capacity(24 + frame.len());
+        Self::auth_input_into(&mut message,tx,rx,frame);
         message
     }
     fn seal(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let (tx, rx) = self.origin?;
-        let tag = hmac::sign(&self.key, &Self::auth_input(tx, rx, frame));
-        let mut bytes = frame.to_vec();
+        let tag = if self.reuse_auth {
+            let mut ctx=hmac::Context::with_key(&self.key);
+            ctx.update(b"qtcp-fec-lab-v1");
+            ctx.update(&tx.0.to_be_bytes());
+            ctx.update(&rx.0.to_be_bytes());
+            ctx.update(frame);
+            ctx.sign()
+        } else { hmac::sign(&self.key, &Self::auth_input(tx, rx, frame)) };
+        let mut bytes = if self.reuse_auth {
+            let mut result=Vec::with_capacity(frame.len()+TAG);
+            result.extend_from_slice(frame);result
+        } else {frame.to_vec()};
         bytes.extend_from_slice(tag.as_ref());
         Some(bytes)
     }
-    fn verify<'p>(&self, bytes: &'p [u8]) -> Option<&'p [u8]> {
+    fn verify<'p>(&mut self, bytes: &'p [u8]) -> Option<&'p [u8]> {
         let (tx, rx) = self.origin?;
         let n = bytes.len().checked_sub(TAG)?;
         let (frame, tag) = bytes.split_at(n);
-        hmac::verify(&self.key, &Self::auth_input(rx, tx, frame), tag).ok()?;
+        if self.reuse_auth {
+            // Same one-shot ring verifier (including constant-time check),
+            // only reuse the input allocation. Never return scratch bytes.
+            Self::auth_input_into(&mut self.auth_scratch,rx,tx,frame);
+            hmac::verify(&self.key,&self.auth_scratch,tag).ok()?;
+        } else { hmac::verify(&self.key, &Self::auth_input(rx, tx, frame), tag).ok()?; }
         Some(frame)
     }
     fn note_rx_error(&mut self, e: qtcp_repair_fec_experiment::wire::WireError) {
@@ -1325,6 +1348,25 @@ mod tests {
         let t = Instant::from_millis(300);
         assert_eq!(Retry::Idle(t).deadline(|| 4096, false), Some(t));
         assert_eq!(Retry::Idle(t).deadline(|| 4096, true), None);
+    }
+
+    #[test]
+    fn reused_auth_is_exactly_the_original_full_tag_and_verification() {
+        let mut a=Carrier::new(&[17;32],0.1);
+        let mut b=Carrier::new(&[17;32],0.1);
+        a.start(TcpSeqNumber(-12),TcpSeqNumber(123));
+        b.start(TcpSeqNumber(123),TcpSeqNumber(-12));
+        for n in [0,1,23,64,1350,300,1] {
+            let data:Vec<u8>=(0..n).map(|i|(i%251)as u8).collect();
+            a.reuse_auth=false;let old=a.seal(&data).unwrap();
+            a.reuse_auth=true;let fresh=a.seal(&data).unwrap();
+            assert_eq!(old,fresh);
+            b.reuse_auth=true;assert_eq!(b.verify(&fresh),Some(data.as_slice()));
+            b.reuse_auth=false;assert_eq!(b.verify(&fresh),Some(data.as_slice()));
+            b.reuse_auth=true;
+            let mut tampered=fresh.clone();*tampered.last_mut().unwrap()^=1;
+            assert!(b.verify(&tampered).is_none());
+        }
     }
 
     #[test]
