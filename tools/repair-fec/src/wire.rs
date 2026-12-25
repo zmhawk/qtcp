@@ -57,12 +57,25 @@ const fn crc_table() -> [u32; 256] {
     table
 }
 const CRC_TABLE: [u32; 256] = crc_table();
-fn crc32(bytes: &[u8]) -> u32 {
+fn crc32_scalar(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in bytes {
         crc = (crc >> 8) ^ CRC_TABLE[((crc as u8) ^ byte) as usize];
     }
     !crc
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    // Same IEEE polynomial on every target: use hardware acceleration
+    // where available, otherwise crc32fast's portable implementation.
+    // Explicit 0 retains the original scalar path for lab A/B only.
+    // No wire changes; this checksum is not used for authentication.
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FAST.get_or_init(|| std::env::var("QTCP_LAB_FEC_FAST_CRC").as_deref() != Ok("0")) {
+        crc32fast::hash(bytes)
+    } else {
+        crc32_scalar(bytes)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,6 +541,23 @@ mod tests {
     #[test]
     fn crc_standard_vector() {
         assert_eq!(crc32(b"123456789"), 0xcbf43926);
+        assert_eq!(crc32fast::hash(b"123456789"), 0xcbf43926);
+    }
+    #[test]
+    fn accelerated_ieee_crc_matches_original_for_unaligned_and_variable_lengths() {
+        let mut state = 0x12345678u32;
+        let data: Vec<u8> = (0..8192).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        }).collect();
+        for alignment in 0..32 {
+            for len in (0..=1500).chain([2048,4096,8000]) {
+                let bytes=&data[alignment..alignment+len];
+                assert_eq!(crc32fast::hash(bytes),crc32_scalar(bytes),"{alignment}:{len}");
+            }
+        }
     }
     #[test]
     fn every_recoverable_erasure_pattern_real_frames() {

@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 fec-classic = { path = "vendor/fec-classic" }
+crc32fast = "1.5.6"
