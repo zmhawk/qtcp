@@ -479,18 +479,24 @@ impl TxQueue {
             ranges.extend(pieces.iter().map(|(lo, p)| (*lo, *lo + p.len())));
         }
         ranges.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (lo, hi) in ranges {
-            if let Some((_, end)) = merged.last_mut().filter(|(_, end)| lo <= *end) {
-                *end = (*end).max(hi)
+        // Merge sorted extents in their existing allocation. No read,
+        // retention or retry policy changes; the worker receives the exact
+        // same disjoint, ordered byte intervals.
+        let mut written=0;
+        for index in 0..ranges.len() {
+            let (lo,hi)=ranges[index];
+            if written!=0 && lo<=ranges[written-1].1 {
+                ranges[written-1].1=ranges[written-1].1.max(hi);
             } else {
-                merged.push((lo, hi))
+                ranges[written]=(lo,hi);
+                written+=1;
             }
         }
+        ranges.truncate(written);
         match self.worker.try_submit_priority(Operation::ReadSelected {
             extent,
             len,
-            ranges: merged,
+            ranges,
         },urgent) {
             Ok(id) => {
                 self.reads.push((id, start, extent));

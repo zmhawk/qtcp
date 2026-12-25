@@ -93,6 +93,9 @@ pub struct LinuxTcpTxStats {
     pub deferred_sent: u64,
     pub deferred_batch_calls: u64,
     pub ingress_sack_superseded: u64,
+    /// Successful in-place SACK unions and recycled small deferred buffers.
+    pub ingress_sack_inplace: u64,
+    pub small_deferred_reused: u64,
     pub last_send_errno: i32,
     pub timed_segments: u64,
     /// Kernel-accepted GSO aggregates (one sendmsg per aggregate).
@@ -105,8 +108,12 @@ pub struct LinuxTcpTxStats {
 #[derive(Default)]
 struct LinuxTcpTx {
     ingress_ack_batch: bool,
+    ingress_ack_span_recv: bool,
     ingress_sack_coalesce: bool,
     ingress_sack_union: bool,
+    ingress_sack_inplace: bool,
+    small_deferred_pool: bool,
+    recycled_small: Vec<Vec<u8>>,
     unconnected: bool,
     stats: LinuxTcpTxStats,
     pending: VecDeque<(Vec<u8>, Option<u64>)>,
@@ -350,7 +357,14 @@ fn checksum_finish(mut sum:u32)->u16{
 /// decoder. Every prior receipt remains represented, newest reported block
 /// first. Stop instead of dropping a fourth disjoint interval. No extra
 /// timer, only the existing ingress batch. Recompute both wire checksums.
-fn union_sack_ack(old:&[u8],new:&[u8])->Option<Vec<u8>>{
+#[derive(Clone,Copy)]
+struct SackUnion {
+    ip_len: usize,
+    ack: u32,
+    ranges: [(u32,u32);6],
+    count: usize,
+}
+fn union_sack_plan(old:&[u8],new:&[u8])->Option<SackUnion>{
     let (a,b)=(parse_ack_sacks(old)?,parse_ack_sacks(new)?);
     if !same_ack(&a,&b) || b.ranges[..b.count].iter().all(|&(l,r)|a.ranges[..a.count].iter().any(|&(x,y)|x<=l&&r<=y)){return None;}
     let mut ranges=[(0u32,0u32);6];
@@ -372,8 +386,13 @@ fn union_sack_ack(old:&[u8],new:&[u8])->Option<Vec<u8>>{
     if n>3{return None;}
     let ip_len=new.len()-b.tcp.len();
     let ack=u32::from_be_bytes(b.tcp[8..12].try_into().ok()?);
+    Some(SackUnion { ip_len, ack, ranges, count:n })
+}
+
+fn write_sack_union(out:&mut Vec<u8>, new:&[u8], plan:SackUnion) {
+    let SackUnion { ip_len, ack, ranges, count:n }=plan;
     let tcp_len=24+8*n;
-    let mut out=Vec::with_capacity(ip_len+tcp_len);
+    out.clear();
     out.extend_from_slice(&new[..ip_len+20]);out.extend_from_slice(&[1,1,5,(2+8*n) as u8]);
     for &(lo,hi) in &ranges[..n]{
         out.extend_from_slice(&ack.wrapping_add(lo).to_be_bytes());out.extend_from_slice(&ack.wrapping_add(hi).to_be_bytes());
@@ -390,7 +409,21 @@ fn union_sack_ack(old:&[u8],new:&[u8])->Option<Vec<u8>>{
     }
     let check=checksum_finish(pseudo+checksum_words(&out[ip_len..]));
     out[ip_len+16..ip_len+18].copy_from_slice(&check.to_be_bytes());
+}
+
+fn union_sack_ack(old:&[u8],new:&[u8])->Option<Vec<u8>>{
+    let plan=union_sack_plan(old,new)?;
+    let mut out=Vec::with_capacity(plan.ip_len+24+8*plan.count);
+    write_sack_union(&mut out,new,plan);
     Some(out)
+}
+
+/// Reuse the pending datagram allocation only after a complete valid
+/// union has been planned. Failure leaves the original bytes untouched.
+fn union_sack_ack_inplace(old:&mut Vec<u8>,new:&[u8])->bool{
+    let Some(plan)=union_sack_plan(old,new) else { return false; };
+    write_sack_union(old,new,plan);
+    true
 }
 
 impl LinuxTcpTx {
@@ -449,15 +482,45 @@ impl LinuxTcpTx {
         }
     }
 
+    // Retain only a small stash of already-accepted datagram buffers;
+    // this is not a packet/drop limit or a new TX queue.
+    const SMALL_DATAGRAM: usize = 88; // IPv6 + TCP + three SACK blocks
     fn defer(&mut self, bytes: &[u8], due: Option<u64>) {
-        self.pending.push_back((bytes.to_vec(),due));
+        let owned=if self.small_deferred_pool && due.is_none() && bytes.len()<=Self::SMALL_DATAGRAM {
+            match self.recycled_small.pop() {
+                Some(mut buf)=>{
+                    buf.clear();
+                    buf.extend_from_slice(bytes);
+                    self.stats.small_deferred_reused+=1;
+                    buf
+                }
+                None=>Vec::from(bytes),
+            }
+        }else{Vec::from(bytes)};
+        self.pending.push_back((owned,due));
         self.stats.deferred_segments += 1;
+    }
+
+    fn recycle_deferred(&mut self, mut bytes:Vec<u8>, due:Option<u64>) {
+        if self.small_deferred_pool && due.is_none() && bytes.capacity()<=128
+            && self.recycled_small.len()<TX_BATCH*2 {
+            bytes.clear();
+            self.recycled_small.push(bytes);
+        }
     }
 
     fn stage_ingress_ack(&mut self,bytes:&[u8]) {
         if let Some((last,None))=self.pending.back_mut(){
-            if self.ingress_sack_union && let Some(merged)=union_sack_ack(last,bytes){
-                *last=merged;self.stats.ingress_sack_superseded+=1;return;
+            if self.ingress_sack_union {
+                if self.ingress_sack_inplace {
+                    if union_sack_ack_inplace(last,bytes) {
+                        self.stats.ingress_sack_inplace+=1;
+                        self.stats.ingress_sack_superseded+=1;
+                        return;
+                    }
+                } else if let Some(merged)=union_sack_ack(last,bytes){
+                    *last=merged;self.stats.ingress_sack_superseded+=1;return;
+                }
             }
             if self.ingress_sack_coalesce && extending_sack_ack(last,bytes){
                 last.clear();last.extend_from_slice(bytes);self.stats.ingress_sack_superseded+=1;return;
@@ -527,8 +590,9 @@ impl LinuxTcpTx {
                         #[cfg(feature = "repair-fec-experiment")]
                         crate::rx_trace::event('S', 0, n, self.pending.len());
                         for _ in 0..n {
-                            let (_, due) = self.pending.pop_front().unwrap();
+                            let (bytes, due) = self.pending.pop_front().unwrap();
                             self.stats.timed_segments += u64::from(due.is_some());
+                            self.recycle_deferred(bytes,due);
                         }
                         if n < count { return false; }
                         continue;
@@ -547,6 +611,7 @@ impl LinuxTcpTx {
                 return false;
             }
             self.stats.deferred_sent += self.stats.accepted_segments - accepted;
+            self.recycle_deferred(bytes,due);
         }
         true
     }
@@ -1069,8 +1134,11 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         Ok(Self {
             fd,
             tx: LinuxTcpTx {
+                ingress_ack_span_recv: std::env::var("QTCP_LAB_ACK_SPAN_RECV_BATCH").as_deref()==Ok("1"),
                 ingress_sack_coalesce: std::env::var("QTCP_LAB_INGRESS_SACK_COALESCE").as_deref()==Ok("1"),
                 ingress_sack_union: std::env::var("QTCP_LAB_INGRESS_SACK_UNION").as_deref()==Ok("1"),
+                ingress_sack_inplace: std::env::var("QTCP_LAB_SACK_INPLACE").as_deref()==Ok("1"),
+                small_deferred_pool: std::env::var("QTCP_LAB_SMALL_DEFER_POOL").as_deref()==Ok("1"),
                 unconnected: peer.is_none(),
                 stats: LinuxTcpTxStats {
                     software_batching: cfg!(all(
@@ -1601,11 +1669,20 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                 return None;
             }
             inspected += 1;
-            // Do not wait for new RX work while an already generated ACK is queued.
-            if self.tx.ingress_ack_batch && self.rx_batch.next == self.rx_batch.count {
+            // Experiment: span consecutive immediately-ready recvmmsg batches
+            // within the *same* caller-owned ACK scope. No extra wait, timer,
+            // or packet limit: flush at TX_BATCH, control traffic, empty RX,
+            // or scope end (cooperative poll yields).
+            if self.tx.ingress_ack_batch && !self.tx.ingress_ack_span_recv
+                && self.rx_batch.next == self.rx_batch.count {
                 self.tx.flush_pending(self.fd.as_raw_fd());
             }
-            let (start, n) = self.rx_batch.advance(fd)?;
+            let Some((start,n))=self.rx_batch.advance(fd) else {
+                if self.tx.ingress_ack_batch && self.tx.ingress_ack_span_recv {
+                    self.tx.flush_pending(self.fd.as_raw_fd());
+                }
+                return None;
+            };
             let record = &mut self.rx_batch.records[start..start + n];
             if self.rx.is_none() {
                 if Self::accepts(self.local, self.peer, self.ports, record) && (!self.local.is_unspecified() || packet_tuple(record).is_some_and(|(_,dst,_)| self.local_addresses.contains(&dst))) {
@@ -1831,6 +1908,25 @@ mod tx_tests {
     }
 
     #[test]
+    fn small_deferred_pool_reuses_only_accepted_buffers() {
+        let mut tx=LinuxTcpTx{small_deferred_pool:true,..Default::default()};
+        let a=pure_v4_ack(10,0x10);
+        tx.defer(&a,None);
+        let (bytes,due)=tx.pending.pop_front().unwrap();
+        let ptr=bytes.as_ptr();
+        tx.recycle_deferred(bytes,due);
+        let b=pure_v4_ack(20,0x10);
+        tx.defer(&b,None);
+        assert_eq!(tx.pending[0].0,b);
+        assert_eq!(tx.pending[0].0.as_ptr(),ptr);
+        assert_eq!(tx.stats.small_deferred_reused,1);
+        assert!(tx.recycled_small.is_empty());
+        tx.recycle_deferred(vec![0;1400],None);
+        tx.recycle_deferred(vec![0;40],Some(1));
+        assert!(tx.recycled_small.is_empty());
+    }
+
+    #[test]
     fn sack_union_matches_byte_receipt_oracle_and_ipv6_checksum() {
         fn runs(mask:u8)->Vec<(u32,u32)>{
             let mut out=Vec::new();let mut i=0u32;
@@ -1865,6 +1961,12 @@ mod tx_tests {
                     if runs(new).len()>3{continue;}
                     let b=packet(new,cum,v6);
                     let result=union_sack_ack(&a,&b);
+                    let mut in_place=Vec::with_capacity(88);
+                    in_place.extend_from_slice(&a);
+                    let ptr=in_place.as_ptr();
+                    assert_eq!(union_sack_ack_inplace(&mut in_place,&b),result.is_some());
+                    assert_eq!(in_place.as_ptr(),ptr);
+                    assert_eq!(&in_place,result.as_ref().unwrap_or(&a));
                     let union=old|new;let expected=union!=old && runs(union).len()<=3;
                     assert_eq!(result.is_some(),expected,"old={old:#x} new={new:#x}");
                     let Some(p)=result else{continue;};
@@ -1931,6 +2033,30 @@ mod tx_tests {
         dev.end_ingress_ack_syscall_batch();
         assert!(!dev.tx.ingress_ack_batch);
         assert_eq!(dev.tx.stats.dropped_segments,0);
+
+        // Exercise two distinct nonblocking receive syscalls. A waiting
+        // ACK stays in the current scope while work is ready, then flushes
+        // immediately when no further incoming packet is ready.
+        dev.tx.ingress_ack_span_recv=true;
+        dev.begin_ingress_ack_syscall_batch();
+        let mut incoming=pure_v4_ack(8,0x10);
+        incoming[12..20].copy_from_slice(&[192,0,2,2,192,0,2,1]);
+        incoming[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        incoming[22..24].copy_from_slice(&443u16.to_be_bytes());
+        for n in [6,7] {
+            let ack=pure_v4_ack(n,0x10);
+            LinuxTcpDevice::<1500>::outbound_for(fd,&mut dev.tx,true).consume(40,|b|b.copy_from_slice(&ack));
+            assert_eq!(unsafe{libc::send(dst.as_raw_fd(),incoming.as_ptr().cast(),incoming.len(),0)},40);
+            assert!(dev.receive(Instant::ZERO).is_some());
+            assert_eq!(dev.tx.pending.len(),(n-5) as usize);
+        }
+        assert!(dev.receive(Instant::ZERO).is_none());
+        assert!(dev.tx.pending.is_empty());
+        for expected in [6,7] {
+            assert_eq!(unsafe{libc::recv(dst.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len(),0)},40);
+            assert_eq!(&buf[..40],&pure_v4_ack(expected,0x10));
+        }
+        dev.end_ingress_ack_syscall_batch();
     }
 
     #[cfg(feature = "repair-fec-experiment")]
