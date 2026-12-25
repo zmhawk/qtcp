@@ -11159,6 +11159,8 @@ mod test {
             s.local_seq_no = base;
             s.remote_last_seq = base;
             s.remote_win_len = 6;
+            s.remote_has_sack = true;
+            s.set_lab_board(true);
             s.send_slice(b"abcdef").unwrap();
             recv!(s, [TcpRepr {
                 seq_number: base, ack_number: Some(REMOTE_SEQ + 1),
@@ -11173,6 +11175,7 @@ mod test {
             let prev_ack = s.local_rx_last_ack;
             let prev_win = s.remote_win_len;
             let prev_cursor = s.remote_last_seq;
+            let prev_board = (s.lab_board.ack, s.lab_board.len);
             send(&mut s, Instant::from_millis(3), &TcpRepr {
                 seq_number: REMOTE_SEQ + 1, ack_number: Some(base),
                 payload: b"fresh", window_len: 1,
@@ -11183,6 +11186,7 @@ mod test {
             assert_eq!(s.remote_last_seq, prev_cursor);
             assert_eq!(s.local_rx_last_ack, prev_ack);
             assert_eq!(s.remote_win_len, prev_win);
+            assert_eq!((s.lab_board.ack, s.lab_board.len), prev_board);
             assert_eq!(s.send_queue(), 3);
             let mut data = [0; 5];
             assert_eq!(s.recv_slice(&mut data), Ok(5));
