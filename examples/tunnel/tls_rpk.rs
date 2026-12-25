@@ -2,7 +2,7 @@
 //! Pins authorize identities; rustls verifies the signed handshake transcript.
 use super::{key, Error, TlsConfig};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
-use ring::{digest, rand::SystemRandom, signature::Ed25519KeyPair};
+use ring::{digest, rand::{SecureRandom, SystemRandom}, signature::Ed25519KeyPair};
 use rustls::{
     client::{danger::{ServerCertVerified, ServerCertVerifier, HandshakeSignatureValid}, AlwaysResolvesClientRawPublicKeys, Resumption},
     crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms},
@@ -12,7 +12,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme,
 };
 use serde::{Deserialize, Deserializer};
-use std::{collections::BTreeSet, fmt, fs::{File, OpenOptions}, io::{BufReader, Write}, os::unix::fs::OpenOptionsExt, sync::Arc};
+use std::{collections::BTreeSet, fmt, fs::{self, File, OpenOptions}, io::{self, BufReader, Write}, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc};
 
 /// Standard SHA-256 base64 fingerprint of the DER-encoded SubjectPublicKeyInfo.
 /// This is not the fingerprint of an X.509 certificate or SSH wire-format blob.
@@ -68,13 +68,49 @@ pub fn generate_key(path:&str)->Result<Fingerprint,Error>{
     let signing=provider().key_provider.load_private_key(
         rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()).into())?;
     let fp=Fingerprint::from_spki(signing.public_key().ok_or("Ed25519 SPKI unavailable")?.as_ref());
-    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    writeln!(file,"-----BEGIN PRIVATE KEY-----")?;
-    let pem=base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
-    for chunk in pem.as_bytes().chunks(64){file.write_all(chunk)?;file.write_all(b"\n")?;}
-    writeln!(file,"-----END PRIVATE KEY-----")?;
-    file.sync_all()?;
+    // Publish the fully written key atomically, without replacement.
+    // Parallel starts either publish their own identity or load the winner;
+    // readers never see a partially written PEM at the identity path.
+    let path = Path::new(path);
+    let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut nonce = [0u8;16];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| "key filename generation failed")?;
+    let temp = directory.join(format!(".qtcp-key-{:032x}.tmp", u128::from_ne_bytes(nonce)));
+    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let result = (|| -> Result<(), Error> {
+        writeln!(file,"-----BEGIN PRIVATE KEY-----")?;
+        let pem=base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
+        for chunk in pem.as_bytes().chunks(64){file.write_all(chunk)?;file.write_all(b"\n")?;}
+        writeln!(file,"-----END PRIVATE KEY-----")?;
+        file.sync_all()?;
+        fs::hard_link(&temp,path)?;
+        Ok(())
+    })();
+    // Remove only our own temporary file. A crash before publication never
+    // leaves an incomplete identity at the configured path.
+    let cleanup=fs::remove_file(&temp);
+    result?;
+    cleanup?;
+    File::open(directory)?.sync_all()?;
     Ok(fp)
+}
+
+/// On first start generate an identity. Never replace a pre-existing key,
+/// including unreadable or corrupt files. Explicit keygen remains available.
+pub(crate) fn ensure_key(path: &str) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Ok(()), // actual key decoding will fail closed if invalid
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    match generate_key(path) {
+        Ok(fp) => { eprintln!("Generated qtcp identity {path}: {fp}"); Ok(()) }
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind()==io::ErrorKind::AlreadyExists) => {
+            // Another concurrent start won the atomic publication.
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug)]
@@ -165,6 +201,22 @@ pub(crate) fn accept(path:&str,pins:BTreeSet<Fingerprint>,h2:bool)->Result<TlsCo
 }
 
 #[cfg(test)]
+pub(crate) struct TestDir(pub std::path::PathBuf);
+#[cfg(test)]
+impl TestDir {
+    pub fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let path=std::env::temp_dir().join(format!("qtcp-identity-test-{:032x}",rand::random::<u128>()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -184,6 +236,32 @@ mod tests {
             tokio::join!(tokio_rustls::TlsConnector::from(Arc::new(c)).connect(ServerName::try_from("qtcp.invalid").unwrap(),a),
                 tokio_rustls::TlsAcceptor::from(Arc::new(s)).accept(b))
         }).await.expect("TLS handshake stalled")
+    }
+
+    #[test]
+    fn initial_key_generation_is_persistent_atomic_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir=TestDir::new();
+        let path=dir.0.join("qtcp.key");
+        let key=path.to_str().unwrap();
+        std::thread::scope(|scope| {
+            let handles: Vec<_>=(0..8).map(|_|scope.spawn(|| {
+                ensure_key(key).unwrap();
+                fingerprint_file(key).unwrap()
+            })).collect();
+            let pins: Vec<_>=handles.into_iter().map(|h|h.join().unwrap()).collect();
+            assert!(pins.iter().all(|fp|*fp==pins[0]));
+        });
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777,0o600);
+        let pin=fingerprint_file(key).unwrap();
+        ensure_key(key).unwrap();
+        assert_eq!(fingerprint_file(key).unwrap(),pin);
+        assert!(generate_key(key).is_err());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(),1);
+        fs::write(&path,b"invalid key").unwrap();
+        ensure_key(key).unwrap();
+        assert!(fingerprint_file(key).is_err());
+        assert_eq!(fs::read(&path).unwrap(),b"invalid key");
     }
 
     #[test]

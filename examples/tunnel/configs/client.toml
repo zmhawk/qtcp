@@ -29,7 +29,7 @@ port = 41000       # 必填远端 qtcp 端口
 
 [peers.aws.tls]
 server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替换为 AWS 实际公钥指纹
-key = "client-nas.key" # 本机私钥；将公钥指纹配置给服务器
+# key = "qtcp.key" # 默认自动生成并复用配置目录的 qtcp.key，可选覆盖
 # enabled = true              # TCP 和 H2 均默认 TLS 1.3
 
 # 远端级调优，例如指定固定的有效实收目标。
@@ -56,7 +56,7 @@ port = 41000
 
 [peers.gcp.tls]
 server_fingerprint = "SHA256:BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ" # 替换为 GCP 实际公钥指纹
-key = "client-nas.key"
+# key = "qtcp.key" # 默认复用同一身份
 
 # 在本机发布一个服务，并显式指定要主动发布到的 peers。
 [services.web]

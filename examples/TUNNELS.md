@@ -19,21 +19,14 @@ cargo build --release --example qtcp_tunnel --features phy-linux-tcp,repair-fec
 
 Linux musl 版使用 jemalloc，需要 GNU make 和目标平台的 C 工具链。
 
-只需两份完整注释模板：[server.toml](tunnel/configs/server.toml) 和 [client.toml](tunnel/configs/client.toml)。在服务端和客户端分别生成各自私钥，命令会输出对应公钥指纹：
-
-```sh
-# 服务端
-./qtcp_tunnel keygen server.key
-# 客户端
-./qtcp_tunnel keygen client.key
-```
-
-交换公钥指纹（不交换私钥），填写模板对应的 `fingerprint` 和 `server_fingerprint`，然后配置网络地址、业务端口及 FEC 密钥并启动：
+只需两份完整注释模板：[server.toml](tunnel/configs/server.toml) 和 [client.toml](tunnel/configs/client.toml)。在各机器启动对应配置：
 
 ```sh
 sudo ./qtcp_tunnel -c server.toml
 sudo ./qtcp_tunnel -c client.toml
 ```
+
+首次启动自动在配置文件同目录生成 Ed25519 私钥 `qtcp.key`（权限 0600），输出本机公钥指纹。以后启动复用该身份，同一配置目录内的多个 peer 和 listen 默认共享。交换指纹（不交换私钥），填写模板对应的 `fingerprint` 和 `server_fingerprint` 后再次启动。缺少或错误的对端指纹不会自动信任；需要提前生成也可使用 `qtcp_tunnel keygen qtcp.key`，查看已有身份用 `qtcp_tunnel fingerprint qtcp.key`。
 
 先用 `openssl rand -hex 32` 生成一个密钥，安全地配置在双方的 `[defaults]` 或对应入口/peer 的 `fec_key`。不要提交密钥到版本库。FEC 密钥用于恢复数据的认证，不替代 TLS 或访问控制。
 
@@ -63,9 +56,6 @@ sudo ./qtcp_tunnel -c client.toml
 protocol = "h2"
 port = 41000
 
-[listen.tls]
-key = "server.key"
-
 [services.web]
 target = "127.0.0.1:8080"
 
@@ -84,7 +74,6 @@ port = 41000
 
 [peers.primary.tls]
 server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替换为服务端实际指纹
-key = "client.key"
 
 [forwards.primary_web]
 peer = "primary"
@@ -122,7 +111,7 @@ TCP 维持待用 qtcp/TLS 连接；H2 在已有会话上维持待用 CONNECT 流
 
 默认使用 TLS 1.3 Raw Public Key（RFC 7250）双向认证，无需 CA 或 X.509 证书。双方预先信任对端公钥的 SHA-256 指纹（对 DER SubjectPublicKeyInfo 计算，格式 `SHA256:<无填充 Base64>`），TLS 握手验证私钥持有证明，不使用域名、来源 IP 或首次连接自动信任。需要查看已有 PEM 私钥或公钥的指纹时，运行 `qtcp_tunnel fingerprint key.pem`。
 
-服务端 `[clients.NAME].fingerprint` 绑定客户端身份与授权服务；客户端 `[peers.NAME.tls].server_fingerprint` 固定服务端公钥。重复公钥身份、未知公钥、错误私钥和越权服务均拒绝；空 `[clients]` 拒绝所有客户端。更换私钥时须同步更新对端指纹。私钥路径相对配置文件，也支持绝对路径；私钥和 FEC 密钥不得提交版本库。
+服务端 `[clients.NAME].fingerprint` 绑定客户端身份与授权服务；客户端 `[peers.NAME.tls].server_fingerprint` 固定服务端公钥。重复公钥身份、未知公钥、错误私钥和越权服务均拒绝；空 `[clients]` 拒绝所有客户端。更换私钥时须同步更新对端指纹。默认私钥为配置文件同目录的 `qtcp.key`，可用 `tls.key` 指定其他相对或绝对路径；缺失时自动生成，已有损坏或不可读密钥不会被覆盖。私钥和 FEC 密钥不得提交版本库。
 
 既有显式 CA/证书配置仍可使用 X.509 TLS；两种认证方式不能混配，也不会自动回退。固定目标可在受信网络显式设置 `tls.enabled = false` 关闭 TLS；任意目标和反向注册必须双向认证。
 

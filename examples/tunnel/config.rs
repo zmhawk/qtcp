@@ -189,7 +189,11 @@ impl TlsSpec {
             if self.ca.is_some() || self.server_name.is_some() || self.cert.is_some() || self.client_ca.is_some() {
                 return Err("raw public key TLS cannot mix CA/cert/server_name fields with fingerprint mode".into());
             }
-            let private_key=certificate_path(base,self.key.as_ref(),"key")?;
+            let default_key=PathBuf::from("qtcp.key");
+            let private_key=certificate_path(base,Some(self.key.as_ref().unwrap_or(&default_key)),"key")?;
+            // Bootstrap local identity even if the remote pin is not yet
+            // configured; missing trust still prevents any network setup.
+            tls_config::rpk::ensure_key(&private_key)?;
             return match mode {
                 Mode::Dial=>tls_config::rpk::dial(&private_key,self.server_fingerprint.ok_or("tls.server_fingerprint is required")?,protocol==Protocol::H2),
                 Mode::Accept=>{
@@ -569,7 +573,7 @@ mod tests {
         for peer in client.peers.values() {
             assert!(nas.fingerprint.is_some());
             assert!(peer.tls.as_ref().unwrap().server_fingerprint.is_some());
-            assert!(peer.tls.as_ref().unwrap().key.is_some());
+            assert!(peer.tls.as_ref().unwrap().key.is_none());
         }
         for forward in client.forwards.values() {
             assert!(nas.services.contains(&forward.service));
@@ -876,7 +880,7 @@ services=["web"]
         let config = endpoint(server, "listen");
         assert!(config.validate().is_ok());
         assert!(config.clients.is_some());
-        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::Tcp, true,None).is_err());
+        assert!(TlsSpec::default().build(&tls_config::rpk::TestDir::new().0, Mode::Accept, Protocol::Tcp, true,None).is_err());
         let unknown = endpoint(&server.replace(r#"["web"]"#, r#"["unknown"]"#), "listen");
         assert!(unknown.validate().is_err());
         assert!(root("[clients.a]\ncert='client.pem'").partition().is_err());
@@ -947,9 +951,38 @@ dynamic=true
     }
 
     #[test]
+    fn raw_tls_default_identity_is_shared_and_missing_peer_pin_fails_closed() {
+        use tls_config::rpk::{TestDir, fingerprint_file};
+        let dir=TestDir::new();
+        let base=&dir.0;
+        let path=base.join("qtcp.key");
+        let key=path.to_str().unwrap();
+        assert!(TlsSpec::default().build(base,Mode::Dial,Protocol::Tcp,false,None).is_err());
+        let fp=fingerprint_file(key).unwrap();
+        let spec:TlsSpec=toml::from_str(&format!("server_fingerprint='{fp}'")).unwrap();
+        for protocol in [Protocol::Tcp,Protocol::H2] {
+            assert!(matches!(spec.build(base,Mode::Dial,protocol,false,None).unwrap(),TlsConfig::Dial(..)));
+            assert_eq!(fingerprint_file(key).unwrap(),fp);
+        }
+        let override_spec:TlsSpec=toml::from_str(&format!("server_fingerprint='{fp}'\nkey='other.key'")).unwrap();
+        assert!(override_spec.build(base,Mode::Dial,Protocol::Tcp,false,None).is_ok());
+        let other=fingerprint_file(base.join("other.key").to_str().unwrap()).unwrap();
+        assert_ne!(other,fp);
+        assert_eq!(fingerprint_file(key).unwrap(),fp);
+        // Explicit plaintext or legacy X.509 never creates an RPK identity.
+        let empty=TestDir::new();
+        let disabled:TlsSpec=toml::from_str("enabled=false").unwrap();
+        assert!(matches!(disabled.build(&empty.0,Mode::Dial,Protocol::Tcp,false,None).unwrap(),TlsConfig::Plain));
+        assert!(!empty.0.join("qtcp.key").exists());
+        let legacy:TlsSpec=toml::from_str("ca='missing.pem'\nserver_name='example.invalid'").unwrap();
+        assert!(legacy.build(&empty.0,Mode::Dial,Protocol::Tcp,false,None).is_err());
+        assert!(!empty.0.join("qtcp.key").exists());
+    }
+
+    #[test]
     fn tcp_tls_defaults_to_enabled_and_plaintext_requires_explicit_opt_out() {
         for mode in [Mode::Accept,Mode::Dial] {
-            assert!(TlsSpec::default().build(Path::new("."), mode, Protocol::Tcp, false,None).is_err());
+            assert!(TlsSpec::default().build(&tls_config::rpk::TestDir::new().0, mode, Protocol::Tcp, false,None).is_err());
             assert!(matches!(TlsSpec{enabled:Some(false),..Default::default()}.build(Path::new("."), mode, Protocol::Tcp, false,None).unwrap(),TlsConfig::Plain));
         }
         assert!(TlsConfig::parse(true,&[],false).is_err());
@@ -986,7 +1019,7 @@ listen="0.0.0.0:1080"
 dynamic=true
 "#, "peers.main");
         assert!(client.validate().is_ok());
-        assert!(TlsSpec::default().build(Path::new("."), Mode::Dial, Protocol::H2, true,None).is_err());
+        assert!(TlsSpec::default().build(&tls_config::rpk::TestDir::new().0, Mode::Dial, Protocol::H2, true,None).is_err());
         let peer = endpoint(r#"
 [listen]
 protocol="h2"
@@ -996,6 +1029,6 @@ dynamic=true
 target="127.0.0.1:8080"
 "#, "listen");
         assert!(peer.validate().is_err());
-        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::H2, true,None).is_err());
+        assert!(TlsSpec::default().build(&tls_config::rpk::TestDir::new().0, Mode::Accept, Protocol::H2, true,None).is_err());
     }
 }

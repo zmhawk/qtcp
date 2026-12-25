@@ -42,7 +42,7 @@ port = 41000    # 必填；对端 peers.port 必须与此一致
 
 # TCP 和 H2 均默认 TLS 1.3。反向注册和任意 TCP 目标要求 mTLS。
 [listen.tls]
-key = "server.key"          # 本机私钥（qtcp_tunnel keygen server.key）
+# key = "qtcp.key"          # 默认自动生成并复用配置目录的 qtcp.key，可选覆盖
 # enabled = true             # 仅可信固定映射才允许关闭 TLS；mTLS 时不能关闭
 
 # 客户端身份由公钥指纹固定信任；替换下方示例为客户端实际指纹。
