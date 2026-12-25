@@ -182,6 +182,13 @@ fn choose_plan_internal(
     parity_wire_bytes: Option<usize>,
     budget: Budget,
 ) -> Result<Plan, InvalidInput> {
+    choose_plan_with_row_cost(loss,goals,source_wire_bytes,
+        parity_wire_bytes.map(|wire_bytes|wire::fragments::RowCost{wire_bytes,packets:1}),budget)
+}
+fn choose_plan_with_row_cost(
+    loss:f64,goals:Goals,source_wire_bytes:&[usize],
+    parity:Option<wire::fragments::RowCost>,budget:Budget,
+)->Result<Plan,InvalidInput>{
     let k = source_wire_bytes.len();
     if !loss.is_finite()
         || !(0.0..=1.0).contains(&loss)
@@ -191,7 +198,7 @@ fn choose_plan_internal(
         || !(0.0 < goals.head_failure && goals.head_failure <= 1.)
         || k == 0
         || k > 255
-        || parity_wire_bytes == Some(0)
+        || parity.is_some_and(|r|r.wire_bytes==0||r.packets==0)
         || source_wire_bytes.contains(&0)
     {
         return Err(InvalidInput);
@@ -273,14 +280,17 @@ fn choose_plan_internal(
     // Classical GF8, optionally with an extra copy of the urgent head.
     // With k=1 parity is just a copy; avoid creating a FEC group.
     if k >= 2
-        && let Some(parity_wire_bytes) = parity_wire_bytes
+        && let Some(row) = parity
     {
+        let parity_wire_bytes=row.wire_bytes;
+        let parity_loss=row.erasure(loss);
         let mut dist = vec![1.];
         for _ in 0..k - 1 {
             add_trial(&mut dist, loss);
         }
-        for r in 1..=(256 - k).min(usize::from(budget.extra_packets)) {
-            add_trial(&mut dist, loss);
+        for r in 1..=(256 - k).min(usize::from(budget.extra_packets)/row.packets) {
+            add_trial(&mut dist, parity_loss);
+            let physical=r*row.packets;
             let Some(parity_cost) = r.checked_mul(parity_wire_bytes) else {
                 break;
             };
@@ -291,7 +301,7 @@ fn choose_plan_internal(
             }
             let tail = dist[r + 1..].iter().sum::<f64>();
             let at = dist[r];
-            for h in 0..=usize::from(budget.extra_packets).saturating_sub(r) {
+            for h in 0..=usize::from(budget.extra_packets).saturating_sub(physical) {
                 let Some(bytes) = h
                     .checked_mul(head_cost)
                     .and_then(|n| n.checked_add(parity_cost))
@@ -316,7 +326,7 @@ fn choose_plan_internal(
                             parity: r as u16,
                             head: h as u16,
                         },
-                        packets: (r + h) as u16,
+                        packets: (physical + h) as u16,
                         bytes,
                         group,
                         head,
@@ -361,6 +371,29 @@ fn choose_plan_internal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fragmented_parity_probability_matches_exhaustive_physical_erasures(){
+        // Isolate a two-part parity row. A logical row is absent if either
+        // independently erased physical part is absent.
+        let p=0.1;let goals=Goals::from_group_success(0.95).unwrap();
+        let row=crate::wire::fragments::RowCost{wire_bytes:200,packets:2};
+        let plan=super::choose_plan_with_row_cost(p,goals,&[1000;2],Some(row),Budget{extra_wire_bytes:4000,extra_packets:4}).unwrap();
+        if let Redundancy::ClassicGf8{parity,head_copies}=plan.redundancy {
+            assert_eq!(plan.extra_packets,2*parity+head_copies);
+            let n=2+2*usize::from(parity)+usize::from(head_copies);
+            let mut group=0.;let mut head=0.;
+            for mask in 0u32..(1<<n){
+                let misses=mask.count_ones();let prob=p.powi(misses as i32)*(1.-p).powi(n as i32-misses as i32);
+                let first=(mask&1)!=0 && (0..head_copies).all(|i|mask&(1<<(2+i))!=0);
+                let second=mask&2!=0;
+                let present=(0..parity).filter(|&i|mask&(3<<(2+head_copies+2*i))==0).count();
+                if usize::from(first)+usize::from(second)>present{group+=prob;if first{head+=prob;}}
+            }
+            assert!((group-plan.group_failure).abs()<1e-10);
+            assert!((head-plan.head_failure).abs()<1e-10);
+        }
+        else {panic!("fixture should prefer FEC")}
+    }
     use super::*;
     fn budget(n: u16) -> Budget {
         Budget {

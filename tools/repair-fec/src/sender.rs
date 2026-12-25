@@ -3,7 +3,7 @@
 //! does not change TCP loss marks, timer, pacing, or normal retry eligibility.
 use crate::{
     Budget, Goals, InvalidInput, Plan, Redundancy,
-    wire::{EncoderCache, WireError, encode_group, encode_group_cached, plan_wire},
+    wire::{EncoderCache, WireError, encode_group, encode_group_cached, encode_group_compact_cached, fragments, plan_wire},
 };
 use std::collections::VecDeque;
 
@@ -149,7 +149,7 @@ impl Batch {
             parity_outer_bytes,
             budget,
         )?;
-        self.prepare_planned(plan, max_wire, parity_outer_bytes, None)
+        self.prepare_planned(plan, max_wire, parity_outer_bytes, None, false)
     }
 
     // Caller supplies the plan for this exact sorted source geometry.
@@ -159,6 +159,7 @@ impl Batch {
         max_wire: usize,
         parity_outer_bytes: usize,
         cache: Option<&mut EncoderCache>,
+        compact: bool,
     ) -> Result<(Plan, Vec<Extra>), PrepareError> {
         let mut extra = Vec::new();
         let mut copy = |s: &SentRepair, n: u16| {
@@ -187,6 +188,7 @@ impl Batch {
                     .map(|s| (s.offset, s.payload.as_slice()))
                     .collect();
                 let frames = match cache {
+                    Some(cache) if compact=>encode_group_compact_cached(cache,self.id,&refs,*parity as u8,u16::MAX as usize),
                     Some(cache) => encode_group_cached(
                         cache,
                         self.id,
@@ -199,12 +201,17 @@ impl Batch {
                     }
                 }?;
                 for frame in frames {
-                    let wire_bytes = frame.len() + parity_outer_bytes;
+                    let wire_bytes = if compact {
+                        fragments::cost(frame.len(),max_wire,parity_outer_bytes).ok_or(WireError::Mtu)?.wire_bytes
+                    }else{frame.len()+parity_outer_bytes};
                     extra.push(Extra::Parity { frame, wire_bytes });
                 }
             }
         }
-        debug_assert_eq!(extra.len(), usize::from(plan.extra_packets));
+        debug_assert_eq!(extra.iter().map(|e|match e{
+            Extra::Parity{frame,..} if compact=>fragments::cost(frame.len(),max_wire,parity_outer_bytes).unwrap().packets,
+            _=>1,
+        }).sum::<usize>(),usize::from(plan.extra_packets));
         debug_assert_eq!(
             extra.iter().map(Extra::wire_bytes).sum::<usize>(),
             plan.extra_wire_bytes

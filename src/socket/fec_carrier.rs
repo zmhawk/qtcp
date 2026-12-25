@@ -10,7 +10,7 @@ use qtcp_repair_fec_experiment::{
         Extra,
         sliding::{Prepared, SlidingConfig},
     },
-    wire::sliding::{Limits, OnlineReceiver, SourceLookup},
+    wire::{fragments,sliding::{Limits, OnlineReceiver, SourceLookup}},
 };
 use ring::hmac;
 const TAG: usize = 32;
@@ -29,6 +29,8 @@ pub(super) struct Pending {
     index: Option<u8>,
     generation: u64,
     prepared_at: Instant,
+    part_offset: usize,
+    mtu: usize,
 }
 #[derive(Clone, Copy)]
 enum Retry {
@@ -181,6 +183,7 @@ pub(super) struct Carrier {
     rx_read: u64,
     rx: OnlineReceiver,
     rx_limits: Limits,
+    fragments: Option<fragments::Reassembly>,
     peeling_rx: bool,
     cache_confirmed_gaps: bool,
     async_rx_jobs: Option<usize>,
@@ -251,6 +254,7 @@ impl Carrier {
             rx_read: 0,
             rx: Self::receiver(Self::default_receiver_limits()),
             rx_limits: Self::default_receiver_limits(),
+            fragments:None,
             peeling_rx: false,
             cache_confirmed_gaps: false,
             async_rx_jobs: None,
@@ -295,6 +299,7 @@ impl Carrier {
         if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);self.rx.set_joint_grace(self.joint_rx_grace_us);self.rx.set_joint_coalesce(self.joint_rx_coalesce);self.rx.set_joint_partial(self.joint_rx_partial);self.rx.set_joint_quiet(self.joint_rx_quiet);}
         if let Some(q)=&mut self.deferred_rx {q.reset();}
         self.pending.clear();
+        if let Some(parts)=&mut self.fragments{parts.clear();}
         self.flight.clear();
         self.flight_bytes = 0;
         self.retry = None;
@@ -353,13 +358,14 @@ impl Carrier {
         let i = match e { Geometry => 1, Mtu => 2, Malformed => 3, Conflict => 4, Integrity => 5, Codec(_) => 6 };
         self.rx_errors[i] += 1;
     }
-    fn queue(&mut self, p: Prepared, now: Instant) {
+    fn queue(&mut self, p: Prepared, now: Instant, mtu:usize) {
         for (extra, index) in p.packets.into_iter().zip(p.indices) {
             self.pending.push_back(Pending {
                 extra,
                 index,
                 generation: p.generation,
                 prepared_at: now,
+                part_offset:0,mtu,
             });
         }
     }
@@ -370,6 +376,7 @@ pub(super) struct Outgoing {
     pub(super) seq: TcpSeqNumber,
     pub(super) parity: bool,
     pub(super) wire_bytes: usize,
+    next_part: Option<usize>,
 }
 impl Socket<'_> {
     /// Both lab endpoints must explicitly enable the same key. `loss` is a
@@ -384,6 +391,19 @@ impl Socket<'_> {
         }
         self.fec_carrier = Some(Box::new(Carrier::new(&key, loss)));
         true
+    }
+    /// The experiment uses normal TCP MSS; only optional parity frames
+    /// are compressed and, if needed, split across authenticated packets.
+    pub fn set_lab_fec_compact_rows(&mut self)->bool{
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        let Some(rolling)=self.fec_send.as_mut().and_then(|f|f.rolling.as_mut())else{return false;};
+        if !rolling.enable_compact_rows(){return false;}
+        c.fragments=Some(fragments::Reassembly::new(c.rx_limits.max_groups,c.rx_limits.ttl_ticks,c.rx_limits.max_frame));
+        true
+    }
+    pub fn lab_fec_fragment_stats(&self)->Option<[u64;6]>{
+        self.fec_carrier.as_ref()?.fragments.as_ref().map(|q|q.stats())
     }
     /// Order: not due, storage, pacing, ordinary repair, ACK/control,
     /// flight credit, idle backoff, no plan, ready to emit.
@@ -535,6 +555,7 @@ impl Socket<'_> {
         let Some(c) = self.fec_carrier.as_mut() else { return false; };
         c.rx_limits = Limits { max_groups, max_sources, ttl_ticks: ttl_us, ..Carrier::default_receiver_limits() };
         c.rx = Carrier::receiver(c.rx_limits);
+        if c.fragments.is_some(){c.fragments=Some(fragments::Reassembly::new(max_groups,ttl_us,c.rx_limits.max_frame));}
         if c.peeling_rx {c.rx.enable_peeling();}
         if let Some(jobs)=c.async_rx_jobs {if !c.rx.enable_async_peeling(jobs){return false;}}
         if c.retain_evicted_peel && !c.rx.retain_evicted_peel_results(){return false;}
@@ -704,7 +725,8 @@ impl Socket<'_> {
         self.fec_send.as_ref().map(|s| s.batches.stats())
     }
     pub(super) fn fec_mss(&self, mtu: usize, ip_header: usize) -> Option<usize> {
-        self.fec_carrier.as_ref()?;
+        let c=self.fec_carrier.as_ref()?;
+        if c.fragments.is_some(){return None;}
         let f = self.fec_send.as_ref()?.rolling.as_ref()?;
         qtcp_repair_fec_experiment::wire::max_source_payload(
             f.config().window_sources,
@@ -724,6 +746,15 @@ impl Socket<'_> {
         let mut c = self.fec_carrier.take()?;
         let result = (|| {
             let Some(frame) = c.verify(repr.payload) else { c.rx_errors[0] += 1; return None; };
+            let assembled;
+            let frame=if frame.first()==Some(&fragments::VERSION){
+                let q=c.fragments.as_mut()?;
+                match q.accept(cx.now().total_micros().max(0) as u64,frame){
+                    Ok(Some(v))=>{assembled=v;&assembled[..]},
+                    Ok(None)=>return None,
+                    Err(e)=>{c.note_rx_error(e);return None;}
+                }
+            }else{frame};
             if let Some(q)=&mut c.deferred_rx { q.enqueue(cx.now(),frame); return None; }
             let mut admitted=self.fec_decode_frame(&mut c,cx.now(),ip,repr,frame).unwrap_or(false);
             admitted |= self.fec_drain_ready(&mut c,cx.now(),ip,repr);
@@ -978,7 +1009,7 @@ impl Socket<'_> {
             });
             if let Some(p) = prep {
                 let c = self.fec_carrier.as_mut().unwrap();
-                c.queue(p, now);
+                c.queue(p, now,cx.ip_mtu());
                 // An empty advance consumed a batch. Let the next batch run.
                 // Only an unchanged idle tail needs a guard against spinning.
                 if idle && c.pending.is_empty() {
@@ -995,19 +1026,33 @@ impl Socket<'_> {
         while let Some(p) = c.pending.front() {
             let out = match &p.extra {
                 Extra::Parity { frame, wire_bytes } => {
-                    if *wire_bytes > credit {
+                    let (physical,next_part,physical_wire)=if c.fragments.is_some(){
+                        // The whole row was budgeted at its original MTU.
+                        // A mid-row PMTU change abandons optional parity
+                        // rather than producing an unbudgeted extra packet.
+                        if p.mtu!=cx.ip_mtu(){c.pending.pop_front();continue;}
+                        let outer=ip_header+TCP_HEADER_LEN+TAG;
+                        if fragments::cost(frame.len(),p.mtu,outer).map(|r|r.wire_bytes)!=Some(*wire_bytes){
+                            c.pending.pop_front();continue;
+                        }
+                        let Some((part,next))=fragments::part(frame,p.part_offset,p.mtu,outer)else{c.pending.pop_front();continue;};
+                        let wire=part.len()+outer;
+                        (alloc::borrow::Cow::Owned(part),(next<frame.len()).then_some(next),wire)
+                    }else{(alloc::borrow::Cow::Borrowed(frame.as_slice()),None,*wire_bytes)};
+                    if physical_wire > credit {
                         c.retry = Some(Retry::Credit {
-                            bytes: *wire_bytes,
+                            bytes: physical_wire,
                             until: now + rtt,
                         });
                         return None;
                     }
-                    let payload = c.seal(frame)?;
+                    let payload = c.seal(&physical)?;
                     Some(Outgoing {
                         payload,
                         seq: TcpSeqNumber(self.remote_last_seq.0.wrapping_add(i32::MIN)),
                         parity: true,
-                        wire_bytes: *wire_bytes,
+                        wire_bytes: physical_wire,
+                        next_part,
                     })
                 }
                 Extra::Copy {
@@ -1056,6 +1101,7 @@ impl Socket<'_> {
                         seq,
                         parity: false,
                         wire_bytes,
+                        next_part:None,
                     })
                 }
             };
@@ -1072,7 +1118,7 @@ impl Socket<'_> {
         let Some(c) = self.fec_carrier.as_mut() else {
             return;
         };
-        let Some(p) = c.pending.pop_front() else {
+        let Some(p) = c.pending.front() else {
             return;
         };
         c.flight.push_back((now + rtt, out.wire_bytes));
@@ -1085,6 +1131,14 @@ impl Socket<'_> {
         c.pending_stats[0] += 1;
         c.pending_stats[1] += delay;
         c.pending_stats[2] = c.pending_stats[2].max(delay);
+        if let Some(next)=out.next_part{
+            c.pending.front_mut().unwrap().part_offset=next;
+            // Charge every physical packet, but do not confirm the equation
+            // until its final part has actually reached the device.
+            self.lab_pacer.sent(now,out.wire_bytes,0,self.rtte.srtt,false);
+            return;
+        }
+        let p=c.pending.pop_front().unwrap();
         if crate::rx_trace::fec_rows_enabled() {
             if let (Some((origin, _)), Extra::Parity { frame, .. }) = (c.origin, &p.extra) {
                 crate::rx_trace::fec_row_tx(frame, origin.0 as u32, delay);

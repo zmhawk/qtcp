@@ -1212,6 +1212,7 @@ impl Reactor {
                             eprintln!("FEC-ASYNC {:?}", s.lab_fec_async_stats());
                             eprintln!("FEC-EVICTED-PEEL {:?}", s.lab_fec_evicted_peel_stats());
                             eprintln!("FEC-JOINT {:?}", s.lab_fec_joint_stats());
+                            if let Some(stats)=s.lab_fec_fragment_stats(){eprintln!("FEC-FRAGMENTS {stats:?}");}
                             eprintln!("FEC-JOINT-SEARCH {:?}", s.lab_fec_joint_search_stats());
                             eprintln!("FEC-FIRST-AUDIT {:?}", s.lab_fec_first_audit());
                             eprintln!("FEC-RETIRED-EXPOSURE {:?}", s.lab_fec_retired_exposure());

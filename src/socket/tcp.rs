@@ -15323,6 +15323,70 @@ mod test {
 
     #[cfg(feature = "repair-fec-experiment")]
     #[test]
+    fn compact_parity_parts_preserve_full_mss_and_only_confirm_complete_row() {
+        use qtcp_repair_fec_experiment::sender::{Config,sliding::SlidingConfig};
+        let key=[0x78;32];
+        let config=SlidingConfig{batch:Config{max_sources:2,..Config::default()},
+            window_sources:4,reference_sources:4,independent_batches:false};
+        let start=LOCAL_SEQ+1;let peer=REMOTE_SEQ+1;
+        let ip_header=if cfg!(feature="proto-ipv4"){20}else{40};
+        let make=||{
+            let mut s=socket_established_with_buffer_sizes(8192,8192);
+            s.state=State::Closed;
+            assert!(s.set_lab_fec_carrier(config,key,0.1));
+            assert!(s.fec_mss(s.cx.ip_mtu(),ip_header).is_some());
+            assert!(s.set_lab_fec_compact_rows());
+            assert_eq!(s.fec_mss(s.cx.ip_mtu(),ip_header),None);
+            assert!(s.set_fixed_brutal(100_000_000,SmartBrutalConfig{repair_copies:false,..SmartBrutalConfig::default()}));
+            assert!(s.set_experimental_traditional_sack());
+            s.state=State::Established;
+            s.fec_send.as_mut().unwrap().ack(true,0);
+            s.remote_has_sack=true;
+            s.remote_mss=s.cx.ip_mtu()-ip_header-TCP_HEADER_LEN;
+            s.remote_win_len=8192;
+            s.set_lab_tlp(false);s.set_nagle_enabled(false);s.set_lab_pacing(LabPacing::Disabled);s.rtte.sample(300);
+            s
+        };
+        let mut s=make();let width=s.remote_mss;
+        let mtu=s.cx.ip_mtu();assert!(width>1000);
+        s.fec_carrier.as_mut().unwrap().start(start,peer);
+        let mut r=make();r.local_seq_no=peer;r.remote_last_seq=peer;r.remote_seq_no=start;
+        r.remote_last_ack=Some(start);r.remote_last_win=8192;r.fec_carrier.as_mut().unwrap().start(peer,start);
+        let data:alloc::vec::Vec<u8>=(0..3*width).map(|i|((i*71+i/width*13)%251)as u8).collect();
+        assert_eq!(s.send_slice(&data).unwrap(),data.len());
+        for (i,t) in [1,2,100].into_iter().enumerate(){
+            recv(&mut s,Instant::from_millis(t),|p|assert_eq!(p.unwrap().payload,&data[i*width..(i+1)*width]));
+        }
+        send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start),window_len:8192,sack_ranges:[Some(((start+2*width).0 as u32,(start+3*width).0 as u32)),None,None],..SEND_TEMPL});
+        for i in 0..2{
+            recv(&mut s,Instant::from_millis(400),|p|assert_eq!(p.unwrap().payload,&data[i*width..(i+1)*width]));
+        }
+        send(&mut r,Instant::from_millis(700),&TcpRepr{seq_number:start+width,ack_number:Some(peer),payload:&data[width..],..SEND_TEMPL});
+        let timer=s.timer;let frontier=s.remote_last_seq;
+        let mut parts=alloc::vec![];let mut seq=TcpSeqNumber(0);
+        for i in 0..2{
+            recv(&mut s,Instant::from_millis(401),|p|{
+                let p=p.unwrap();assert_eq!(p.control,TcpControl::Fec);
+                assert_eq!(p.ack_number,None);assert_eq!(p.segment_len(),0);
+                assert!(p.buffer_len()+ip_header<=mtu);
+                seq=p.seq_number;parts.push(p.payload.to_vec());
+            });
+            assert_eq!(s.fec_send.as_ref().unwrap().rolling.as_ref().unwrap().confirmed_rows(),i);
+        }
+        assert_eq!(s.timer,timer);assert_eq!(s.remote_last_seq,frontier);
+        assert_eq!(s.lab_fec_carrier_stats().unwrap()[0],2);
+        let ctrl=TcpRepr{control:TcpControl::Fec,seq_number:seq,ack_number:None,window_len:0,payload:&parts[1],..SEND_TEMPL};
+        assert!(send(&mut r,Instant::from_millis(701),&ctrl).is_none());
+        assert_eq!(r.recv_queue(),0);
+        let mut bad=parts[0].clone();*bad.last_mut().unwrap()^=1;
+        assert!(send(&mut r,Instant::from_millis(702),&TcpRepr{payload:&bad,..ctrl}).is_none());
+        let ack=send(&mut r,Instant::from_millis(703),&TcpRepr{payload:&parts[0],..ctrl}).unwrap();
+        assert_eq!(ack.ack_number,Some(start+3*width));
+        let mut got=alloc::vec![0;data.len()];assert_eq!(r.recv_slice(&mut got).unwrap(),data.len());assert_eq!(got,data);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
     fn fec_sender_train_split_and_absolute_offset_across_wrap() {
         use qtcp_repair_fec_experiment::sender::{Batcher, Config};
         let mut f = FecSendState {

@@ -150,7 +150,9 @@ impl Tuning {
             None => s.set_smart_brutal(brutal),
         });
         #[cfg(feature = "repair-fec-experiment")]
-        if let Ok(mss) = std::env::var("QTCP_LAB_FEC_MSS") {
+        let compact_rows=key.is_some() && std::env::var("QTCP_LAB_FEC_COMPACT_ROWS").as_deref()==Ok("1");
+        #[cfg(feature = "repair-fec-experiment")]
+        if !compact_rows && let Ok(mss) = std::env::var("QTCP_LAB_FEC_MSS") {
             assert!(s.set_lab_fec_mss_limit(mss.parse().expect("invalid FEC MSS")));
         }
         if self.experimental_traditional_sack {
@@ -162,6 +164,12 @@ impl Tuning {
                     .parse()
                     .expect("invalid FEC loss");
                 let mut config = qtcp_repair_fec_experiment::sender::sliding::SlidingConfig::default();
+                // Two physical parity parts roughly double the optional
+                // dispatch count. The measured hybrid lab profile needs
+                // >32 ready cohorts at gigabit settings (~0.5MiB peak).
+                // Keep the bound configurable and normal retransmit unchanged.
+                if compact_rows {config.batch.max_ready_batches=128;}
+
                 if let Ok(value)=std::env::var("QTCP_LAB_FEC_SUCCESS") {config.batch.repair_success_probability=value.parse().expect("invalid FEC success target");}
                 if let Ok(value)=std::env::var("QTCP_LAB_FEC_WINDOW_SOURCES") {config.window_sources=value.parse().expect("invalid FEC window");}
                 if let Ok(value)=std::env::var("QTCP_LAB_FEC_STRIDE_SOURCES") {config.batch.max_sources=value.parse().expect("invalid FEC stride");}
@@ -175,6 +183,7 @@ impl Tuning {
                 config.independent_batches = std::env::var("QTCP_LAB_FEC_INDEPENDENT_BATCHES").as_deref() == Ok("1");
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 assert!(s.set_lab_fec_carrier(config, key, loss));
+                if compact_rows{assert!(s.set_lab_fec_compact_rows());}
                 if std::env::var("QTCP_LAB_FEC_RAM_HISTORY").as_deref()==Ok("1") {assert!(s.set_lab_fec_ram_history(true));}
                 if std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}
                 if std::env::var("QTCP_LAB_FEC_CONFIRMED_GAP_CACHE").as_deref()==Ok("1") {assert!(s.set_lab_fec_confirmed_gap_cache(true));}

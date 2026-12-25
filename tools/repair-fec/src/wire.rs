@@ -5,6 +5,7 @@ use crate::{Budget, CodecError, Gf8Codec, Goals, InvalidInput, Plan, choose_plan
 use std::collections::BTreeMap;
 
 const VERSION: u8 = 2;
+const COMPACT_VERSION: u8 = 3;
 const HEADER: usize = 22; // version, K, R, index, width, group ID, absolute base
 const DESC: usize = 10; // unsigned delta from base, length, CRC32
 
@@ -113,9 +114,24 @@ impl Geometry {
         }
         Ok(())
     }
-    fn frame_len(&self) -> usize {
-        HEADER + DESC * self.sources.len() + usize::from(self.width)
-    }
+}
+
+/// Compact descriptors retain the old GF8 column order and absolute base.
+/// One group-wide delta width and a bitmap for lengths differing from width.
+pub fn compact_delta_bytes(offsets: impl Iterator<Item = u64>) -> Option<usize> {
+    let (mut lo, mut hi) = (u64::MAX, 0);
+    for x in offsets { lo=lo.min(x); hi=hi.max(x); }
+    let span=hi.checked_sub(lo)?;
+    Some(if span<=u16::MAX as u64 {2} else if span<=0xff_ffff {3}
+         else if span<=u32::MAX as u64 {4} else {return None})
+}
+pub fn compact_frame_bytes(lengths:&[usize], delta_bytes:usize)->Option<usize>{
+    if !(2..=255).contains(&lengths.len()) || !(2..=4).contains(&delta_bytes)
+        || lengths.iter().any(|&x| x==0 || x>u16::MAX as usize) {return None;}
+    let width=*lengths.iter().max()?;
+    Some(HEADER+1+lengths.len().div_ceil(8)
+        + (delta_bytes+4)*lengths.len()
+        + 2*lengths.iter().filter(|&&n|n!=width).count()+width)
 }
 
 /// Maximum source payload that fits with a repeatedly self-describing parity
@@ -161,6 +177,19 @@ pub fn plan_wire(
     choose_plan_internal(loss, goals, &costs, parity_cost, budget)
 }
 
+/// Cost-aware planning for the compact logical row, carried by one or
+/// multiple authenticated MTU-bounded packets. Source loss is unchanged.
+pub fn plan_wire_compact(
+    loss:f64,goals:Goals,sources:&[(usize,usize)],delta_bytes:usize,
+    max_wire:usize,outer:usize,budget:Budget,
+)->Result<Plan,InvalidInput>{
+    if sources.iter().any(|&(payload,wire)|payload==0||payload>wire||wire>max_wire){return Err(InvalidInput);}
+    let lengths:Vec<_>=sources.iter().map(|s|s.0).collect();
+    let row=compact_frame_bytes(&lengths,delta_bytes).and_then(|n|fragments::cost(n,max_wire,outer));
+    let costs:Vec<_>=sources.iter().map(|s|s.1).collect();
+    crate::choose_plan_with_row_cost(loss,goals,&costs,row,budget)
+}
+
 /// Per-connection bounded cache for the optimized classical codec profiles.
 /// Matrix inversion and SIMD plans depend on K/R/width, not group contents.
 pub struct EncoderCache {
@@ -192,7 +221,7 @@ pub fn encode_group(
     r: u8,
     limit: usize,
 ) -> Result<Vec<Vec<u8>>, WireError> {
-    encode_group_inner(group, sources, r, limit, None)
+    encode_group_inner(group, sources, r, limit, None, false)
 }
 pub fn encode_group_cached(
     cache: &mut EncoderCache,
@@ -201,7 +230,12 @@ pub fn encode_group_cached(
     r: u8,
     limit: usize,
 ) -> Result<Vec<Vec<u8>>, WireError> {
-    encode_group_inner(group, sources, r, limit, Some(cache))
+    encode_group_inner(group, sources, r, limit, Some(cache), false)
+}
+pub fn encode_group_compact_cached(
+    cache:&mut EncoderCache, group:u64,sources:&[(u64,&[u8])],r:u8,limit:usize,
+)->Result<Vec<Vec<u8>>,WireError>{
+    encode_group_inner(group,sources,r,limit,Some(cache),true)
 }
 fn encode_group_inner(
     group: u64,
@@ -209,6 +243,7 @@ fn encode_group_inner(
     r: u8,
     limit: usize,
     cache: Option<&mut EncoderCache>,
+    compact: bool,
 ) -> Result<Vec<Vec<u8>>, WireError> {
     let k = sources.len();
     let width = sources
@@ -216,9 +251,16 @@ fn encode_group_inner(
         .map(|(_, s)| s.len())
         .max()
         .ok_or(WireError::Geometry)?;
-    if width > max_source_payload(k, limit).ok_or(WireError::Mtu)? {
-        return Err(WireError::Mtu);
-    }
+    let delta_bytes=compact_delta_bytes(sources.iter().map(|s|s.0)).ok_or(WireError::Geometry)?;
+    let frame_bytes=if compact {
+        let lengths:Vec<_>=sources.iter().map(|s|s.1.len()).collect();
+        compact_frame_bytes(&lengths,delta_bytes).ok_or(WireError::Geometry)?
+    }else{
+        if width>max_source_payload(k,limit).ok_or(WireError::Mtu)? {return Err(WireError::Mtu);}
+        HEADER+DESC*k+width
+    };
+    if frame_bytes>limit{return Err(WireError::Mtu);}
+
     let geometry = Geometry {
         group,
         r,
@@ -242,11 +284,26 @@ fn encode_group_inner(
         .min()
         .ok_or(WireError::Geometry)?;
     let mut descriptors = Vec::with_capacity(DESC * k);
-    for s in &geometry.sources {
-        let delta = u32::try_from(s.offset - base).map_err(|_| WireError::Geometry)?;
-        descriptors.extend_from_slice(&delta.to_be_bytes());
-        descriptors.extend_from_slice(&s.len.to_be_bytes());
-        descriptors.extend_from_slice(&s.checksum.to_be_bytes());
+    if compact {
+        descriptors.push(delta_bytes as u8);
+        let bitmap_len=k.div_ceil(8);
+        descriptors.resize(1+bitmap_len,0);
+        for (i,s) in geometry.sources.iter().enumerate() {
+            let delta=u32::try_from(s.offset-base).map_err(|_|WireError::Geometry)?;
+            descriptors.extend_from_slice(&delta.to_be_bytes()[4-delta_bytes..]);
+            if s.len!=geometry.width {
+                descriptors[1+i/8]|=1<<(i%8);
+                descriptors.extend_from_slice(&s.len.to_be_bytes());
+            }
+            descriptors.extend_from_slice(&s.checksum.to_be_bytes());
+        }
+    }else{
+        for s in &geometry.sources {
+            let delta = u32::try_from(s.offset - base).map_err(|_| WireError::Geometry)?;
+            descriptors.extend_from_slice(&delta.to_be_bytes());
+            descriptors.extend_from_slice(&s.len.to_be_bytes());
+            descriptors.extend_from_slice(&s.checksum.to_be_bytes());
+        }
     }
     let mut shards: Vec<_> = sources
         .iter()
@@ -275,8 +332,8 @@ fn encode_group_inner(
         .iter()
         .enumerate()
         .map(|(idx, parity)| {
-            let mut buf = Vec::with_capacity(geometry.frame_len());
-            buf.extend_from_slice(&[VERSION, k as u8, r, idx as u8]);
+            let mut buf = Vec::with_capacity(frame_bytes);
+            buf.extend_from_slice(&[if compact{COMPACT_VERSION}else{VERSION}, k as u8, r, idx as u8]);
             buf.extend_from_slice(&geometry.width.to_be_bytes());
             buf.extend_from_slice(&group.to_be_bytes());
             buf.extend_from_slice(&base.to_be_bytes());
@@ -296,7 +353,7 @@ fn parse(buf: &[u8], limit: usize) -> Result<Frame<'_>, WireError> {
     if buf.len() > limit {
         return Err(WireError::Mtu);
     }
-    if buf.len() < HEADER || buf[0] != VERSION {
+    if buf.len() < HEADER || !matches!(buf[0],VERSION|COMPACT_VERSION) {
         return Err(WireError::Malformed);
     }
     let k = usize::from(buf[1]);
@@ -308,24 +365,41 @@ fn parse(buf: &[u8], limit: usize) -> Result<Frame<'_>, WireError> {
         || r == 0
         || k + usize::from(r) > 256
         || index >= usize::from(r)
-        || buf.len() != HEADER + DESC * k + usize::from(width)
     {
         return Err(WireError::Malformed);
     }
     let base = u64::from_be_bytes(buf[14..HEADER].try_into().unwrap());
-    let sources = buf[HEADER..HEADER + DESC * k]
-        .chunks_exact(DESC)
-        .map(|s| {
-            let delta = u32::from_be_bytes(s[..4].try_into().unwrap());
-            Ok(Source {
-                offset: base
-                    .checked_add(u64::from(delta))
-                    .ok_or(WireError::Geometry)?,
-                len: u16::from_be_bytes(s[4..6].try_into().unwrap()),
-                checksum: u32::from_be_bytes(s[6..10].try_into().unwrap()),
-            })
-        })
-        .collect::<Result<Vec<_>, WireError>>()?;
+    let (sources,payload)=if buf[0]==VERSION {
+        if buf.len()!=HEADER+DESC*k+usize::from(width){return Err(WireError::Malformed);}
+        let sources=buf[HEADER..HEADER+DESC*k].chunks_exact(DESC).map(|s|{
+            let delta=u32::from_be_bytes(s[..4].try_into().unwrap());
+            Ok(Source{offset:base.checked_add(u64::from(delta)).ok_or(WireError::Geometry)?,
+                len:u16::from_be_bytes(s[4..6].try_into().unwrap()),
+                checksum:u32::from_be_bytes(s[6..10].try_into().unwrap())})
+        }).collect::<Result<Vec<_>,WireError>>()?;
+        (sources,&buf[HEADER+DESC*k..])
+    }else{
+        let bitmap_len=k.div_ceil(8);
+        let delta_bytes=usize::from(*buf.get(HEADER).ok_or(WireError::Malformed)?);
+        if !(2..=4).contains(&delta_bytes){return Err(WireError::Malformed);}
+        let bitmap=buf.get(HEADER+1..HEADER+1+bitmap_len).ok_or(WireError::Malformed)?;
+        if k%8!=0 && bitmap[bitmap_len-1]>>(k%8)!=0{return Err(WireError::Malformed);}
+        let mut at=HEADER+1+bitmap_len;
+        let mut sources=Vec::with_capacity(k);
+        for i in 0..k{
+            let raw=buf.get(at..at+delta_bytes).ok_or(WireError::Malformed)?;
+            let mut delta=[0u8;4];delta[4-delta_bytes..].copy_from_slice(raw);at+=delta_bytes;
+            let len=if bitmap[i/8]&(1<<(i%8))!=0{
+                let len=u16::from_be_bytes(buf.get(at..at+2).ok_or(WireError::Malformed)?.try_into().unwrap());
+                at+=2;if len==width{return Err(WireError::Malformed);}len
+            }else{width};
+            let checksum=u32::from_be_bytes(buf.get(at..at+4).ok_or(WireError::Malformed)?.try_into().unwrap());at+=4;
+            sources.push(Source{offset:base.checked_add(u64::from(u32::from_be_bytes(delta))).ok_or(WireError::Geometry)?,len,checksum});
+        }
+        let payload=buf.get(at..).ok_or(WireError::Malformed)?;
+        if payload.len()!=usize::from(width) || compact_delta_bytes(sources.iter().map(|s|s.offset))!=Some(delta_bytes){return Err(WireError::Malformed);}
+        (sources,payload)
+    };
     if !sources.iter().any(|s| s.offset == base) {
         return Err(WireError::Geometry);
     }
@@ -339,14 +413,14 @@ fn parse(buf: &[u8], limit: usize) -> Result<Frame<'_>, WireError> {
     Ok(Frame {
         geometry,
         index,
-        payload: &buf[HEADER + DESC * k..],
+        payload,
     })
 }
 
 /// Lightweight diagnostic identity only. The normal authenticated receive
 /// path still validates the entire frame before using it.
 pub fn parity_row_identity(buf: &[u8]) -> Option<(u64, u8, u8)> {
-    if buf.len() < HEADER || buf[0] != VERSION { return None; }
+    if buf.len() < HEADER || !matches!(buf[0],VERSION|COMPACT_VERSION) { return None; }
     Some((u64::from_be_bytes(buf[6..14].try_into().ok()?), buf[3], buf[2]))
 }
 
@@ -604,6 +678,37 @@ mod tests {
         }
     }
     #[test]
+    fn compact_delta_width_edges_are_lossless(){
+        let base=(1u64<<32)+7;let a=[1u8;64];let b=[2u8;63];let mut cache=EncoderCache::new(2);
+        for (delta,width) in [(65535,2),(65536,3),(0xff_ffff,3),(0x100_0000,4),(u32::MAX as u64,4)]{
+            let rows=encode_group_compact_cached(&mut cache,1,&[(base+delta,&a),(base,&b)],1,4096).unwrap();
+            assert_eq!(rows[0][HEADER],width);
+            let d=parity_sources(&rows[0]).unwrap();
+            assert_eq!((d[0].offset,d[1].offset),(base+delta,base));
+            assert_eq!((d[0].len,d[1].len),(64,63));
+        }
+        assert!(encode_group_compact_cached(&mut cache,1,&[(base,&a),(base+u32::MAX as u64+1,&b)],1,4096).is_err());
+    }
+
+    #[test]
+    fn compact_metadata_preserves_column_order_lengths_crc_and_offset_epochs(){
+        let payloads:Vec<Vec<u8>>=(0..32).map(|i|vec![i as u8;if i==7{1043}else{1360}]).collect();
+        // Encoder columns intentionally not stream-sorted, including >32-bit absolute origin.
+        let origin=(1u64<<32)+123;
+        let refs:Vec<_>=(0..32).map(|i|(origin+(((i*13)%32)*15000)as u64,payloads[i].as_slice())).collect();
+        let mut cache=EncoderCache::new(2);
+        let compact=encode_group_compact_cached(&mut cache,1,&refs,2,4096).unwrap();
+        let legacy=encode_group(1,&refs,2,4096).unwrap();
+        assert_eq!(compact[0].len(),compact_frame_bytes(&payloads.iter().map(Vec::len).collect::<Vec<_>>(),3).unwrap());
+        assert_eq!(legacy[0].len()-compact[0].len(),89);
+        assert_eq!(parity_sources(&compact[0]).unwrap(),parity_sources(&legacy[0]).unwrap());
+        assert_eq!(parse(&compact[0],4096).unwrap().payload,parse(&legacy[0],4096).unwrap().payload);
+        let mut malformed=compact[0].clone();malformed[HEADER]=1;
+        assert!(parity_sources(&malformed).is_err());
+        for n in [0,HEADER,compact[0].len()-1]{assert!(parity_sources(&compact[0][..n]).is_err());}
+    }
+
+    #[test]
     fn wait_for_ordinary_data_then_recover_exact_missing_only() {
         let b = bytes();
         let src = refs(&b);
@@ -778,3 +883,5 @@ mod tests {
 
 /// Cross-window cumulative full-payload GF8 recovery.
 pub mod sliding;
+
+pub mod fragments;

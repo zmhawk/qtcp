@@ -10,6 +10,19 @@ the RX SSD backend is not required. Compare against RAM/RAM using the same
 FEC and link configuration. This is a benchmark and development preference,
 not an automatic production storage or link-layer configuration.
 
+## Experimental compact parity carrier
+
+Set `QTCP_LAB_FEC_COMPACT_ROWS=1` on both explicitly configured FEC lab
+endpoints. Normal TCP MSS and ordinary retransmission segmentation are
+unchanged; the legacy FEC MSS override is ignored in this mode. Compact
+parity source descriptors preserve all offsets, lengths and CRC32 values.
+A logical parity row larger than the path MTU is split into separately
+authenticated packets, and counted as a usable row only after complete
+reassembly. Planning uses physical packet cost and row erasure
+probability, not an assumed independent loss for each part of the same
+source packet. The compact-mode staging default is 128 ready cohorts
+(configurable); the ordinary retransmission path does not await FEC.
+
 ## Reuse
 
 `vendor/fec-classic` is the optimized local GF(256) RS library

@@ -16,6 +16,8 @@ def analyze(events, details):
     captures = collections.defaultdict(list)
     terminal = {}
     all_bytes = collections.Counter()
+    live = {}
+    live_bytes = peak_bytes = 0
     for line in events:
         fields = line.split()
         if len(fields) != 6 or fields[1] != "S":
@@ -28,8 +30,13 @@ def analyze(events, details):
         key = (batch, off, n)
         if kind == "C":
             captures[off].append((t, key))
+            if key not in live:
+                live[key] = n
+                live_bytes += n
+                peak_bytes = max(peak_bytes, live_bytes)
         elif kind in "HQEA":
             terminal[key] = (t, kind)
+            live_bytes -= live.pop(key, 0)
     offsets = sorted(captures)
     counts = collections.Counter()
     out = []
@@ -59,7 +66,7 @@ def analyze(events, details):
         out.append(dict(seq=off, bytes=n, stage=label, capture_to_first_us=None if capture is None else (first-capture)/1000,
                         capture_to_terminal_ms=None if end is None else (end-capture)/1e6,
                         reason=d["reason"], joint=d["joint"], admission_after_second_ms=d["admission_after_second_ms"]))
-    return dict(stage_bytes=dict(counts), all_stage_bytes=dict(all_bytes), detail=out)
+    return dict(stage_bytes=dict(counts), all_stage_bytes=dict(all_bytes), peak_staged_payload_bytes=peak_bytes, remaining_staged_payload_bytes=live_bytes, detail=out)
 
 
 def test():
@@ -70,6 +77,7 @@ def test():
             "20000 S C 4 100 8", "20001 S Q 4 100 8"]
     ds = [dict(seq=x,bytes=4,first_ns=110,second_ns=9000,reason="no_group_emitted",joint="timely_sent_joint_insufficient",admission_after_second_ms=1) for x in (102,200,300,400,500)]
     result=analyze(rows,ds)
+    assert result["peak_staged_payload_bytes"]==8 and result["remaining_staged_payload_bytes"]==0,result
     assert result["stage_bytes"]=={"handed":4,"expired":4,"queue_drop_after_second":4,"ack_pruned":4,"no_close_capture":4},result
 
 
