@@ -550,7 +550,7 @@ impl QStream {
                     result?;
                 }
             }
-            let result = socket.recv(|data| {
+            let result = socket.recv_readonly(|data| {
                 let r = local.try_write(data);
                 (r.as_ref().copied().unwrap_or(0), r)
             }).map_err(io::Error::other)?;
@@ -621,7 +621,7 @@ impl AsyncRead for QStream {
             StreamReadAction::Data=>{
                 // Copy only actual received bytes into ReadBuf; avoid initializing
                 // the unused capacity (notably rustls's record buffers).
-                socket.recv(|data| {
+                socket.recv_readonly(|data| {
                     let n=data.len().min(buf.remaining());
                     buf.put_slice(&data[..n]);
                     (n,())
@@ -1163,6 +1163,7 @@ impl Reactor {
                             eprintln!("FEC-SOURCES {:?}", s.lab_fec_source_stats());
                             eprintln!("FEC-CONFIRMED-GAPS {:?}", s.lab_fec_confirmed_gap_stats());
                             eprintln!("FEC-GAP-CACHE {:?}", s.lab_fec_recent_gap_stats());
+                            eprintln!("FEC-RAM-HISTORY {:?}", s.lab_fec_ram_history_stats());
                             eprintln!("FEC-PENDING {:?}", s.lab_fec_pending_stats());
                             eprintln!("FEC-DECODER {:?}", s.lab_fec_decoder_stats());
                             eprintln!("FEC-RX-DEFER {:?}", s.lab_fec_rx_defer_stats());

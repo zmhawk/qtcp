@@ -578,9 +578,31 @@ impl Socket<'_> {
         let Some(start) = c.rx_read.checked_add(queued as u64).and_then(|v| v.checked_add(payload_offset as u64)) else { return; };
         cache.note(now.total_micros().max(0) as u64, start, payload_offset, payload, holes);
     }
+    /// Reuse only provably unoverwritten retired bytes in the RAM ring;
+    /// no extra history buffer, no ACK or window semantic changes.
+    pub fn set_lab_fec_ram_history(&mut self, enabled: bool) -> bool {
+        if self.state!=State::Closed || self.fec_carrier.is_none(){return false;}
+        self.fec_ram_history=enabled.then(FecRamHistory::new);
+        true
+    }
+    pub fn lab_fec_ram_history_stats(&self)->Option<(u64,u64,bool)>{
+        self.fec_ram_history.as_ref().map(|h|(h.hits,h.read.saturating_sub(h.floor),h.valid))
+    }
+    pub(super) fn fec_ram_history_source(&mut self, consumed:u64, offset:u64, len:usize)->Option<Vec<u8>>{
+        if self.experimental_tiered_rx.is_some(){return None;}
+        let h=self.fec_ram_history.as_mut()?;
+        let back=h.distance(consumed,offset,len)?;
+        let mut bytes=alloc::vec![0;len];
+        if !self.rx_buffer.copy_retired(back,&mut bytes){return None;}
+        h.hits=h.hits.saturating_add(1);
+        Some(bytes)
+    }
     fn fec_lookup_source(&mut self, consumed: u64, offset: u64, seq: TcpSeqNumber, len: usize, stats: &mut [u64; 5], recent: &mut Option<RecentGapCache>, now: u64, cache_gap: bool) -> SourceLookup {
         if offset < consumed {
             stats[1] += 1;
+            if let Some(bytes)=self.fec_ram_history_source(consumed,offset,len) {
+                return SourceLookup::Available(bytes);
+            }
             return recent.as_mut().and_then(|r| r.lookup(now, offset, len, true)).map_or(SourceLookup::Retryable, SourceLookup::Available);
         }
         match self.fec_rx_source_detailed(seq, len) {

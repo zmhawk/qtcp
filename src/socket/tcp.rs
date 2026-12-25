@@ -1100,6 +1100,34 @@ impl LabRxHol {
 #[derive(Clone, Copy, Debug)]
 enum FecSourceMiss { Invalid, Gap, Nonresident }
 
+/// Optional retired RAM-ring source history. The application has consumed
+/// every byte below read; floor advances conservatively BEFORE any possible
+/// receive write, even if admission is rejected. Never move floor backward.
+#[cfg(feature = "repair-fec-experiment")]
+#[derive(Debug)]
+struct FecRamHistory { read: u64, floor: u64, valid: bool, hits: u64 }
+#[cfg(feature = "repair-fec-experiment")]
+impl FecRamHistory {
+    fn new() -> Self { Self {read:0,floor:0,valid:true,hits:0} }
+    fn consume(&mut self, n: usize) {
+        if let Some(read) = self.read.checked_add(n as u64) { self.read=read; }
+        else { self.valid=false; }
+    }
+    fn potential_write(&mut self, queued: usize, offset: usize, len: usize, capacity: usize) {
+        if !self.valid { return; }
+        let end = self.read.checked_add(queued as u64)
+            .and_then(|v|v.checked_add(offset as u64))
+            .and_then(|v|v.checked_add(len as u64));
+        if let Some(end)=end { self.floor=self.floor.max(end.saturating_sub(capacity as u64)); }
+        else { self.valid=false; }
+    }
+    fn distance(&self, consumed: u64, offset: u64, len: usize) -> Option<usize> {
+        if !self.valid || self.read!=consumed || offset<self.floor || len==0
+            || offset.checked_add(len as u64)? > self.read { return None; }
+        usize::try_from(self.read.checked_sub(offset)?).ok()
+    }
+}
+
 /// Per-live-connection absolute send coordinate. Never derive a 64-bit
 /// stream offset from the ISN alone (it aliases after 4 GiB).
 #[cfg(feature = "repair-fec-experiment")]
@@ -1318,6 +1346,8 @@ pub struct Socket<'a> {
     fec_send: Option<alloc::boxed::Box<FecSendState>>,
     #[cfg(feature = "repair-fec-experiment")]
     fec_carrier: Option<alloc::boxed::Box<fec_carrier::Carrier>>,
+    #[cfg(feature = "repair-fec-experiment")]
+    fec_ram_history: Option<FecRamHistory>,
     lab_recovery_counts: [u64; 3], // fast loss, timeout, follow-up sent
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
@@ -1470,6 +1500,8 @@ impl<'a> Socket<'a> {
             fec_send: None,
             #[cfg(feature = "repair-fec-experiment")]
             fec_carrier: None,
+            #[cfg(feature = "repair-fec-experiment")]
+            fec_ram_history: None,
             lab_recovery_counts: [0; 3],
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
@@ -1862,6 +1894,8 @@ impl<'a> Socket<'a> {
             self.rx_buffer=SocketBuffer::new(alloc::vec![0;q.capacity()]);
         }
         self.rx_buffer.clear();
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(h)=self.fec_ram_history.as_mut(){ *h=FecRamHistory::new(); }
         self.rx_lifetime = rx_lifecycle::new();
         self.local_rx_last_seq = None;
         self.local_rx_last_ack = None;
@@ -2881,6 +2915,8 @@ impl<'a> Socket<'a> {
         if let Some(c) = self.fec_carrier.as_mut() {
             c.read(size);
         }
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(h)=self.fec_ram_history.as_mut(){h.consume(size);}
         #[cfg(feature = "std")]
         if let Some(age) = &mut self.experimental_rx_age { age.consume(size); }
         if size > 0 {
@@ -2908,6 +2944,11 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
+        // A mutable reader can modify even bytes it leaves queued. No
+        // retired RAM byte can be reused thereafter on this connection.
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(h)=self.fec_ram_history.as_mut(){h.valid=false;}
+
         #[cfg(feature = "std")]
         if self.experimental_tiered_rx.is_some(){
             self.recv_error_check()?;
@@ -2935,6 +2976,15 @@ impl<'a> Socket<'a> {
             return Ok(result);
         }
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
+    }
+
+    /// Read using an immutable view, preserving the exact admitted bytes
+    /// in the RAM ring until they are physically overwritten.
+    pub fn recv_readonly<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
+    where F: FnOnce(&'b [u8]) -> (usize, R) {
+        #[cfg(feature = "std")]
+        if self.experimental_tiered_rx.is_some(){return self.recv(|buf|f(buf));}
+        self.recv_impl(|rx_buffer|rx_buffer.dequeue_many_with(|buf|f(buf)))
     }
 
     /// Whether reading has made a standalone receive-window update due.
@@ -5797,6 +5847,16 @@ impl<'a> Socket<'a> {
                 .visit_missing(payload_offset, payload_offset + payload_len, |lo, hi| {
                     tiered_holes.push((lo, hi))
                 });
+        }
+
+        // Track the possible overwriting extent before ANY write (including
+        // a failed assembler admission); recovered admission may temporarily
+        // detach the FEC carrier, so history belongs to the socket itself.
+        #[cfg(feature = "repair-fec-experiment")]
+        if !tiered_rx && self.fec_ram_history.is_some() {
+            let queued=self.rx_len(); let capacity=self.rx_buffer.capacity();
+            self.fec_ram_history.as_mut().unwrap()
+                .potential_write(queued,payload_offset,payload_len,capacity);
         }
 
         // The controlled receipt contract preserves the actual accepted
@@ -10195,6 +10255,119 @@ mod test {
         // optional decoder lookups, but expires without protocol effects.
         assert_eq!(s.fec_test_recent_gap_bytes(3000,0,8),Some(b"12345678".to_vec()));
         assert_eq!(s.fec_test_recent_gap_bytes(103001,0,8),None);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_ram_history_reuses_only_unoverwritten_readonly_bytes() {
+        let mut s=socket_established_with_buffer_sizes(64,64);
+        s.state=State::Closed;
+        assert!(s.set_fixed_brutal(80_000_000,SmartBrutalConfig::default()));
+        assert!(s.set_experimental_traditional_sack());
+        assert!(s.set_lab_fec_carrier(Default::default(),[17;32],0.1));
+        assert!(s.set_lab_fec_ram_history(true));
+        s.listen(LISTEN_END).unwrap();
+        send!(s,TcpRepr{control:TcpControl::Syn,seq_number:REMOTE_SEQ,ack_number:None,sack_permitted:true,..SEND_TEMPL});
+        recv(&mut s,Instant::ZERO,|r|assert_eq!(r.unwrap().control,TcpControl::Syn));
+        send!(s,TcpRepr{seq_number:REMOTE_SEQ+1,ack_number:Some(LOCAL_SEQ+1),..SEND_TEMPL});
+        let base=TcpSeqNumber(-4);
+        s.remote_seq_no=base;s.remote_last_ack=Some(base);
+        s.fec_carrier.as_mut().unwrap().start(LOCAL_SEQ+1,base);
+        assert!(s.admit_clipped_payload(Instant::ZERO,0,b"12345678abcdefgh",false).is_ok());
+        assert_eq!(s.recv_readonly(|b|(b.len(),b.to_vec())).unwrap(),b"12345678abcdefgh");
+        assert_eq!(s.fec_ram_history_source(16,0,16),Some(b"12345678abcdefgh".to_vec()));
+        assert!(s.fec_ram_history_source(16,15,2).is_none()); // not all consumed
+        assert!(s.fec_ram_history_source(15,0,8).is_none()); // wrong epoch
+        // A recovered out-of-order write while the carrier is detached wraps
+        // and overwrites only the oldest 8 retired bytes. Its new absolute
+        // right edge is 72, so history floor must advance to 8 immediately.
+        let carrier=s.fec_carrier.take();
+        assert!(s.admit_clipped_payload(Instant::from_millis(1),48,b"QRSTUVWX",true).is_ok());
+        s.fec_carrier=carrier;
+        assert!(s.fec_ram_history_source(16,0,8).is_none());
+        assert!(s.fec_ram_history_source(16,7,2).is_none());
+        assert_eq!(s.fec_ram_history_source(16,8,8),Some(b"abcdefgh".to_vec()));
+        assert!(s.admit_clipped_payload(Instant::from_millis(2),0,&[42;48],false).is_ok());
+        let mut got=[0;56];
+        assert_eq!(s.recv_slice(&mut got),Ok(56));
+        assert_eq!(&got[..48],&[42;48]);assert_eq!(&got[48..],b"QRSTUVWX");
+        // The physical ring wrapped. The floor never moves backward when the
+        // application consumes new bytes; old overwritten bytes stay invalid.
+        assert!(s.fec_ram_history_source(72,0,8).is_none());
+        assert_eq!(s.fec_ram_history_source(72,8,8),Some(b"abcdefgh".to_vec()));
+        assert_eq!(s.fec_ram_history_source(72,60,12),Some([vec![42;4],b"QRSTUVWX".to_vec()].concat()));
+        assert!(s.admit_clipped_payload(Instant::from_millis(3),0,b"more",false).is_ok());
+        // Even a mutable callback that consumes nothing might alter future
+        // retired bytes, so conservatively invalidate the whole history.
+        s.recv(|b|{b[0]=b'X';(0,())}).unwrap();
+        assert!(s.fec_ram_history_source(72,64,8).is_none());
+        let mut more=[0;4];assert_eq!(s.recv_slice(&mut more),Ok(4));assert_eq!(&more,b"Xore");
+        assert!(s.fec_ram_history_source(76,72,4).is_none());
+        assert!(!s.lab_fec_ram_history_stats().unwrap().2);
+        s.reset();
+        assert_eq!(s.lab_fec_ram_history_stats(),Some((0,0,true)));
+        assert!(s.fec_ram_history_source(0,0,1).is_none());
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_ram_history_recovers_real_authenticated_gap_with_consumed_source() {
+        use qtcp_repair_fec_experiment::wire::encode_group;
+        for enabled in [false,true] {
+            let key=[0x41;32];
+            let mut r=socket_established_with_buffer_sizes(64,64);
+            r.state=State::Closed;
+            assert!(r.set_lab_fec_carrier(Default::default(),key,0.1));
+            assert!(r.set_fixed_brutal(100_000_000,SmartBrutalConfig::default()));
+            assert!(r.set_experimental_traditional_sack());
+            assert!(r.set_lab_fec_peeling_receiver(true));
+            assert!(r.set_lab_fec_ram_history(enabled));
+            r.state=State::Established;r.remote_has_sack=true;
+            let start=TcpSeqNumber(-4);let peer=LOCAL_SEQ+1;
+            r.remote_seq_no=start;r.remote_last_ack=Some(start);r.remote_last_win=64;
+            r.fec_carrier.as_mut().unwrap().start(peer,start);
+            let _=send(&mut r,Instant::from_millis(1),&TcpRepr{
+                seq_number:start,ack_number:Some(peer),payload:b"abcdefgh",..SEND_TEMPL});
+            let mut first=[0;8];assert_eq!(r.recv_slice(&mut first),Ok(8));
+            assert_eq!(&first,b"abcdefgh");
+            let _=send(&mut r,Instant::from_millis(2),&TcpRepr{
+                seq_number:start+16,ack_number:Some(peer),payload:b"qrstuvwx",..SEND_TEMPL});
+            let frame=encode_group(1,&[(0,b"abcdefgh"),(8,b"ijklmnop"),(16,b"qrstuvwx")],1,1444).unwrap().remove(0);
+            let mut authenticated=b"qtcp-fec-lab-v1".to_vec();
+            authenticated.extend_from_slice(&start.0.to_be_bytes());
+            authenticated.extend_from_slice(&peer.0.to_be_bytes());
+            authenticated.extend_from_slice(&frame);
+            let mac=ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256,&key),&authenticated);
+            let mut payload=frame.clone();payload.extend_from_slice(mac.as_ref());
+            let reply=send(&mut r,Instant::from_millis(3),&TcpRepr{
+                control:TcpControl::Fec,seq_number:start,ack_number:None,window_len:0,payload:&payload,..SEND_TEMPL
+            });
+            if enabled {
+                assert_eq!(reply.unwrap().ack_number,Some(start+24));
+                assert_eq!(r.lab_fec_carrier_stats().unwrap()[4],8);
+                assert_eq!(r.lab_fec_ram_history_stats().unwrap().0,1);
+                let mut remaining=[0;16];assert_eq!(r.recv_slice(&mut remaining),Ok(16));
+                assert_eq!(&remaining,b"ijklmnopqrstuvwx");
+            } else {
+                assert!(reply.is_none());
+                assert_eq!(r.lab_fec_carrier_stats().unwrap()[4],0);
+                assert_eq!(r.recv_queue(),0);
+            }
+        }
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_ram_history_floor_is_conservative_even_for_rejected_writes() {
+        let mut h=FecRamHistory::new();h.consume(32);
+        h.potential_write(0,48,8,64); // no assumption that these bytes were admitted
+        assert_eq!(h.floor,24);
+        assert_eq!(h.distance(32,24,8),Some(8));
+        assert!(h.distance(32,23,8).is_none());
+        h.consume(8);
+        h.potential_write(0,0,1,64);
+        assert_eq!(h.floor,24);
+        assert!(h.distance(40,23,1).is_none());
     }
 
     #[cfg(all(feature="std",unix))]
