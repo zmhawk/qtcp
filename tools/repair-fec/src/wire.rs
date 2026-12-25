@@ -343,6 +343,13 @@ fn parse(buf: &[u8], limit: usize) -> Result<Frame<'_>, WireError> {
     })
 }
 
+/// Lightweight diagnostic identity only. The normal authenticated receive
+/// path still validates the entire frame before using it.
+pub fn parity_row_identity(buf: &[u8]) -> Option<(u64, u8, u8)> {
+    if buf.len() < HEADER || buf[0] != VERSION { return None; }
+    Some((u64::from_be_bytes(buf[6..14].try_into().ok()?), buf[3], buf[2]))
+}
+
 /// Diagnostic inspection of an already emitted, unsealed parity frame.
 /// The returned descriptors are exposure evidence, not proof of decoding.
 pub fn parity_sources(buf: &[u8]) -> Result<Vec<Source>, WireError> {

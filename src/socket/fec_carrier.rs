@@ -631,11 +631,23 @@ impl Socket<'_> {
                         .is_some_and(|v| v <= end)
             };
             let seq = |offset: u64| TcpSeqNumber(origin.0.wrapping_add(offset as u32 as i32));
+            let trace = crate::rx_trace::fec_rows_enabled().then(|| c.rx.stats());
+            // Authenticated processing entry and registration outcome are
+            // separate: ingress processing is not the NIC arrival time.
+            if trace.is_some() { crate::rx_trace::fec_row_rx(frame, 0); }
             let got =
                 c.rx.accept_classified(now.total_micros().max(0) as u64, frame, valid, |d| {
                     self.fec_lookup_source(consumed, d.offset, seq(d.offset), usize::from(d.len), &mut c.source_lookups, &mut c.recent_gaps, now.total_micros().max(0) as u64, c.cache_confirmed_gaps)
                 })
                 ;
+            if let Some(before) = trace {
+                let after = c.rx.stats();
+                // 1=fresh, 2=duplicate, 3=stale, 4=limit, 5=error/other.
+                let status = if got.is_err() { 5 } else {
+                    (0..4).find(|&i| after[i] > before[i]).map_or(5, |i| i+1)
+                };
+                crate::rx_trace::fec_row_rx(frame, status);
+            }
             let got = match got { Ok(v) => v, Err(e) => { c.note_rx_error(e); return None; } };
             c.stats[3] += 1;
             let mut admitted = false;
@@ -926,6 +938,11 @@ impl Socket<'_> {
         c.pending_stats[0] += 1;
         c.pending_stats[1] += delay;
         c.pending_stats[2] = c.pending_stats[2].max(delay);
+        if crate::rx_trace::fec_rows_enabled() {
+            if let (Some((origin, _)), Extra::Parity { frame, .. }) = (c.origin, &p.extra) {
+                crate::rx_trace::fec_row_tx(frame, origin.0 as u32, delay);
+            }
+        }
         let audit = c.audit;
         if audit { self.fec_audit_emitted(now, &p.extra); }
         if let Some(index) = p.index {

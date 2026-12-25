@@ -7,6 +7,8 @@ std::thread_local! {
     static LIGHT: bool = std::env::var("QTCP_LAB_RX_TRACE_LIGHT").as_deref() == Ok("1");
     // Single-connection repair/admission correlation, no ACK or packet journal.
     static REPAIR_ONLY: bool = std::env::var("QTCP_LAB_RX_TRACE_REPAIR_ONLY").as_deref() == Ok("1");
+    static FEC_ROWS: bool = std::env::var("QTCP_LAB_RX_TRACE_FEC_ROWS").as_deref() == Ok("1");
+    static LAST_TX_GROUP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FIRST_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     static LOG: std::cell::RefCell<Option<BufWriter<std::fs::File>>> =
@@ -35,6 +37,44 @@ pub(crate) fn event(kind: char, seq: u32, a: usize, b: usize) {
                 .unwrap()
                 .as_nanos();
             writeln!(out, "{ns} {kind} {seq} {a} {b}").expect("write RX trace");
+        }
+    });
+}
+
+
+// Experimental single flow, sequence metadata only. Write source geometry
+// once per actually emitted group; subsequent rows only carry identity.
+pub(crate) fn fec_rows_enabled() -> bool {
+    FEC_ROWS.with(|m| *m) && enabled()
+}
+pub(crate) fn fec_row_tx(frame: &[u8], origin: u32, age_us: u64) {
+    use qtcp_repair_fec_experiment::wire::{parity_row_identity, parity_sources};
+    if !fec_rows_enabled() { return; }
+    let Some((id, index, r)) = parity_row_identity(frame) else { return; };
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        let Some(out) = log.as_mut() else { return; };
+        if LAST_TX_GROUP.with(|p| p.replace(Some(id))) != Some(id) {
+            if let Ok(sources) = parity_sources(frame) {
+                write!(out, "{ns} G {id} {r} {}", sources.len()).expect("write FEC geometry");
+                for s in sources {
+                    write!(out, " {} {}", origin.wrapping_add(s.offset as u32), s.len).expect("write FEC source");
+                }
+                writeln!(out).expect("write FEC geometry");
+            }
+        }
+        writeln!(out, "{ns} T {id} {index} {age_us}").expect("write FEC send");
+    });
+}
+pub(crate) fn fec_row_rx(frame: &[u8], status: usize) {
+    use qtcp_repair_fec_experiment::wire::parity_row_identity;
+    if !fec_rows_enabled() { return; }
+    let Some((id, index, _)) = parity_row_identity(frame) else { return; };
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    LOG.with(|log| {
+        if let Some(out) = log.borrow_mut().as_mut() {
+            writeln!(out, "{ns} P {id} {index} {status}").expect("write FEC receive");
         }
     });
 }
