@@ -179,6 +179,7 @@ pub(super) struct Carrier {
     joint_rx_grace_us: u64,
     joint_rx_coalesce: bool,
     joint_rx_partial: bool,
+    joint_rx_quiet: bool,
     joint_rx_ingress_us: Option<u64>,
     joint_rx_head_only: bool,
     joint_rx_next_service_us: u64,
@@ -246,6 +247,7 @@ impl Carrier {
             joint_rx_grace_us: 0,
             joint_rx_coalesce: false,
             joint_rx_partial: false,
+            joint_rx_quiet: false,
             joint_rx_ingress_us: None,
             joint_rx_head_only: false,
             joint_rx_next_service_us: 0,
@@ -276,7 +278,7 @@ impl Carrier {
         self.rx = Self::receiver(self.rx_limits);
         if self.peeling_rx {self.rx.enable_peeling();}
         if let Some(jobs)=self.async_rx_jobs{self.rx.enable_async_peeling(jobs);}
-        if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);self.rx.set_joint_grace(self.joint_rx_grace_us);self.rx.set_joint_coalesce(self.joint_rx_coalesce);self.rx.set_joint_partial(self.joint_rx_partial);}
+        if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);self.rx.set_joint_grace(self.joint_rx_grace_us);self.rx.set_joint_coalesce(self.joint_rx_coalesce);self.rx.set_joint_partial(self.joint_rx_partial);self.rx.set_joint_quiet(self.joint_rx_quiet);}
         if let Some(q)=&mut self.deferred_rx {q.reset();}
         self.pending.clear();
         self.flight.clear();
@@ -468,6 +470,11 @@ impl Socket<'_> {
         let Some(c)=self.fec_carrier.as_mut()else{return false;};
         if c.joint_rx_ingress_us.is_none(){return false;}
         c.joint_rx_head_only=true;true
+    }
+    pub fn set_lab_fec_joint_quiet(&mut self)->bool {
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        if !c.rx.set_joint_quiet(true){return false;}c.joint_rx_quiet=true;true
     }
     pub fn lab_fec_joint_search_stats(&self)->Option<[u64;4]>{self.fec_carrier.as_ref().map(|c|c.rx.joint_search_stats())}
     pub fn lab_fec_joint_stats(&self)->Option<[u64;4]>{self.fec_carrier.as_ref().map(|c|c.rx.joint_stats())}

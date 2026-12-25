@@ -18,6 +18,9 @@ struct Group {
     peel_parity: Option<Vec<Option<Vec<u8>>>>,
     peel_job: Option<u64>,
     joint_stamp: Option<u64>,
+    joint_changed: u64,
+    joint_checked: bool,
+    joint_retry_at: u64,
 }
 struct JointInput {
     groups:Vec<(u64,Geometry,Vec<Option<Vec<u8>>>)>,
@@ -196,6 +199,7 @@ pub struct OnlineReceiver {
     joint_grace_ticks: u64,
     joint_coalesce: bool,
     joint_partial: bool,
+    joint_quiet: bool,
     joint_search_stats: [u64; 4], // searches, visited groups, duplicate queued edges, coalesced seeds
     joint_waiting: BTreeSet<u64>,
     sync_profiles: CodecProfiles,
@@ -231,6 +235,7 @@ impl OnlineReceiver {
             joint_grace_ticks:0,
             joint_coalesce:false,
             joint_partial:false,
+            joint_quiet:false,
             joint_search_stats:[0;4],
             joint_waiting:BTreeSet::new(),
             sync_profiles:CodecProfiles::default(),
@@ -291,6 +296,20 @@ impl OnlineReceiver {
     pub fn set_joint_partial(&mut self,enabled:bool)->bool {
         if !self.groups.is_empty() || self.joint_limit==0{return false;}
         self.joint_partial=enabled;true
+    }
+    /// Coalesce complete components and wait for the configured grace since
+    /// the last actual row/source change, not since the first parity row.
+    /// Unchanged complete components do not requeue after a zero-result job.
+    pub fn set_joint_quiet(&mut self,enabled:bool)->bool {
+        if !self.groups.is_empty() || self.joint_limit==0{return false;}
+        self.joint_quiet=enabled;
+        if enabled {self.joint_coalesce=true;}
+        true
+    }
+    fn joint_due(&self,id:u64,now:u64)->bool {
+        self.groups.get(&id).is_none_or(|g|now.saturating_sub(
+            if self.joint_quiet {g.joint_changed}else{g.first_seen}
+        )>=self.joint_grace_ticks && (!self.joint_quiet || now>=g.joint_retry_at))
     }
     pub fn joint_search_stats(&self)->[u64;4]{self.joint_search_stats}
     pub fn joint_stats(&self)->[u64;4]{self.joint_stats}
@@ -440,6 +459,9 @@ impl OnlineReceiver {
                 peel_parity: self.peeling.then(||vec![None;usize::from(frame.geometry.r)]),
                 peel_job: None,
                 joint_stamp: None,
+                joint_changed: now,
+                joint_checked: false,
+                joint_retry_at: 0,
             },
         );
         let mut trimmed = false;
@@ -536,17 +558,28 @@ impl OnlineReceiver {
         }
         Ok(out)
     }
-    fn peel_mark_known(&mut self, source: Source, bytes: Vec<u8>, work: &mut BTreeSet<u64>) {
+    fn peel_mark_known(&mut self, now:u64, source: Source, bytes: Vec<u8>, work: &mut BTreeSet<u64>) {
         self.confirmed_gaps.remove(&source);
         if self.known.contains_key(&source) {return;}
-        if let Some(ids)=self.peel_groups.get(&source) {work.extend(ids.iter().copied());}
+        if let Some(ids)=self.peel_groups.get(&source) {
+            work.extend(ids.iter().copied());
+            if self.joint_quiet {
+                for id in ids {
+                    if let Some(g)=self.groups.get_mut(id) {
+                        g.joint_changed=now;
+                        g.joint_checked=false;
+                        g.joint_retry_at=0;
+                    }
+                }
+            }
+        }
         self.known.insert(source,bytes);
     }
     fn peel_done(&mut self,id:u64) {
         self.joint_waiting.remove(&id);
         if let Some(g)=self.groups.get_mut(&id) && g.peel_parity.take().is_some(){self.peel_pending-=1;self.trace('Z',id,0,0);}
     }
-    fn merge_peel(&mut self,id:u64,solved:Vec<(Source,Vec<u8>)>,work:&mut BTreeSet<u64>,out:&mut Vec<Recovered>)->Result<(),WireError>{
+    fn merge_peel(&mut self,now:u64,id:u64,solved:Vec<(Source,Vec<u8>)>,work:&mut BTreeSet<u64>,out:&mut Vec<Recovered>)->Result<(),WireError>{
         // Worker candidates are immutable, verified-by-CRC data. Recheck
         // against any newly admitted source before publishing any result.
         for (source,data) in &solved {
@@ -554,11 +587,11 @@ impl OnlineReceiver {
         }
         self.peel_done(id);
         for (source,data) in solved {
-            if !self.known.contains_key(&source){out.push(Recovered{offset:source.offset,bytes:data.clone()});self.peel_mark_known(source,data,work);}
+            if !self.known.contains_key(&source){out.push(Recovered{offset:source.offset,bytes:data.clone()});self.peel_mark_known(now,source,data,work);}
         }
         Ok(())
     }
-    fn try_joint_rescue(&mut self,seed:u64) {
+    fn try_joint_rescue(&mut self,now:u64,seed:u64) {
         if self.joint_limit==0||self.peel_worker.as_ref().is_none_or(|w|!w.room()){return;}
         self.joint_search_stats[0]+=1;
         let mut queue=std::collections::VecDeque::from([seed]);
@@ -591,6 +624,24 @@ impl OnlineReceiver {
                         }else{queue.extend(groups.iter().copied());}
                     }
                 }
+            }
+        }
+        if self.joint_quiet && !clipped {
+            let due=ids.iter().filter_map(|id|self.groups.get(id))
+                .map(|g|g.joint_changed.saturating_add(self.joint_grace_ticks))
+                .max().unwrap_or(now);
+            if now<due {
+                // Defer all current members, keeping their candidate IDs
+                // so a real head can still trigger the next search. A new
+                // row/source clears its own retry deadline.
+                for id in &ids {
+                    if let Some(g)=self.groups.get_mut(id){g.joint_retry_at=due;}
+                }
+                self.joint_waiting.insert(seed);
+                return;
+            }
+            for id in &ids {
+                if let Some(g)=self.groups.get_mut(id){g.joint_checked=true;}
             }
         }
         // With a complete component, every pending member observes the
@@ -633,7 +684,7 @@ impl OnlineReceiver {
             }
         }
     }
-    fn peel_solve(&mut self,mut work:BTreeSet<u64>) -> Result<Vec<Recovered>,WireError> {
+    fn peel_solve(&mut self,now:u64,mut work:BTreeSet<u64>) -> Result<Vec<Recovered>,WireError> {
         let mut out=vec![];let mut joint_candidates=BTreeSet::new();
         while let Some(id)=work.pop_first() {
             let Some(g)=self.groups.get(&id) else {continue;};
@@ -645,7 +696,7 @@ impl OnlineReceiver {
             let missing:Vec<_>=g.geometry.sources.iter().enumerate().filter_map(|(i,s)|(!self.known.contains_key(s)).then_some(i)).collect();
             if self.trace.is_some(){self.trace('W',id,missing.len(),parity.iter().flatten().count());}
             if missing.is_empty(){self.peel_done(id);self.peel_waiting.remove(&id);continue;}
-            if parity.iter().flatten().count()<missing.len(){if self.joint_limit!=0{joint_candidates.insert(id);}continue;}
+            if parity.iter().flatten().count()<missing.len(){if self.joint_limit!=0 && (!self.joint_quiet || !g.joint_checked){joint_candidates.insert(id);}continue;}
             if self.joint_coalesce{self.joint_waiting.remove(&id);}
             if self.peel_worker.as_ref().is_some_and(|w|!w.room()) {self.peel_waiting.insert(id);continue;}
             let width=usize::from(g.geometry.width);
@@ -656,7 +707,7 @@ impl OnlineReceiver {
                 if let Some(nonce)=w.try_submit(job){self.trace('S',id,nonce as usize,0);self.groups.get_mut(&id).unwrap().peel_job=Some(nonce);self.peel_waiting.remove(&id);}
                 else{self.peel_waiting.insert(id);}
             }else{
-                let solved=solve_peel(job,&mut self.sync_profiles).solved?;self.merge_peel(id,solved,&mut work,&mut out)?;
+                let solved=solve_peel(job,&mut self.sync_profiles).solved?;self.merge_peel(now,id,solved,&mut work,&mut out)?;
             }
         }
         self.joint_waiting.extend(joint_candidates);
@@ -672,7 +723,7 @@ impl OnlineReceiver {
             while let Some(result)=self.peel_worker.as_mut().unwrap().try_complete(){
                 if result.joint_ids.is_empty(){
                     let current=self.groups.get(&result.id).is_some_and(|g|g.peel_job==Some(result.nonce)&&g.peel_parity.is_some());
-                    if current {self.trace('D',result.id,result.nonce as usize,result.solved.as_ref().map_or(0,Vec::len));self.groups.get_mut(&result.id).unwrap().peel_job=None;self.merge_peel(result.id,result.solved?,&mut work,&mut out)?;}
+                    if current {self.trace('D',result.id,result.nonce as usize,result.solved.as_ref().map_or(0,Vec::len));self.groups.get_mut(&result.id).unwrap().peel_job=None;self.merge_peel(now,result.id,result.solved?,&mut work,&mut out)?;}
                     else{self.peel_worker.as_mut().unwrap().stats[3]+=1;}
                 }else{
                     let mut current=false;
@@ -686,14 +737,14 @@ impl OnlineReceiver {
                         for (source,data) in &solved{if !source.matches(data)||self.known.get(source).is_some_and(|old|old!=data){return Err(WireError::Integrity);}}
                         for (source,data) in solved {
                             if self.source_refs.get(&(source.offset,source.len)).is_some_and(|&(crc,_)|crc==source.checksum)&&!self.known.contains_key(&source){
-                                self.joint_stats[2]+=1;out.push(Recovered{offset:source.offset,bytes:data.clone()});self.peel_mark_known(source,data,&mut work);
+                                self.joint_stats[2]+=1;out.push(Recovered{offset:source.offset,bytes:data.clone()});self.peel_mark_known(now,source,data,&mut work);
                             }
                         }
                     }else{self.peel_worker.as_mut().unwrap().stats[3]+=1;}
                 }
                 if begin.elapsed().as_micros()>=u128::from(budget_us) {break;}
             }
-            out.extend(self.peel_solve(work)?);
+            out.extend(self.peel_solve(now,work)?);
             // Graph discovery also stays out of the ordinary receive hot
             // path. Only the idle/egress service runs one bounded search.
             if budget_us>=200 {self.service_due_joint(now);}
@@ -708,12 +759,14 @@ impl OnlineReceiver {
     /// ingress stream cannot starve all cross-window graph discovery.
     pub fn service_due_joint(&mut self,now:u64)->bool {
         if self.peel_worker.as_ref().is_none_or(|w|!w.room()){return false;}
-        let Some(&id)=self.joint_waiting.first() else{return false;};
-        let due=self.groups.get(&id).is_none_or(|g|
-            now.saturating_sub(g.first_seen)>=self.joint_grace_ticks);
-        if !due{return false;}
+        let id=if self.joint_quiet {
+            self.joint_waiting.iter().copied().find(|&id|self.joint_due(id,now))
+        } else {
+            self.joint_waiting.first().copied().filter(|&id|self.joint_due(id,now))
+        };
+        let Some(id)=id else{return false;};
         self.joint_waiting.remove(&id);
-        self.try_joint_rescue(id);
+        self.try_joint_rescue(now,id);
         true
     }
     /// Prioritize a source that spans the actual contiguous receive frontier.
@@ -728,8 +781,7 @@ impl OnlineReceiver {
         for (source,ids) in self.peel_groups.range(lo..=hi) {
             if !source.end().is_some_and(|end|end>offset)||self.known.contains_key(source){continue;}
             for &id in ids {
-                if self.joint_waiting.contains(&id)&&self.groups.get(&id).is_some_and(|g|
-                    now.saturating_sub(g.first_seen)>=self.joint_grace_ticks)
+                if self.joint_waiting.contains(&id)&&self.joint_due(id,now)
                 {
                     selected=Some(selected.map_or(id,|old:u64|old.min(id)));
                 }
@@ -737,20 +789,20 @@ impl OnlineReceiver {
         }
         let Some(id)=selected else{return false;};
         self.joint_waiting.remove(&id);
-        self.try_joint_rescue(id);
+        self.try_joint_rescue(now,id);
         true
     }
-    fn peel_refresh(&mut self, active:impl IntoIterator<Item=Source>,mut lookup:impl FnMut(&Source)->SourceLookup,mut work:BTreeSet<u64>)->Result<Vec<Recovered>,WireError>{
+    fn peel_refresh(&mut self, now:u64, active:impl IntoIterator<Item=Source>,mut lookup:impl FnMut(&Source)->SourceLookup,mut work:BTreeSet<u64>)->Result<Vec<Recovered>,WireError>{
         for s in active {
             if self.known.contains_key(&s){continue;}
             if self.confirmed_gaps.contains(&s){self.gap_skips=self.gap_skips.saturating_add(1);continue;}
             match lookup(&s) {
-                SourceLookup::Available(bytes) if s.matches(&bytes) => self.peel_mark_known(s,bytes,&mut work),
+                SourceLookup::Available(bytes) if s.matches(&bytes) => self.peel_mark_known(now,s,bytes,&mut work),
                 SourceLookup::Gap => { self.confirmed_gaps.insert(s); }
                 _ => {} // checksum mismatches and retryable misses never become cached gaps
             }
         }
-        self.peel_solve(work)
+        self.peel_solve(now,work)
     }
     fn refresh_inner(
         &mut self,
@@ -810,7 +862,7 @@ impl OnlineReceiver {
             if self.peeling {self.peel_groups.range(lo..hi).map(|(s,_)|s).filter(|s|s.end().is_some_and(|end|end>admitted.start)).cloned().collect()}
             else {self.by_source.range(lo..hi).map(|(s,_)| s).filter(|s| s.end().is_some_and(|end| end > admitted.start)).cloned().collect()}
         } else { vec![] };
-        let result = if self.peeling {self.peel_refresh(active,lookup,BTreeSet::new())} else {self.refresh_inner(active, |source| lookup(source).into_option())};
+        let result = if self.peeling {self.peel_refresh(now,active,lookup,BTreeSet::new())} else {self.refresh_inner(active, |source| lookup(source).into_option())};
         if result.is_err() {
             self.discard_optional_state();
         }
@@ -844,7 +896,13 @@ impl OnlineReceiver {
             let id=frame.geometry.group;
             let Some(p)=self.groups.get_mut(&id).and_then(|g|g.peel_parity.as_mut()) else {return Ok(vec![]);};
             p[frame.index]=Some(frame.payload.to_vec());
-            let result=self.peel_refresh(frame.geometry.sources.iter().cloned(),lookup,BTreeSet::from([id]));
+            if self.joint_quiet {
+                let g=self.groups.get_mut(&id).unwrap();
+                g.joint_changed=now;
+                g.joint_checked=false;
+                g.joint_retry_at=0;
+            }
+            let result=self.peel_refresh(now,frame.geometry.sources.iter().cloned(),lookup,BTreeSet::from([id]));
             if result.is_err(){self.discard_optional_state();}
             return result;
         }
@@ -1070,6 +1128,73 @@ mod tests {
             if partial {assert_eq!(out,vec![Recovered{offset:4500,bytes:data[3].clone()}]);}
             else {assert!(out.is_empty());}
         }
+    }
+    #[test]
+    fn quiet_joint_waits_for_last_actual_change_and_skips_unchanged_component() {
+        let data=fixture();
+        let a=encode_group(10,&refs(&data,0,4),3,1444).unwrap();
+        let b=encode_group(11,&refs(&data,1,5),3,1444).unwrap();
+        let lookup=|s:&Source|{let i=(s.offset/1500) as usize;(![1,2,3].contains(&i)).then(||data[i].clone())};
+        let mut rx=OnlineReceiver::new(limits());assert!(rx.enable_peeling());
+        assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));
+        assert!(rx.set_joint_grace(5));assert!(rx.set_joint_quiet(true));
+        rx.accept(1,&a[0], |_|true,lookup).unwrap();
+        rx.accept(4,&b[0], |_|true,lookup).unwrap();
+        // Group10 has aged, but neighbor changed at tick 4. Keep both
+        // pending so head service can still choose group11.
+        assert!(rx.service_due_joint(6));
+        assert_eq!(rx.joint_waiting, BTreeSet::from([10,11]));
+        assert!(!rx.service_due_joint_at(8,3000));
+        assert!(rx.service_due_joint_at(9,3000));
+        assert!(rx.joint_waiting.is_empty());
+        assert_eq!(rx.joint_stats()[0],0); // two rows, three unknowns
+        rx.peel_solve(10,BTreeSet::from([10,11])).unwrap();
+        assert!(rx.joint_waiting.is_empty()); // no mutation, no requeue
+        // A genuinely new equation invalidates the checked state.
+        rx.accept(11,&a[1], |_|true,lookup).unwrap();
+        assert!(rx.joint_waiting.contains(&10));
+        assert!(!rx.service_due_joint(15));
+        assert!(rx.service_due_joint(16));
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while rx.async_pending(){
+            rx.service_async_peeling(21).unwrap();
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(rx.joint_stats()[0],1);
+    }
+    #[test]
+    fn quiet_joint_new_neighbor_reopens_a_checked_component() {
+        let data=fixture();
+        let a=encode_group(10,&refs(&data,0,4),3,1444).unwrap();
+        let b=encode_group(11,&refs(&data,1,5),3,1444).unwrap();
+        let codec=Gf8Codec::new(4,3,960).unwrap();
+        let cb=Gf8Codec::new(4,3,1000).unwrap();
+        let f=FieldOps::default();
+        let (i,j)=(0..3).flat_map(|i|(0..3).map(move|j|(i,j))).find(|&(i,j)|{
+            let x=codec.parity_coefficients(i).unwrap();let y=cb.parity_coefficients(j).unwrap();
+            f.multiply(x[1],y[1])^f.multiply(x[2],y[0])!=0
+        }).unwrap();
+        let lookup=|s:&Source|{let i=(s.offset/1500) as usize;(![1,2].contains(&i)).then(||data[i].clone())};
+        let mut rx=OnlineReceiver::new(limits());assert!(rx.enable_peeling());
+        assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));
+        assert!(rx.set_joint_grace(5));assert!(rx.set_joint_quiet(true));
+        rx.accept(1,&a[i], |_|true,lookup).unwrap();
+        assert!(rx.service_due_joint(6));assert!(rx.groups[&10].joint_checked);
+        assert!(rx.joint_waiting.is_empty());
+        rx.accept(7,&b[j], |_|true,lookup).unwrap();
+        assert!(!rx.service_due_joint(11));
+        assert!(rx.service_due_joint(12));
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        let mut out=vec![];
+        while rx.async_pending(){
+            out.extend(rx.service_async_peeling(13).unwrap());
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        out.sort_by_key(|r|r.offset);
+        assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()}]);
+        assert_eq!(rx.joint_stats()[0],1);
     }
     #[test]
     fn coalesced_deficient_component_requeues_on_new_row() {
