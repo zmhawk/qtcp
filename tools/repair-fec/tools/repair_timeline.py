@@ -19,6 +19,10 @@ def analyze(tx,rx):
     sender_acks=[e for e in tx if e[1] in ('K','W','L')]
     receiver_acks=[e for e in rx if e[1] in ('A','B')]
     tx=[e for e in tx if e[1]=='J' and e[3]>0]
+    # Both journals may end in a partially buffered write when the
+    # benchmark stops. Limit the fully observed cohort to a shared endpoint.
+    common_end=min(max((e[0] for e in tx),default=0),
+                   max((e[0] for e in rx if e[1] in ('I','F')),default=0))
     if not tx:raise ValueError('missing sender J events')
     origin=next(e[2] for e in tx if e[4]==0)
     cv=lambda s:(s-origin)&0xffffffff
@@ -65,7 +69,7 @@ def analyze(tx,rx):
                 if admitted[i] is not None and admitted[i]<t:c['first_after_admission_bytes']+=size
             elif round_no==2:
                 c['second_repair_bytes']+=size
-                second_at[i]=t
+                if second_at[i] is None:second_at[i]=t
                 if admitted[i] is not None and admitted[i]<t:
                     c['second_after_admission_bytes']+=size
                     c['second_after_'+('fec' if kind[i]=='F' else 'ordinary')+'_admission_bytes']+=size
@@ -124,16 +128,31 @@ def analyze(tx,rx):
                 ms=(k-w)/1e6;wire_to_process[next((f'<{v}ms' for v in (1,5,10,20,50,100,150,250,500) if ms<v),'>=500ms')]+=size
             else:wire_to_process['censored']+=size
     first_age=collections.Counter()
+    cohort=collections.Counter()
     for i,t in enumerate(repair1):
         if t is None:continue
         size=cuts[i+1]-cuts[i]
+        # A conservative 1s observation margin is not a protocol timer.
+        # Exclude the unmatched tail; a known second dispatch before admission
+        # is an observed miss, regardless of later successful delivery.
+        a=admitted[i]; second=second_at[i]
+        if t>common_end-1_000_000_000:
+            cohort['excluded_end_margin_bytes']+=size
+        elif a is not None and a<t:
+            cohort['excluded_already_admitted_bytes']+=size
+        elif second is not None and second<=common_end and (a is None or a>=second):
+            cohort['observed_second_before_admission_bytes']+=size
+        elif a is not None and a<=common_end:
+            cohort['observed_admitted_before_second_bytes']+=size
+        else:
+            cohort['unresolved_bytes']+=size
         if admitted[i] is None:first_age['censored']+=size;continue
         if admitted[i]<t:first_age['already_admitted']+=size;continue
         delta=(admitted[i]-t)/1e6
         label=next((f'<{v}ms' for v in (150,200,250,300,450,600,900) if delta<v),'>=900ms')
         first_age[label]+=size
         c['first_resolved_by_'+('fec' if kind[i]=='F' else 'ordinary')+'_bytes']+=size
-    return {'counts':dict(c),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages),'receiver_report_age_hist_bytes':dict(report_age),'sender_wire_ack_before_second_age_bytes':dict(wire_age),'sender_wire_to_valid_ack_processing_bytes':dict(wire_to_process),'first_to_second_repair_hist_bytes':dict(repair_intervals),'ack_path_hist_bytes':dict(ack_path),'sender_ack_trace_present':have_phase['K'],'wire_ack_trace_present':have_phase['B'] and have_phase['W']}
+    return {'counts':dict(c),'one_second_margin_cohort':dict(cohort),'first_repair_to_admission_hist_bytes':dict(first_age),'second_after_admission_pct':100*c['second_after_admission_bytes']/c['second_repair_bytes'] if c['second_repair_bytes'] else None,'age_hist_bytes':dict(ages),'receiver_report_age_hist_bytes':dict(report_age),'sender_wire_ack_before_second_age_bytes':dict(wire_age),'sender_wire_to_valid_ack_processing_bytes':dict(wire_to_process),'first_to_second_repair_hist_bytes':dict(repair_intervals),'ack_path_hist_bytes':dict(ack_path),'sender_ack_trace_present':have_phase['K'],'wire_ack_trace_present':have_phase['B'] and have_phase['W']}
 
 def wire_data(path):
     from trace_analysis import read as read_wire, data
@@ -151,6 +170,15 @@ def wire_acks(path,kind):
     return out
 
 class Tests(unittest.TestCase):
+    def test_common_end_cohort_excludes_truncated_tail(self):
+        ms=1_000_000
+        tx=[(0,'J',100,12,0),(100*ms,'J',100,8,1),
+            (450*ms,'J',104,4,2),(1400*ms,'J',108,4,1)]
+        rx=[(250*ms,'F',100,4,0),(600*ms,'I',104,4,0),
+            (1450*ms,'I',108,4,0)]
+        result=analyze(tx,rx)['one_second_margin_cohort']
+        self.assertEqual(result,{'observed_admitted_before_second_bytes':4,
+            'observed_second_before_admission_bytes':4,'excluded_end_margin_bytes':4})
     def test_partial_and_fec_precedes_second(self):
         tx=[(0,'J',0xfffffff8,16,0),(100,'J',0xfffffff8,16,1),(300,'J',0xfffffff8,16,2)]
         rx=[(200,'F',0xfffffff8,4,0),(201,'I',0xfffffff8,4,0),(220,'I',0xfffffffc,4,0),(400,'I',0,8,0)]
