@@ -1211,6 +1211,14 @@ impl Reactor {
                         #[cfg(feature = "repair-fec-experiment")]
                         eprintln!("RX-PEER-MSS {}", s.lab_peer_mss());
                         #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("PACE-IDLE-OTHER {:?}",s.lab_pacing_idle_other_reasons());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("PACE-IDLE-ELAPSED {:?}",s.lab_pacing_idle_other_elapsed());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        if let Some(flight)=s.lab_fec_flight_snapshot(qtcp_now()){
+                            eprintln!("FEC-FLIGHT {flight:?}");
+                        }
+                        #[cfg(feature = "repair-fec-experiment")]
                         eprintln!("RX-HOL {:?}", s.lab_rx_hol_stats());
                         #[cfg(feature = "repair-fec-experiment")]
                         eprintln!("REPAIR-ROUNDS {:?}", s.lab_repair_round_stats());

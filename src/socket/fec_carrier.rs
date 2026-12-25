@@ -3,7 +3,7 @@
 //! A production key must come from the authenticated tunnel/session, not an
 //! implicit default PSK. The lab key is supplied by the caller.
 use super::*;
-use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeMap, BinaryHeap, VecDeque}, vec::Vec};
 use qtcp_repair_fec_experiment::{
     Budget,
     sender::{
@@ -13,6 +13,7 @@ use qtcp_repair_fec_experiment::{
     wire::{fragments,sliding::{Limits, OnlineReceiver, SourceLookup}},
 };
 use ring::hmac;
+use core::cmp::Reverse;
 const TAG: usize = 32;
 /// Validate full absolute stream range before converting to wrapping TCP
 /// sequence. A stale asynchronous result must never alias a later epoch.
@@ -198,8 +199,14 @@ pub(super) struct Carrier {
     joint_rx_next_service_us: u64,
     deferred_rx: Option<DeferredRx>,
     pending: VecDeque<Pending>,
+    // Most deadlines arrive in order (constant RTT). Keep that O(1) FIFO
+    // path. A falling RTT can give a newer packet an earlier deadline;
+    // retain those uncommon entries separately, in expiry order.
     flight: VecDeque<(Instant, usize)>,
+    flight_out_of_order: BinaryHeap<Reverse<(Instant, usize)>>,
     pub(super) flight_bytes: usize,
+    last_flight_deadline: Option<Instant>,
+    flight_inversions: u64,
     retry: Option<Retry>,
     stats: [u64; 5],
     // Dispatch observations, not exclusive wall-clock measurements. The
@@ -270,7 +277,10 @@ impl Carrier {
             deferred_rx: None,
             pending: VecDeque::new(),
             flight: VecDeque::new(),
+            flight_out_of_order: BinaryHeap::new(),
             flight_bytes: 0,
+            last_flight_deadline: None,
+            flight_inversions: 0,
             retry: None,
             stats: [0; 5],
             scheduling_counts: [0; 9],
@@ -301,7 +311,10 @@ impl Carrier {
         self.pending.clear();
         if let Some(parts)=&mut self.fragments{parts.clear();}
         self.flight.clear();
+        self.flight_out_of_order.clear();
         self.flight_bytes = 0;
+        self.last_flight_deadline = None;
+        self.flight_inversions = 0;
         self.retry = None;
         self.stats = [0; 5];
         self.scheduling_counts = [0; 9];
@@ -325,9 +338,33 @@ impl Carrier {
             self.reset();
         }
     }
+    fn record_flight(&mut self, deadline: Instant, bytes: usize) {
+        if self.last_flight_deadline.is_some_and(|prior| prior > deadline) {
+            self.flight_inversions = self.flight_inversions.saturating_add(1);
+        }
+        self.last_flight_deadline = Some(deadline);
+        if self.flight.back().is_none_or(|(last, _)| *last <= deadline) {
+            self.flight.push_back((deadline, bytes));
+        } else {
+            self.flight_out_of_order.push(Reverse((deadline, bytes)));
+        }
+        self.flight_bytes += bytes;
+    }
+
+    fn next_flight_expiry(&self) -> Option<Instant> {
+        self.flight.front().map(|(deadline, _)| *deadline)
+            .into_iter()
+            .chain(self.flight_out_of_order.peek().map(|Reverse((deadline, _))| *deadline))
+            .min()
+    }
+
     pub(super) fn expire_flight(&mut self, now: Instant) {
         while self.flight.front().is_some_and(|(t, _)| *t <= now) {
             let (_, n) = self.flight.pop_front().unwrap();
+            self.flight_bytes = self.flight_bytes.saturating_sub(n);
+        }
+        while self.flight_out_of_order.peek().is_some_and(|Reverse((t, _))| *t <= now) {
+            let Reverse((_, n)) = self.flight_out_of_order.pop().unwrap();
             self.flight_bytes = self.flight_bytes.saturating_sub(n);
         }
     }
@@ -882,6 +919,23 @@ impl Socket<'_> {
         self.fec_carrier = Some(c);
         result
     }
+    pub fn lab_fec_flight_snapshot(&self, now: Instant) -> Option<(usize, usize, u64, Option<i64>)> {
+        let c = self.fec_carrier.as_ref()?;
+        Some((c.flight_bytes, c.flight.len()+c.flight_out_of_order.len(), c.flight_inversions,
+            c.next_flight_expiry().map(|t| t.total_micros().saturating_sub(now.total_micros()))))
+    }
+
+    /// Flight accounting can unlock ordinary sends even when an SSD read
+    /// is outstanding and the optional FEC dispatcher is not eligible.
+    pub(super) fn fec_flight_poll(&self, now: Instant) -> PollAt {
+        let Some(c) = self.fec_carrier.as_ref() else { return PollAt::Ingress; };
+        match c.next_flight_expiry() {
+            Some(t) if t <= now => PollAt::Now,
+            Some(t) => PollAt::Time(t),
+            None => PollAt::Ingress,
+        }
+    }
+
     fn fec_retry_deadline(&self, c: &Carrier) -> Option<Instant> {
         c.retry?.deadline(
             || self.cwnd_remaining().saturating_sub(c.flight_bytes),
@@ -917,7 +971,7 @@ impl Socket<'_> {
                 .map(|v| Instant::from_micros(v.min(i64::MAX as u64) as i64))
         };
         let t = t.map(|t| self.fec_retry_deadline(c).map_or(t, |retry| t.max(retry)));
-        let expiry = c.flight.front().map(|(t, _)| *t);
+        let expiry = c.next_flight_expiry();
         match (t, expiry) {
             (None, None) => PollAt::Ingress,
             (Some(t), None) | (None, Some(t)) => {
@@ -1118,15 +1172,14 @@ impl Socket<'_> {
         let Some(c) = self.fec_carrier.as_mut() else {
             return;
         };
-        let Some(p) = c.pending.front() else {
+        let Some(prepared_at) = c.pending.front().map(|p| p.prepared_at) else {
             return;
         };
-        c.flight.push_back((now + rtt, out.wire_bytes));
-        c.flight_bytes += out.wire_bytes;
+        c.record_flight(now + rtt, out.wire_bytes);
         c.stats[usize::from(!out.parity)] += 1;
         c.stats[2] += out.wire_bytes as u64;
         c.retry = None;
-        let delay = if now >= p.prepared_at { (now-p.prepared_at).total_micros() as u64 } else { 0 };
+        let delay = if now >= prepared_at { (now-prepared_at).total_micros() as u64 } else { 0 };
         c.repair_since_optional = false;
         c.pending_stats[0] += 1;
         c.pending_stats[1] += delay;
@@ -1159,6 +1212,38 @@ impl Socket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fec_flight_expires_by_deadline_not_emission_order() {
+        let mut c = Carrier::new(&[17; 32], 0.1);
+        c.record_flight(Instant::from_millis(500), 1400);
+        c.record_flight(Instant::from_millis(330), 400);
+        c.record_flight(Instant::from_millis(400), 1200);
+        assert_eq!(c.flight_inversions, 1);
+        assert_eq!(c.flight_bytes, 3000);
+        assert_eq!(c.next_flight_expiry(), Some(Instant::from_millis(330)));
+        c.expire_flight(Instant::from_millis(329));
+        assert_eq!(c.flight_bytes, 3000);
+        c.expire_flight(Instant::from_millis(330));
+        assert_eq!(c.flight_bytes, 2600);
+        c.expire_flight(Instant::from_millis(499));
+        assert_eq!(c.flight_bytes, 1400);
+        c.expire_flight(Instant::from_millis(500));
+        assert_eq!(c.flight_bytes, 0);
+        assert_eq!(c.next_flight_expiry(), None);
+    }
+    #[test]
+    fn fec_flight_poll_wakes_at_earliest_physical_expiry() {
+        let mut s = Socket::new(SocketBuffer::new(vec![0u8; 8]), SocketBuffer::new(vec![0u8; 8]));
+        assert_eq!(s.fec_flight_poll(Instant::ZERO), PollAt::Ingress);
+        let mut c = Carrier::new(&[17; 32], 0.1);
+        c.record_flight(Instant::from_millis(500), 1400);
+        c.record_flight(Instant::from_millis(330), 400);
+        s.fec_carrier = Some(Box::new(c));
+        assert_eq!(s.fec_flight_poll(Instant::from_millis(329)), PollAt::Time(Instant::from_millis(330)));
+        assert_eq!(s.fec_flight_poll(Instant::from_millis(330)), PollAt::Now);
+        s.fec_carrier.as_mut().unwrap().expire_flight(Instant::from_millis(330));
+        assert_eq!(s.fec_flight_poll(Instant::from_millis(330)), PollAt::Time(Instant::from_millis(500)));
+    }
     #[test]
     fn recovered_absolute_range_cannot_alias_after_tcp_wrap() {
         let consumed=(1u64<<32)+100;

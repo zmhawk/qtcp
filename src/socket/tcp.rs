@@ -745,6 +745,14 @@ struct LabPacer {
     lab_clock_ledger: [u64; 3],
     idle_reason: usize,
     idle_discard_us: [u64; 6],
+    #[cfg(feature = "repair-fec-experiment")]
+    idle_other_reason: usize,
+    #[cfg(feature = "repair-fec-experiment")]
+    idle_other_discard_us: [u64; 6],
+    #[cfg(feature = "repair-fec-experiment")]
+    idle_other_enter: Option<Instant>,
+    #[cfg(feature = "repair-fec-experiment")]
+    idle_other_elapsed_us: [u64; 6],
     idle_rto_head: bool,
     idle_rto_head_us: u64,
 }
@@ -957,6 +965,16 @@ impl LabPacer {
             self.lab_clock_ledger[2] = self.lab_clock_ledger[2].saturating_add(u64::from(skipped != 0));
             if self.elapsed_credit && self.credit_idle {
                 self.idle_discard_us[self.idle_reason] = self.idle_discard_us[self.idle_reason].saturating_add(skipped);
+                #[cfg(feature = "repair-fec-experiment")]
+                if self.idle_reason == 5 {
+                    self.idle_other_discard_us[self.idle_other_reason] =
+                        self.idle_other_discard_us[self.idle_other_reason].saturating_add(skipped);
+                    if let Some(entered) = self.idle_other_enter.take() {
+                        let elapsed = now.saturating_sub(entered.total_micros()).max(0) as u64;
+                        self.idle_other_elapsed_us[self.idle_other_reason] =
+                            self.idle_other_elapsed_us[self.idle_other_reason].saturating_add(elapsed);
+                    }
+                }
                 if self.idle_rto_head {
                     self.idle_rto_head_us = self.idle_rto_head_us.saturating_add(skipped);
                 }
@@ -3290,6 +3308,30 @@ impl<'a> Socket<'a> {
     /// window, journal full, other. Enabled only with pacing tracing.
     pub fn lab_pacing_idle_reasons(&self) -> [u64; 6] {
         self.lab_pacer.idle_discard_us
+    }
+
+    /// Subdivide legacy "other" pacing idle at the transition into idle, not
+    /// continuously sampled time. These contexts are mutually exclusive in
+    /// priority order: blocking storage, FEC flight credit, pending ordinary
+    /// storage repair, Nagle enabled, other pre-dispatch, after dispatch.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn lab_pacing_idle_other_reasons(&self) -> [u64; 6] {
+        self.lab_pacer.idle_other_discard_us
+    }
+    /// Wall time between entering credit-idle and next physical send; unlike
+    /// discarded virtual pacing credit this excludes debt accumulated earlier.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub fn lab_pacing_idle_other_elapsed(&self) -> [u64; 6] {
+        self.lab_pacer.idle_other_elapsed_us
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    fn pacing_idle_other_reason(&self, storage_wait: bool, storage_special_blocked: bool) -> usize {
+        if storage_wait { 0 }
+        else if self.fec_carrier.as_ref().is_some_and(|c| c.flight_bytes != 0 && c.flight_bytes >= self.cwnd_remaining()) { 1 }
+        else if storage_special_blocked { 2 }
+        else if self.nagle { 3 }
+        else { 4 }
     }
 
     /// Subset of discarded pacing time that started while RTO recovery
@@ -6748,6 +6790,11 @@ impl<'a> Socket<'a> {
         if !data_ready && !pace_hold {
             if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
                 self.lab_pacer.idle_reason = self.pacing_idle_reason();
+                #[cfg(feature = "repair-fec-experiment")]
+                if self.lab_pacer.idle_reason == 5 {
+                    self.lab_pacer.idle_other_reason = self.pacing_idle_other_reason(storage_wait, storage_special_blocked);
+                    self.lab_pacer.idle_other_enter = Some(cx.now());
+                }
                 self.lab_pacer.idle_rto_head = self.lab_waiting_rto_head();
             }
             self.lab_pacer.mark_credit_idle();
@@ -7617,6 +7664,11 @@ impl<'a> Socket<'a> {
             if !repair_pending {
                 if self.lab_pacer.trace && !self.lab_pacer.credit_idle {
                     self.lab_pacer.idle_reason = self.pacing_idle_reason();
+                    #[cfg(feature = "repair-fec-experiment")]
+                    if self.lab_pacer.idle_reason == 5 {
+                        self.lab_pacer.idle_other_reason = 5;
+                        self.lab_pacer.idle_other_enter = Some(cx.now());
+                    }
                     self.lab_pacer.idle_rto_head = self.lab_waiting_rto_head();
                 }
                 self.lab_pacer.mark_credit_idle();
@@ -7684,7 +7736,12 @@ impl<'a> Socket<'a> {
             let send=if self.storage_can_bypass_repair() && (self.seq_to_transmit(cx)||self.storage_has_resident_repair()){
                 self.lab_pace_data_deadline().filter(|&t|t>cx.now()).map_or(PollAt::Now,PollAt::Time)
             }else{PollAt::Ingress};
-            return storage_poll.min(send.min(ack.min(rto).min(self.timeout_deadline().map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t))))));
+            let result=storage_poll.min(send.min(ack.min(rto).min(self.timeout_deadline().map_or(PollAt::Ingress,|t|PollAt::Time(Instant::from_micros(t))))));
+            #[cfg(feature = "repair-fec-experiment")]
+            let result=if self.storage_can_bypass_repair() {
+                result.min(self.fec_flight_poll(cx.now()))
+            } else { result };
+            return result;
         }
         let pace_hold = self.lab_pace_data_deadline().filter(|&at| at > cx.now());
         let ordinary=if self.tuple.is_none() {
@@ -15915,6 +15972,22 @@ mod test {
         assert_eq!(p.idle_discard_us, [0, 0, 94_900, 0, 0, 0]);
         assert_eq!(p.idle_rto_head_us, 94_900);
         assert_eq!(p.lab_clock_ledger[1], p.idle_discard_us.iter().sum());
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn pacing_other_idle_trace_partitions_discarded_credit() {
+        let mut p = LabPacer { mode: LabPacing::Fixed(80_000_000), elapsed_credit: true,
+            trace: true, ..LabPacer::default() };
+        p.sent(Instant::from_micros(0), 1000, 0, 0, false);
+        p.idle_reason = 5;
+        p.idle_other_reason = 2;
+        p.idle_other_enter = Some(Instant::from_micros(4900));
+        p.mark_credit_idle();
+        p.sent(Instant::from_micros(5000), 1000, 0, 0, false);
+        assert_eq!(p.idle_other_discard_us, [0, 0, 4900, 0, 0, 0]);
+        assert_eq!(p.idle_other_elapsed_us, [0, 0, 100, 0, 0, 0]);
+        assert_eq!(p.idle_discard_us[5], p.idle_other_discard_us.iter().sum());
     }
 
     #[cfg(feature = "alloc")]
