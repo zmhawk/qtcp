@@ -166,7 +166,6 @@ impl Tuning {
         self.validate()?;
         if self.fec_enabled {
             if !cfg!(feature = "repair-fec-experiment") { return Err("FEC requires a build with the repair-fec feature".into()); }
-            if !self.experimental_traditional_sack { return Err("FEC requires traditional SACK".into()); }
             if self.fec_key.is_none() {
                 let key = std::env::var("QTCP_LAB_FEC_KEY").map_err(|_| "configure fec_key on both endpoints or explicitly set fec_enabled=false")?;
                 FecKey::parse(&key)?;
@@ -210,92 +209,92 @@ impl Tuning {
         }
         if self.experimental_traditional_sack {
             assert!(s.set_experimental_traditional_sack());
-            #[cfg(feature = "repair-fec-experiment")]
-            if let Some(key) = key {
-                let mut config = qtcp_repair_fec_experiment::sender::sliding::SlidingConfig::default();
-                // Two physical parity parts roughly double the optional
-                // dispatch count. The measured hybrid lab profile needs
-                // >32 ready cohorts at gigabit settings (~0.5MiB peak).
-                // Keep the bound configurable and normal retransmit unchanged.
-                if compact_rows {config.batch.max_ready_batches=128;}
+        }
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(key) = key {
+            let mut config = qtcp_repair_fec_experiment::sender::sliding::SlidingConfig::default();
+            // Two physical parity parts roughly double the optional
+            // dispatch count. The measured hybrid lab profile needs
+            // >32 ready cohorts at gigabit settings (~0.5MiB peak).
+            // Keep the bound configurable and normal retransmit unchanged.
+            if compact_rows {config.batch.max_ready_batches=128;}
 
-                config.batch.repair_success_probability = self.fec_success_probability();
-                if !production_fec { if let Ok(value)=std::env::var("QTCP_LAB_FEC_SUCCESS") {config.batch.repair_success_probability=value.parse().expect("invalid FEC success target");} }
-                if !production_fec {
-                if let Ok(value)=std::env::var("QTCP_LAB_FEC_WINDOW_SOURCES") {config.window_sources=value.parse().expect("invalid FEC window");}
-                if let Ok(value)=std::env::var("QTCP_LAB_FEC_STRIDE_SOURCES") {config.batch.max_sources=value.parse().expect("invalid FEC stride");}
-                if let Ok(value)=std::env::var("QTCP_LAB_FEC_REFERENCE_SOURCES") {config.reference_sources=value.parse().expect("invalid FEC reference group");}
-                if let Ok(depth) = std::env::var("QTCP_LAB_FEC_READY_BATCHES") {
-                    config.batch.max_ready_batches = depth.parse().expect("invalid FEC batch queue depth");
-                }
-                if let Ok(age) = std::env::var("QTCP_LAB_FEC_READY_AGE_US") {
-                    config.batch.max_ready_age_us = Some(age.parse().expect("invalid FEC batch queue age"));
-                }
-                config.independent_batches = std::env::var("QTCP_LAB_FEC_INDEPENDENT_BATCHES").as_deref() == Ok("1");
-                config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
-                }
-                if production_fec {
-                    assert!(s.set_fec_carrier_auto(config,key));
-                } else if let Ok(loss)=std::env::var("QTCP_LAB_FEC_LOSS") {
-                    assert!(s.set_lab_fec_carrier(config,key,loss.parse().expect("invalid FEC loss")));
-                } else {
-                    assert!(s.set_fec_carrier_auto(config,key));
-                }
-                if compact_rows{assert!(s.set_lab_fec_compact_rows());}
-                if production_fec || std::env::var("QTCP_LAB_FEC_RAM_HISTORY").as_deref()==Ok("1") {assert!(s.set_lab_fec_ram_history(true));}
-                if production_fec || std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}
-                if !production_fec && std::env::var("QTCP_LAB_FEC_CONFIRMED_GAP_CACHE").as_deref()==Ok("1") {assert!(s.set_lab_fec_confirmed_gap_cache(true));}
-                if !production_fec { if let Ok(delay) = std::env::var("QTCP_LAB_FEC_RX_DEFER_US") {
-                    let delay=delay.parse().expect("invalid FEC RX deferral");
-                    let age=std::env::var("QTCP_LAB_FEC_RX_DEFER_AGE_US").expect("FEC RX deferral age required").parse().expect("invalid FEC RX deferral age");
-                    let kib=std::env::var("QTCP_LAB_FEC_RX_DEFER_KIB").expect("FEC RX deferral memory required").parse::<usize>().expect("invalid FEC RX deferral memory");
-                    let work=std::env::var("QTCP_LAB_FEC_RX_DEFER_WORK_US").ok().map(|v|v.parse().expect("invalid FEC decode work quantum")).unwrap_or(200);
-                    assert!(s.set_lab_fec_rx_defer(delay,age,kib.checked_mul(1024).unwrap(),work));
-                } }
-                if production_fec {
-                    assert!(s.set_lab_fec_receiver_limits(256, 1024, 1_000_000));
-                    assert!(s.set_lab_fec_async_receiver(64));
-                    assert!(s.set_lab_fec_retain_evicted_peel());
-                    assert!(s.set_lab_fec_joint_rescue(128));
-                    assert!(s.set_lab_fec_joint_grace(5000));
-                    assert!(s.set_lab_fec_joint_coalesce(true));
-                    assert!(s.set_lab_fec_joint_ingress(200));
-                    assert!(s.set_lab_fec_joint_head_only());
-                    assert!(s.set_lab_fec_joint_quiet());
-                    assert!(s.set_lab_fec_interleave(true));
-                    assert!(s.set_lab_fec_storage_idle(true));
-                } else if let Ok(groups) = std::env::var("QTCP_LAB_FEC_RX_GROUPS") {
-                    let groups = groups.parse().expect("invalid FEC RX group limit");
-                    let sources = std::env::var("QTCP_LAB_FEC_RX_SOURCES").expect("FEC RX sources required").parse().expect("invalid FEC RX source limit");
-                    let ttl = std::env::var("QTCP_LAB_FEC_RX_TTL_US").ok().map(|v| v.parse().expect("invalid FEC RX TTL")).unwrap_or(1_000_000);
-                    assert!(s.set_lab_fec_receiver_limits(groups, sources, ttl));
-                }
-                if !production_fec {
-                if std::env::var("QTCP_LAB_FEC_AUDIT").as_deref() == Ok("1") {
-                    assert!(s.set_lab_fec_audit(true));
-                }
-                if let Ok(jobs)=std::env::var("QTCP_LAB_FEC_RX_ASYNC_JOBS") {assert!(s.set_lab_fec_async_receiver(jobs.parse().expect("invalid FEC async queue")));}
-                if std::env::var("QTCP_LAB_FEC_RETAIN_EVICTED_PEEL").as_deref()==Ok("1"){assert!(s.set_lab_fec_retain_evicted_peel());}
-                if let Ok(limit)=std::env::var("QTCP_LAB_FEC_RX_JOINT_SOURCES") {assert!(s.set_lab_fec_joint_rescue(limit.parse().expect("invalid FEC joint rescue bound")));}
-                if let Ok(us)=std::env::var("QTCP_LAB_FEC_RX_JOINT_GRACE_US") {assert!(s.set_lab_fec_joint_grace(us.parse().expect("invalid joint grace")));}
-                if std::env::var("QTCP_LAB_FEC_RX_JOINT_COALESCE").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_coalesce(true));}
-                if std::env::var("QTCP_LAB_FEC_RX_JOINT_PARTIAL").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_partial(true));}
-                if let Ok(us)=std::env::var("QTCP_LAB_FEC_RX_JOINT_INGRESS_US") {assert!(s.set_lab_fec_joint_ingress(us.parse().expect("invalid joint ingress interval")));}
-                if std::env::var("QTCP_LAB_FEC_RX_JOINT_HEAD_ONLY").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_head_only());}
-                if std::env::var("QTCP_LAB_FEC_RX_JOINT_QUIET").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_quiet());}
-                if std::env::var("QTCP_LAB_FEC_INTERLEAVE").as_deref() == Ok("1") {
-                    assert!(s.set_lab_fec_interleave(true));
-                }
-                if std::env::var("QTCP_LAB_FEC_STORAGE_IDLE").as_deref() == Ok("1") {
-                    assert!(s.set_lab_fec_storage_idle(true));
-                }
-                if let Ok(kib) = std::env::var("QTCP_LAB_FEC_RECENT_GAP_KIB") {
-                    let bytes = kib.parse::<usize>().expect("invalid FEC recent gap cache").checked_mul(1024).unwrap();
-                    let age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_AGE_US").expect("FEC recent gap age required").parse().expect("invalid FEC recent gap age");
-                    let min_gap_age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_MIN_AGE_US").ok().map(|v| v.parse().expect("invalid FEC minimum gap age")).unwrap_or(0);
-                    assert!(s.set_lab_fec_recent_gap_cache(bytes, age, min_gap_age));
-                }
-                }
+            config.batch.repair_success_probability = self.fec_success_probability();
+            if !production_fec { if let Ok(value)=std::env::var("QTCP_LAB_FEC_SUCCESS") {config.batch.repair_success_probability=value.parse().expect("invalid FEC success target");} }
+            if !production_fec {
+            if let Ok(value)=std::env::var("QTCP_LAB_FEC_WINDOW_SOURCES") {config.window_sources=value.parse().expect("invalid FEC window");}
+            if let Ok(value)=std::env::var("QTCP_LAB_FEC_STRIDE_SOURCES") {config.batch.max_sources=value.parse().expect("invalid FEC stride");}
+            if let Ok(value)=std::env::var("QTCP_LAB_FEC_REFERENCE_SOURCES") {config.reference_sources=value.parse().expect("invalid FEC reference group");}
+            if let Ok(depth) = std::env::var("QTCP_LAB_FEC_READY_BATCHES") {
+                config.batch.max_ready_batches = depth.parse().expect("invalid FEC batch queue depth");
+            }
+            if let Ok(age) = std::env::var("QTCP_LAB_FEC_READY_AGE_US") {
+                config.batch.max_ready_age_us = Some(age.parse().expect("invalid FEC batch queue age"));
+            }
+            config.independent_batches = std::env::var("QTCP_LAB_FEC_INDEPENDENT_BATCHES").as_deref() == Ok("1");
+            config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
+            }
+            if production_fec {
+                assert!(s.set_fec_carrier_auto(config,key));
+            } else if let Ok(loss)=std::env::var("QTCP_LAB_FEC_LOSS") {
+                assert!(s.set_lab_fec_carrier(config,key,loss.parse().expect("invalid FEC loss")));
+            } else {
+                assert!(s.set_fec_carrier_auto(config,key));
+            }
+            if compact_rows{assert!(s.set_lab_fec_compact_rows());}
+            if production_fec || std::env::var("QTCP_LAB_FEC_RAM_HISTORY").as_deref()==Ok("1") {assert!(s.set_lab_fec_ram_history(true));}
+            if production_fec || std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}
+            if !production_fec && std::env::var("QTCP_LAB_FEC_CONFIRMED_GAP_CACHE").as_deref()==Ok("1") {assert!(s.set_lab_fec_confirmed_gap_cache(true));}
+            if !production_fec { if let Ok(delay) = std::env::var("QTCP_LAB_FEC_RX_DEFER_US") {
+                let delay=delay.parse().expect("invalid FEC RX deferral");
+                let age=std::env::var("QTCP_LAB_FEC_RX_DEFER_AGE_US").expect("FEC RX deferral age required").parse().expect("invalid FEC RX deferral age");
+                let kib=std::env::var("QTCP_LAB_FEC_RX_DEFER_KIB").expect("FEC RX deferral memory required").parse::<usize>().expect("invalid FEC RX deferral memory");
+                let work=std::env::var("QTCP_LAB_FEC_RX_DEFER_WORK_US").ok().map(|v|v.parse().expect("invalid FEC decode work quantum")).unwrap_or(200);
+                assert!(s.set_lab_fec_rx_defer(delay,age,kib.checked_mul(1024).unwrap(),work));
+            } }
+            if production_fec {
+                assert!(s.set_lab_fec_receiver_limits(256, 1024, 1_000_000));
+                assert!(s.set_lab_fec_async_receiver(64));
+                assert!(s.set_lab_fec_retain_evicted_peel());
+                assert!(s.set_lab_fec_joint_rescue(128));
+                assert!(s.set_lab_fec_joint_grace(5000));
+                assert!(s.set_lab_fec_joint_coalesce(true));
+                assert!(s.set_lab_fec_joint_ingress(200));
+                assert!(s.set_lab_fec_joint_head_only());
+                assert!(s.set_lab_fec_joint_quiet());
+                assert!(s.set_lab_fec_interleave(true));
+                assert!(s.set_lab_fec_storage_idle(true));
+            } else if let Ok(groups) = std::env::var("QTCP_LAB_FEC_RX_GROUPS") {
+                let groups = groups.parse().expect("invalid FEC RX group limit");
+                let sources = std::env::var("QTCP_LAB_FEC_RX_SOURCES").expect("FEC RX sources required").parse().expect("invalid FEC RX source limit");
+                let ttl = std::env::var("QTCP_LAB_FEC_RX_TTL_US").ok().map(|v| v.parse().expect("invalid FEC RX TTL")).unwrap_or(1_000_000);
+                assert!(s.set_lab_fec_receiver_limits(groups, sources, ttl));
+            }
+            if !production_fec {
+            if std::env::var("QTCP_LAB_FEC_AUDIT").as_deref() == Ok("1") {
+                assert!(s.set_lab_fec_audit(true));
+            }
+            if let Ok(jobs)=std::env::var("QTCP_LAB_FEC_RX_ASYNC_JOBS") {assert!(s.set_lab_fec_async_receiver(jobs.parse().expect("invalid FEC async queue")));}
+            if std::env::var("QTCP_LAB_FEC_RETAIN_EVICTED_PEEL").as_deref()==Ok("1"){assert!(s.set_lab_fec_retain_evicted_peel());}
+            if let Ok(limit)=std::env::var("QTCP_LAB_FEC_RX_JOINT_SOURCES") {assert!(s.set_lab_fec_joint_rescue(limit.parse().expect("invalid FEC joint rescue bound")));}
+            if let Ok(us)=std::env::var("QTCP_LAB_FEC_RX_JOINT_GRACE_US") {assert!(s.set_lab_fec_joint_grace(us.parse().expect("invalid joint grace")));}
+            if std::env::var("QTCP_LAB_FEC_RX_JOINT_COALESCE").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_coalesce(true));}
+            if std::env::var("QTCP_LAB_FEC_RX_JOINT_PARTIAL").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_partial(true));}
+            if let Ok(us)=std::env::var("QTCP_LAB_FEC_RX_JOINT_INGRESS_US") {assert!(s.set_lab_fec_joint_ingress(us.parse().expect("invalid joint ingress interval")));}
+            if std::env::var("QTCP_LAB_FEC_RX_JOINT_HEAD_ONLY").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_head_only());}
+            if std::env::var("QTCP_LAB_FEC_RX_JOINT_QUIET").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_quiet());}
+            if std::env::var("QTCP_LAB_FEC_INTERLEAVE").as_deref() == Ok("1") {
+                assert!(s.set_lab_fec_interleave(true));
+            }
+            if std::env::var("QTCP_LAB_FEC_STORAGE_IDLE").as_deref() == Ok("1") {
+                assert!(s.set_lab_fec_storage_idle(true));
+            }
+            if let Ok(kib) = std::env::var("QTCP_LAB_FEC_RECENT_GAP_KIB") {
+                let bytes = kib.parse::<usize>().expect("invalid FEC recent gap cache").checked_mul(1024).unwrap();
+                let age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_AGE_US").expect("FEC recent gap age required").parse().expect("invalid FEC recent gap age");
+                let min_gap_age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_MIN_AGE_US").ok().map(|v| v.parse().expect("invalid FEC minimum gap age")).unwrap_or(0);
+                assert!(s.set_lab_fec_recent_gap_cache(bytes, age, min_gap_age));
+            }
             }
         }
         if std::env::var("QTCP_LAB_STORAGE_AGE").as_deref() == Ok("1") {
@@ -366,6 +365,17 @@ mod tests {
             assert!(!socket.nagle_enabled());
             assert!(socket.lab_second_copy_probability_inputs().is_none());
         }
+        #[cfg(feature="repair-fec-experiment")]
+        {
+            let combined=toml::from_str::<TuningSpec>("experimental_traditional_sack=false")
+                .unwrap().resolve(tuning).unwrap();
+            assert!(combined.configured_fec() && !combined.experimental_traditional_sack);
+            combined.validate_endpoint().unwrap();
+            let socket=combined.socket();
+            assert!(socket.lab_fec_fragment_stats().is_some());
+            assert_eq!(socket.lab_fec_loss_estimate(),Some((true,false,100_000)));
+        }
+
         let off: TuningSpec = toml::from_str("fec_enabled = false").unwrap();
         assert!(!off.resolve(tuning).unwrap().configured_fec());
     }

@@ -15161,6 +15161,17 @@ mod test {
     #[cfg(feature = "repair-fec-experiment")]
     #[test]
     fn fec_authenticated_carrier_serialized_packets_recover_real_rack_gap() {
+        authenticated_carrier_gap_case(false);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn fec_authenticated_carrier_recovers_after_irrevocable_source_reclaimed() {
+        authenticated_carrier_gap_case(true);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    fn authenticated_carrier_gap_case(irrevocable: bool) {
         use crate::phy::ChecksumCapabilities;
         use crate::wire::TcpPacket;
         use qtcp_repair_fec_experiment::sender::{Config, sliding::SlidingConfig};
@@ -15187,7 +15198,7 @@ mod test {
                     ..SmartBrutalConfig::default()
                 }
             ));
-            assert!(s.set_experimental_traditional_sack());
+            if !irrevocable { assert!(s.set_experimental_traditional_sack()); }
             s.state = State::Established;
             s.fec_send.as_mut().unwrap().ack(true, 0);
             s.remote_has_sack = true;
@@ -15197,59 +15208,66 @@ mod test {
             s.set_nagle_enabled(false);
             s.set_lab_pacing(LabPacing::Disabled);
             s.rtte.sample(300);
-            assert!(!s.controlled_peer_sack_active());
+            if irrevocable {
+                assert!(s.lab_confirm_irrevocable_sack(8192,16384,true));
+                s.lab_sparse_tx.as_mut().unwrap().set_block_size(960);
+            }
+            assert_eq!(s.controlled_peer_sack_active(), irrevocable);
             s
         };
         let mut s = make();
         s.fec_carrier.as_mut().unwrap().start(start, peer);
         let mut r = make();
         r.local_seq_no = peer;
+        if irrevocable { r.lab_sparse_tx.as_mut().unwrap().bind_receipt_base(peer); }
         r.remote_last_seq = peer;
         r.remote_seq_no = start;
         r.remote_last_ack = Some(start);
         r.remote_last_win = 8192;
         r.fec_carrier.as_mut().unwrap().start(peer, start);
-        use crate::storage::experimental_payload::{
-            RamBackend, Store, rx, tx,
-            worker::{Pending, Worker},
-        };
-        let worker = || {
-            Worker::spawn(
-                Store::new(RamBackend::new(16384).unwrap()),
-                Pending {
-                    ops: 4,
-                    bytes: 16384,
-                },
-            )
-            .unwrap()
-        };
-        assert!(
-            s.enable_experimental_tiered_tx(
-                tx::TxQueue::new(
-                    tx::Config {
-                        logical_bytes: 8192,
-                        hot_bytes: 8192,
-                        block_bytes: 4096,
-                        delay_threshold_ms: 10
+        if !irrevocable {
+            use crate::storage::experimental_payload::{
+                RamBackend, Store, rx, tx,
+                worker::{Pending, Worker},
+            };
+            let worker = || {
+                Worker::spawn(
+                    Store::new(RamBackend::new(16384).unwrap()),
+                    Pending {
+                        ops: 4,
+                        bytes: 16384,
                     },
-                    worker()
                 )
                 .unwrap()
-            )
-        );
-        assert!(
-            r.enable_experimental_tiered_rx(
-                rx::RxQueue::new(
-                    rx::Config {
-                        logical_bytes: 8192,
-                        block_bytes: 1024,
-                        delay_ms: 10
-                    },
-                    worker()
+            };
+            assert!(
+                s.enable_experimental_tiered_tx(
+                    tx::TxQueue::new(
+                        tx::Config {
+                            logical_bytes: 8192,
+                            hot_bytes: 8192,
+                            block_bytes: 4096,
+                            delay_threshold_ms: 10
+                        },
+                        worker()
+                    )
+                    .unwrap()
                 )
-                .unwrap()
-            )
-        );
+            );
+            assert!(
+                r.enable_experimental_tiered_rx(
+                    rx::RxQueue::new(
+                        rx::Config {
+                            logical_bytes: 8192,
+                            block_bytes: 1024,
+                            delay_ms: 10
+                        },
+                        worker()
+                    )
+                    .unwrap()
+                )
+            );
+        }
         let data: alloc::vec::Vec<u8> = (0..2880)
             .map(|i| ((i * 71 + i / 960 * 13) % 251) as u8)
             .collect();
@@ -15277,12 +15295,21 @@ mod test {
         );
         assert_eq!(r.fec_rx_source(start + 960, 960).unwrap(), data[960..1920]);
         assert!(r.fec_rx_source(start + 959, 961).is_none());
+        if irrevocable {
+            // The second ordinary repair was received and irrevocably SACKed
+            // before its parity is emitted. Encoding must retain its own
+            // captured payload instead of looking in the freed TX block.
+            send!(s,time 401,TcpRepr{seq_number:peer,ack_number:Some(start),window_len:8192,
+                sack_ranges:[Some(((start+960).0 as u32,(start+2880).0 as u32)),None,None],..SEND_TEMPL});
+            assert!(s.lab_sparse_summary().unwrap().2>=1920);
+            assert!(s.lab_sparse_tx.as_ref().unwrap().bytes(960,960).is_empty());
+        }
         assert_eq!(s.send_queue(), 2880);
         let timer_before = s.timer;
         let sent_before = s.remote_last_seq;
         let mut payload = alloc::vec![];
         let mut seq = TcpSeqNumber(0);
-        recv(&mut s, Instant::from_millis(401), |p| {
+        recv(&mut s, Instant::from_millis(if irrevocable {402} else {401}), |p| {
             let p = p.unwrap();
             assert_eq!(p.control, TcpControl::Fec);
             assert_eq!(p.ack_number, None);
