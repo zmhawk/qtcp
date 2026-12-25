@@ -585,6 +585,8 @@ struct RxBatch {
     lengths: [usize; RX_BATCH],
     next: usize,
     count: usize,
+    #[cfg(feature = "repair-fec-experiment")]
+    timestamp_sample: bool,
 }
 impl RxBatch {
     fn new() -> Self {
@@ -593,6 +595,8 @@ impl RxBatch {
             lengths: [0; RX_BATCH],
             next: 0,
             count: 0,
+            #[cfg(feature = "repair-fec-experiment")]
+            timestamp_sample: std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1"),
         }
     }
     fn advance(&mut self, fd: RawFd) -> Option<(usize, usize)> {
@@ -606,6 +610,15 @@ impl RxBatch {
                 };
                 msgs[i].msg_hdr.msg_iov = &mut iov[i];
                 msgs[i].msg_hdr.msg_iovlen = 1;
+            }
+            // Only the first record needs an ancillary timestamp to sample
+            // FIFO residence. No control buffer or logging in normal mode.
+            #[cfg(feature = "repair-fec-experiment")]
+            let mut timestamp_control=[0usize; 8];
+            #[cfg(feature = "repair-fec-experiment")]
+            if self.timestamp_sample {
+                msgs[0].msg_hdr.msg_control=timestamp_control.as_mut_ptr().cast();
+                msgs[0].msg_hdr.msg_controllen=core::mem::size_of_val(&timestamp_control) as _;
             }
             // Never wait to fill a batch; one ready packet is sufficient.
             let n = loop {
@@ -622,6 +635,12 @@ impl RxBatch {
                     return None;
                 }
             };
+            #[cfg(feature = "repair-fec-experiment")]
+            if self.timestamp_sample {
+                if let Some(age)=packet_queue_age_us(&msgs[0].msg_hdr) {
+                    if age>=1000 {crate::rx_trace::phase_event('U',0,age,n);}
+                }
+            }
             self.next = 0;
             self.count = n;
             for (len, msg) in self.lengths.iter_mut().zip(&msgs[..n]) {
@@ -637,6 +656,29 @@ impl RxBatch {
         let start = i * RECORD_LEN;
         Some((start, self.lengths[i]))
     }
+}
+
+/// Linux kernel RX timestamp, same realtime clock as the lab journal.
+/// The kernel populates a bounded ancillary buffer; reject missing,
+/// truncated or malformed control messages rather than inventing an age.
+#[cfg(feature = "repair-fec-experiment")]
+fn packet_queue_age_us(msg:&libc::msghdr)->Option<usize> {
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {return None;}
+    let mut cmsg=unsafe{libc::CMSG_FIRSTHDR(msg)};
+    while !cmsg.is_null() {
+        let header=unsafe{&*cmsg};
+        if header.cmsg_level==libc::SOL_SOCKET && header.cmsg_type==libc::SCM_TIMESTAMPNS
+            && (header.cmsg_len as usize) >= unsafe{libc::CMSG_LEN(core::mem::size_of::<libc::timespec>() as u32)} as usize
+        {
+            let ts=unsafe{libc::CMSG_DATA(cmsg).cast::<libc::timespec>().read_unaligned()};
+            if ts.tv_sec<0 || !(0..1_000_000_000).contains(&ts.tv_nsec){return None;}
+            let arrived=std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(ts.tv_sec as u64,ts.tv_nsec as u32))?;
+            let age=std::time::SystemTime::now().duration_since(arrived).ok()?.as_micros();
+            return usize::try_from(age).ok();
+        }
+        cmsg=unsafe{libc::CMSG_NXTHDR(msg,cmsg)};
+    }
+    None
 }
 
 // The wildcard backend never accepts a transit packet merely because its
@@ -1100,15 +1142,28 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         // Linux charges skb overhead against this ceiling; it does not reserve
         // the full buffer's memory at socket creation.
         const RX_QUEUE_REQUEST: i32 = 32 * 1024 * 1024;
-        set(libc::SOL_SOCKET, libc::SO_RCVBUF, RX_QUEUE_REQUEST)?;
+        let request=RX_QUEUE_REQUEST;
+        #[cfg(feature = "repair-fec-experiment")]
+        let request=match std::env::var("QTCP_LAB_PACKET_RX_QUEUE_MIB") {
+            Ok(v)=>v.parse::<i32>().ok().filter(|&m|m>0)
+                .and_then(|m|m.checked_mul(512*1024))
+                .filter(|&n|n<=i32::MAX/2)
+                .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"invalid lab RX queue MiB"))?,
+            Err(_)=>request,
+        };
+        #[cfg(feature = "repair-fec-experiment")]
+        if std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1") {
+            set(libc::SOL_SOCKET,libc::SO_TIMESTAMPNS,1)?;
+        }
+        set(libc::SOL_SOCKET, libc::SO_RCVBUF, request)?;
         // SO_RCVBUF may silently clamp at the system limit. If the process
         // already holds CAP_NET_ADMIN, use the per-socket override. CAP_NET_RAW
         // alone still works, with the actual queue size visible via telemetry.
         let mut actual = 0i32;
         let mut len = core::mem::size_of::<i32>() as libc::socklen_t;
         if unsafe { libc::getsockopt(raw, libc::SOL_SOCKET, libc::SO_RCVBUF,
-            (&mut actual as *mut i32).cast(), &mut len) } == 0 && actual < RX_QUEUE_REQUEST * 2 {
-            let _ = set(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, RX_QUEUE_REQUEST);
+            (&mut actual as *mut i32).cast(), &mut len) } == 0 && actual < request * 2 {
+            let _ = set(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, request);
         }
         // This filter sees Ethernet bytes before Linux prepends the virtio metadata.
         // Filter the two configured IPs and the exact direction/port in the kernel.
@@ -1594,6 +1649,32 @@ mod tx_tests {
         assert_eq!(dev.tx.stats.dropped_segments,0);
     }
 
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn timestamp_sample_parses_realtime_ancillary_and_rejects_truncation() {
+        // Construct a kernel-format control message. A loopback UDP timestamp
+        // may be synthesized at recvmsg rather than send, so deterministic
+        // parser coverage must not assume loopback queue residence semantics.
+        let mut control=[0usize;8];
+        let mut msg:libc::msghdr=unsafe{core::mem::zeroed()};
+        msg.msg_control=control.as_mut_ptr().cast();msg.msg_controllen=core::mem::size_of_val(&control) as _;
+        let size=core::mem::size_of::<libc::timespec>() as u32;
+        let header=unsafe{libc::CMSG_FIRSTHDR(&msg)};
+        assert!(!header.is_null());
+        let arrived=std::time::SystemTime::now().checked_sub(std::time::Duration::from_millis(10)).unwrap()
+            .duration_since(std::time::UNIX_EPOCH).unwrap();
+        let ts=libc::timespec{tv_sec:arrived.as_secs() as _,tv_nsec:arrived.subsec_nanos() as _};
+        unsafe {
+            (*header).cmsg_level=libc::SOL_SOCKET;
+            (*header).cmsg_type=libc::SCM_TIMESTAMPNS;
+            (*header).cmsg_len=libc::CMSG_LEN(size) as _;
+            libc::CMSG_DATA(header).cast::<libc::timespec>().write_unaligned(ts);
+            msg.msg_controllen=libc::CMSG_SPACE(size) as _;
+        }
+        assert!(packet_queue_age_us(&msg).is_some_and(|us|us>=5000));
+        msg.msg_flags|=libc::MSG_CTRUNC;
+        assert!(packet_queue_age_us(&msg).is_none());
+    }
     #[test]
     fn receive_batch_preserves_datagram_order_without_waiting_to_fill() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();

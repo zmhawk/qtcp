@@ -919,7 +919,7 @@ impl ReactorTrace {
         if let Some((previous, start, start_cpu)) = self.previous.replace((phase, now, cpu)) {
             let elapsed = now.saturating_sub(start);
             if elapsed >= 3_000 {
-                eprintln!("SSD-REACTOR-TRACE phase={previous} start_us={start} end_us={now} wall_us={elapsed} cpu_us={}", cpu.saturating_sub(start_cpu));
+                eprintln!("SSD-REACTOR-TRACE phase={previous} start_us={start} end_us={now} wall_us={elapsed} cpu_us={} end_unix_ns={}", cpu.saturating_sub(start_cpu),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
             }
         }
     }
