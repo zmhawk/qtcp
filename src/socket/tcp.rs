@@ -4286,8 +4286,9 @@ impl<'a> Socket<'a> {
     }
 
     /// Apply the same qtcp recovery, buffers and pacing as Smart Brutal, but
-    /// use an explicit IP-layer data wire-rate budget instead of auto control.
-    /// Path history does not override the fixed target.
+    /// use an explicit useful payload delivery target instead of auto control.
+    /// Measured wire cost covers headers, retransmissions and FEC; path history
+    /// never overrides the fixed payload target. This is not a line-rate cap.
     #[cfg(feature = "alloc")]
     pub fn set_fixed_brutal(&mut self, target_bps: u64, config: SmartBrutalConfig) -> bool {
         self.configure_brutal(config, Some(target_bps))
@@ -4305,6 +4306,7 @@ impl<'a> Socket<'a> {
                 return false;
             }
             self.set_lab_brutal(rate, config.window_gain_tenths);
+            self.lab_brutal.as_mut().unwrap().enable_fixed_goodput();
             self.configure_brutal_bookkeeping();
         } else if !self.set_lab_brutal_auto(config.historical_bps, config.fallback_bps, config.window_gain_tenths) {
             return false;
@@ -5445,7 +5447,7 @@ impl<'a> Socket<'a> {
                 let (before, prior_flight, _) = obs.feedback();
                 obs.ack(ack, receipts, cx.now());
                 brutal_delivered = obs.feedback().0.saturating_sub(before);
-                if self.lab_brutal.as_ref().is_some_and(|b| b.auto.is_some()) {
+                if self.lab_brutal.as_ref().is_some_and(|b| b.has_wire_cost()) {
                     let (delivered, flight, sample) = obs.feedback();
                     if sample.is_some() || delivered > before || ack_len > 0 {
                         let prior_flight = self.lab_mature.as_ref()
@@ -5672,6 +5674,11 @@ impl<'a> Socket<'a> {
             }
             #[cfg(feature = "alloc")]
             if let (Some(b), Some(m)) = (self.lab_brutal.as_mut(), self.lab_mature.as_ref()) {
+                if let Some((delivered, _, _, sampled_flight)) = auto_feedback {
+                    let rtt=self.rtte.min_sample_us.or_else(||m.model_min_rtt()).unwrap_or(0);
+                    b.observe_fixed_wire_cost(cx.now(), delivered.saturating_add(sampled_flight),
+                        self.lab_pacer.wire_bytes, rtt, self.remote_mss);
+                }
                 if let (Some(auto), Some((delivered, sample, prior_flight, sampled_flight))) =
                     (b.auto.as_mut(), auto_feedback)
                 {
@@ -5713,7 +5720,7 @@ impl<'a> Socket<'a> {
                     }
                 }
                 b.observe(cx.now(), brutal_delivered, m.declared_loss_bytes, self.remote_mss);
-                if b.auto.is_some() && matches!(self.lab_pacer.mode, LabPacing::Fixed(_)) {
+                if b.has_wire_cost() && matches!(self.lab_pacer.mode, LabPacing::Fixed(_)) {
                     // Apply the new target before selecting the next data or repair.
                     // Kernel-scheduled bytes already own their previous slots.
                     if self.lab_pacer.kernel_timing {
@@ -7501,8 +7508,8 @@ impl<'a> Socket<'a> {
             } else if let Some(b) = self.lab_brutal.as_mut() {
                 let lost = self.lab_mature.as_ref().map_or(0, |m| m.declared_loss_bytes);
                 b.observe(cx.now(), 0, lost, self.remote_mss);
-                // The common pacer already charges every IP/TCP header and
-                // all data copies. The configured rate needs no gross-up.
+                // Every IP/TCP header and data copy is charged by the common
+                // pacer. The selected profile supplies its wire budget.
                 let wire_rate = b.rate();
                 #[cfg(feature = "segmentation-offload")]
                 let scheduled = packet_meta.tx_pacing.is_some();

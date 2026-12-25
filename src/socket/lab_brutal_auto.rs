@@ -17,7 +17,7 @@ const CYCLE_GAIN: [u64; 8] = [1250, 750, 1000, 1000, 1000, 1000, 1000, 1000];
 /// Never divide by a contemporaneous ACK delta: that would mistake RTT,
 /// ACK compression, or a growing flight for transmission overhead.
 #[derive(Debug, Default)]
-struct WireCost {
+pub(super) struct WireCost {
     baseline: Option<(i64,u64,u64)>,
     recent: [(u64,u64);4], // unique payload, charged IP-layer bytes
     slot: usize,
@@ -26,7 +26,7 @@ struct WireCost {
 }
 
 impl WireCost {
-    fn observe(&mut self, at: i64, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
+    pub(super) fn observe(&mut self, at: i64, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
         let (then, u0, w0) = *self.baseline.get_or_insert((at,0,0));
         if at < then || unique < u0 || wire < w0 { return; }
         if (at as i128 - then as i128) < i128::from(rtt_us.max(1_000_000)) { return; }
@@ -43,7 +43,7 @@ impl WireCost {
         self.wire=self.recent.iter().map(|x|x.1).sum();
     }
 
-    fn gross(&self, payload_bps:u64)->u64 {
+    pub(super) fn gross(&self, payload_bps:u64)->u64 {
         if self.unique==0 {payload_bps}
         else {smart_math::scaled(payload_bps,self.wire,self.unique)}
     }

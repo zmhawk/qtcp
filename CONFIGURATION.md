@@ -67,7 +67,7 @@ smoltcp = { path = "../smoltcp", default-features = false, features = ["std", "m
 
 qtcp 默认关闭 Nagle，未收到前一段的 ACK 时也允许发送短段，避免交互流量、TLS 握手尾段等平白多等一个 RTT。希望减少小包数量的应用可以显式调用 `socket.set_nagle_enabled(true)`。这个默认值不改变延迟 ACK、重传和拥塞控制。
 
-应用自行选择配置来源（例如自己的 TOML 或命令行），把值传给下列 API。**库不读取测试工具的 `SMOL_*` 运行时环境变量。** 默认使用完整 Smart Brutal 档；指定线路发包预算时使用同一套恢复能力的固定档。
+应用自行选择配置来源（例如自己的 TOML 或命令行），把值传给下列 API。**库不读取测试工具的 `SMOL_*` 运行时环境变量。** 默认使用完整 Smart Brutal 档；指定有效实收目标时使用同一套恢复能力的固定档。
 
 ```rust
 use smoltcp::socket::tcp::{HostedBufferConfig, SmartBrutalConfig, Socket};
@@ -83,7 +83,7 @@ fn new_sender(fixed_bps: Option<u64>) -> Socket<'static> {
 }
 ```
 
-`new_sender(None)` 自动调速；`new_sender(Some(100_000_000))` 固定 IP 层总发包预算 100 Mbps。两者默认均启用重传副本，并固定采用不可撤销 SACK 契约，不提供普通 TCP 回退。正式性能基准使用两端 qtcp。若需要对照关闭副本，可显式设置 `SmartBrutalConfig::repair_copies = false`。默认 RACK 按发送时间、RTT 和乱序容忍窗口判丢；只有实验对照才显式启用 `SmartBrutalConfig::rack_packet_shortcuts = true`。
+`new_sender(None)` 自动调速；`new_sender(Some(100_000_000))` 固定有效实收目标 100 Mbps。两者默认均启用重传副本，并固定采用不可撤销 SACK 契约，不提供普通 TCP 回退。正式性能基准使用两端 qtcp。若需要对照关闭副本，可显式设置 `SmartBrutalConfig::repair_copies = false`。默认 RACK 按发送时间、RTT 和乱序容忍窗口判丢；只有实验对照才显式启用 `SmartBrutalConfig::rack_packet_shortcuts = true`。
 
 拿到 socket 后：
 
@@ -97,7 +97,7 @@ fn new_sender(fixed_bps: Option<u64>) -> Socket<'static> {
 | API | 配置含义 |
 | --- | --- |
 | `set_smart_brutal(config)` | 正式自动档：完整恢复、不可撤销 SACK、历史带宽和自动探速。 |
-| `set_fixed_brutal(target_bps, config)` | 正式固定档：相同恢复与缓存策略；目标为 IP 层总数据发包预算 bit/s，历史不覆盖显式目标。 |
+| `set_fixed_brutal(target_bps, config)` | 正式固定档：相同恢复与缓存策略；目标为有效实收载荷 bit/s，按近期实际发送成本换算发包预算，历史不覆盖显式目标。 |
 | `set_lab_brutal(target_bps, gain_tenths)` | 低层实验入口，不自动配置完整 qtcp 档。IP 层总数据发包目标（新数据、重传、副本及 TCP/IP 头），单位 bit/s，必须大于 0；窗口倍率以十分之一为单位，`5–100` 对应 0.5×–10×。不保证实收速率。 |
 | `set_lab_bbr(true)` | 实验 BBRv1，对照用。与 Brutal、独立 pacing 三选一，不要叠用。 |
 | `set_lab_second_copy_target(loss_ppm, target_ppm, spacing_ms, lifetime_ms)` | 先启用 Brutal，再配置副本预算。固定估计范围 0–100000 ppm，目标 1–1000000 ppm，间隔 1–100 ms；`None` 表示自动计算有效期。返回 `false` 表示预算参数未被接受。应用读入外部配置时，应先验证范围，因为部分非法值会触发断言。 |
@@ -133,7 +133,7 @@ assert!(socket.set_smart_brutal(SmartBrutalConfig::default()));
 
 自动档按 ACK/SACK 的有效交付样本估带宽，保留最近 10 个有效交付轮次的峰值。冷启动用约 2.89 倍的估计交付率作为目标；连续 3 个有效轮次没有至少 25% 的带宽增长，先降速排空队列，再进入 1.25、0.75、1.0 倍的周期探速。阶段按实测 RTT 和在途数据推进，不按固定秒数逐档验收。
 
-固定和自动 Brutal 的节拍统一使用 **IP 层总数据发包目标**：新数据、正常重传、副本以及每个数据报文的 TCP/IP 头均占用同一预算，不再以丢包率或协议头额外放大目标。纯 ACK、建连及关闭等控制报文保持独立及时发送，不含以太网等链路层开销。固定档直接填写线路带宽；自动档可按交付样本持续上探或降速，目标不是探速硬上限。接口 `lab_brutal_auto_stats()` 返回 `[交付率模型, 可保存的实收峰值, 有效带宽样本数, 目标上调次数, 目标下调次数]`。历史只存由连续有效交付轮次支持的实收，不存探速目标或发送速率。
+固定和自动 Brutal 均以**有效载荷实收速率**为目标，按近期唯一初发载荷与实际 IP 层发送字节的比例换算节拍预算，包含新数据、重传、FEC、副本以及 TCP/IP 头。纯 ACK、建连及关闭等控制报文保持独立及时发送，不含以太网等链路层开销。固定档填写期望有效吞吐，不是线路实发上限，也不保证物理带宽足够；自动档按交付样本上探或降速。低层实验 API `set_lab_brutal` 仍保留显式实发预算语义。接口 `lab_brutal_auto_stats()` 返回 `[交付率模型, 可保存的实收峰值, 有效带宽样本数, 目标上调次数, 目标下调次数]`。历史只存由连续有效交付轮次支持的实收，不存探速目标或发送速率。
 
 同路径的连接自动共享历史知识，但尚不共享发送预算。库默认跨进程持久化路径历史，但不内置跨进程发送预算协调，生产应用仍需管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md#智能-brutal-自动档)。
 

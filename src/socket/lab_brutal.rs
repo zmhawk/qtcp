@@ -361,6 +361,8 @@ pub(super) struct Brutal {
     pub(super) head_copy: HeadCopy,
     pub(super) repair_copies: Option<Box<RepairCopies>>,
     pub(super) auto: Option<Box<super::lab_brutal_auto::AutoRate>>,
+    // Present only for the public fixed-goodput profile, never the lab wire mode.
+    fixed_cost: Option<Box<super::lab_brutal_auto::WireCost>>,
 }
 
 impl Brutal {
@@ -373,6 +375,7 @@ impl Brutal {
             head_copy: HeadCopy::default(),
             repair_copies: None,
             auto: None,
+            fixed_cost: None,
         }
     }
 
@@ -400,8 +403,10 @@ impl Brutal {
         let mut copy = core::mem::take(&mut self.head_copy);
         copy.reset();
         let auto = self.auto.as_ref().map(|a|a.config);
+        let fixed_goodput = self.fixed_cost.is_some();
         *self = Self::new(self.target_bps, self.gain_tenths);
         self.auto = auto.map(|c|Box::new(super::lab_brutal_auto::AutoRate::new(c)));
+        if fixed_goodput { self.enable_fixed_goodput(); }
         self.head_copy = copy;
         self.repair_copies = every;
     }
@@ -421,10 +426,26 @@ impl Brutal {
         brutal_math::wire_target(self.target_bps,self.auto.as_ref().map(|a|a.target))
     }
 
+    pub(super) fn enable_fixed_goodput(&mut self) {
+        assert!(self.auto.is_none());
+        self.fixed_cost=Some(Box::default());
+    }
+
+    pub(super) fn has_wire_cost(&self) -> bool {
+        self.auto.is_some() || self.fixed_cost.is_some()
+    }
+
+    pub(super) fn observe_fixed_wire_cost(&mut self, now: Instant, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
+        if let Some(cost)=self.fixed_cost.as_mut() {
+            cost.observe(now.total_micros(),unique,wire,rtt_us,mss);
+        }
+    }
+
     pub(super) fn rate(&self) -> u64 {
-        // The target is the IP-layer send budget, not a goodput promise.
-        // Loss feedback must not create extra pacing credit.
-        self.target()
+        // Fixed goodput is converted using matched sender counters. Auto
+        // already stores a converted budget; the low-level lab wire profile
+        // intentionally keeps its explicit wire rate without scaling.
+        self.fixed_cost.as_ref().map_or_else(||self.target(),|cost|cost.gross(self.target_bps))
     }
 
     pub(super) fn window_from_rtt_evidence(&self,mss:usize,srtt_ms:u32,
@@ -450,6 +471,25 @@ impl Brutal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_goodput_converts_only_wire_budget_and_resets_on_new_connection() {
+        let mut b=Brutal::new(800_000_000,20);
+        b.enable_fixed_goodput();
+        b.observe_fixed_wire_cost(Instant::ZERO,0,0,300_000,1400);
+        b.observe_fixed_wire_cost(Instant::from_millis(1000),800_000,1_000_000,300_000,1400);
+        assert_eq!(b.snapshot()[..2],[800_000_000,1_000_000_000]);
+        // Repair-only and undersized windows cannot create unbounded gross-up.
+        b.observe_fixed_wire_cost(Instant::from_millis(2000),800_000,2_000_000,300_000,1400);
+        assert_eq!(b.rate(),1_000_000_000);
+        b.reset();
+        assert!(b.has_wire_cost());
+        assert_eq!(b.snapshot()[..2],[800_000_000,800_000_000]);
+        let mut raw=Brutal::new(800_000_000,20);
+        raw.observe_fixed_wire_cost(Instant::from_millis(1000),800_000,1_000_000,300_000,1400);
+        assert!(!raw.has_wire_cost());
+        assert_eq!(raw.rate(),800_000_000);
+    }
 
     #[test]
     fn online_copy_policy_cap_and_spacing_survive_reset() {
