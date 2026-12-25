@@ -41,6 +41,8 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 正向瓶颈 2 Gbps。qtcp 固定 IP 层实发预算 1,000 Mbps（含重传、FEC 与协议头）；TCP Brutal 按实收目标配置，无丢包为 1,000 Mbps、10% 丢包为 900 Mbps。
 
+![固定速率有效吞吐对照](docs/benchmarks/fixed-rate-goodput.svg)
+
 | 链路条件 | qtcp 实收 (Mbps) | TCP Brutal 实收 (Mbps) | qtcp P99.9 (ms) | TCP Brutal P99.9 (ms) |
 | --- | ---: | ---: | ---: | ---: |
 | 无损伤 | 966.6 / 962.9 | 995.0 / 994.1 | 6.9 / 6.8 | 3.2 / 3.1 |
@@ -50,6 +52,8 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 ### 自动探速：qtcp vs Linux BBR
 
 正向瓶颈 500 Mbps，双方均自动探测可用带宽，不指定发送速率。
+
+![自动探速有效吞吐对照](docs/benchmarks/auto-rate-goodput.svg)
 
 | 链路条件 | qtcp Smart Brutal 实收 (Mbps) | Linux BBR 实收 (Mbps) | qtcp Smart Brutal P99.9 (ms) | Linux BBR P99.9 (ms) |
 | --- | ---: | ---: | ---: | ---: |
