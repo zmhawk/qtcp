@@ -1,5 +1,7 @@
 # Rust TCP 库接入与配置
 
+> 用户态隧道的正式配置见 [Tunnel 配置](examples/TUNNELS.md)：默认传统 SACK、重传 FEC 和 Smart Brutal。本文同时保留 Rust 库低层 API；`SmartBrutalConfig::default()` 本身属于旧低层组合，不等同于隧道的当前默认配置。
+
 这个仓库提供的是 **用户态 TCP 协议栈**，不是独立运行的应用程序。应用提供收发 IP 包或以太网帧的设备，实现或选用 smoltcp 的 `phy::Device`，用 `Interface` 驱动 `SocketSet`。策略配在 **每个 `tcp::Socket`** 上，不作用于系统的 `std::net::TcpStream`，也不改 Linux 内核参数。
 
 ## Linux 收包后端与乱序默认值

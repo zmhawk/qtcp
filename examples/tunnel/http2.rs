@@ -224,10 +224,14 @@ struct ActivityIo<T> {
     read_since_yield: usize,
 }
 impl<T> ActivityIo<T> {
-    fn new(inner:T,activity:Arc<PeerActivity>)->Self {
-        let read_quantum=std::env::var("QTCP_LAB_H2_READ_QUANTUM_KIB").ok()
-            .map(|v|v.parse::<usize>().expect("H2 read quantum KiB"))
-            .and_then(|v|v.checked_mul(1024)).filter(|&v|v!=0);
+    #[cfg(test)]
+    fn new(inner:T,activity:Arc<PeerActivity>)->Self { Self::with_profile(inner,activity,false) }
+    fn with_profile(inner:T,activity:Arc<PeerActivity>,configured_fec:bool)->Self {
+        let read_quantum=if configured_fec { Some(1024*1024) } else {
+            std::env::var("QTCP_LAB_H2_READ_QUANTUM_KIB").ok()
+                .map(|v|v.parse::<usize>().expect("H2 read quantum KiB"))
+                .and_then(|v|v.checked_mul(1024)).filter(|&v|v!=0)
+        };
         Self{inner,activity,read_quantum,read_since_yield:0}
     }
 }
@@ -329,6 +333,7 @@ pub async fn session<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     window: u32,
     heartbeat: Duration,
     activity: Arc<PeerActivity>,
+    configured_fec: bool,
 ) -> Result<h2::client::SendRequest<Bytes>, Error> {
     let (client, mut connection) = timeout(
         SETUP,
@@ -337,7 +342,7 @@ pub async fn session<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .max_frame_size(FRAME_SIZE)
             .initial_window_size(window)
             .initial_connection_window_size(window)
-            .handshake(ActivityIo::new(upstream,activity.clone())),
+            .handshake(ActivityIo::with_profile(upstream,activity.clone(),configured_fec)),
     ).await??;
     let ping = connection.ping_pong().ok_or("H2 ping handle unavailable")?;
     tokio::spawn(async move {
@@ -425,6 +430,7 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     window: u32,
     heartbeat: Duration,
     activity: Arc<PeerActivity>,
+    configured_fec: bool,
 ) -> Result<(), Error> {
     let mut conn = timeout(
         SETUP,
@@ -433,7 +439,7 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             .max_frame_size(FRAME_SIZE)
             .initial_window_size(window)
             .initial_connection_window_size(window)
-            .handshake(ActivityIo::new(io,activity.clone())),
+            .handshake(ActivityIo::with_profile(io,activity.clone(),configured_fec)),
     )
     .await??;
     let ping = conn.ping_pong().ok_or("H2 ping handle unavailable")?;

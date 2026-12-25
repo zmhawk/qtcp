@@ -156,7 +156,7 @@ async fn main()->Result<(),Error>{
     }
     let blob=if dial{None}else{Some(fs::read(&args[2])?)};
     let _firewall=firewall::Firewall::install(&config)?;
-    let (dialer,mut inbound)=qtcp_stream::start(dial,&config.interface,config.local_ip,config.peer_ip,config.wire_port,1,config.tuning,matches!(&config.tls,TlsConfig::Accept(_)))?;
+    let (dialer,mut inbound)=qtcp_stream::start_with_storage(dial,&config.interface,config.local_ip,config.peer_ip,config.wire_port,1,config.tuning,matches!(&config.tls,TlsConfig::Accept(_)),config.send_cache.clone())?;
     if dial {
         let size:usize=args[3].parse()?;if size<2*CHUNK{return Err("benchmark too short".into());}
         let pid:u32=std::env::var("QTCP_BENCH_SERVER_PID")?.parse()?;

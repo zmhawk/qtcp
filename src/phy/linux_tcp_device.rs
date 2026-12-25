@@ -1367,6 +1367,10 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     }
 
     pub fn tx_pending(&self) -> bool { !self.tx.pending.is_empty() }
+
+    /// Combine adjacent generated SACK ACKs without omitting any advertised range.
+    /// Only affects the scoped synchronous ingress ACK batch.
+    pub fn enable_ingress_sack_union(&mut self) { self.tx.ingress_sack_union = true; }
     /// Only within a caller's synchronous ingress poll, stage pure
     /// ACK datagrams for sendmmsg. Call end_ingress_ack_syscall_batch before
     /// returning or yielding the device. Single-packet polling is immediate.

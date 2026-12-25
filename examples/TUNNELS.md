@@ -7,24 +7,26 @@
 | `tcp` | 每条业务流独立建立透明 TCP 隧道 | 默认关闭，可启用 TLS 1.3 |
 | `h2` | HTTP/2 CONNECT，多路复用，固定映射或任意 TCP 目标 | 默认 TLS 1.3；任意目标和反向注册必须 mTLS |
 
-两端必须运行兼容的 qtcp，默认固定启用不可撤销 SACK，不协商或回退普通 TCP。旧版配置若显式设置了 `controlled_sack`，请删除该字段并同时升级两端。
+两端必须运行兼容的 qtcp，隧道使用传统 SACK 和重传 FEC，不回退普通 TCP 客户端。FEC 默认启用，两端需配置相同的认证密钥；请同时升级两端。
 
 ## 快速开始
 
 在 Linux 构建一次：
 
 ```sh
-cargo build --release --example qtcp_tunnel --features phy-linux-tcp
+cargo build --release --example qtcp_tunnel --features phy-linux-tcp,repair-fec
 ```
 
-Linux musl 版 `qtcp_tunnel` 使用 jemalloc 复用短期缓冲区的内存页。构建时需要 GNU make 和目标平台的 C 工具链。交叉编译时请确保 `AR` 和 `RANLIB` 能处理目标平台的对象文件。qtcp 库本身不指定全局分配器。分配器可能在流量停止后继续保留内存。按默认窗口做单连接 H2 + mTLS 长流测试时，千兆丢包组接收端平均峰值 RSS 从 438 MiB 增至 504 MiB，另一次传输结束后空闲 30 秒仍占用 389 MiB。部署时请为缓存复用留出余量。
+Linux musl 版使用 jemalloc，需要 GNU make 和目标平台的 C 工具链。
 
-只需两份完整注释模板：[server.toml](tunnel/configs/server.toml) 和 [client.toml](tunnel/configs/client.toml)。修改网络地址、业务端口和证书路径后分别启动：
+只需两份完整注释模板：[server.toml](tunnel/configs/server.toml) 和 [client.toml](tunnel/configs/client.toml)。修改网络地址、业务端口、证书路径和 FEC 密钥后分别启动：
 
 ```sh
 sudo ./qtcp_tunnel -c server.toml
 sudo ./qtcp_tunnel -c client.toml
 ```
+
+先用 `openssl rand -hex 32` 生成一个密钥，安全地配置在双方的 `[defaults]` 或对应入口/peer 的 `fec_key`。不要提交密钥到版本库。FEC 密钥用于恢复数据的认证，不替代 TLS 或访问控制。
 
 无参数读取当前目录的 `qtcp.toml`。程序角色由配置决定，不是两个不同程序。同一个文件可以同时具有服务端和客户端能力。
 
@@ -45,7 +47,7 @@ sudo ./qtcp_tunnel -c client.toml
 
 ## 正向映射
 
-服务端发布本地后端，并显式授权命名客户端（示例中省略 TLS 字段的说明，完整文件见上方模板）：
+服务端发布本地后端，并显式授权命名客户端（以下片段假定双方已在 `[defaults]` 或入口配置中设置相同的 `fec_key`，完整文件见模板）：
 
 ```toml
 [listen]
@@ -139,21 +141,34 @@ listen = "127.0.0.1:1080"
 
 | 调优字段 | 默认值与含义 |
 | --- | --- |
-| `rate_mbps` | `"auto"` 为 Smart Brutal（ACK/SACK 实收载荷估计，按近期实际 IP 层发送成本换算发包预算）；正整数为固定 IP 层总发包目标，包含正常重传、副本与协议头，不是实收速率 |
+| `rate_mbps` | `"auto"` 为 Smart Brutal（ACK/SACK 实收载荷估计，按近期实际 IP 层发送成本换算发包预算）；正整数为固定 IP 层总发包目标，包含正常重传、FEC 与协议头，不是实收速率 |
 | `cold_start_mbps` | 40，无已知路径历史时起步速率，不限制上探 |
 | `window_gain` | 2.0，拥塞窗口相对 BDP 倍率（0.5–10.0，精度 0.1） |
 | `receive_mib` / `send_mib` | 256 / 128，每连接 TCP 收发缓存，MiB |
 | `h2_receive_mib` | 自动跟随 TCP 接收缓存；显式设置可覆盖 H2 流与连接窗口，MiB |
 | `controlled_span_mib` | 自动，根据收发缓存计算；逻辑发送跨度，不额外分配等额载荷内存 |
-| `phase_pacing` | true，相位发包调度 |
-| `repair_copies` | true，第二次及以后普通重传附加副本 |
-| `repair_target_ppm` | 10（十万分之一），基于反馈丢包估计的整组失败概率目标 |
-| `repair_spacing_ms` | 8，副本间隔（1–100 ms） |
-| `repair_max_extra` | 5，额外副本最多 1–5 份，不包含正常重传 |
+| `fec_enabled` | true；关闭后只进行正常重传，两端应保持一致 |
+| `fec_key` | 64 位十六进制字符串，双方配置相同的 32 字节密钥；FEC 开启时必填 |
+| `fec_loss_rate` | 0.10，当前冗余规划使用的配置丢包率估计，范围 `[0, 1)` |
+| `fec_success_probability` | 0.9999，冗余计算的成功概率目标，范围 `(0, 1)` |
 | `nagle` | false，小包默认不等待 |
 | `timeout_secs` | 60，TCP 超时，0 关闭超时 |
 
-副本目标采用独立丢包近似；当上限不足以满足目标时优先遵守配置的副本上限，不保证达到该概率。所有设置均应用于正式 qtcp socket，不是测试脚本参数。客户端 TCP 模式为每条业务连接应用最终配置；H2 模式只在新建底层会话时应用该配置。同一远端、相同配置的服务和访问入口共享会话速率，不是每个流一份速率。若不提供任何调优字段，完整使用默认档。历史带宽仍由库自动维护。速率统一写在调优表中。
+FEC 只保护已经正常发出的重传，不延迟或取消普通重传。成功概率只用于计算冗余，并非实测保证；丢包率估计不是自动探速的带宽参数。密钥与 FEC 开关属于底层入口或 peer，不允许业务级覆盖。相同远端、相同调优配置仍共享 H2 会话。
+
+### 发送缓存
+
+默认双端均使用内存。如果需要减少高 RTT 链路下的发送缓存占用，可为某个端点配置异步 SSD 发送缓存，接收仍在内存中：
+
+```toml
+[listen.send_cache] # 主动端使用 [peers.NAME.send_cache]
+directory = "/var/cache/qtcp" # 已存在的专用目录
+hot_mib = 16
+block_kib = 1024
+delay_ms = 10
+```
+
+缓存块须 4 KiB 对齐，热缓存须包含完整块且不超过 `send_mib`。SSD 使用 direct I/O；请使用支持该模式的本地文件系统。文件是连接生命周期内的临时缓存，不是持久化数据。省略整张表即使用纯内存。
 
 ## 配置参考
 
@@ -164,6 +179,7 @@ listen = "127.0.0.1:1080"
 | listen `peer` | 可选，限定来访来源 IP |
 | endpoint `max_connections` | 底层 qtcp 连接数，默认 8，不是 H2 CONNECT 流数 |
 | endpoint `interface` / `local_ip` | 主动端按路由识别；监听端默认全本机 IPv4，可指定 `::` 为全部本机 IPv6 |
+| endpoint `send_cache` | 可选的异步 SSD 发送缓存配置，接收端仍使用内存 |
 | endpoint `manage_firewall` | 默认 true；false 表示自行隔离系统 TCP |
 | `services.NAME.target` | 发布本机固定后端 |
 | `services.NAME.peers` | 显式发布到指定主动连接远端；缺省不主动发布 |
@@ -177,44 +193,4 @@ listen = "127.0.0.1:1080"
 
 ## 实验与兼容
 
-旧的显式命令继续支持，用于已有自动化或隔离测试，旧命令模式不自动管理防火墙，调用方继续负责内核 TCP 的隔离：
-
-```text
-qtcp_tunnel tcp|h2 dial|accept interface local-ip peer-ip qtcp-port loopback-app:port [TLS_ARGS]
-```
-
-[独立网络命名空间实验步骤](TUNNELS-LAB.md)、模拟丢包、限速、延迟等只属于实验拓扑，不是实际部署的前置步骤。可在实验命名空间里以 TOML 启动，自动隔离该命名空间中的内核 TCP。旧命令仅适用于不使用客户端证书认证的隔离实验；mTLS 必须用 TOML 命名授权。旧命令的 `QTCP_BRUTAL_BPS` 环境变量仍支持；TOML 在 `[defaults]`、`[listen.tuning]`、`[peers.NAME.tuning]` 或主动端业务调优表中设置 `rate_mbps`。
-
-两种模式共用 qtcp 数据面、收发缓存、Smart Brutal、TLS 配置与连接管理。历史带宽由库自动共享和持久化，H2 默认接收窗口跟随实际配置的 TCP 接收缓存（默认 256 MiB），也可显式覆盖。H2 本地编码队列 4 MiB、DATA 帧最大 64 KiB、读取批量 256 KiB。Tokio 适配层直接使用库的 `send_slices()`、`unsent_bytes()`、`receive_window_update_due()`，设备线程在应用等待时使用 `Interface::poll_cooperative()`。明文 TCP 直接将 qtcp 接收缓存写入应用 TCP socket，保留背压和半关闭语义。核心库不依赖 TLS、SOCKS5 或 H2。
-
-## 代码结构
-
-- `qtcp_tunnel.rs`：唯一入口与两端连接管理。
-- `tunnel/config.rs`：TOML 配置、系统路由识别和旧命令兼容。
-- `tunnel/firewall.rs`：精确连接的内核 TCP 隔离与清理。
-- `tunnel/qtcp_stream.rs`：统一的 qtcp 异步数据面。
-- `tunnel/tls_config.rs`：TLS 1.3 配置。
-- `tunnel/services.rs`：命名映射和服务名选择协议。
-- `tunnel/reverse.rs`：反向注册与本地业务连接分配。
-- `tunnel/permissions.rs`：客户端叶证书身份与服务授权。
-- `tunnel/http2.rs`、`tunnel/socks5.rs`：CONNECT、流量控制和本地请求适配。
-
-### Experimental Linux kernel pacing
-
-专用测试 Ethernet 链路可通过 `QTCP_NATIVE_LINK_GSO=1` 显式选择原生 GSO；库自动根据内核路由及邻居表识别源 MAC 和下一跳，不需手填，各种不适用路径或发送失败会回退原路由发送。它走 AF_PACKET 链路层发送而不是普通 IPv4 OUTPUT，必须确认链路和安全策略允许，不适合直接替换一般公网路由模式。默认仍是正常 IP 路由；IPv6 使用软件分段批量发送，原生链路 GSO 实验仅支持 IPv4。设置 `QTCP_TX_STATS=1` 可以只读查看发送缓冲容量、批次、重试和丢弃等设备统计，不改变发送策略。Pacing 的 `idle_by_gate` 按进入空闲时的原因累计未使用微秒：发送队列空、两个窗口同时耗尽、拥塞窗口、接收窗口、重传记录空间不足、其他；其中 `rto_idle_us` 单独统计进入等待 RTO 队首确认时开始的空闲时间，属于上述空闲时间的子集；`rx_queue` 报告 Linux AF_PACKET 实际接收缓存及累积内核丢弃计数（不等同于 TCP 接收窗口）。诊断不改变发送预算。原有 `QTCP_NATIVE_LINK_GSO_NEXT_HOP=<下一跳MAC>` 仅用于明确指定专用链路。
-
-H2 心跳在 PONG 尚未到达但持续收到入站数据时不会中断活跃连接；无入站进展仍按原来的 10 秒静默预算关闭。`QTCP_H2_HEARTBEAT_STATS=1` 可记录因实际入站进展继续等待 PONG 的事件。
-
-`QTCP_KERNEL_TXTIME=1` opts the tunnel example into `SO_TXTIME` on Linux.
-The example verifies a root `fq` qdisc on the configured interface using
-`tc`; if it cannot verify the qdisc or enable the socket option, the
-established user-space pacing remains active. It does not modify qdisc or
-host settings. The library exposes `LinuxTcpDevice::enable_kernel_txtime`
-for applications that have verified their own egress qdisc and provide a
-monotonic stack clock. Only the controlled-peer Smart Brutal path uses
-timed trains; the ordinary congestion and receive-window constraints
-remain. Short RTTs that cannot accommodate one train within the recovery
-timing budget fall back to user-space pacing.
-
-This is an experimental backend, not the default; throughput and CPU
-benefits depend on the workload and kernel.
+旧命令、模拟链路与底层收发诊断仅用于隔离测试，见 [TUNNELS-LAB.md](TUNNELS-LAB.md)。实际部署使用上述 TOML 配置。

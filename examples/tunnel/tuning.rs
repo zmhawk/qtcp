@@ -6,6 +6,34 @@ use smoltcp::time::Duration;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// Pre-shared FEC carrier authentication key. Never expose it via Debug.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FecKey([u8; 32]);
+impl core::fmt::Debug for FecKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FecKey([redacted])")
+    }
+}
+impl FecKey {
+    fn parse(hex: &str) -> Result<Self, &'static str> {
+        if hex.len() != 64 || !hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err("fec_key must contain exactly 64 hexadecimal digits");
+        }
+        let mut bytes = [0; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i*2..i*2+2], 16).map_err(|_| "invalid fec_key")?;
+        }
+        Ok(Self(bytes))
+    }
+}
+impl<'de> Deserialize<'de> for FecKey {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(de)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase", untagged)]
 pub enum Rate {
@@ -29,6 +57,10 @@ pub struct TuningSpec {
     pub phase_pacing: Option<bool>,
     pub experimental_traditional_sack: Option<bool>,
     pub repair_copies: Option<bool>,
+    pub fec_enabled: Option<bool>,
+    pub fec_key: Option<FecKey>,
+    pub fec_loss_rate: Option<f64>,
+    pub fec_success_probability: Option<f64>,
     pub rack_packet_shortcuts: Option<bool>,
     pub repair_target_ppm: Option<u32>,
     pub repair_spacing_ms: Option<u64>,
@@ -44,6 +76,11 @@ pub struct Tuning {
     pub h2_receive_bytes: Option<u32>,
     pub brutal: SmartBrutalConfig,
     pub experimental_traditional_sack: bool,
+    pub fec_enabled: bool,
+    pub fec_key: Option<FecKey>,
+    // Validated finite probabilities, stored by bits for profile equality.
+    pub(super) fec_loss_rate_bits: u64,
+    pub(super) fec_success_probability_bits: u64,
     pub repair_target_ppm: u32,
     pub repair_spacing_ms: u64,
     pub repair_max_extra: u8,
@@ -52,8 +89,11 @@ pub struct Tuning {
 }
 impl Default for Tuning {
     fn default() -> Self {
-        Self { fixed_bps: None, buffers: HostedBufferConfig::default(), h2_receive_bytes: None, brutal: SmartBrutalConfig::default(),
-            experimental_traditional_sack: false,
+        Self { fixed_bps: None, buffers: HostedBufferConfig::default(), h2_receive_bytes: None, brutal: SmartBrutalConfig { repair_copies: false, ..SmartBrutalConfig::default() },
+            experimental_traditional_sack: true,
+            fec_enabled: true, fec_key: None,
+            fec_loss_rate_bits: 0.1_f64.to_bits(),
+            fec_success_probability_bits: 0.9999_f64.to_bits(),
             repair_target_ppm: SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM,
             repair_spacing_ms: SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS,
             repair_max_extra: SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA, nagle: None, timeout_secs: 60 }
@@ -92,6 +132,16 @@ impl TuningSpec {
         if let Some(v) = self.phase_pacing { base.brutal.phase_pacing = v; }
         if let Some(v) = self.experimental_traditional_sack { base.experimental_traditional_sack = v; }
         if let Some(v) = self.repair_copies { base.brutal.repair_copies = v; }
+        if let Some(v) = self.fec_enabled { base.fec_enabled = v; }
+        if let Some(v) = self.fec_key { base.fec_key = Some(v); }
+        if let Some(v) = self.fec_loss_rate {
+            if !v.is_finite() || !(0.0..1.0).contains(&v) { return Err("fec_loss_rate must be in [0, 1)".into()); }
+            base.fec_loss_rate_bits = v.to_bits();
+        }
+        if let Some(v) = self.fec_success_probability {
+            if !v.is_finite() || !(0.0 < v && v < 1.0) { return Err("fec_success_probability must be in (0, 1)".into()); }
+            base.fec_success_probability_bits = v.to_bits();
+        }
         if let Some(v) = self.rack_packet_shortcuts { base.brutal.rack_packet_shortcuts = v; }
         if let Some(v) = self.repair_target_ppm { base.repair_target_ppm = v; }
         if let Some(v) = self.repair_spacing_ms { base.repair_spacing_ms = v; }
@@ -119,30 +169,44 @@ impl Tuning {
         Ok(())
     }
 
+    /// Validate after all endpoint overrides have been resolved, before
+    /// opening a device or changing firewall state. Old lab invocations can
+    /// still supply their previously used key via the environment.
+    pub fn validate_endpoint(self) -> Result<(), Error> {
+        self.validate()?;
+        if self.fec_enabled {
+            if !cfg!(feature = "repair-fec-experiment") { return Err("FEC requires a build with the repair-fec feature".into()); }
+            if !self.experimental_traditional_sack { return Err("FEC requires traditional SACK".into()); }
+            if self.fec_key.is_none() {
+                let key = std::env::var("QTCP_LAB_FEC_KEY").map_err(|_| "configure fec_key on both endpoints or explicitly set fec_enabled=false")?;
+                FecKey::parse(&key)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn configured_fec(self) -> bool { self.fec_enabled && self.fec_key.is_some() }
+    pub fn fec_loss_rate(self) -> f64 { f64::from_bits(self.fec_loss_rate_bits) }
+    pub fn fec_success_probability(self) -> f64 { f64::from_bits(self.fec_success_probability_bits) }
+
     pub fn h2_window(self) -> u32 { self.h2_receive_bytes.unwrap_or(self.buffers.rx_bytes() as u32) }
 
     pub fn socket(self) -> Socket<'static> {
         let mut s = Socket::new_hosted(self.buffers);
         let brutal = self.brutal;
         #[cfg(feature = "repair-fec-experiment")]
-        let key = std::env::var("QTCP_LAB_FEC_KEY").ok().map(|hex| {
-            assert!(
-                self.experimental_traditional_sack,
-                "SSD FEC requires traditional SACK"
-            );
-            assert!(
-                hex.len() == 64 && hex.is_ascii(),
-                "expected a 32-byte hex key"
-            );
-            std::array::from_fn(|i| {
-                u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("invalid hex key")
-            })
-        });
+        let production_fec = self.configured_fec();
+        #[cfg(feature = "repair-fec-experiment")]
+        let key = if self.fec_enabled {
+            self.fec_key.or_else(|| std::env::var("QTCP_LAB_FEC_KEY").ok()
+                .map(|hex| FecKey::parse(&hex).expect("invalid lab FEC key")))
+                .map(|key| key.0)
+        } else { None };
         #[cfg(feature = "repair-fec-experiment")]
         let brutal = SmartBrutalConfig {
             // Evaluate retaining the already-proven retry-copy safety net
             // separately from an FEC-only replacement. Default unchanged.
-            repair_copies: (key.is_none() || std::env::var("QTCP_LAB_FEC_KEEP_REPAIR_COPIES").as_deref() == Ok("1")) && brutal.repair_copies,
+            repair_copies: (key.is_none() || (!production_fec && std::env::var("QTCP_LAB_FEC_KEEP_REPAIR_COPIES").as_deref() == Ok("1"))) && brutal.repair_copies,
             ..brutal
         };
         assert!(match self.fixed_bps {
@@ -150,7 +214,7 @@ impl Tuning {
             None => s.set_smart_brutal(brutal),
         });
         #[cfg(feature = "repair-fec-experiment")]
-        let compact_rows=key.is_some() && std::env::var("QTCP_LAB_FEC_COMPACT_ROWS").as_deref()==Ok("1");
+        let compact_rows=key.is_some() && (production_fec || std::env::var("QTCP_LAB_FEC_COMPACT_ROWS").as_deref()==Ok("1"));
         #[cfg(feature = "repair-fec-experiment")]
         if !compact_rows && let Ok(mss) = std::env::var("QTCP_LAB_FEC_MSS") {
             assert!(s.set_lab_fec_mss_limit(mss.parse().expect("invalid FEC MSS")));
@@ -159,10 +223,10 @@ impl Tuning {
             assert!(s.set_experimental_traditional_sack());
             #[cfg(feature = "repair-fec-experiment")]
             if let Some(key) = key {
-                let loss = std::env::var("QTCP_LAB_FEC_LOSS")
-                    .expect("FEC loss estimate required")
-                    .parse()
-                    .expect("invalid FEC loss");
+                let loss = if production_fec { self.fec_loss_rate() } else {
+                    std::env::var("QTCP_LAB_FEC_LOSS").ok().map(|v|v.parse().expect("invalid FEC loss"))
+                        .unwrap_or(self.fec_loss_rate())
+                };
                 let mut config = qtcp_repair_fec_experiment::sender::sliding::SlidingConfig::default();
                 // Two physical parity parts roughly double the optional
                 // dispatch count. The measured hybrid lab profile needs
@@ -170,7 +234,9 @@ impl Tuning {
                 // Keep the bound configurable and normal retransmit unchanged.
                 if compact_rows {config.batch.max_ready_batches=128;}
 
-                if let Ok(value)=std::env::var("QTCP_LAB_FEC_SUCCESS") {config.batch.repair_success_probability=value.parse().expect("invalid FEC success target");}
+                config.batch.repair_success_probability = self.fec_success_probability();
+                if !production_fec { if let Ok(value)=std::env::var("QTCP_LAB_FEC_SUCCESS") {config.batch.repair_success_probability=value.parse().expect("invalid FEC success target");} }
+                if !production_fec {
                 if let Ok(value)=std::env::var("QTCP_LAB_FEC_WINDOW_SOURCES") {config.window_sources=value.parse().expect("invalid FEC window");}
                 if let Ok(value)=std::env::var("QTCP_LAB_FEC_STRIDE_SOURCES") {config.batch.max_sources=value.parse().expect("invalid FEC stride");}
                 if let Ok(value)=std::env::var("QTCP_LAB_FEC_REFERENCE_SOURCES") {config.reference_sources=value.parse().expect("invalid FEC reference group");}
@@ -182,24 +248,38 @@ impl Tuning {
                 }
                 config.independent_batches = std::env::var("QTCP_LAB_FEC_INDEPENDENT_BATCHES").as_deref() == Ok("1");
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
+                }
                 assert!(s.set_lab_fec_carrier(config, key, loss));
                 if compact_rows{assert!(s.set_lab_fec_compact_rows());}
-                if std::env::var("QTCP_LAB_FEC_RAM_HISTORY").as_deref()==Ok("1") {assert!(s.set_lab_fec_ram_history(true));}
-                if std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}
-                if std::env::var("QTCP_LAB_FEC_CONFIRMED_GAP_CACHE").as_deref()==Ok("1") {assert!(s.set_lab_fec_confirmed_gap_cache(true));}
-                if let Ok(delay) = std::env::var("QTCP_LAB_FEC_RX_DEFER_US") {
+                if production_fec || std::env::var("QTCP_LAB_FEC_RAM_HISTORY").as_deref()==Ok("1") {assert!(s.set_lab_fec_ram_history(true));}
+                if production_fec || std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}
+                if !production_fec && std::env::var("QTCP_LAB_FEC_CONFIRMED_GAP_CACHE").as_deref()==Ok("1") {assert!(s.set_lab_fec_confirmed_gap_cache(true));}
+                if !production_fec { if let Ok(delay) = std::env::var("QTCP_LAB_FEC_RX_DEFER_US") {
                     let delay=delay.parse().expect("invalid FEC RX deferral");
                     let age=std::env::var("QTCP_LAB_FEC_RX_DEFER_AGE_US").expect("FEC RX deferral age required").parse().expect("invalid FEC RX deferral age");
                     let kib=std::env::var("QTCP_LAB_FEC_RX_DEFER_KIB").expect("FEC RX deferral memory required").parse::<usize>().expect("invalid FEC RX deferral memory");
                     let work=std::env::var("QTCP_LAB_FEC_RX_DEFER_WORK_US").ok().map(|v|v.parse().expect("invalid FEC decode work quantum")).unwrap_or(200);
                     assert!(s.set_lab_fec_rx_defer(delay,age,kib.checked_mul(1024).unwrap(),work));
-                }
-                if let Ok(groups) = std::env::var("QTCP_LAB_FEC_RX_GROUPS") {
+                } }
+                if production_fec {
+                    assert!(s.set_lab_fec_receiver_limits(256, 1024, 1_000_000));
+                    assert!(s.set_lab_fec_async_receiver(64));
+                    assert!(s.set_lab_fec_retain_evicted_peel());
+                    assert!(s.set_lab_fec_joint_rescue(128));
+                    assert!(s.set_lab_fec_joint_grace(5000));
+                    assert!(s.set_lab_fec_joint_coalesce(true));
+                    assert!(s.set_lab_fec_joint_ingress(200));
+                    assert!(s.set_lab_fec_joint_head_only());
+                    assert!(s.set_lab_fec_joint_quiet());
+                    assert!(s.set_lab_fec_interleave(true));
+                    assert!(s.set_lab_fec_storage_idle(true));
+                } else if let Ok(groups) = std::env::var("QTCP_LAB_FEC_RX_GROUPS") {
                     let groups = groups.parse().expect("invalid FEC RX group limit");
                     let sources = std::env::var("QTCP_LAB_FEC_RX_SOURCES").expect("FEC RX sources required").parse().expect("invalid FEC RX source limit");
                     let ttl = std::env::var("QTCP_LAB_FEC_RX_TTL_US").ok().map(|v| v.parse().expect("invalid FEC RX TTL")).unwrap_or(1_000_000);
                     assert!(s.set_lab_fec_receiver_limits(groups, sources, ttl));
                 }
+                if !production_fec {
                 if std::env::var("QTCP_LAB_FEC_AUDIT").as_deref() == Ok("1") {
                     assert!(s.set_lab_fec_audit(true));
                 }
@@ -223,6 +303,7 @@ impl Tuning {
                     let age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_AGE_US").expect("FEC recent gap age required").parse().expect("invalid FEC recent gap age");
                     let min_gap_age = std::env::var("QTCP_LAB_FEC_RECENT_GAP_MIN_AGE_US").ok().map(|v| v.parse().expect("invalid FEC minimum gap age")).unwrap_or(0);
                     assert!(s.set_lab_fec_recent_gap_cache(bytes, age, min_gap_age));
+                }
                 }
             }
         }
@@ -260,14 +341,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn traditional_sack_is_an_explicit_experiment() {
-        assert!(!Tuning::default().experimental_traditional_sack);
+    fn traditional_sack_is_the_tunnel_default() {
+        assert!(Tuning::default().experimental_traditional_sack);
+        assert!(!Tuning::default().brutal.repair_copies);
         let spec: TuningSpec = toml::from_str("experimental_traditional_sack = true").unwrap();
         let tuning = spec.resolve(Tuning::default()).unwrap();
         assert!(tuning.experimental_traditional_sack);
         assert!(TuningSpec::default().resolve(tuning).unwrap().experimental_traditional_sack);
-        let spec: TuningSpec = toml::from_str("experimental_traditional_sack = false").unwrap();
+        let spec: TuningSpec = toml::from_str("experimental_traditional_sack = false\nfec_enabled = false").unwrap();
         assert!(!spec.resolve(tuning).unwrap().experimental_traditional_sack);
+    }
+
+    #[test]
+    fn fec_configuration_is_validated_and_secrets_redacted() {
+        assert!(Tuning::default().fec_enabled);
+        let spec: TuningSpec = toml::from_str(&format!("fec_key = \"{}\"\nfec_loss_rate = 0.12\nfec_success_probability = 0.9999", "ab".repeat(32))).unwrap();
+        let tuning = spec.resolve(Tuning::default()).unwrap();
+        assert!(tuning.configured_fec());
+        assert_eq!(tuning.fec_loss_rate(),0.12);
+        assert_eq!(tuning.fec_success_probability(),0.9999);
+        assert!(!format!("{tuning:?}").contains(&"ab".repeat(32)));
+        assert!(toml::from_str::<TuningSpec>("fec_key = \"invalid\"").is_err());
+        for invalid in ["fec_loss_rate = 1.0", "fec_loss_rate = nan", "fec_success_probability = 0.0"] {
+            assert!(toml::from_str::<TuningSpec>(invalid).unwrap().resolve(Tuning::default()).is_err());
+        }
+        #[cfg(feature="repair-fec-experiment")]
+        {
+            tuning.validate_endpoint().unwrap();
+            let socket=tuning.socket();
+            assert!(socket.lab_fec_fragment_stats().is_some());
+            assert!(socket.lab_second_copy_probability_inputs().is_none());
+        }
+        let off: TuningSpec = toml::from_str("fec_enabled = false").unwrap();
+        assert!(!off.resolve(tuning).unwrap().configured_fec());
     }
 
     #[test]

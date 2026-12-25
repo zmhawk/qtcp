@@ -105,12 +105,12 @@ mod linux {
             let activity = upstream.h2_activity()?;
             let client = match self.tls.clone() {
                 TlsConfig::Plain => {
-                    http2::session(upstream, self.tuning.h2_window(), heartbeat, activity).await?
+                    http2::session(upstream, self.tuning.h2_window(), heartbeat, activity, self.tuning.configured_fec()).await?
                 }
                 TlsConfig::Dial(config, server_name) => {
                     let tls = timeout(SETUP, TlsConnector::from(config).connect(server_name, upstream)).await??;
                     verify_alpn(Protocol::H2, tls.get_ref().1.alpn_protocol())?;
-                    http2::session(tls, self.tuning.h2_window(), heartbeat, activity).await?
+                    http2::session(tls, self.tuning.h2_window(), heartbeat, activity, self.tuning.configured_fec()).await?
                 }
                 _ => return Err("wrong TLS role".into()),
             };
@@ -280,7 +280,7 @@ mod linux {
                 routing,
                 group_tuning.h2_window(),
                 Duration::from_secs(heartbeat_secs(group_tuning)),
-                activity,
+                activity, group_tuning.configured_fec(),
             )
             .await,
             TlsConfig::Accept(config) => {
@@ -293,7 +293,7 @@ mod linux {
                     routing,
                     group_tuning.h2_window(),
                     Duration::from_secs(heartbeat_secs(group_tuning)),
-                    activity,
+                    activity, group_tuning.configured_fec(),
                 )
                 .await
             }
@@ -361,10 +361,10 @@ mod linux {
         }
         let _firewall = Firewall::install(&config)?;
         let is_dial = config.mode == Mode::Dial;
-        let (dialer, mut inbound) = qtcp_stream::start(
+        let (dialer, mut inbound) = qtcp_stream::start_with_storage(
             is_dial, &config.interface, config.local_ip, config.peer_ip,
             config.wire_port, config.max_connections, config.tuning,
-            matches!(&config.tls,TlsConfig::Accept(_)),
+            matches!(&config.tls,TlsConfig::Accept(_)), config.send_cache.clone(),
         )?;
         eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, services={}, forwards={}",
             config.protocol, config.mode, config.local_ip,

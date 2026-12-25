@@ -9,7 +9,7 @@
 - **Smart Brutal：** 参考 [TCP Brutal](https://github.com/HyNetworks/tcp-brutal)，默认按 ACK/SACK 探测有效吞吐，并根据实际发送成本换算发包预算；也支持固定 IP 层总发包速率。新数据、重传、FEC、副本与协议头共享发送预算。
 - **重传 FEC：** 仅保护正常重传数据，争取在第一次重传补齐缺口，不延迟正常重传；采用传统 SACK，支持纯内存及异步 SSD 缓存方案。
 
-Smart Brutal 为默认档，BBR Next 为实验档，BBRv1 用于基准对照。重传 FEC 当前需双端显式启用并配置相同的认证密钥。
+Smart Brutal 为默认档，BBR Next 为实验档，BBRv1 用于基准对照。隧道默认启用重传 FEC，使用时需配置两端相同的认证密钥。
 
 ## 项目背景
 

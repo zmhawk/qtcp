@@ -35,6 +35,7 @@ pub struct Settings {
     pub manage_firewall: bool,
     pub max_connections: usize,
     pub tuning: Tuning,
+    pub send_cache: Option<SendCache>,
     pub service_tuning: BTreeMap<String, Tuning>,
     pub forward_tuning: BTreeMap<String, Tuning>,
 }
@@ -61,6 +62,45 @@ struct FileConfig {
     #[serde(default = "default_connections")]
     max_connections: usize,
     tuning: Option<TuningSpec>,
+    send_cache: Option<SendCacheSpec>,
+}
+
+/// Optional endpoint-local SSD tier for the send buffer. Receive stays in RAM.
+#[derive(Clone, Debug)]
+pub struct SendCache {
+    pub directory: PathBuf,
+    pub hot_bytes: usize,
+    pub block_bytes: usize,
+    pub delay_ms: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendCacheSpec {
+    directory: PathBuf,
+    hot_mib: Option<usize>,
+    block_kib: Option<usize>,
+    delay_ms: Option<u64>,
+}
+impl SendCacheSpec {
+    fn resolve(self, base: &Path) -> Result<SendCache, Error> {
+        let directory = base.join(self.directory);
+        if !directory.is_dir() { return Err("send_cache.directory must be an existing directory".into()); }
+        let hot_bytes = self.hot_mib.unwrap_or(16).checked_mul(1024*1024).ok_or("send_cache.hot_mib too large")?;
+        let block_bytes = self.block_kib.unwrap_or(1024).checked_mul(1024).ok_or("send_cache.block_kib too large")?;
+        if block_bytes == 0 || block_bytes % 4096 != 0 || hot_bytes < block_bytes || hot_bytes % block_bytes != 0 {
+            return Err("send_cache requires a 4 KiB aligned block and a hot cache containing whole blocks".into());
+        }
+        Ok(SendCache { directory, hot_bytes, block_bytes, delay_ms: self.delay_ms.unwrap_or(10) })
+    }
+}
+impl SendCache {
+    fn validate(&self, tuning: Tuning) -> Result<(), Error> {
+        if !tuning.experimental_traditional_sack || self.hot_bytes > tuning.buffers.tx_bytes()
+            || tuning.buffers.tx_bytes() % 4096 != 0 {
+            return Err("send_cache requires traditional SACK and a send buffer at least as large as the aligned hot cache".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -416,11 +456,21 @@ impl Settings {
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
         if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IP addresses".into()); }
         let tuning = config.tuning.unwrap_or_default().resolve(defaults)?;
+        tuning.validate_endpoint()?;
+        let send_cache = config.send_cache.map(|cache|cache.resolve(base)).transpose()?;
+        if let Some(cache) = &send_cache { cache.validate(tuning)?; }
         let resolve = |path: &str, spec: Option<TuningSpec>| -> Result<Tuning, Error> {
             if config.mode == Mode::Accept && spec.is_some() {
                 return Err(format!("{path}.tuning: accept tuning belongs to the shared listener").into());
             }
-            spec.unwrap_or_default().resolve(tuning).map_err(|e| format!("{path}.tuning: {e}").into())
+            let effective = spec.unwrap_or_default().resolve(tuning).map_err(|e| format!("{path}.tuning: {e}"))?;
+            if effective.fec_enabled != tuning.fec_enabled || effective.fec_key != tuning.fec_key
+                || effective.experimental_traditional_sack != tuning.experimental_traditional_sack {
+                return Err(format!("{path}.tuning: FEC key, enabled mode and SACK contract belong to the peer endpoint").into());
+            }
+            effective.validate_endpoint()?;
+            if let Some(cache) = &send_cache { cache.validate(effective)?; }
+            Ok(effective)
         };
         let service_tuning = config.services.iter().map(|(name, service)| {
             Ok((name.clone(), resolve(&format!("services.{name}"), service.tuning)?))
@@ -441,7 +491,7 @@ impl Settings {
             protocol: config.protocol, mode: config.mode, interface, local_ip, peer_ip: config.peer,
             wire_port: config.port, listen: None, target: None, dynamic: false,
             socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
-            max_connections: config.max_connections, tuning, service_tuning, forward_tuning,
+            max_connections: config.max_connections, tuning, send_cache, service_tuning, forward_tuning,
         })
     }
     /// Preserve the original explicit invocation for existing deployments.
@@ -466,7 +516,7 @@ impl Settings {
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
             dynamic: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
-            max_connections: default_connections(), tuning: Tuning { fixed_bps, ..Tuning::default() }, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
+            max_connections: default_connections(), tuning: Tuning { fixed_bps, fec_enabled: false, ..Tuning::default() }, send_cache: None, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
         })
     }
 }
@@ -533,6 +583,8 @@ peers=["remote"]
     #[test]
     fn flat_registry_and_multiple_peer_roles_are_independent() {
         let parsed = root(r#"
+[defaults]
+fec_enabled=false
 [listen]
 protocol="tcp"
 port=41000
@@ -606,6 +658,7 @@ services=["web","出站"]
     fn tuning_inherits_and_accept_rejects_scope() {
         let parsed = root(r#"
 [defaults]
+fec_enabled=false
 rate_mbps=250
 receive_mib=32
 [peers.main]
@@ -645,6 +698,41 @@ target="127.0.0.1:8080"
 [services.web.tuning]
 rate_mbps=40
 "#).partition().is_err());
+    }
+
+    #[cfg(feature="repair-fec-experiment")]
+    #[test]
+    fn fec_key_is_required_and_inherits_at_endpoint_scope() {
+        let config = r#"
+[listen]
+protocol="tcp"
+port=41000
+interface="test"
+local_ip="192.0.2.2"
+[services.web]
+target="127.0.0.1:8080"
+"#;
+        if std::env::var_os("QTCP_LAB_FEC_KEY").is_none() {
+            assert!(Settings::from_root(root(config),Path::new(".")).is_err());
+        }
+        let valid=format!("[defaults]\nfec_key=\"{}\"\n{config}","ab".repeat(32));
+        let groups=Settings::from_root(root(&valid),Path::new(".")).unwrap();
+        assert!(groups[0].1.tuning.configured_fec());
+        assert_eq!(groups[0].1.tuning.fec_success_probability(),0.9999);
+    }
+
+    #[test]
+    fn send_cache_geometry_is_validated_before_opening_devices() {
+        let good: SendCacheSpec=toml::from_str("directory=\".\"").unwrap();
+        let cache=good.resolve(Path::new(".")).unwrap();
+        assert_eq!(cache.hot_bytes,16*1024*1024);
+        assert_eq!(cache.block_bytes,1024*1024);
+        assert_eq!(cache.delay_ms,10);
+        assert!(cache.validate(Tuning::default()).is_ok());
+        let bad: SendCacheSpec=toml::from_str("directory=\".\"\nblock_kib=3").unwrap();
+        assert!(bad.resolve(Path::new(".")).is_err());
+        let too_big: SendCacheSpec=toml::from_str("directory=\".\"\nhot_mib=512").unwrap();
+        assert!(too_big.resolve(Path::new(".")).unwrap().validate(Tuning::default()).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use smoltcp::{
     time::{Instant},
     wire::{HardwareAddress, IpAddress, IpCidr},
 };
-use super::tuning::Tuning;
+use super::{config::SendCache, tuning::Tuning};
 use std::{
     collections::BTreeMap,
     io::{self, Read},
@@ -140,7 +140,9 @@ struct Notify {
     socket_read_ready: Option<Arc<SocketReadReady>>,
 }
 impl Notify {
-    fn new() -> io::Result<Self> {
+    #[cfg(test)]
+    fn new() -> io::Result<Self> { Self::with_fec_profile(false) }
+    fn with_fec_profile(configured_fec: bool) -> io::Result<Self> {
         // SAFETY: successful eventfd returns an exclusively owned descriptor.
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
@@ -151,11 +153,11 @@ impl Notify {
             pending: AtomicBool::new(false),
             app_waiters: AtomicUsize::new(0),
             storage_read_ready: AtomicBool::new(false),
-            yield_on_storage_read: std::env::var("QTCP_LAB_STORAGE_YIELD_ON_READ").as_deref() == Ok("1")
+            yield_on_storage_read: configured_fec || std::env::var("QTCP_LAB_STORAGE_YIELD_ON_READ").as_deref() == Ok("1")
                 || std::env::var("QTCP_LAB_TIERED_RX_HEAD_WAKE").as_deref()==Ok("1"),
-            yield_on_rx_head: std::env::var("QTCP_LAB_TIERED_RX_HEAD_WAKE").as_deref()==Ok("1"),
+            yield_on_rx_head: configured_fec || std::env::var("QTCP_LAB_TIERED_RX_HEAD_WAKE").as_deref()==Ok("1"),
             socket_read_ready: (cfg!(feature = "async")
-                && std::env::var("QTCP_LAB_SOCKET_READ_WAKE").as_deref() == Ok("1"))
+                && (configured_fec || std::env::var("QTCP_LAB_SOCKET_READ_WAKE").as_deref() == Ok("1")))
                 .then(|| Arc::new(SocketReadReady::default())),
         })
     }
@@ -212,10 +214,13 @@ impl Notify {
 
 // Opt-in experiment only. File creation and all payload I/O happen on
 // the worker; existing tunnels do not acquire a worker without this env.
-fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
+fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>,configured:Option<&SendCache>)->io::Result<()>{
     use smoltcp::storage::experimental_payload::{FileBackend,Store,
         tx::{Config as TxConfig,TxQueue},worker::{Worker,Pending}};
-    let Some(dir)=std::env::var_os("QTCP_LAB_TIERED_TX_DIR") else{return Ok(())};
+    let dir = match configured {
+        Some(cache) => cache.directory.clone(),
+        None => { let Some(dir)=std::env::var_os("QTCP_LAB_TIERED_TX_DIR") else{return Ok(())}; dir.into() }
+    };
     let number=|name:&str,default:usize|->io::Result<usize>{
         match std::env::var(name){
             Ok(v)=>v.parse().map_err(io::Error::other),
@@ -223,29 +228,41 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
             Err(e)=>Err(io::Error::other(e)),
         }
     };
-    let block=number("QTCP_LAB_TIERED_TX_BLOCK_KIB",256)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
-    let hot=number("QTCP_LAB_TIERED_TX_HOT_MIB",16)?.checked_mul(1024*1024).ok_or(io::ErrorKind::InvalidInput)?;
-    let delay=number("QTCP_LAB_TIERED_TX_DELAY_MS",10)? as u64;
+    let (block,hot,delay)=if let Some(cache)=configured {
+        (cache.block_bytes,cache.hot_bytes,cache.delay_ms)
+    }else{
+        (number("QTCP_LAB_TIERED_TX_BLOCK_KIB",256)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?,
+         number("QTCP_LAB_TIERED_TX_HOT_MIB",16)?.checked_mul(1024*1024).ok_or(io::ErrorKind::InvalidInput)?,
+         number("QTCP_LAB_TIERED_TX_DELAY_MS",10)? as u64)
+    };
     let logical=s.send_capacity();
     static ID:AtomicUsize=AtomicUsize::new(0);
     let id=ID.fetch_add(1,Ordering::Relaxed);
-    let path=std::path::PathBuf::from(dir).join(format!("qtcp-payload-{}-{}",std::process::id(),id));
+    let path=dir.join(format!("qtcp-payload-{}-{}",std::process::id(),id));
     let capacity=logical.checked_add(block).ok_or(io::ErrorKind::InvalidInput)?;
     let notify=notify.clone();
     let default_kib=block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?/1024;
-    let pending_bytes=number("QTCP_LAB_TIERED_TX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
-    let pending_ops=number("QTCP_LAB_TIERED_TX_IO_OPS",4)?;
-    let direct=std::env::var("QTCP_LAB_TIERED_TX_DIRECT").as_deref()==Ok("1");
+    let pending_bytes=if configured.is_some() { block.checked_mul(32).ok_or(io::ErrorKind::InvalidInput)? } else { number("QTCP_LAB_TIERED_TX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)? };
+    let pending_ops=if configured.is_some(){16}else{number("QTCP_LAB_TIERED_TX_IO_OPS",4)?};
+    let direct=configured.is_some() || std::env::var("QTCP_LAB_TIERED_TX_DIRECT").as_deref()==Ok("1");
     if direct && (block%4096!=0 || capacity%4096!=0){return Err(io::Error::other("direct storage requires 4 KiB alignment"))}
     let factory=move || {
         let backend=if direct {FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
         backend.map(Store::new)
     };
     let max=Pending{ops:pending_ops,bytes:pending_bytes};
-    let worker=if std::env::var_os("QTCP_LAB_TIERED_TX_IO_CONCURRENCY").is_some(){
+    let worker=if configured.is_some(){
+        Worker::spawn_parallel_file_factory_read_notifying(factory,max,4,true,move|read|notify.wake_storage(read))?
+    }else if std::env::var_os("QTCP_LAB_TIERED_TX_IO_CONCURRENCY").is_some(){
         Worker::spawn_parallel_file_factory_read_notifying(factory,max,number("QTCP_LAB_TIERED_TX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_TX_IO_READ_FIRST").as_deref()==Ok("1"),move|read|notify.wake_storage(read))?
     }else{Worker::spawn_factory_read_notifying(factory,max,move|read|notify.wake_storage(read))?};
     let mut q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
+    if configured.is_some(){
+        q.set_spill_ahead(3)?; q.set_prefetch(true); q.set_nonblocking_repair(true);
+        q.set_pressure_only(true); q.configure_repair_cache(hot,false)?; q.set_cache_unconfirmed(true);
+        if !s.enable_experimental_tiered_tx(q){return Err(io::Error::other("tiered TX requires an empty traditional SACK socket"))}
+        return Ok(())
+    }
     q.set_spill_ahead(number("QTCP_LAB_TIERED_TX_SPILL_AHEAD",1)?)?;
     q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
     q.set_prime(std::env::var("QTCP_LAB_TIERED_TX_PRIME").as_deref()==Ok("1"));
@@ -765,7 +782,12 @@ impl Drop for QStream {
     }
 }
 
-pub fn start(
+#[cfg(test)]
+pub fn start(dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16, limit: usize,
+             tuning: Tuning, require_peer_admission: bool) -> Result<(Dialer, async_mpsc::UnboundedReceiver<QStream>), Box<dyn std::error::Error+Send+Sync>> {
+    start_with_storage(dial,interface,local,peer,port,limit,tuning,require_peer_admission,None)
+}
+pub fn start_with_storage(
     dial: bool,
     interface: &str,
     local: IpAddr,
@@ -774,6 +796,7 @@ pub fn start(
     limit: usize,
     tuning: Tuning,
     require_peer_admission: bool,
+    send_cache: Option<SendCache>,
 ) -> Result<
     (Dialer, async_mpsc::UnboundedReceiver<QStream>),
     Box<dyn std::error::Error + Send + Sync>,
@@ -798,6 +821,7 @@ pub fn start(
         Some(peer) => LinuxTcpDevice::<MTU>::new_ip(interface, local, peer, ports)?,
         None => LinuxTcpDevice::<MTU>::listen_ip(interface, local, port)?,
     };
+    if tuning.configured_fec() { dev.enable_ingress_sack_union(); }
     // Explicit lab-only link selection. Default stays on IP-routed TX.
     if std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1") {
         match dev.enable_native_link_gso_auto(interface) {
@@ -865,7 +889,7 @@ pub fn start(
         active: BTreeMap::new(),
         failed: false,
     }));
-    let notify = Arc::new(Notify::new()?);
+    let notify = Arc::new(Notify::with_fec_profile(tuning.configured_fec())?);
     let (requests, rx) = mpsc::channel();
     let (accepted, accept_rx) = async_mpsc::unbounded_channel();
     let dialer = Dialer {
@@ -882,6 +906,7 @@ pub fn start(
                 tuning,
                 limit,
                 require_peer_admission,
+                send_cache,
                 shared: shared.clone(),
                 notify,
                 iface,
@@ -915,6 +940,7 @@ struct Reactor {
     port: u16,
     limit: usize,
     require_peer_admission: bool,
+    send_cache: Option<SendCache>,
     shared: Arc<Mutex<Shared>>,
     notify: Arc<Notify>,
     iface: Interface,
@@ -961,13 +987,15 @@ impl Reactor {
         // Keep syscall batching within one cooperative poll. The off switch
         // is retained for isolated performance and wire-order comparisons.
         let batch_ingress_acks = std::env::var("QTCP_LAB_INGRESS_ACK_BATCH").as_deref() != Ok("0");
-        let ingress_first = std::env::var("QTCP_LAB_INGRESS_FIRST").as_deref() == Ok("1");
+        let ingress_first = self.tuning.configured_fec() || std::env::var("QTCP_LAB_INGRESS_FIRST").as_deref() == Ok("1");
         // Experiment: an otherwise unbounded stream of packets keeps the
         // socket lock held and delays publication of readable bytes and async
         // storage completions. A time quantum yields fairness, not a rate cap;
         // resume immediately after servicing waiters. Zero retains the old loop.
-        let poll_quantum_us = std::env::var("QTCP_LAB_POLL_QUANTUM_US").ok()
-            .map(|v| v.parse::<u64>().expect("invalid cooperative poll quantum")).unwrap_or(0);
+        let poll_quantum_us = if self.tuning.configured_fec() { 2000 } else {
+            std::env::var("QTCP_LAB_POLL_QUANTUM_US").ok()
+                .map(|v| v.parse::<u64>().expect("invalid cooperative poll quantum")).unwrap_or(0)
+        };
         let poll_quantum = (poll_quantum_us != 0).then(|| std::time::Duration::from_micros(poll_quantum_us));
         let egress_probe_us = std::env::var("QTCP_LAB_EGRESS_RX_PROBE_US").ok()
             .map(|v| v.parse::<u64>().expect("invalid egress receive probe interval")).unwrap_or(0);
@@ -979,7 +1007,7 @@ impl Reactor {
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
         let mut trace = ReactorTrace::new();
         #[cfg(feature="repair-fec-experiment")]
-        let fec_egress_fairness=std::env::var("QTCP_LAB_FEC_EGRESS_FAIRNESS").as_deref()==Ok("1");
+        let fec_egress_fairness=self.tuning.configured_fec() || std::env::var("QTCP_LAB_FEC_EGRESS_FAIRNESS").as_deref()==Ok("1");
         #[cfg(feature="repair-fec-experiment")]
         let mut last_fec_pass=std::time::Instant::now();
         #[cfg(feature="repair-fec-experiment")]
@@ -1089,7 +1117,7 @@ impl Reactor {
                     if sockets.get::<Socket>(h).experimental_rx_storage_failed(){return Err(io::Error::other("experimental RX storage worker failed"));}
                     match sockets.get::<Socket>(h).state() {
                         State::Established | State::CloseWait => {
-                            if let Err(e)=install_tiered_tx(sockets.get_mut::<Socket>(h),&self.notify){
+                            if let Err(e)=install_tiered_tx(sockets.get_mut::<Socket>(h),&self.notify,self.send_cache.as_ref()){
                                 eprintln!("experimental tiered TX: {e}");
                                 sockets.get_mut::<Socket>(h).abort();
                                 continue
@@ -1119,7 +1147,7 @@ impl Reactor {
                     s.service_experimental_rx(qtcp_now());
                     if rec.dial_reply.as_ref().is_some_and(|r|!r.is_closed())
                         && matches!(s.state(),State::Established|State::CloseWait)
-                        && let Err(e)=install_tiered_tx(s,&self.notify)
+                        && let Err(e)=install_tiered_tx(s,&self.notify,self.send_cache.as_ref())
                     {eprintln!("experimental tiered TX: {e}");s.abort();}
                     if let Some(delivery)=rec.poll_dial(s,h,&self.shared,&self.notify) {replies.push(delivery);}
                     if rec.dropped {
