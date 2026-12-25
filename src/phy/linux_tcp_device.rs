@@ -88,6 +88,7 @@ pub struct LinuxTcpTxStats {
     pub deferred_segments: u64,
     pub deferred_sent: u64,
     pub deferred_batch_calls: u64,
+    pub ingress_sack_superseded: u64,
     pub last_send_errno: i32,
     pub timed_segments: u64,
     /// Kernel-accepted GSO aggregates (one sendmsg per aggregate).
@@ -100,6 +101,8 @@ pub struct LinuxTcpTxStats {
 #[derive(Default)]
 struct LinuxTcpTx {
     ingress_ack_batch: bool,
+    ingress_sack_coalesce: bool,
+    ingress_sack_union: bool,
     unconnected: bool,
     stats: LinuxTcpTxStats,
     pending: VecDeque<(Vec<u8>, Option<u64>)>,
@@ -273,6 +276,119 @@ fn ingress_pure_ack(bytes: &[u8]) -> bool {
         && usize::from(tcp[12] >> 4) * 4 == tcp.len()
 }
 
+/// Very conservative ACK receipt coalescing for controlled laboratory peers.
+/// Only identical cumulative ACK/SEQ/window with a single strictly
+/// expanding, above-ACK SACK range, within an existing ingress syscall
+/// batch. Never fold different holes, DSACK, timestamps, control, window
+/// updates or identical duplicate ACKs. The surviving packet is unchanged.
+#[derive(Clone,Copy)]
+struct AckSacks<'a>{
+    addresses:&'a [u8],
+    tcp:&'a [u8],
+    ranges:[(u32,u32);3],
+    count:usize,
+}
+fn parse_ack_sacks(packet:&[u8])->Option<AckSacks<'_>> {
+    if !ingress_pure_ack(packet){return None;}
+    let (ip,tcp,addresses)=match packet[0]>>4 {
+        4 if packet[0]&15==5 => (&packet[..20],&packet[20..],&packet[12..20]),
+        6 => (&packet[..40],&packet[40..],&packet[8..40]),
+        _=>return None
+    };
+    if (ip[0]>>4==4 && ip[1]!=0) || (ip[0]>>4==6 && (ip[0]&15!=0 || ip[1]&0xf0!=0)){return None;}
+    let ack=u32::from_be_bytes(tcp[8..12].try_into().ok()?);
+    if tcp[14..16]==[0,0]{return None;}
+    let mut opt=&tcp[20..];
+    let mut ranges=[(0u32,0u32);3];
+    let mut count=0usize;
+    while let Some(&kind)=opt.first(){
+        match kind {
+            0=>{if opt.iter().any(|&b|b!=0){return None;}break;},
+            1=>opt=&opt[1..],
+            5 if opt.len()>=10 && count==0=>{
+                let size=usize::from(opt[1]);
+                if !matches!(size,10|18|26)||size>opt.len(){return None;}
+                for block in opt[2..size].chunks_exact(8){
+                    let lo=u32::from_be_bytes(block[..4].try_into().ok()?).wrapping_sub(ack);
+                    let hi=u32::from_be_bytes(block[4..].try_into().ok()?).wrapping_sub(ack);
+                    if lo==0 || lo>=hi || hi>=1u32<<31
+                        || ranges[..count].iter().any(|&(a,b)|lo<b && a<hi){return None;}
+                    ranges[count]=(lo,hi);count+=1;
+                }
+                opt=&opt[size..];
+            },
+            _=>return None,
+        }
+    }
+    (count!=0).then_some(AckSacks{addresses,tcp,ranges,count})
+}
+fn same_ack(a:&AckSacks<'_>,b:&AckSacks<'_>)->bool{
+    a.addresses==b.addresses && a.tcp[..12]==b.tcp[..12] && a.tcp[14..16]==b.tcp[14..16]
+}
+fn extending_sack_ack(old:&[u8],new:&[u8])->bool {
+    let (Some(a),Some(b))=(parse_ack_sacks(old),parse_ack_sacks(new))else{return false;};
+    if !same_ack(&a,&b)||a.count!=1||b.count!=1{return false;}
+    let (ol,oh)=a.ranges[0];let(nl,nh)=b.ranges[0];
+    nl<=ol && oh<=nh && (nl<ol||oh<nh)
+}
+fn checksum_words(bytes:&[u8])->u32{
+    let mut sum=0u32;let mut chunks=bytes.chunks_exact(2);
+    for b in chunks.by_ref(){sum+=u32::from(u16::from_be_bytes([b[0],b[1]]));}
+    if let Some(&b)=chunks.remainder().first(){sum+=u32::from(b)<<8;}
+    sum
+}
+fn checksum_finish(mut sum:u32)->u16{
+    while sum>>16!=0 {sum=(sum&0xffff)+(sum>>16);}
+    !(sum as u16)
+}
+
+/// Union at most the three SACK blocks representable by QTCP's normal
+/// decoder. Every prior receipt remains represented, newest reported block
+/// first. Stop instead of dropping a fourth disjoint interval. No extra
+/// timer, only the existing ingress batch. Recompute both wire checksums.
+fn union_sack_ack(old:&[u8],new:&[u8])->Option<Vec<u8>>{
+    let (a,b)=(parse_ack_sacks(old)?,parse_ack_sacks(new)?);
+    if !same_ack(&a,&b) || b.ranges[..b.count].iter().all(|&(l,r)|a.ranges[..a.count].iter().any(|&(x,y)|x<=l&&r<=y)){return None;}
+    let mut ranges=[(0u32,0u32);6];
+    let mut n=b.count;ranges[..n].copy_from_slice(&b.ranges[..n]);
+    // Append old ranges, merging touching and overlapping ranges. Preserve
+    // the earliest position of the merged intervals (latest packet first).
+    for &(l,r) in &a.ranges[..a.count]{
+        let mut lo=l;let mut hi=r;let mut first=None;let mut i=0;
+        while i<n {
+            let(x,y)=ranges[i];
+            if lo<=y && x<=hi{
+                lo=lo.min(x);hi=hi.max(y);
+                first=Some(first.map_or(i,|j:usize|j.min(i)));
+                ranges.copy_within(i+1..n,i);n-=1;i=0;
+            }else{i+=1;}
+        }
+        let at=first.unwrap_or(n);ranges.copy_within(at..n,at+1);ranges[at]=(lo,hi);n+=1;
+    }
+    if n>3{return None;}
+    let ip_len=new.len()-b.tcp.len();
+    let ack=u32::from_be_bytes(b.tcp[8..12].try_into().ok()?);
+    let tcp_len=24+8*n;
+    let mut out=Vec::with_capacity(ip_len+tcp_len);
+    out.extend_from_slice(&new[..ip_len+20]);out.extend_from_slice(&[1,1,5,(2+8*n) as u8]);
+    for &(lo,hi) in &ranges[..n]{
+        out.extend_from_slice(&ack.wrapping_add(lo).to_be_bytes());out.extend_from_slice(&ack.wrapping_add(hi).to_be_bytes());
+    }
+    out[ip_len+12]=(tcp_len as u8/4)<<4;
+    out[ip_len+16..ip_len+18].fill(0);
+    let mut pseudo=6+tcp_len as u32;
+    if ip_len==20{
+        let total=out.len() as u16;out[2..4].copy_from_slice(&total.to_be_bytes());
+        out[10..12].fill(0);let check=checksum_finish(checksum_words(&out[..20]));
+        out[10..12].copy_from_slice(&check.to_be_bytes());pseudo+=checksum_words(&out[12..20]);
+    }else{
+        out[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());pseudo+=checksum_words(&out[8..40]);
+    }
+    let check=checksum_finish(pseudo+checksum_words(&out[ip_len..]));
+    out[ip_len+16..ip_len+18].copy_from_slice(&check.to_be_bytes());
+    Some(out)
+}
+
 impl LinuxTcpTx {
     // false means the kernel has not accepted this packet yet. The caller
     // must retain it, and must not issue newer packets ahead of it.
@@ -332,6 +448,18 @@ impl LinuxTcpTx {
     fn defer(&mut self, bytes: &[u8], due: Option<u64>) {
         self.pending.push_back((bytes.to_vec(),due));
         self.stats.deferred_segments += 1;
+    }
+
+    fn stage_ingress_ack(&mut self,bytes:&[u8]) {
+        if let Some((last,None))=self.pending.back_mut(){
+            if self.ingress_sack_union && let Some(merged)=union_sack_ack(last,bytes){
+                *last=merged;self.stats.ingress_sack_superseded+=1;return;
+            }
+            if self.ingress_sack_coalesce && extending_sack_ack(last,bytes){
+                last.clear();last.extend_from_slice(bytes);self.stats.ingress_sack_superseded+=1;return;
+            }
+        }
+        self.defer(bytes,None);
     }
 
     fn send_one(&mut self, fd: RawFd, bytes: &[u8]) {
@@ -914,6 +1042,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         Ok(Self {
             fd,
             tx: LinuxTcpTx {
+                ingress_sack_coalesce: std::env::var("QTCP_LAB_INGRESS_SACK_COALESCE").as_deref()==Ok("1"),
+                ingress_sack_union: std::env::var("QTCP_LAB_INGRESS_SACK_UNION").as_deref()==Ok("1"),
                 unconnected: peer.is_none(),
                 stats: LinuxTcpTxStats {
                     software_batching: cfg!(all(
@@ -1380,9 +1510,10 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
         let due = None;
         if self.ingress && self.tx.ingress_ack_batch && due.is_none()
             && ingress_pure_ack(&bytes[..len]) {
-            // Keep every ACK distinct and ordered. No waiting to fill:
-            // flush before another receive syscall or in poll_tx.
-            self.tx.defer(&bytes[..len],None);
+            // No waiting to fill: flush before another receive syscall or
+            // in poll_tx. The opt-in receiver may supersede strictly covered
+            // consecutive SACK reports rather than add another datagram.
+            self.tx.stage_ingress_ack(&bytes[..len]);
             if self.tx.pending.len() >= TX_BATCH {
                 self.tx.flush_pending(self.fd);
             }
@@ -1626,6 +1757,97 @@ mod tx_tests {
         v6[6]=6; v6[52]=0x50; v6[53]=0x10;
         assert!(ingress_pure_ack(&v6));
         v6[6]=44; assert!(!ingress_pure_ack(&v6));
+    }
+
+    #[test]
+    fn sack_coalescing_only_replaces_strictly_superseded_receipts() {
+        fn ack(cum:u32,lo:u32,hi:u32)->Vec<u8>{
+            let mut v=pure_v4_ack(cum,0x10).to_vec();
+            v.extend_from_slice(&[1,1,5,10]);
+            v.extend_from_slice(&lo.to_be_bytes());v.extend_from_slice(&hi.to_be_bytes());
+            v[2..4].copy_from_slice(&52u16.to_be_bytes());v[32]=0x80;
+            v[34..36].copy_from_slice(&100u16.to_be_bytes());v
+        }
+        for cum in [100,u32::MAX-100]{
+            let s=|lo:u32,hi:u32|ack(cum,cum.wrapping_add(lo),cum.wrapping_add(hi));
+            let x=s(20,40);let y=s(20,60);
+            assert!(extending_sack_ack(&x,&y));assert!(extending_sack_ack(&x,&s(10,40)));
+            assert!(!extending_sack_ack(&y,&x));assert!(!extending_sack_ack(&x,&x));
+            assert!(!extending_sack_ack(&x,&s(50,60)));assert!(!extending_sack_ack(&x,&s(0,60)));
+            assert!(!extending_sack_ack(&x,&ack(cum,cum.wrapping_sub(5),cum.wrapping_add(60))));
+            let mut changed=y.clone();changed[35]+=1;assert!(!extending_sack_ack(&x,&changed));
+            let mut changed=y.clone();changed[23]+=1;assert!(!extending_sack_ack(&x,&changed));
+            let mut changed=y.clone();changed[40]=8;assert!(!extending_sack_ack(&x,&changed));
+            let mut tx=LinuxTcpTx{ingress_sack_coalesce:true,..Default::default()};
+            tx.stage_ingress_ack(&x);tx.stage_ingress_ack(&y);
+            assert_eq!(tx.pending.len(),1);assert_eq!(tx.pending[0].0,y);
+            assert_eq!(tx.stats.ingress_sack_superseded,1);
+            tx.stage_ingress_ack(&s(70,80));assert_eq!(tx.pending.len(),2);
+            let mut u=LinuxTcpTx{ingress_sack_union:true,..Default::default()};
+            u.stage_ingress_ack(&s(20,40));u.stage_ingress_ack(&s(60,80));
+            u.stage_ingress_ack(&s(100,120));assert_eq!(u.pending.len(),1);
+            let p=&u.pending[0].0;let sacks=parse_ack_sacks(p).unwrap();
+            assert_eq!(sacks.ranges,[(100,120),(60,80),(20,40)]);
+            assert_eq!(checksum_finish(checksum_words(&p[..20])),0);
+            assert_eq!(checksum_finish(6+(p.len()-20)as u32+checksum_words(&p[12..20])+checksum_words(&p[20..])),0);
+            u.stage_ingress_ack(&s(140,160));assert_eq!(u.pending.len(),2);
+            // Bridging two disjoint ranges preserves the union in one block.
+            let both=union_sack_ack(&s(20,40),&s(60,80)).unwrap();
+            let merged=union_sack_ack(&both,&s(40,60)).unwrap();
+            let a=parse_ack_sacks(&merged).unwrap();assert_eq!(a.count,1);assert_eq!(a.ranges[0],(20,80));
+            assert!(union_sack_ack(&merged,&s(25,30)).is_none());
+        }
+    }
+
+    #[test]
+    fn sack_union_matches_byte_receipt_oracle_and_ipv6_checksum() {
+        fn runs(mask:u8)->Vec<(u32,u32)>{
+            let mut out=Vec::new();let mut i=0u32;
+            while i<8 {
+                if mask&(1<<i)==0 {i+=1;continue;}
+                let lo=i;i+=1;
+                while i<8 && mask&(1<<i)!=0{i+=1;}
+                out.push((lo+1,i+1));
+            }
+            out
+        }
+        fn packet(mask:u8,cum:u32,v6:bool)->Vec<u8>{
+            let r=runs(mask);assert!(!r.is_empty()&&r.len()<=3);
+            let mut p=if v6{
+                let mut p=vec![0u8;60];p[0]=0x60;p[6]=6;p[8]=0x20;p[24]=0x30;
+                p[48..52].copy_from_slice(&cum.to_be_bytes());p[53]=0x10;p
+            }else{pure_v4_ack(cum,0x10).to_vec()};
+            let ip=if v6{40}else{20};let tcp=24+8*r.len();
+            p[ip+12]=((tcp/4)as u8)<<4;p[ip+14..ip+16].copy_from_slice(&100u16.to_be_bytes());
+            p.extend_from_slice(&[1,1,5,(2+8*r.len())as u8]);
+            for (a,b) in r{p.extend_from_slice(&cum.wrapping_add(a).to_be_bytes());p.extend_from_slice(&cum.wrapping_add(b).to_be_bytes());}
+            if v6 {p[4..6].copy_from_slice(&(tcp as u16).to_be_bytes());}
+            else {p[2..4].copy_from_slice(&((ip+tcp)as u16).to_be_bytes());}
+            p
+        }
+        for v6 in [false,true]{
+            let cum=u32::MAX-3;
+            for old in 1u8..=255 {
+                if runs(old).len()>3{continue;}
+                let a=packet(old,cum,v6);
+                for new in 1u8..=255 {
+                    if runs(new).len()>3{continue;}
+                    let b=packet(new,cum,v6);
+                    let result=union_sack_ack(&a,&b);
+                    let union=old|new;let expected=union!=old && runs(union).len()<=3;
+                    assert_eq!(result.is_some(),expected,"old={old:#x} new={new:#x}");
+                    let Some(p)=result else{continue;};
+                    let r=parse_ack_sacks(&p).unwrap();
+                    let mut observed=0u8;
+                    for &(l,h) in &r.ranges[..r.count]{for i in l..h{observed|=1<<(i-1);}}
+                    assert_eq!(observed,union);
+                    let ip=if v6{40}else{20};
+                    let addresses=if v6{&p[8..40]}else{&p[12..20]};
+                    assert_eq!(checksum_finish(6+(p.len()-ip)as u32+checksum_words(addresses)+checksum_words(&p[ip..])),0);
+                    if !v6 {assert_eq!(checksum_finish(checksum_words(&p[..20])),0);}
+                }
+            }
+        }
     }
 
     #[test]
