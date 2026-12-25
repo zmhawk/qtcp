@@ -193,6 +193,7 @@ pub struct OnlineReceiver {
     peel_worker: Option<PeelWorker>,
     peel_waiting: BTreeSet<u64>,
     joint_limit: usize,
+    joint_grace_ticks: u64,
     joint_waiting: BTreeSet<u64>,
     sync_profiles: CodecProfiles,
     joint_stats:[u64;4], // submitted/completed/recovered sources/oversize skipped
@@ -223,6 +224,7 @@ impl OnlineReceiver {
             peel_worker: None,
             peel_waiting: BTreeSet::new(),
             joint_limit:0,
+            joint_grace_ticks:0,
             joint_waiting:BTreeSet::new(),
             sync_profiles:CodecProfiles::default(),
             joint_stats:[0;4],
@@ -255,6 +257,12 @@ impl OnlineReceiver {
     pub fn enable_joint_rescue(&mut self,limit:usize)->bool {
         if !self.groups.is_empty()||self.peel_worker.is_none()||limit<2{return false;}
         self.joint_limit=limit;true
+    }
+    /// Let ordinary rows and cheap group solves settle before optional
+    /// cross-window graph discovery. Measured in the caller's tick domain.
+    pub fn set_joint_grace(&mut self,ticks:u64)->bool {
+        if !self.groups.is_empty() || self.joint_limit==0{return false;}
+        self.joint_grace_ticks=ticks;true
     }
     pub fn joint_stats(&self)->[u64;4]{self.joint_stats}
     pub fn async_pending(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.inflight!=0||!self.peel_waiting.is_empty()||!self.joint_waiting.is_empty())}
@@ -620,7 +628,14 @@ impl OnlineReceiver {
             // Graph discovery also stays out of the ordinary receive hot
             // path. Only the idle/egress service runs one bounded search.
             if budget_us>=200 && self.peel_worker.as_ref().is_some_and(|w|w.room()) {
-                if let Some(id)=self.joint_waiting.pop_first(){self.try_joint_rescue(id);}
+                if let Some(&id)=self.joint_waiting.first() {
+                    let due=self.groups.get(&id).is_none_or(|g|
+                        now.saturating_sub(g.first_seen)>=self.joint_grace_ticks);
+                    if due {
+                        self.joint_waiting.remove(&id);
+                        self.try_joint_rescue(id);
+                    }
+                }
             }
             Ok(out)
         })();
@@ -912,12 +927,19 @@ mod tests {
         let ca=Gf8Codec::new(4,3,960).unwrap();let cb=Gf8Codec::new(4,3,1000).unwrap();let f=FieldOps::default();
         let (i,j)=(0..3).flat_map(|i|(0..3).map(move|j|(i,j))).find(|&(i,j)|{let x=ca.parity_coefficients(i).unwrap();let y=cb.parity_coefficients(j).unwrap();f.multiply(x[1],y[1])^f.multiply(x[2],y[0])!=0}).unwrap();
         let lookup=|s:&Source|{let i=(s.offset/1500) as usize;(![1,2].contains(&i)).then(||data[i].clone())};
-        let mut rx=OnlineReceiver::new(limits()); assert!(rx.enable_peeling());assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));
-        assert!(rx.accept(1,&a[i], |_|true,lookup).unwrap().is_empty());assert!(rx.accept(2,&b[j], |_|true,lookup).unwrap().is_empty());
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);let mut out=vec![];
-        while rx.async_pending(){out.extend(rx.service_async_peeling(3).unwrap());assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
-        out.sort_by_key(|r|r.offset);assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()}]);
-        assert_eq!(rx.joint_stats()[0],1);assert_eq!(rx.joint_stats()[1],1);assert_eq!(rx.joint_stats()[2],2);
+        for grace in [0,10] {
+            let mut rx=OnlineReceiver::new(limits()); assert!(rx.enable_peeling());assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));assert!(rx.set_joint_grace(grace));
+            assert!(rx.accept(1,&a[i], |_|true,lookup).unwrap().is_empty());assert!(rx.accept(2,&b[j], |_|true,lookup).unwrap().is_empty());
+            if grace>0 {
+                assert!(rx.service_async_peeling(10).unwrap().is_empty());
+                assert_eq!(rx.joint_stats()[0],0);
+                assert!(rx.async_pending());
+            }
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);let mut out=vec![];
+            while rx.async_pending(){out.extend(rx.service_async_peeling(3+grace).unwrap());assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+            out.sort_by_key(|r|r.offset);assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()}]);
+            assert_eq!(rx.joint_stats()[0],1);assert_eq!(rx.joint_stats()[1],1);assert_eq!(rx.joint_stats()[2],2);
+        }
     }
     #[test]
     fn async_peeling_propagates_decoding_without_blocking_parity_accept() {

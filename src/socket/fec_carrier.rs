@@ -176,6 +176,7 @@ pub(super) struct Carrier {
     cache_confirmed_gaps: bool,
     async_rx_jobs: Option<usize>,
     joint_rx_limit: Option<usize>,
+    joint_rx_grace_us: u64,
     deferred_rx: Option<DeferredRx>,
     pending: VecDeque<Pending>,
     flight: VecDeque<(Instant, usize)>,
@@ -230,6 +231,7 @@ impl Carrier {
             cache_confirmed_gaps: false,
             async_rx_jobs: None,
             joint_rx_limit: None,
+            joint_rx_grace_us: 0,
             deferred_rx: None,
             pending: VecDeque::new(),
             flight: VecDeque::new(),
@@ -256,7 +258,7 @@ impl Carrier {
         self.rx = OnlineReceiver::new(self.rx_limits);
         if self.peeling_rx {self.rx.enable_peeling();}
         if let Some(jobs)=self.async_rx_jobs{self.rx.enable_async_peeling(jobs);}
-        if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);}
+        if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);self.rx.set_joint_grace(self.joint_rx_grace_us);}
         if let Some(q)=&mut self.deferred_rx {q.reset();}
         self.pending.clear();
         self.flight.clear();
@@ -419,6 +421,11 @@ impl Socket<'_> {
         if self.state!=State::Closed{return false;}
         let Some(c)=self.fec_carrier.as_mut()else{return false;};
         if !c.rx.enable_joint_rescue(limit){return false;}c.joint_rx_limit=Some(limit);true
+    }
+    pub fn set_lab_fec_joint_grace(&mut self,us:u64)->bool{
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        if !c.rx.set_joint_grace(us){return false;}c.joint_rx_grace_us=us;true
     }
     pub fn lab_fec_joint_stats(&self)->Option<[u64;4]>{self.fec_carrier.as_ref().map(|c|c.rx.joint_stats())}
     pub fn lab_fec_async_stats(&self)->Option<([u64;11],[u64;6],usize,usize)>{self.fec_carrier.as_ref()?.rx.async_stats()}
