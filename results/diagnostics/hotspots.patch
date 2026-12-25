@@ -1,0 +1,100 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,0 +29,4 @@
++
++[[bench]]
++name = "hotspots"
++harness = false
+--- a/crates/fec-classic/src/lib.rs
++++ b/crates/fec-classic/src/lib.rs
+@@ -91,0 +92,8 @@
++        self.recover_probe::<0>(shards, &mut [0; 5])
++    }
++
++    pub fn recover_probe<const M:u8>(&self, shards: &mut [Option<Vec<u8>>], stats: &mut [u128;5]) -> Result<(), Error> {
++        use std::time::Instant;
++        let clock = || if M == 1 { Some(Instant::now()) } else { None };
++        let stamp = |t: Option<Instant>,acc:&mut u128| { if let Some(t)=t { *acc+=t.elapsed().as_nanos(); } };
++        let phase=clock();
+@@ -125,0 +134,17 @@
++        stamp(phase,&mut stats[0]);
++        if M == 2 && m == 1 {
++            // Diagnostic one-erasure variant, not shipped in production.
++            let start=(selected[known]-self.k)*self.k;
++            let parity=&self.parity_rows[start..start+self.k];
++            let inverse=inv(parity[missing[0]]);
++            let mut coeff=[0u8;256];
++            for (out,&i) in coeff.iter_mut().zip(&selected[..known]) {
++                *out=mul(inverse,parity[i]);
++            }
++            coeff[known]=inverse;
++            let mut restored=vec![0;self.width];
++            code_row(self.kernel,&coeff[..n],selected[..n].iter().map(|&s|shards[s].as_deref().unwrap()),&mut restored);
++            shards[missing[0]]=Some(restored);
++            return Ok(());
++        }
++        let phase = clock();
+@@ -145,0 +171,2 @@
++        stamp(phase,&mut stats[1]);
++        let phase=clock();
+@@ -146,0 +174 @@
++        stamp(phase,&mut stats[2]);
+@@ -150,0 +179 @@
++            let phase=clock();
+@@ -151,0 +181,2 @@
++            stamp(phase,&mut stats[3]);
++            let phase=clock();
+@@ -159,0 +191 @@
++            stamp(phase,&mut stats[4]);
+--- /dev/null
++++ b/benches/hotspots.rs
+@@ -0,0 +1,49 @@
++use std::{hint::black_box, time::Instant};
++use fec_classic::Codec;
++use rustfs_erasure_codec::{CodecOptions, galois_8::ReedSolomon};
++fn main() {
++    let n=4096;
++    println!("k,r,width,missing,round,method,ns,scan_ns,setup_ns,solve_ns,alloc_ns,xor_ns");
++    for (k,r,w,m) in [
++        (12,3,1350,1),(12,3,1350,2),(12,3,1350,3),
++        (48,12,1350,1),(48,12,1350,5),(48,12,1350,8),
++        (12,3,64,1),(48,12,64,5),(12,3,4096,1),(48,12,4096,5)
++    ] {
++        let local=Codec::new(k,r,w).unwrap();
++        let up=ReedSolomon::with_options(k,r,CodecOptions::builder().inversion_cache(false).max_parallel_jobs(1).build()).unwrap();
++        let mut frame: Vec<Vec<_>>=(0..k+r).map(|x| (0..w).map(|y| ((x*131+y*17+(x*y)%251)%256) as u8).collect()).collect();
++        local.encode(&mut frame).unwrap();
++        for rep in 0..3 {
++            for (step,method) in ["local","upstream","phases","single"].into_iter().enumerate() {
++                let method=if rep==1{["single","phases","upstream","local"][step]}else{method};
++                let mut stats=[0u128;5]; let mut total=0;
++                for i in 0..n {
++                    let holes:Vec<_>=(0..m).map(|j|(i+j*(k-1))%k).collect();
++                    let mut broken:Vec<_>=frame.iter().enumerate().map(|(x,y)|if holes.contains(&x) {None} else {Some(y.clone())}).collect();
++                    let t=Instant::now();
++                    match method {
++                        "phases"=>local.recover_probe::<1>(black_box(&mut broken),&mut stats).unwrap(),
++                        "local"=>local.recover_data(black_box(&mut broken)).unwrap(),
++                        "single"=>local.recover_probe::<2>(black_box(&mut broken),&mut stats).unwrap(),
++                        _=>up.reconstruct_data(black_box(&mut broken)).unwrap(),
++                    }
++                    total+=t.elapsed().as_nanos();
++                    for &j in &holes { assert_eq!(broken[j].as_deref(),Some(frame[j].as_slice())); }
++                }
++                println!("{k},{r},{w},{m},{rep},{method},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
++                    total as f64/n as f64,stats[0]as f64/n as f64,stats[1]as f64/n as f64,
++                    stats[2]as f64/n as f64,stats[3]as f64/n as f64,stats[4]as f64/n as f64);
++            }
++        }
++        for method in ["encode-local","encode-upstream"] {
++            for rep in 0..3 {
++                let t=Instant::now();
++                for _ in 0..n {
++                    if method=="encode-local" {local.encode(black_box(&mut frame)).unwrap();}
++                    else {up.encode(black_box(&mut frame)).unwrap();}
++                }
++                println!("{k},{r},{w},{m},{rep},{method},{:.1},0,0,0,0,0",t.elapsed().as_nanos()as f64/n as f64);
++            }
++        }
++    }
++}

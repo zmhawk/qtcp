@@ -1,0 +1,28 @@
+[package]
+name = "fec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[workspace]
+members = ["crates/fec-classic", "crates/fec-leopard16", "crates/fec-selector"]
+
+[features]
+default = ["rustfs-backends"]
+rustfs-backends = ["dep:rustfs-erasure-codec"]
+
+[dependencies]
+fec-classic = { path = "crates/fec-classic" }
+fec-leopard16 = { path = "crates/fec-leopard16" }
+rustfs-erasure-codec = { version = "=9.2.0", optional = true, features = ["simd-accel"] }
+leopard-codec = "=0.4.1"
+
+[dev-dependencies]
+rustfs-erasure-codec = { version = "=9.2.0", features = ["simd-accel"] }
+sia_reed_solomon = { version = "=0.3.0", default-features = false, features = ["simd"] }
+sha2 = "0.10"
+
+[[bench]]
+name = "upstream"
+harness = false

@@ -1,0 +1,62 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,0 +29,4 @@
++
++[[bench]]
++name = "reuse"
++harness = false
+--- a/crates/fec-classic/src/lib.rs
++++ b/crates/fec-classic/src/lib.rs
+@@ -91,0 +92,3 @@
++        self.probe_recover::<false>(shards,&mut Vec::new())
++    }
++    pub fn probe_recover<const REUSE: bool>(&self, shards: &mut [Option<Vec<u8>>], pool: &mut Vec<Vec<u8>>) -> Result<(), Error> {
+@@ -151 +154 @@
+-            let mut output = vec![0; self.width];
++            let mut output = if REUSE { pool.pop().unwrap() } else { vec![0; self.width] };
+--- /dev/null
++++ b/benches/reuse.rs
+@@ -0,0 +1,43 @@
++use fec_classic::Codec;
++use rustfs_erasure_codec::{CodecOptions, galois_8::ReedSolomon};
++use std::{hint::black_box,time::Instant};
++fn rng(x:&mut u64)->u64 {*x^=*x<<13; *x^=*x>>7; *x^=*x<<17; *x}
++fn main(){
++ println!("k,r,width,pattern,round,method,count,mean_ns,m1,m2,m3");
++ let width=1350;
++ for (k,r) in [(12,3),(48,12)] {
++  let c=Codec::new(k,r,width).unwrap();
++  let up=ReedSolomon::with_options(k,r,CodecOptions::builder().inversion_cache(false).max_parallel_jobs(1).build()).unwrap();
++  let mut frame:Vec<Vec<u8>>=(0..k+r).map(|i|(0..width).map(|j|((i*131+j*17+(i*j)%251)%256)as u8).collect()).collect();
++  c.encode(&mut frame).unwrap();
++  for pattern in ["one","iid10"] {
++   let mut state=0xfec0_d16f_7ce9_48a1_u64 ^ ((k as u64)<<16)^r as u64;
++   let masks:Vec<_>=(0..8192).filter_map(|i|{
++    let list:Vec<_>=(0..k+r).filter(|&j| if pattern=="one"{j==i%k}else{rng(&mut state)%10000<1000}).collect();
++    if list.len()<=r && list.iter().any(|&x|x<k){Some(list)}else{None}
++   }).collect();
++   let md=|m:usize|masks.iter().filter(|x|x.iter().filter(|&&j|j<k).count()==m).count();
++   for rep in 0..3 {
++    for method in if rep==1 {["reuse","upstream","base"]} else {["base","upstream","reuse"]} {
++      let mut pool=(0..r).map(|_|vec![0xa5;width]).collect::<Vec<_>>();
++      let mut time=0;
++      for list in &masks {
++       let mut row: Vec<_>=frame.iter().enumerate().map(|(j,x)|(!list.contains(&j)).then(||x.clone())).collect();
++       let t=Instant::now();
++       match method {
++        "base"=>c.recover_data(black_box(&mut row)).unwrap(),
++        "reuse"=>c.probe_recover::<true>(black_box(&mut row),&mut pool).unwrap(),
++        _=>up.reconstruct_data(black_box(&mut row)).unwrap()
++       }
++       time+=t.elapsed().as_nanos();
++       for &j in list.iter().filter(|&&j|j<k) {
++        assert_eq!(row[j].as_deref(),Some(frame[j].as_slice()));
++        if method=="reuse"{pool.push(row[j].take().unwrap());}
++       }
++      }
++      println!("{k},{r},{width},{pattern},{rep},{method},{},{:.2},{},{},{}",masks.len(),time as f64/masks.len()as f64,md(1),md(2),md(3));
++    }
++   }
++  }
++ }
++}
