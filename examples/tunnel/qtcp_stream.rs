@@ -1208,6 +1208,9 @@ impl Reactor {
                         eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} rto_idle_us={} rtos={} brutal={:?}",
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
+                        if let (Some(model),Some(cost))=(s.lab_brutal_auto_stats(),s.lab_brutal_auto_wire_cost()){
+                            eprintln!("SMART-BRUTAL payload_model={model:?} unique_wire={cost:?}");
+                        }
                         #[cfg(feature = "repair-fec-experiment")]
                         eprintln!("RX-PEER-MSS {}", s.lab_peer_mss());
                         #[cfg(feature = "repair-fec-experiment")]

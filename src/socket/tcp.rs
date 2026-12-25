@@ -4438,6 +4438,13 @@ impl<'a> Socket<'a> {
         self.lab_brutal.as_ref()?.auto.as_ref().map(|x|x.stats())
     }
 
+    /// Measured unique dispatched payload and charged IP-wire bytes in
+    /// Smart Brutal's recent send-cost intervals; both zero until qualified.
+    #[cfg(feature = "alloc")]
+    pub fn lab_brutal_auto_wire_cost(&self) -> Option<[u64;2]> {
+        self.lab_brutal.as_ref()?.auto.as_ref().map(|x|x.wire_cost_stats())
+    }
+
     /// Experimental: enable a single budgeted extra copy of a head recovery segment.
     #[cfg(feature = "alloc")]
     pub fn set_lab_brutal_head_copy(&mut self) {
@@ -5680,6 +5687,11 @@ impl<'a> Socket<'a> {
                     };
                     let before = auto.history_state();
                     let auto_rtt=self.rtte.min_sample_us.or_else(||m.model_min_rtt()).unwrap_or(0);
+                    // unique sent = uniquely delivered + outstanding unique bytes.
+                    // The pacer counter includes all charged data/repair/parity
+                    // wire bytes even when they do not consume sequence space.
+                    auto.observe_wire_cost(cx.now(), delivered.saturating_add(sampled_flight),
+                        self.lab_pacer.wire_bytes, auto_rtt, self.remote_mss);
                     if let Some(sample) = sample {
                         auto.observe(cx.now(), lab_brutal_auto::Feedback {
                             delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,

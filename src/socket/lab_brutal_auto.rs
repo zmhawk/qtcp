@@ -10,6 +10,45 @@ const STARTUP_GAIN: u64 = 2885;
 const GAIN_UNIT: u64 = 1000;
 const CYCLE_GAIN: [u64; 8] = [1250, 750, 1000, 1000, 1000, 1000, 1000, 1000];
 
+/// Convert a payload delivery model to the data pacer's IP-wire units.
+/// Both cumulative counters come from the *sender* at the same instant:
+/// unique data originally dispatched, and bytes charged by the pacer
+/// (headers, ordinary repairs, optional copies and repair parity).
+/// Never divide by a contemporaneous ACK delta: that would mistake RTT,
+/// ACK compression, or a growing flight for transmission overhead.
+#[derive(Debug, Default)]
+struct WireCost {
+    baseline: Option<(i64,u64,u64)>,
+    recent: [(u64,u64);4], // unique payload, charged IP-layer bytes
+    slot: usize,
+    unique: u64,
+    wire: u64,
+}
+
+impl WireCost {
+    fn observe(&mut self, at: i64, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
+        let (then, u0, w0) = *self.baseline.get_or_insert((at,0,0));
+        if at < then || unique < u0 || wire < w0 { return; }
+        if (at as i128 - then as i128) < i128::from(rtt_us.max(1_000_000)) { return; }
+        self.baseline=Some((at,unique,wire));
+        let (u,w)=(unique-u0,wire-w0);
+        // A repair-only or tiny tail window is not a representative cost
+        // per new byte. Hold the previous measured ratio, never inflate
+        // the estimate by dividing a long repair-only burst by near zero.
+        if u < (mss.max(1) as u64).saturating_mul(50) || w < u { return; }
+        self.recent[self.slot]=(u,w);
+        self.slot=(self.slot+1)%self.recent.len();
+        // Disjoint intervals of monotone lifetime counters.
+        self.unique=self.recent.iter().map(|x|x.0).sum();
+        self.wire=self.recent.iter().map(|x|x.1).sum();
+    }
+
+    fn gross(&self, payload_bps:u64)->u64 {
+        if self.unique==0 {payload_bps}
+        else {smart_math::scaled(payload_bps,self.wire,self.unique)}
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Config {
     pub initial: u64,
@@ -33,6 +72,7 @@ pub(super) struct Feedback {
 pub(super) struct AutoRate {
     pub config: Config,
     pub target: u64,
+    wire_cost: WireCost,
     startup_floor: u64,
     starting_peak: u64,
     phase: Phase,
@@ -59,6 +99,7 @@ impl AutoRate {
         Self {
             config,
             target: config.initial,
+            wire_cost: WireCost::default(),
             startup_floor: config.initial,
             starting_peak: config.historical_bps,
             phase: Phase::Startup,
@@ -130,6 +171,14 @@ impl AutoRate {
         smart_math::scaled(value,multiplier,divisor)
     }
 
+    pub(super) fn observe_wire_cost(&mut self, now: Instant, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
+        self.wire_cost.observe(now.total_micros(),unique,wire,rtt_us,mss);
+    }
+
+    pub(super) fn wire_cost_stats(&self)->[u64;2] {
+        [self.wire_cost.unique,self.wire_cost.wire]
+    }
+
     pub fn observe(&mut self, now: Instant, f: Feedback) {
         let s = f.sample;
         if s.bps == 0 {
@@ -189,8 +238,10 @@ impl AutoRate {
 
 
         let rate = Self::scaled(bw, self.gain(), GAIN_UNIT);
-        let target=smart_math::target_for_phase(rate,self.phase==Phase::Startup,
-            self.phase==Phase::ProbeBw(0),self.startup_floor,self.remembered_peak,self.config.floor);
+        // Filtering, history, and the phase BDP remain in unique payload
+        // units. Convert only the final pacing budget (and payload prior).
+        let target=smart_math::target_for_phase(self.wire_cost.gross(rate),self.phase==Phase::Startup,
+            self.phase==Phase::ProbeBw(0),self.startup_floor,self.wire_cost.gross(self.remembered_peak),self.config.floor);
         smart_math::commit_target(&mut self.target,&mut self.rises,&mut self.cuts,target);
     }
 
@@ -204,7 +255,7 @@ impl AutoRate {
             lost,self.phase_loss,0,0,flight,bdp);
         if next!=self.phase {
             self.set_phase(next,now,lost);
-            let target=bw.max(self.config.floor);
+            let target=self.wire_cost.gross(bw).max(self.config.floor);
             smart_math::commit_target(&mut self.target,&mut self.rises,&mut self.cuts,target);
         }
     }
@@ -227,6 +278,47 @@ mod tests {
             lost:0,
         }
     }
+    #[test]
+    fn actual_wire_cost_converts_payload_without_modifying_history_or_bdp() {
+        let mut a=auto();
+        a.set_phase(Phase::ProbeBw(2),Instant::ZERO,0);
+        a.observe_wire_cost(Instant::ZERO,0,0,300_000,1400);
+        a.observe_wire_cost(Instant::from_millis(1000),800_000,1_000_000,300_000,1400);
+        a.observe(Instant::from_millis(1000),feedback(0,800_000_000,false,0));
+        assert_eq!(a.stats()[0],800_000_000);
+        assert_eq!(a.target,1_000_000_000);
+        // 1.25x probing is applied once to the gross budget.
+        a.set_phase(Phase::ProbeBw(7),Instant::from_millis(1000),0);
+        a.observe(Instant::from_millis(1300),feedback(1,800_000_000,false,0));
+        assert_eq!(a.target,1_250_000_000);
+    }
+
+    #[test]
+    fn wire_cost_uses_matched_sender_counters_and_ignores_repair_only_tail() {
+        let mut c=WireCost::default();
+        c.observe(0,0,0,300_000,1400);
+        c.observe(1_000_000,800_000,1_000_000,300_000,1400);
+        assert_eq!(c.gross(800_000_000),1_000_000_000);
+        c.observe(2_000_000,800_000,1_200_000,300_000,1400);
+        assert_eq!(c.gross(800_000_000),1_000_000_000);
+        c.observe(1_500_000,1_000_000,1_400_000,300_000,1400);
+        assert_eq!(c.gross(800_000_000),1_000_000_000);
+        c.observe(3_000_000,1_600_000,2_040_000,300_000,1400);
+        assert_eq!((c.unique,c.wire),(1_600_000,1_840_000));
+        assert_eq!(c.gross(800_000_000),920_000_000);
+    }
+
+    #[test]
+    fn wire_cost_no_samples_and_numeric_extremes_are_safe() {
+        let mut c=WireCost::default();
+        assert_eq!(c.gross(u64::MAX),u64::MAX);
+        c.observe(0,0,0,0,1);
+        c.observe(1_000_000,1_000_000,u64::MAX,0,1);
+        assert_eq!(c.gross(u64::MAX),u64::MAX);
+        c.observe(2_000_000,0,0,0,1);
+        assert_eq!(c.gross(u64::MAX),u64::MAX);
+    }
+
     #[test]
     fn smart_brutal_backwards_clock_does_not_advance_probe_cycle() {
         let mut a=auto();

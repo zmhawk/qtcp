@@ -394,3 +394,20 @@ Current d02a3e03 (doc-only since 4afd1fda), freshly built Linux qtcp_tunnel, sam
 |10%|9272|H2+mTLS|760.5|762.1|934.2|0|8.60/8.40|119.73/608.57|10|
 
 H2 clean 936–964 Mbps vs direct TLS962–963; 10% loss H2 710–760 vs direct TLS770–771, matched actual TCP relay743/743, so H2 overhead is not consistently large under impaired conditions. Combined endpoint CPU for impaired TCP relay16.53 s/GiB vs H2 17.40 (5.3% higher), excludes HTTP generator and client; H2 P99.9 120–135ms vs TCP 136/136ms. Clean test unexpectedly shows substantial local AF_PACKET receive-queue drops (including both H2 runs, especially TCP relay seed9272). Qdisc configured zero loss and zero dropped, direct earlier clean mTLS had zero local RX drops. Do not infer H2 is intrinsically faster than TCP or that clean transport is stable; actual relay workload and two-vCPU CPU/timing contention can explain local drops but exact cause is not proven. Further work should isolate receiver scheduling/drop mechanism and harness CPU, not change FEC headers or increase redundancy. Previous direct TLS comparison remains clean baseline.
+
+### 2026-12-25 19:50 Smart Brutal payload-to-wire unit correction
+
+User asked whether auto probes count real receive or send, identified auto unit mismatch and ordered repair. Model was unique ACK/SACK payload delivery, yet its gained result was directly used as IP-layer wire budget. Fix only automatic mode in FEC experiment, retaining explicit fixed wire-rate contract. WireCost uses matched sender-side cumulative unique dispatched payload (delivered + outstanding unique bytes from delivery sampler) and actual data-pacer wire charges (including real IP/TCP headers, ordinary repairs, repair-copy/parity). The ratio of last four qualified intervals, at least max(1s, path RTT) and 50 MSS of new payload, is applied once to final automatic pacing budget and probe history hints; payload model, history, phase BDP, filter, and fallback wire floor remain in their existing units. No same-time sent/ACK delta division (would turn RTT/ACK compression into apparent cost). Repair-only/insufficient samples hold estimate, monotone counters/reset lifetime; no arbitrary rate cap. Uses existing verified saturating wide integer scaled arithmetic. Fixed direct wire-rate calls unchanged; user discussed optional fixed goodput semantics separately, no migration of existing fixed configs in this commit. SMART-BRUTAL telemetry reports raw payload model/history and recent unique/wire byte pair. Three focused tests including 800→1000Mbps, phase gain, stale/repair-only/overflow, plus full regressions.
+
+Sandbox native two-veth isolated direct exact, pure RAM for both directions, 128/16MiB, gain2, 300ms RTT, physical 500Mbps netem bottleneck (auto, NOT fixed target), FEC enabled, 5ms jitter/1% reorder in impaired arms. Matched 2GiB exact on same host; two 10% loss seeds in reversed order plus one clean pair. Sender periodic charged wire / body elapsed is approximate.
+
+| Loss | Seed | Old/New | body Mbps | steady after10s Mbps | approx wire Mbps | RX local drops | TX/RX CPU s/GiB | P99.9/max ms | >=300ms gaps |
+|---|---:|---|---:|---:|---:|---:|---|---|---:|
+|0%|9271|old|468.4|480.9|481.2|0|9.14/11.76|13.4/49.0|0|
+|0%|9271|new|468.2|480.9|482.0|0|9.44/12.11|13.4/39.6|0|
+|10%|9271|old|322.3|342.6|421.5|0|17.75/17.53|23.6/1450.4|5|
+|10%|9271|new|370.0|409.8|483.9|0|15.60/16.53|57.4/1730.7|6|
+|10%|9272|old|322.8|352.8|426.4|0|17.64/17.44|27.1/1805.8|4|
+|10%|9272|new|372.1|414.9|484.3|0|15.97/16.56|51.5/1730.8|6|
+
+Actual measured recent charged/unique ratio ~1.22–1.23 with loss, 1.029 without; steady +~18–20% at 10% loss, no-loss effectively unchanged. Higher utilization increases typical tail (still below RTT) and very long stalls remain (auto startup/probe and actual queueing not yet isolated). All 12GiB exact, no local RX drops, Linux core1167/3 ignored, Linux tunnel59/2 ignored, Mac core1150/3 ignored, no_std pass. No SSD/FEC wire-format changes. Raw /tmp/qtcp-autowire25. Never describe actual 0.9999 as verified from these runs. Main not touched; experiment local commit.
