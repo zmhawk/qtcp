@@ -377,3 +377,20 @@ Same tested binary from 4afd1fda; 8 matched 4GiB direct-stream rounds, exact byt
 |10%|9272|mTLS|770.3|942.8|8.88|9.19|127.49|638.44|6|
 
 Clean body mean 965.1 -> 962.6Mbps (-0.26%), combined CPU 11.39 -> 12.34 s/GiB (+8.3%); impaired 793.1 -> 770.4Mbps (-2.9%), combined CPU 16.19 ->18.09 s/GiB (+11.7%), rare >=300ms stalls 7 -> 19 across 8GiB while P99.9 remains 125–130ms. Do not conflate TLS overhead with FEC metadata or claim H2 has these rates; this is isolated direct QStream and only explicit native topology. Current next step if requested is matched H2+mTLS entrypoint comparison. SSD and FEC description remain deferred.
+
+### 2026-12-25 19:23 actual TCP and H2 tunnel entrance comparison
+
+Current d02a3e03 (doc-only since 4afd1fda), freshly built Linux qtcp_tunnel, same isolated native two-veth/300ms/gain2/128MiB+16MiB RAM/1000Mbps budget/2Gbps netem as direct mTLS. Eight 4GiB verified runs (32GiB), actual HTTP origin through local TCP forwarding with mTLS, versus real H2+mTLS CONNECT path; both use same HTTP fixture, Python reads every 64KiB and checks exact expected bytes including cycle marker (no timed SHA), source and client add loopback sockets/processes unlike earlier direct QStream benchmark. Same H2 receive window256MiB, 1024KiB read quantum, repair FEC settings unchanged. No source/default/storage/wire changes. All namespaces cleaned. Raw logs and summary /tmp/qtcp-h2wide25; temporary helper on Sandbox mtumeasure-barebottleneck25-2hop-native-h2wide and qtcp-layer-long-client-exact25.py (isolated addresses only).
+
+| Loss | Seed | Tunnel | body Mbps | steady after 10s Mbps | approx wire Mbps | local RX dropped | TX/RX CPU s/GiB | P99.9/max ms | >=300ms |
+|---|---:|---|---:|---:|---:|---:|---|---|---:|
+|0%|9271|TCP+mTLS|914.6|964.6|955.4|58341|5.09/8.16|10.11/311.54|3|
+|0%|9271|H2+mTLS|964.3|961.5|994.6|2482|4.49/8.40|8.96/206.82|0|
+|0%|9272|TCP+mTLS|687.3|617.6|832.6|341311|7.64/10.83|16.89/363.02|6|
+|0%|9272|H2+mTLS|936.4|924.7|980.5|29041|4.59/8.21|18.61/311.59|1|
+|10%|9271|TCP+mTLS|743.1|742.8|915.9|0|8.44/8.09|136.46/606.13|19|
+|10%|9271|H2+mTLS|710.1|717.7|872.6|0|8.50/9.30|134.61/663.08|17|
+|10%|9272|TCP+mTLS|743.4|739.9|917.1|0|8.30/8.24|135.80/556.09|16|
+|10%|9272|H2+mTLS|760.5|762.1|934.2|0|8.60/8.40|119.73/608.57|10|
+
+H2 clean 936–964 Mbps vs direct TLS962–963; 10% loss H2 710–760 vs direct TLS770–771, matched actual TCP relay743/743, so H2 overhead is not consistently large under impaired conditions. Combined endpoint CPU for impaired TCP relay16.53 s/GiB vs H2 17.40 (5.3% higher), excludes HTTP generator and client; H2 P99.9 120–135ms vs TCP 136/136ms. Clean test unexpectedly shows substantial local AF_PACKET receive-queue drops (including both H2 runs, especially TCP relay seed9272). Qdisc configured zero loss and zero dropped, direct earlier clean mTLS had zero local RX drops. Do not infer H2 is intrinsically faster than TCP or that clean transport is stable; actual relay workload and two-vCPU CPU/timing contention can explain local drops but exact cause is not proven. Further work should isolate receiver scheduling/drop mechanism and harness CPU, not change FEC headers or increase redundancy. Previous direct TLS comparison remains clean baseline.
