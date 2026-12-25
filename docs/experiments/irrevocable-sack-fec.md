@@ -28,3 +28,25 @@ proves its send-storage block is released before the parity frame is
 emitted. It then recovers the missing first repair, verifies the complete
 payload, and rejects tampered frames. The traditional tiered-storage
 regression continues to exercise the same carrier.
+
+## Planning hot path
+
+Initial same-binary Linux H2 comparisons showed a sender CPU bottleneck:
+at 300 ms RTT, 10% loss, 5 ms jitter, 1% reordering, 1,000 Mbps configured
+goodput and 128 MiB TX, the combined mode averaged 226 Mbps / 35.34
+sender CPU seconds per GiB versus 551 Mbps / 11.78 for traditional SACK
+with identical FEC; all 16 full-file checksum checks passed. A separate
+12-second CPU-clock sample attributed 54.46% of combined-mode sender
+samples to plan search and its log1p, expm1 and integer-power functions.
+
+The exact planner now skips infeasible parity geometries using the
+non-head-loss lower bound, uses an already feasible parity plan as a strict
+wire-byte upper bound on copies, and reuses identical power/log terms.
+If neither kind can meet the goal, it retains the original fallback
+prioritization. Candidate comparisons and tie behavior are unchanged.
+The test-only old exhaustive implementation is used as an oracle for 815
+cases, including varied loss, budgets, unequal packet costs, split rows
+and fallback; chosen redundancy, cost and floating failure values match
+bit-for-bit. A native release microbenchmark (1,000 32-source plans,
+0.05–0.199 loss, 0.9999 success target) was 216.17 ms old versus 3.54 ms
+new. These are planning CPU times, not a transport throughput claim.

@@ -124,6 +124,7 @@ fn offer(best: &mut Option<Candidate>, c: Candidate, g: Goals, b: Budget) {
         *best = Some(c);
     }
 }
+#[cfg(test)]
 fn copy_failure(p: f64, head: u16, others: u16, k: usize) -> (f64, f64) {
     let q = p.powi(i32::from(head) + 1);
     if k == 1 {
@@ -185,6 +186,79 @@ fn choose_plan_internal(
     choose_plan_with_row_cost(loss,goals,source_wire_bytes,
         parity_wire_bytes.map(|wire_bytes|wire::fragments::RowCost{wire_bytes,packets:1}),budget)
 }
+fn search_fec_candidates(
+    k: usize, loss: f64, goals: Goals, parity: Option<wire::fragments::RowCost>,
+    head_cost: usize, budget: Budget, goals_only: bool,
+) -> Option<Candidate> {
+    let mut best_fec = None;
+    // Classical GF8, optionally with an extra copy of the urgent head.
+    // With k=1 parity is just a copy; avoid creating a FEC group.
+    if k >= 2
+        && let Some(row) = parity
+    {
+        let parity_wire_bytes=row.wire_bytes;
+        let parity_loss=row.erasure(loss);
+        let mut dist = vec![1.];
+        for _ in 0..k - 1 {
+            add_trial(&mut dist, loss);
+        }
+        for r in 1..=(256 - k).min(usize::from(budget.extra_packets)/row.packets) {
+            add_trial(&mut dist, parity_loss);
+            let physical=r*row.packets;
+            let Some(parity_cost) = r.checked_mul(parity_wire_bytes) else {
+                break;
+            };
+            if parity_cost > budget.extra_wire_bytes
+                || best_fec.is_some_and(|b| goals_met(b, goals) && parity_cost > b.bytes)
+            {
+                break;
+            }
+            let tail = dist[r + 1..].iter().sum::<f64>();
+            let at = dist[r];
+            // Even infinitely many copies of the head leave the other
+            // erasures unchanged. If this floor misses the group goal,
+            // no head-copy count can make this row geometry feasible.
+            if goals_only && !within(tail.clamp(0.,1.), goals.group_failure) { continue; }
+            for h in 0..=usize::from(budget.extra_packets).saturating_sub(physical) {
+                let Some(bytes) = h
+                    .checked_mul(head_cost)
+                    .and_then(|n| n.checked_add(parity_cost))
+                else {
+                    break;
+                };
+                if bytes > budget.extra_wire_bytes
+                    || best_fec.is_some_and(|b| goals_met(b, goals) && bytes > b.bytes)
+                {
+                    break;
+                }
+                let q = loss.powi((h + 1) as i32);
+                // If the head is erased (after all its copies), it counts
+                // as one of the lost unique source symbols. All other
+                // sources and parity shards retain ordinary loss probability.
+                let group = (tail + q * at).clamp(0., 1.);
+                let head = (q * (tail + at)).clamp(0., 1.);
+                let candidate=Candidate {
+                        kind: Kind::Fec {
+                            parity: r as u16,
+                            head: h as u16,
+                        },
+                        packets: (physical + h) as u16,
+                        bytes,
+                        group,
+                        head,
+                    };
+                if !goals_only || goals_met(candidate, goals) {
+                    offer(&mut best_fec, candidate, goals, budget);
+                }
+                if within(group, goals.group_failure) && within(head, goals.head_failure) {
+                    break;
+                }
+            }
+        }
+    }
+    best_fec
+}
+
 fn choose_plan_with_row_cost(
     loss:f64,goals:Goals,source_wire_bytes:&[usize],
     parity:Option<wire::fragments::RowCost>,budget:Budget,
@@ -230,10 +304,23 @@ fn choose_plan_with_row_cost(
     let head_cost = source_wire_bytes[0];
     let min_cost = *source_wire_bytes.iter().min().unwrap();
     let max_copy = usize::from(budget.extra_packets).min(budget.extra_wire_bytes / min_cost);
-    let mut best = None;
+    // Search only goal-satisfying FEC first. The probability floor of
+    // non-head losses makes most early row counts impossible.
+    let mut best_fec = search_fec_candidates(k,loss,goals,parity,head_cost,budget,true);
     // Ordinary-only copy candidates. Equalize non-head copy counts; head
     // count is separate to satisfy the stronger head probability goal.
+    // A satisfying FEC candidate supplies a strict wire-cost upper bound.
+    // Equal-cost copies remain eligible; the original tie-breaking is kept.
+    let fec_bound = best_fec.filter(|c| goals_met(*c, goals)).map(|c| c.bytes);
+    let mut best_copy = None;
+    let mut powers: Vec<f64> = Vec::new();
+    let mut log_success: Vec<f64> = Vec::new();
     for total in 0..=max_copy {
+        let min_bytes = total.saturating_mul(min_cost);
+        if fec_bound.is_some_and(|bound| min_bytes > bound) { break; }
+        let power=loss.powi((total+1) as i32);
+        powers.push(power);
+        log_success.push((-power).ln_1p());
         for h in if k == 1 { total..=total } else { 0..=total } {
             let rest = total - h;
             let cost = if k == 1 {
@@ -250,12 +337,21 @@ fn choose_plan_with_row_cost(
                     .and_then(|a| a.checked_add(prefix[rest % n]))
             };
             let Some(bytes) = cost else { continue };
-            if bytes > budget.extra_wire_bytes {
+            if bytes > budget.extra_wire_bytes || fec_bound.is_some_and(|bound| bytes > bound) {
                 continue;
             }
-            let (group, head) = copy_failure(loss, h as u16, rest as u16, k);
+            let head = powers[h];
+            let group = if k == 1 { head } else {
+                let n=k-1;
+                let each=rest/n;
+                let left=rest%n;
+                let mut log=log_success[h];
+                if n>left { log+=(n-left) as f64*log_success[each]; }
+                if left>0 { log+=left as f64*log_success[each+1]; }
+                (-log.exp_m1()).clamp(0.,1.)
+            };
             offer(
-                &mut best,
+                &mut best_copy,
                 Candidate {
                     kind: Kind::Copies {
                         head: h as u16,
@@ -271,76 +367,21 @@ fn choose_plan_with_row_cost(
             );
         }
         // Any further copy count has at least this many extra bytes.
-        if best
+        if best_copy
             .is_some_and(|b| goals_met(b, goals) && (total + 1).saturating_mul(min_cost) > b.bytes)
         {
             break;
         }
     }
-    // Classical GF8, optionally with an extra copy of the urgent head.
-    // With k=1 parity is just a copy; avoid creating a FEC group.
-    if k >= 2
-        && let Some(row) = parity
-    {
-        let parity_wire_bytes=row.wire_bytes;
-        let parity_loss=row.erasure(loss);
-        let mut dist = vec![1.];
-        for _ in 0..k - 1 {
-            add_trial(&mut dist, loss);
-        }
-        for r in 1..=(256 - k).min(usize::from(budget.extra_packets)/row.packets) {
-            add_trial(&mut dist, parity_loss);
-            let physical=r*row.packets;
-            let Some(parity_cost) = r.checked_mul(parity_wire_bytes) else {
-                break;
-            };
-            if parity_cost > budget.extra_wire_bytes
-                || best.is_some_and(|b| goals_met(b, goals) && parity_cost > b.bytes)
-            {
-                break;
-            }
-            let tail = dist[r + 1..].iter().sum::<f64>();
-            let at = dist[r];
-            for h in 0..=usize::from(budget.extra_packets).saturating_sub(physical) {
-                let Some(bytes) = h
-                    .checked_mul(head_cost)
-                    .and_then(|n| n.checked_add(parity_cost))
-                else {
-                    break;
-                };
-                if bytes > budget.extra_wire_bytes
-                    || best.is_some_and(|b| goals_met(b, goals) && bytes > b.bytes)
-                {
-                    break;
-                }
-                let q = loss.powi((h + 1) as i32);
-                // If the head is erased (after all its copies), it counts
-                // as one of the lost unique source symbols. All other
-                // sources and parity shards retain ordinary loss probability.
-                let group = (tail + q * at).clamp(0., 1.);
-                let head = (q * (tail + at)).clamp(0., 1.);
-                offer(
-                    &mut best,
-                    Candidate {
-                        kind: Kind::Fec {
-                            parity: r as u16,
-                            head: h as u16,
-                        },
-                        packets: (physical + h) as u16,
-                        bytes,
-                        group,
-                        head,
-                    },
-                    goals,
-                    budget,
-                );
-                if within(group, goals.group_failure) && within(head, goals.head_failure) {
-                    break;
-                }
-            }
-        }
+    let copy = best_copy.expect("zero-redundancy candidate is always available");
+    // If no design satisfies the requested goal, retain the original
+    // exhaustive prioritization, including its exact fallback tie-breaks.
+    if best_fec.is_none() && !goals_met(copy, goals) {
+        best_fec=search_fec_candidates(k,loss,goals,parity,head_cost,budget,false);
     }
-    let c = best.expect("zero-redundancy candidate is always available");
+    // Match the old enumeration order on every tie: copies were offered
+    // first, then the best FEC candidate could replace them only if preferred.
+    let c = best_fec.filter(|&fec| prefer(fec, copy, goals)).unwrap_or(copy);
     let redundancy = match c.kind {
         Kind::Copies { head, others } => {
             let mut extras = vec![0; k];
@@ -368,6 +409,10 @@ fn choose_plan_with_row_cost(
         meets_goals: goals_met(c, goals),
     })
 }
+
+#[cfg(test)]
+#[path="planning_reference.rs"]
+mod planning_reference;
 
 #[cfg(test)]
 mod tests {
@@ -401,6 +446,67 @@ mod tests {
             extra_wire_bytes: usize::from(n) * 1400,
         }
     }
+    #[test]
+    fn bounded_search_preserves_exact_reference_plan() {
+        use super::planning_reference::choose_plan_with_row_cost_reference as reference;
+        for (i, &loss) in [0.,0.0001,0.01,0.1,0.2,0.5,0.9,0.999,1.].iter().enumerate(){
+            for k in [1,2,3,8,16,32]{
+                for packets in [0,1,7,24,96]{
+                    for variant in 0..3 {
+                        let costs:Vec<_>=(0..k).map(|j|match variant {
+                            0=>1360, 1=>64+((j*139+i*73)%1296), _=>1380-j*3
+                        }).collect();
+                        let row=match variant{
+                            0=>Some(wire::fragments::RowCost{wire_bytes:1760,packets:2}),
+                            1=>Some(wire::fragments::RowCost{wire_bytes:1390,packets:1}),
+                            _=>None,
+                        };
+                        let goals=if variant==1 { Goals{group_failure:0.01,head_failure:0.0001} }
+                                  else { Goals::from_group_success(0.9999).unwrap() };
+                        let budget=Budget{extra_packets:packets,extra_wire_bytes:usize::from(packets)*1100+40};
+                        let a=choose_plan_with_row_cost(loss,goals,&costs,row,budget).unwrap();
+                        let b=reference(loss,goals,&costs,row,budget).unwrap();
+                        assert_eq!(a.redundancy,b.redundancy,"loss={loss}, k={k}, budget={budget:?}, variant={variant}");
+                        assert_eq!((a.extra_packets,a.extra_wire_bytes,a.meets_goals),(b.extra_packets,b.extra_wire_bytes,b.meets_goals));
+                        assert_eq!(a.group_failure.to_bits(),b.group_failure.to_bits());
+                        assert_eq!(a.head_failure.to_bits(),b.head_failure.to_bits());
+                    }
+                }
+            }
+        }
+        for loss in [0.05,0.1,0.2,0.35,0.5] {
+            let goals=Goals::from_group_success(0.9999).unwrap();
+            let row=Some(wire::fragments::RowCost{wire_bytes:1760,packets:2});
+            let budget=Budget{extra_packets:1024,extra_wire_bytes:1024*1400};
+            let costs=[1360;32];
+            let a=choose_plan_with_row_cost(loss,goals,&costs,row,budget).unwrap();
+            let b=reference(loss,goals,&costs,row,budget).unwrap();
+            assert_eq!((a.redundancy,a.extra_packets,a.extra_wire_bytes,a.meets_goals,
+                a.group_failure.to_bits(),a.head_failure.to_bits()),
+                (b.redundancy,b.extra_packets,b.extra_wire_bytes,b.meets_goals,
+                b.group_failure.to_bits(),b.head_failure.to_bits()));
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark, no wall-time assertion"]
+    fn bounded_planning_microbenchmark() {
+        use super::planning_reference::choose_plan_with_row_cost_reference as reference;
+        use std::time::Instant;
+        let goals=Goals::from_group_success(0.9999).unwrap();
+        let row=Some(wire::fragments::RowCost{wire_bytes:1760,packets:2});
+        let budget=Budget{extra_packets:1024,extra_wire_bytes:1024*1400};
+        let costs=[1360;32];
+        for implementation in [reference, choose_plan_with_row_cost]{
+            let start=Instant::now();
+            for i in 0..1000 {
+                let loss=0.05+(i as f64%150.)/1000.;
+                std::hint::black_box(implementation(loss,goals,&costs,row,budget).unwrap());
+            }
+            eprintln!("1000 exact planning calls: {:?}",start.elapsed());
+        }
+    }
+
     #[test]
     fn one_packet_prefers_copies() {
         let p = choose_plan(
