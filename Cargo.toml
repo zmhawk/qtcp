@@ -378,6 +378,10 @@ name = "slaac"
 required-features = ["std", "medium-ethernet", "medium-ip", "phy-tuntap_interface", "proto-ipv6", "socket-udp"]
 
 [[example]]
+name = "qtcp_stream_bench"
+required-features = ["phy-linux-tcp", "socket-tcp", "repair-fec-experiment"]
+
+[[example]]
 name = "qtcp_tunnel"
 required-features = ["phy-linux-tcp", "socket-tcp"]
 

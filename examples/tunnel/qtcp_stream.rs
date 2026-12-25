@@ -17,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     task::{Context, Poll, Waker},
@@ -30,6 +30,15 @@ use tokio::{
 #[path="../../src/verified/connection_admission.rs"]
 pub(super) mod connection_admission;
 
+// Opt-in cumulative application I/O measurements (one endpoint process).
+// Keep the ordinary data path free of timestamping and per-call logging.
+static STREAM_IO:[AtomicU64;8]=[const {AtomicU64::new(0)};8];
+fn record_stream_io(on:bool,slot:usize,n:usize){
+    if on && n!=0 {
+        STREAM_IO[slot].fetch_add(1,Ordering::Relaxed);
+        STREAM_IO[slot+1].fetch_add(n as u64,Ordering::Relaxed);
+    }
+}
 const MTU: usize = 1400;
 pub const FIRST: u16 = 24000;
 pub const LAST: u16 = 24999;
@@ -355,6 +364,7 @@ pub struct QStream {
     shutdown: bool,
     claimed: bool,
     cooperative_io: bool,
+    io_stats:bool,
     admission: connection_admission::PeerAdmission,
 }
 impl QStream {
@@ -443,6 +453,7 @@ impl QStream {
             shutdown: false,
             claimed:false,
             cooperative_io:std::env::var("QTCP_LAB_QSTREAM_COOP").as_deref()==Ok("1"),
+            io_stats:std::env::var("QTCP_LAB_QSTREAM_STATS").as_deref()==Ok("1"),
             admission:connection_admission::peer_admission(false),
         }
     }
@@ -517,6 +528,7 @@ impl QStream {
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { self.notify.wake(); }
+            record_stream_io(self.io_stats,2,n);
             if n!=0 && let Some(coop)=coop {coop.made_progress();}
             Poll::Ready(Ok(n))
         } else if action==StreamWriteAction::Reset {
@@ -562,6 +574,7 @@ impl QStream {
             let update_due = socket.receive_window_update_due();
             drop(shared);
             if head_due {self.notify.wake_rx_head();} else if update_due {self.notify.wake();}
+            if let Ok(n)=&result {record_stream_io(self.io_stats,6,*n);}
             match result {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -639,6 +652,7 @@ impl AsyncRead for QStream {
                 let update_due=socket.receive_window_update_due();
                 drop(shared);
                 if head_due {this.notify.wake_rx_head();} else if update_due {this.notify.wake();}
+                record_stream_io(this.io_stats,0,buf.filled().len()-before);
                 if buf.filled().len()>before && let Some(coop)=coop {coop.made_progress();}
                 Poll::Ready(Ok(()))
             }
@@ -690,6 +704,7 @@ impl AsyncWrite for QStream {
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { this.notify.wake(); }
+            record_stream_io(this.io_stats,4,n);
             if n!=0 && let Some(coop)=coop {coop.made_progress();}
             Poll::Ready(Ok(n))
         } else if action==StreamWriteAction::Reset {
@@ -958,6 +973,7 @@ impl Reactor {
             .map(|v| v.parse::<u64>().expect("invalid egress receive probe interval")).unwrap_or(0);
         let egress_probe = (egress_probe_us != 0).then(|| smoltcp::time::Duration::from_micros(egress_probe_us));
         let storage_stats = std::env::var("QTCP_LAB_STORAGE_STATS").as_deref() == Ok("1");
+        let stream_io_stats=std::env::var("QTCP_LAB_QSTREAM_STATS").as_deref()==Ok("1");
         let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
@@ -1177,6 +1193,7 @@ impl Reactor {
                 queue_at = std::time::Instant::now();
             }
             if native_gso_stats && stat_at.elapsed().as_secs() >= 1 {
+                if stream_io_stats{eprintln!("QSTREAM-IO {:?}",STREAM_IO.each_ref().map(|v|v.load(Ordering::Relaxed)));}
                 #[cfg(feature="repair-fec-experiment")]
                 if fec_egress_fairness {eprintln!("FEC-COOPERATIVE-EGRESS {forced_fec_passes}");}
                 let tx = self.dev.tx_stats();
