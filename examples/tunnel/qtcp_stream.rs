@@ -962,6 +962,12 @@ impl Reactor {
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
         let mut trace = ReactorTrace::new();
+        #[cfg(feature="repair-fec-experiment")]
+        let fec_egress_fairness=std::env::var("QTCP_LAB_FEC_EGRESS_FAIRNESS").as_deref()==Ok("1");
+        #[cfg(feature="repair-fec-experiment")]
+        let mut last_fec_pass=std::time::Instant::now();
+        #[cfg(feature="repair-fec-experiment")]
+        let mut forced_fec_passes=0u64;
         loop {
             trace.mark("notify_clear");
             self.notify.clear();
@@ -1115,9 +1121,25 @@ impl Reactor {
                 trace.mark("egress");
                 let app_waiting = self.notify.app_waiters.load(Ordering::Acquire) != 0;
                 let readable = self.notify.socket_read_ready();
-                let flushed = !app_waiting && !readable && !ingress_ready && !quantum_elapsed() && matches!(
-                    self.iface
-                        .poll_egress(qtcp_now(), &mut self.dev, sockets),
+                let normal_egress = !app_waiting && !readable && !ingress_ready && !quantum_elapsed();
+                // Ingress-first can repeatedly skip the whole egress phase
+                // even when a repair batch is due. At most one bounded
+                // socket pass per existing cooperative quantum before
+                // releasing the lock; no optional packet bypasses normal
+                // sender priority, pacing, credit or acceptance.
+                #[cfg(feature="repair-fec-experiment")]
+                let forced = fec_egress_fairness && !normal_egress && !readable
+                    && poll_quantum.is_some_and(|q|last_fec_pass.elapsed()>=q)
+                    && active.keys().any(|&h|sockets.get::<Socket>(h).lab_fec_dispatch_due(qtcp_now()));
+                #[cfg(not(feature="repair-fec-experiment"))]
+                let forced=false;
+                #[cfg(feature="repair-fec-experiment")]
+                if forced {
+                    last_fec_pass=std::time::Instant::now();
+                    forced_fec_passes=forced_fec_passes.saturating_add(1);
+                }
+                let flushed = (normal_egress || forced) && matches!(
+                    self.iface.poll_egress(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
                 );
                 trace.mark("schedule_unlock");
@@ -1155,6 +1177,8 @@ impl Reactor {
                 queue_at = std::time::Instant::now();
             }
             if native_gso_stats && stat_at.elapsed().as_secs() >= 1 {
+                #[cfg(feature="repair-fec-experiment")]
+                if fec_egress_fairness {eprintln!("FEC-COOPERATIVE-EGRESS {forced_fec_passes}");}
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|
                     self.peer.and_then(|peer| self.iface.brutal_path_bandwidth(addr.address(), IpAddress::from(peer))));

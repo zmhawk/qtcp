@@ -194,6 +194,7 @@ pub(super) struct Carrier {
     scheduling_counts: [u64; 9],
     scheduling_us: [u64; 9],
     last_scheduling: Option<(Instant, usize)>,
+    schedule_trace_ms: Option<u64>,
     // Attempt counts, repeated lookups can reference the same source.
     // available, consumed, missing gap, known nonresident, invalid
     source_lookups: [u64; 5],
@@ -260,6 +261,7 @@ impl Carrier {
             scheduling_counts: [0; 9],
             scheduling_us: [0; 9],
             last_scheduling: None,
+            schedule_trace_ms: None,
             source_lookups: [0; 5],
             recent_gaps: None,
             pending_stats: [0; 4],
@@ -288,6 +290,7 @@ impl Carrier {
         self.scheduling_counts = [0; 9];
         self.scheduling_us = [0; 9];
         self.last_scheduling = None;
+        self.schedule_trace_ms = None;
         self.source_lookups = [0; 5];
         self.pending_stats = [0; 4];
         self.rx_errors = [0; 7];
@@ -376,6 +379,7 @@ impl Socket<'_> {
         self.fec_carrier.as_ref().map(|c| (c.scheduling_counts, c.scheduling_us))
     }
     pub(super) fn fec_schedule_observe(&mut self, now: Instant, gate: usize) {
+        let credit = if crate::rx_trace::fec_schedule_enabled() { Some(self.cwnd_remaining()) } else { None };
         let Some(c) = self.fec_carrier.as_mut() else { return; };
         if c.origin.is_none() || self.state != State::Established { return; }
         let Some(f) = self.fec_send.as_ref() else { return; };
@@ -400,6 +404,16 @@ impl Socket<'_> {
         }
         c.scheduling_counts[reason] = c.scheduling_counts[reason].saturating_add(1);
         c.last_scheduling = Some((now, reason));
+        // Bound trace overhead to one sample per millisecond per connection.
+        // This is a sampled gate, not a claim about the entire interval.
+        if let Some(credit) = credit {
+            let ms = tick / 1000;
+            if c.schedule_trace_ms != Some(ms) {
+                c.schedule_trace_ms = Some(ms);
+                crate::rx_trace::fec_schedule(reason, f.batches.pending_sources(), c.pending.len(),
+                    credit, c.flight_bytes);
+            }
+        }
     }
     /// Experimental only: optional repair may use a slot where cold
     /// ordinary payload is not available. No disk read is initiated by
@@ -867,6 +881,21 @@ impl Socket<'_> {
             }
         }
     }
+    /// A bounded cooperative reactor pass may service staged optional work
+    /// when ingress/application yield interrupted egress. This is readiness
+    /// only: the dispatch path still checks control, ordinary repair, pacing,
+    /// flight credit, and device acceptance.
+    pub fn lab_fec_dispatch_due(&self, now: Instant) -> bool {
+        let Some(c)=self.fec_carrier.as_ref() else {return false;};
+        let Some(f)=self.fec_send.as_ref() else {return false;};
+        if c.origin.is_none() || self.state!=State::Established || !self.fec_sack_active()
+            || self.lab_pace_data_deadline().is_some_and(|t| t>now)
+            || self.fec_retry_deadline(c).is_some_and(|t|t>now) {return false;}
+        let tick=now.total_micros().max(0) as u64;
+        !c.pending.is_empty() || f.batches.has_ready()
+            || f.batches.deadline_us().is_some_and(|d|d<=tick)
+    }
+
     pub(super) fn fec_next(&mut self, cx: &mut Context, ip_header: usize) -> Option<Outgoing> {
         if self.state != State::Established || !self.fec_sack_active() {
             return None;

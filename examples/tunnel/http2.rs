@@ -53,12 +53,57 @@ async fn upload(mut src: impl AsyncRead + Unpin, mut dst: SendStream<Bytes>) -> 
     }
 }
 
+// Single-flow lab journal. H2 and QTCP are driven by different tasks.
+fn delivery_log() -> Option<&'static std::sync::Mutex<io::BufWriter<std::fs::File>>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        if std::env::var("QTCP_LAB_H2_PHASES").as_deref() != Ok("1") { return None; }
+        std::env::var_os("QTCP_LAB_RX_TRACE").map(|mut path| {
+            path.push(".h2");
+            std::sync::Mutex::new(io::BufWriter::new(std::fs::File::create_new(path).expect("create H2 trace")))
+        })
+    }).as_ref()
+}
+struct DeliveryTrace {
+    log: Option<&'static std::sync::Mutex<io::BufWriter<std::fs::File>>>,
+    id: u64,
+    received: u64,
+    written: u64,
+}
+impl DeliveryTrace {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self { log: delivery_log(), id: NEXT.fetch_add(1, Ordering::Relaxed), received:0, written:0 }
+    }
+    fn start(&self) -> Option<std::time::Instant> { self.log.map(|_| std::time::Instant::now()) }
+    fn advance(&mut self, read: bool, n: usize, started: Option<std::time::Instant>) {
+        use std::io::Write;
+        let Some(log)=self.log else { return; };
+        let total=if read { &mut self.received } else { &mut self.written };
+        let old=*total;
+        *total=total.saturating_add(n as u64);
+        let wait=started.map_or(0, |t|t.elapsed().as_micros());
+        if old/65536 != *total/65536 || wait>=10000 || n==0 {
+            let ns=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let kind=if read {'D'} else {'W'};
+            let mut out=log.lock().unwrap();
+            writeln!(out,"{ns} {kind} {} {} {n} {wait}",self.id,*total).expect("write H2 trace");
+            if n==0 {out.flush().expect("flush H2 trace");}
+        }
+    }
+}
 async fn download(mut src: RecvStream, mut dst: impl AsyncWrite + Unpin) -> Result<(), Error> {
-    while let Some(chunk) = src.data().await {
-        let chunk = chunk?;
+    let mut trace=DeliveryTrace::new();
+    loop {
+        let start=trace.start();
+        let Some(chunk)=src.data().await else { trace.advance(true,0,start); break; };
+        let chunk=chunk?;
+        trace.advance(true,chunk.len(),start);
         let mut offset=0;
         while offset<chunk.len() {
+            let start=trace.start();
             let written=dst.write(&chunk[offset..]).await?;
+            trace.advance(false,written,start);
             let Some((next,credit))=flow::commit_written(chunk.len(),offset,written) else {
                 return Err(io::Error::from(if written==0 {io::ErrorKind::WriteZero} else {io::ErrorKind::InvalidData}).into());
             };
@@ -118,6 +163,16 @@ impl PeerActivity {
 struct ActivityIo<T> {
     inner: T,
     activity: Arc<PeerActivity>,
+    read_quantum: Option<usize>,
+    read_since_yield: usize,
+}
+impl<T> ActivityIo<T> {
+    fn new(inner:T,activity:Arc<PeerActivity>)->Self {
+        let read_quantum=std::env::var("QTCP_LAB_H2_READ_QUANTUM_KIB").ok()
+            .map(|v|v.parse::<usize>().expect("H2 read quantum KiB"))
+            .and_then(|v|v.checked_mul(1024)).filter(|&v|v!=0);
+        Self{inner,activity,read_quantum,read_since_yield:0}
+    }
 }
 impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
     fn poll_read(
@@ -125,11 +180,22 @@ impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // A continuously ready H2 connection can parse tens of MiB of DATA
+        // without ever returning to the single-threaded executor. Yield
+        // with immediate rescheduling, not a timer or a bandwidth cap.
+        if buf.remaining()!=0 && self.read_quantum.is_some_and(|q|self.read_since_yield>=q) {
+            self.read_since_yield=0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
         if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
             self.activity.received();
-        }
+            if self.read_quantum.is_some() {
+                self.read_since_yield=self.read_since_yield.saturating_add(buf.filled().len()-before);
+            }
+        } else if matches!(result,Poll::Pending) {self.read_since_yield=0;}
         result
     }
 }
@@ -214,7 +280,7 @@ pub async fn session<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .max_frame_size(FRAME_SIZE)
             .initial_window_size(window)
             .initial_connection_window_size(window)
-            .handshake(ActivityIo {inner:upstream,activity:activity.clone()}),
+            .handshake(ActivityIo::new(upstream,activity.clone())),
     ).await??;
     let ping = connection.ping_pong().ok_or("H2 ping handle unavailable")?;
     tokio::spawn(async move {
@@ -310,7 +376,7 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             .max_frame_size(FRAME_SIZE)
             .initial_window_size(window)
             .initial_connection_window_size(window)
-            .handshake(ActivityIo {inner:io,activity:activity.clone()}),
+            .handshake(ActivityIo::new(io,activity.clone())),
     )
     .await??;
     let ping = conn.ping_pong().ok_or("H2 ping handle unavailable")?;
@@ -499,11 +565,31 @@ mod tests {
         assert!(task.await.unwrap().is_err());
     }
 
+    #[tokio::test]
+    async fn h2_read_quantum_yields_without_consuming_or_delaying_ready_input() {
+        let (mut peer,local)=tokio::io::duplex(64);
+        let mut io=ActivityIo::new(local,PeerActivity::new());
+        io.read_quantum=Some(2);
+        peer.write_all(b"abcd").await.unwrap();
+        let mut a=[0u8;2]; io.read_exact(&mut a).await.unwrap();
+        assert_eq!(&a,b"ab");
+        let mut b=[0u8;2];let mut buf=ReadBuf::new(&mut b);
+        let mut yielded=false;
+        poll_fn(|cx| {
+            let result=Pin::new(&mut io).poll_read(cx,&mut buf);
+            if !yielded {
+                assert!(result.is_pending());assert!(buf.filled().is_empty());yielded=true;
+            }
+            result
+        }).await.unwrap();
+        assert_eq!(&b,b"cd");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn h2_heartbeat_silent_peer_has_original_deadline_and_write_is_not_progress() {
         let activity = PeerActivity::new();
         let (mut peer,local)=tokio::io::duplex(64);
-        let mut io=ActivityIo {inner:local,activity:activity.clone()};
+        let mut io=ActivityIo::new(local,activity.clone());
         let task=tokio::spawn({let activity=activity.clone();async move {
             wait_for_pong(std::future::pending::<()>(),&activity,Duration::from_secs(10)).await
         }});

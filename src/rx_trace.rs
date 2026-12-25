@@ -8,6 +8,7 @@ std::thread_local! {
     // Single-connection repair/admission correlation, no ACK or packet journal.
     static REPAIR_ONLY: bool = std::env::var("QTCP_LAB_RX_TRACE_REPAIR_ONLY").as_deref() == Ok("1");
     static PHASE_ONLY: bool = std::env::var("QTCP_LAB_RX_TRACE_PHASE_ONLY").as_deref() == Ok("1");
+    static FEC_SCHEDULE: bool = std::env::var("QTCP_LAB_FEC_SCHEDULE_TRACE").as_deref() == Ok("1");
     static FEC_ROWS: bool = std::env::var("QTCP_LAB_RX_TRACE_FEC_ROWS").as_deref() == Ok("1");
     static LAST_TX_GROUP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FIRST_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -121,6 +122,17 @@ pub(crate) fn fec_decode(kind:char, group:u64, a:usize, b:usize) {
         if let Some(out)=log.borrow_mut().as_mut() {
             let ns=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             writeln!(out,"{ns} R {kind} {group} {a} {b}").expect("write FEC decode trace");
+        }
+    });
+}
+
+/// Sparse dispatch-gate sampling, no payload and no change to scheduling.
+pub(crate) fn fec_schedule_enabled() -> bool { FEC_SCHEDULE.with(|v| *v) }
+pub(crate) fn fec_schedule(gate: usize, staged: usize, pending: usize, cwnd_credit: usize, extra_flight: usize) {
+    LOG.with(|log| {
+        if let Some(out) = log.borrow_mut().as_mut() {
+            let ns=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            writeln!(out,"{ns} V {gate} {staged} {pending} {cwnd_credit} {extra_flight}").expect("write FEC gate sample");
         }
     });
 }
