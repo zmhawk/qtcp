@@ -1150,6 +1150,7 @@ impl Reactor {
                             eprintln!("FEC-RX-DEFER {:?}", s.lab_fec_rx_defer_stats());
                             eprintln!("FEC-ASYNC {:?}", s.lab_fec_async_stats());
                             eprintln!("FEC-JOINT {:?}", s.lab_fec_joint_stats());
+                            eprintln!("FEC-JOINT-SEARCH {:?}", s.lab_fec_joint_search_stats());
                             eprintln!("FEC-FIRST-AUDIT {:?}", s.lab_fec_first_audit());
                             eprintln!("FEC-RETIRED-EXPOSURE {:?}", s.lab_fec_retired_exposure());
                         }

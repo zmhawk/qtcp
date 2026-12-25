@@ -194,6 +194,8 @@ pub struct OnlineReceiver {
     peel_waiting: BTreeSet<u64>,
     joint_limit: usize,
     joint_grace_ticks: u64,
+    joint_coalesce: bool,
+    joint_search_stats: [u64; 4], // searches, visited groups, duplicate queued edges, coalesced seeds
     joint_waiting: BTreeSet<u64>,
     sync_profiles: CodecProfiles,
     joint_stats:[u64;4], // submitted/completed/recovered sources/oversize skipped
@@ -225,6 +227,8 @@ impl OnlineReceiver {
             peel_waiting: BTreeSet::new(),
             joint_limit:0,
             joint_grace_ticks:0,
+            joint_coalesce:false,
+            joint_search_stats:[0;4],
             joint_waiting:BTreeSet::new(),
             sync_profiles:CodecProfiles::default(),
             joint_stats:[0;4],
@@ -264,6 +268,11 @@ impl OnlineReceiver {
         if !self.groups.is_empty() || self.joint_limit==0{return false;}
         self.joint_grace_ticks=ticks;true
     }
+    pub fn set_joint_coalesce(&mut self,enabled:bool)->bool {
+        if !self.groups.is_empty() || self.joint_limit==0{return false;}
+        self.joint_coalesce=enabled;true
+    }
+    pub fn joint_search_stats(&self)->[u64;4]{self.joint_search_stats}
     pub fn joint_stats(&self)->[u64;4]{self.joint_stats}
     pub fn async_pending(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.inflight!=0||!self.peel_waiting.is_empty()||!self.joint_waiting.is_empty())}
     pub fn async_stats(&self)->Option<([u64;11],[u64;6],usize,usize)>{let w=self.peel_worker.as_ref()?;Some((w.stats,w.turnaround,w.inflight,self.peel_waiting.len()))}
@@ -527,10 +536,14 @@ impl OnlineReceiver {
     }
     fn try_joint_rescue(&mut self,seed:u64) {
         if self.joint_limit==0||self.peel_worker.as_ref().is_none_or(|w|!w.room()){return;}
+        self.joint_search_stats[0]+=1;
         let mut queue=std::collections::VecDeque::from([seed]);
+        let mut queued=BTreeSet::from([seed]);
         let mut seen=BTreeSet::new();let mut ids=BTreeSet::new();let mut unknown=BTreeSet::new();let mut all_sources=BTreeSet::new();let mut rows=0usize;
+        let mut clipped=false;
         while let Some(id)=queue.pop_front(){
-            if !seen.insert(id){continue;}
+            if !seen.insert(id){self.joint_search_stats[2]+=1;continue;}
+            self.joint_search_stats[1]+=1;
             let Some(g)=self.groups.get(&id) else{continue;};let Some(parity)=g.peel_parity.as_ref()else{continue;};
             // Leave components with an ordinary fast solve already in flight
             // to that job. Do not enqueue duplicate work on the same sources.
@@ -538,12 +551,32 @@ impl OnlineReceiver {
             let missing:Vec<_>=g.geometry.sources.iter().filter(|s|!self.known.contains_key(*s)).cloned().collect();
             if missing.is_empty(){continue;}
             if ids.len()>=self.joint_limit||all_sources.len()+g.geometry.sources.iter().filter(|s|!all_sources.contains(*s)).count()>self.joint_limit {
+                clipped=true;
                 self.joint_stats[3]+=1;continue;
             }
             let n=parity.iter().flatten().count();if n==0{continue;}
             ids.insert(id);rows+=n;all_sources.extend(g.geometry.sources.iter().cloned());
             for s in missing {
-                if unknown.insert(s.clone()) {if let Some(groups)=self.peel_groups.get(&s){queue.extend(groups.iter().copied());}}
+                if unknown.insert(s.clone()) {
+                    if let Some(groups)=self.peel_groups.get(&s){
+                        if self.joint_coalesce {
+                            for &next in groups {
+                                if queued.insert(next){queue.push_back(next);}
+                                else{self.joint_search_stats[2]+=1;}
+                            }
+                        }else{queue.extend(groups.iter().copied());}
+                    }
+                }
+            }
+        }
+        // With a complete component, every pending member observes the
+        // same equations. One search suffices until a new row/source is
+        // admitted. Never suppress a neighboring seed after a clipped search:
+        // its bounded component may be different. Future changes requeue
+        // touched groups via peel_solve/peel_mark_known.
+        if self.joint_coalesce && !clipped {
+            for id in &ids {
+                if self.joint_waiting.remove(id){self.joint_search_stats[3]+=1;}
             }
         }
         if ids.len()<2||rows<unknown.len(){return;}
@@ -567,7 +600,10 @@ impl OnlineReceiver {
         let job=PeelJob{id:seed,nonce:0,geometry,missing:vec![],shards:vec![],enqueued:std::time::Instant::now(),joint:Some(JointInput{groups,known})};
         if let Some(nonce)=self.peel_worker.as_mut().unwrap().try_submit(job){
             self.joint_stats[0]+=1;
-            for id in ids {let g=self.groups.get_mut(&id).unwrap();g.peel_job=Some(nonce);g.joint_stamp=Some(stamp);}
+            for id in ids {
+                let g=self.groups.get_mut(&id).unwrap();g.peel_job=Some(nonce);g.joint_stamp=Some(stamp);
+                if self.joint_coalesce && self.joint_waiting.remove(&id){self.joint_search_stats[3]+=1;}
+            }
         }
     }
     fn peel_solve(&mut self,mut work:BTreeSet<u64>) -> Result<Vec<Recovered>,WireError> {
@@ -575,10 +611,14 @@ impl OnlineReceiver {
         while let Some(id)=work.pop_first() {
             let Some(g)=self.groups.get(&id) else {continue;};
             let Some(parity)=g.peel_parity.as_ref() else {continue;};
-            if g.peel_job.is_some(){continue;}
+            if g.peel_job.is_some(){
+                if self.joint_coalesce{self.joint_waiting.remove(&id);}
+                continue;
+            }
             let missing:Vec<_>=g.geometry.sources.iter().enumerate().filter_map(|(i,s)|(!self.known.contains_key(s)).then_some(i)).collect();
             if missing.is_empty(){self.peel_done(id);self.peel_waiting.remove(&id);continue;}
             if parity.iter().flatten().count()<missing.len(){if self.joint_limit!=0{joint_candidates.insert(id);}continue;}
+            if self.joint_coalesce{self.joint_waiting.remove(&id);}
             if self.peel_worker.as_ref().is_some_and(|w|!w.room()) {self.peel_waiting.insert(id);continue;}
             let width=usize::from(g.geometry.width);
             let mut shards:Vec<_>=g.geometry.sources.iter().map(|s|self.known.get(s).map(|b|{let mut b=b.clone();b.resize(width,0);b})).collect();
@@ -927,8 +967,8 @@ mod tests {
         let ca=Gf8Codec::new(4,3,960).unwrap();let cb=Gf8Codec::new(4,3,1000).unwrap();let f=FieldOps::default();
         let (i,j)=(0..3).flat_map(|i|(0..3).map(move|j|(i,j))).find(|&(i,j)|{let x=ca.parity_coefficients(i).unwrap();let y=cb.parity_coefficients(j).unwrap();f.multiply(x[1],y[1])^f.multiply(x[2],y[0])!=0}).unwrap();
         let lookup=|s:&Source|{let i=(s.offset/1500) as usize;(![1,2].contains(&i)).then(||data[i].clone())};
-        for grace in [0,10] {
-            let mut rx=OnlineReceiver::new(limits()); assert!(rx.enable_peeling());assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));assert!(rx.set_joint_grace(grace));
+        for (grace,coalesce) in [(0,false),(10,false),(0,true),(10,true)] {
+            let mut rx=OnlineReceiver::new(limits()); assert!(rx.enable_peeling());assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));assert!(rx.set_joint_grace(grace));assert!(rx.set_joint_coalesce(coalesce));
             assert!(rx.accept(1,&a[i], |_|true,lookup).unwrap().is_empty());assert!(rx.accept(2,&b[j], |_|true,lookup).unwrap().is_empty());
             if grace>0 {
                 assert!(rx.service_async_peeling(10).unwrap().is_empty());
@@ -940,6 +980,38 @@ mod tests {
             out.sort_by_key(|r|r.offset);assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()}]);
             assert_eq!(rx.joint_stats()[0],1);assert_eq!(rx.joint_stats()[1],1);assert_eq!(rx.joint_stats()[2],2);
         }
+    }
+    #[test]
+    fn coalesced_deficient_component_requeues_on_new_row() {
+        let data=fixture();
+        let a=encode_group(10,&refs(&data,0,4),3,1444).unwrap();
+        let b=encode_group(11,&refs(&data,1,5),3,1444).unwrap();
+        let codec=Gf8Codec::new(4,3,960).unwrap();
+        let f=FieldOps::default();
+        let x=codec.parity_coefficients(0).unwrap();
+        let y=codec.parity_coefficients(1).unwrap();
+        let j=(0..3).find(|&j|{
+            let z=codec.parity_coefficients(j).unwrap();
+            let det=f.multiply(x[1],f.multiply(y[2],z[2])^f.multiply(y[3],z[1]))
+                ^f.multiply(x[2],f.multiply(y[1],z[2])^f.multiply(y[3],z[0]))
+                ^f.multiply(x[3],f.multiply(y[1],z[1])^f.multiply(y[2],z[0]));
+            det!=0
+        }).unwrap();
+        let lookup=|s:&Source|{let i=(s.offset/1500) as usize;(![1,2,3].contains(&i)).then(||data[i].clone())};
+        let mut rx=OnlineReceiver::new(limits());assert!(rx.enable_peeling());assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));assert!(rx.set_joint_coalesce(true));
+        assert!(rx.accept(1,&a[0], |_|true,lookup).unwrap().is_empty());
+        assert!(rx.accept(2,&b[j], |_|true,lookup).unwrap().is_empty());
+        assert_eq!(rx.joint_waiting.len(),2);
+        assert!(rx.service_async_peeling(3).unwrap().is_empty());
+        assert!(rx.joint_waiting.is_empty());
+        assert_eq!(rx.joint_stats()[0],0);
+        assert_eq!(rx.joint_search_stats()[3],1);
+        assert!(rx.accept(4,&a[1], |_|true,lookup).unwrap().is_empty());
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);let mut out=vec![];
+        while rx.async_pending(){out.extend(rx.service_async_peeling(5).unwrap());assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+        out.sort_by_key(|r|r.offset);
+        assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()},Recovered{offset:4500,bytes:data[3].clone()}]);
+        assert_eq!(rx.joint_stats()[0],1);
     }
     #[test]
     fn async_peeling_propagates_decoding_without_blocking_parity_accept() {
