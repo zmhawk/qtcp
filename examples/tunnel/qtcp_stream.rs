@@ -1256,6 +1256,7 @@ impl Reactor {
                         #[cfg(feature = "repair-fec-experiment")]
                         if let Some(stats) = s.lab_fec_carrier_stats() {
                             eprintln!("FEC-STATS parity_copy_wire_rx_recovered={stats:?}");
+                            eprintln!("FEC-LOSS auto_measured_ppm={:?} originals_feedback={:?}",s.lab_fec_loss_estimate(),s.lab_copy_loss_feedback(qtcp_now()));
                             eprintln!("FEC-STAGING {:?}", s.lab_fec_staging_stats());
                             eprintln!("FEC-SCHED {:?}", s.lab_fec_scheduling_stats());
                             eprintln!("FEC-SOURCES {:?}", s.lab_fec_source_stats());

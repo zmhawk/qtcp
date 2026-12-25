@@ -137,7 +137,7 @@ listen = "127.0.0.1:1080"
 
 ## 调优
 
-库默认值 → `[defaults]` → `[listen.tuning]` 或 `[peers.NAME.tuning]` → 主动端局部业务配置（`[forwards.NAME.tuning]` / 发布至指定 peers 的 `[services.NAME.tuning]`）。只需要填写被覆盖的字段。接收端共享入口调优，业务级调优只作用于主动端。两端使用各自发送预算。
+库默认值 → `[defaults]` → `[listen.tuning]` 或 `[peers.NAME.tuning]` → 主动端局部业务配置（`[forwards.NAME.tuning]` / 发布至指定 peers 的 `[services.NAME.tuning]`）。只需要填写被覆盖的字段。接收端共享入口调优，业务级调优只作用于主动端。两端使用各自发送预算。重传 FEC 自动依据近期原始发送的 ACK/SACK 与判丢反馈估算丢包率；Nagle 固定关闭。
 
 | 调优字段 | 默认值与含义 |
 | --- | --- |
@@ -149,9 +149,7 @@ listen = "127.0.0.1:1080"
 | `controlled_span_mib` | 自动，根据收发缓存计算；逻辑发送跨度，不额外分配等额载荷内存 |
 | `fec_enabled` | true；关闭后只进行正常重传，两端应保持一致 |
 | `fec_key` | 64 位十六进制字符串，双方配置相同的 32 字节密钥；FEC 开启时必填 |
-| `fec_loss_rate` | 0.10，当前冗余规划使用的配置丢包率估计，范围 `[0, 1)` |
 | `fec_success_probability` | 0.9999，冗余计算的成功概率目标，范围 `(0, 1)` |
-| `nagle` | false，小包默认不等待 |
 | `timeout_secs` | 60，TCP 超时，0 关闭超时 |
 
 FEC 只保护已经正常发出的重传，不延迟或取消普通重传。成功概率只用于计算冗余，并非实测保证；丢包率估计不是自动探速的带宽参数。密钥与 FEC 开关属于底层入口或 peer，不允许业务级覆盖。相同远端、相同调优配置仍共享 H2 会话。

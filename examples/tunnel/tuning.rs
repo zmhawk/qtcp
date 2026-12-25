@@ -59,13 +59,11 @@ pub struct TuningSpec {
     pub repair_copies: Option<bool>,
     pub fec_enabled: Option<bool>,
     pub fec_key: Option<FecKey>,
-    pub fec_loss_rate: Option<f64>,
     pub fec_success_probability: Option<f64>,
     pub rack_packet_shortcuts: Option<bool>,
     pub repair_target_ppm: Option<u32>,
     pub repair_spacing_ms: Option<u64>,
     pub repair_max_extra: Option<u8>,
-    pub nagle: Option<bool>,
     pub timeout_secs: Option<u64>,
 }
 
@@ -79,12 +77,10 @@ pub struct Tuning {
     pub fec_enabled: bool,
     pub fec_key: Option<FecKey>,
     // Validated finite probabilities, stored by bits for profile equality.
-    pub(super) fec_loss_rate_bits: u64,
     pub(super) fec_success_probability_bits: u64,
     pub repair_target_ppm: u32,
     pub repair_spacing_ms: u64,
     pub repair_max_extra: u8,
-    pub nagle: Option<bool>,
     pub timeout_secs: u64,
 }
 impl Default for Tuning {
@@ -92,11 +88,10 @@ impl Default for Tuning {
         Self { fixed_bps: None, buffers: HostedBufferConfig::default(), h2_receive_bytes: None, brutal: SmartBrutalConfig { repair_copies: false, ..SmartBrutalConfig::default() },
             experimental_traditional_sack: true,
             fec_enabled: true, fec_key: None,
-            fec_loss_rate_bits: 0.1_f64.to_bits(),
             fec_success_probability_bits: 0.9999_f64.to_bits(),
             repair_target_ppm: SmartBrutalConfig::DEFAULT_REPAIR_TARGET_PPM,
             repair_spacing_ms: SmartBrutalConfig::DEFAULT_REPAIR_SPACING_MS,
-            repair_max_extra: SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA, nagle: None, timeout_secs: 60 }
+            repair_max_extra: SmartBrutalConfig::DEFAULT_REPAIR_MAX_EXTRA, timeout_secs: 60 }
     }
 }
 fn mbps(value: u64) -> Result<u64, Error> {
@@ -134,10 +129,6 @@ impl TuningSpec {
         if let Some(v) = self.repair_copies { base.brutal.repair_copies = v; }
         if let Some(v) = self.fec_enabled { base.fec_enabled = v; }
         if let Some(v) = self.fec_key { base.fec_key = Some(v); }
-        if let Some(v) = self.fec_loss_rate {
-            if !v.is_finite() || !(0.0..1.0).contains(&v) { return Err("fec_loss_rate must be in [0, 1)".into()); }
-            base.fec_loss_rate_bits = v.to_bits();
-        }
         if let Some(v) = self.fec_success_probability {
             if !v.is_finite() || !(0.0 < v && v < 1.0) { return Err("fec_success_probability must be in (0, 1)".into()); }
             base.fec_success_probability_bits = v.to_bits();
@@ -146,7 +137,6 @@ impl TuningSpec {
         if let Some(v) = self.repair_target_ppm { base.repair_target_ppm = v; }
         if let Some(v) = self.repair_spacing_ms { base.repair_spacing_ms = v; }
         if let Some(v) = self.repair_max_extra { base.repair_max_extra = v; }
-        if self.nagle.is_some() { base.nagle = self.nagle; }
         if let Some(v) = self.timeout_secs { base.timeout_secs = v; }
         base.validate()?;
         Ok(base)
@@ -186,7 +176,6 @@ impl Tuning {
     }
 
     pub fn configured_fec(self) -> bool { self.fec_enabled && self.fec_key.is_some() }
-    pub fn fec_loss_rate(self) -> f64 { f64::from_bits(self.fec_loss_rate_bits) }
     pub fn fec_success_probability(self) -> f64 { f64::from_bits(self.fec_success_probability_bits) }
 
     pub fn h2_window(self) -> u32 { self.h2_receive_bytes.unwrap_or(self.buffers.rx_bytes() as u32) }
@@ -223,10 +212,6 @@ impl Tuning {
             assert!(s.set_experimental_traditional_sack());
             #[cfg(feature = "repair-fec-experiment")]
             if let Some(key) = key {
-                let loss = if production_fec { self.fec_loss_rate() } else {
-                    std::env::var("QTCP_LAB_FEC_LOSS").ok().map(|v|v.parse().expect("invalid FEC loss"))
-                        .unwrap_or(self.fec_loss_rate())
-                };
                 let mut config = qtcp_repair_fec_experiment::sender::sliding::SlidingConfig::default();
                 // Two physical parity parts roughly double the optional
                 // dispatch count. The measured hybrid lab profile needs
@@ -249,7 +234,13 @@ impl Tuning {
                 config.independent_batches = std::env::var("QTCP_LAB_FEC_INDEPENDENT_BATCHES").as_deref() == Ok("1");
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 }
-                assert!(s.set_lab_fec_carrier(config, key, loss));
+                if production_fec {
+                    assert!(s.set_fec_carrier_auto(config,key));
+                } else if let Ok(loss)=std::env::var("QTCP_LAB_FEC_LOSS") {
+                    assert!(s.set_lab_fec_carrier(config,key,loss.parse().expect("invalid FEC loss")));
+                } else {
+                    assert!(s.set_fec_carrier_auto(config,key));
+                }
                 if compact_rows{assert!(s.set_lab_fec_compact_rows());}
                 if production_fec || std::env::var("QTCP_LAB_FEC_RAM_HISTORY").as_deref()==Ok("1") {assert!(s.set_lab_fec_ram_history(true));}
                 if production_fec || std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}
@@ -328,7 +319,7 @@ impl Tuning {
         if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
             s.set_lab_pacing_clock(self.brutal.phase_pacing, true, false);
         }
-        if let Some(nagle) = self.nagle { s.set_nagle_enabled(nagle); }
+        s.set_nagle_enabled(false);
         s.set_timeout((self.timeout_secs != 0).then(|| Duration::from_secs(self.timeout_secs)));
         s
     }
@@ -355,21 +346,24 @@ mod tests {
     #[test]
     fn fec_configuration_is_validated_and_secrets_redacted() {
         assert!(Tuning::default().fec_enabled);
-        let spec: TuningSpec = toml::from_str(&format!("fec_key = \"{}\"\nfec_loss_rate = 0.12\nfec_success_probability = 0.9999", "ab".repeat(32))).unwrap();
+        let spec: TuningSpec = toml::from_str(&format!("fec_key = \"{}\"\nfec_success_probability = 0.9999", "ab".repeat(32))).unwrap();
         let tuning = spec.resolve(Tuning::default()).unwrap();
         assert!(tuning.configured_fec());
-        assert_eq!(tuning.fec_loss_rate(),0.12);
         assert_eq!(tuning.fec_success_probability(),0.9999);
         assert!(!format!("{tuning:?}").contains(&"ab".repeat(32)));
         assert!(toml::from_str::<TuningSpec>("fec_key = \"invalid\"").is_err());
-        for invalid in ["fec_loss_rate = 1.0", "fec_loss_rate = nan", "fec_success_probability = 0.0"] {
-            assert!(toml::from_str::<TuningSpec>(invalid).unwrap().resolve(Tuning::default()).is_err());
+        for obsolete in ["fec_loss_rate = 0.1","nagle = true"] {
+            assert!(toml::from_str::<TuningSpec>(obsolete).is_err());
         }
+        assert!(toml::from_str::<TuningSpec>("fec_success_probability = 0.0").unwrap().resolve(Tuning::default()).is_err());
         #[cfg(feature="repair-fec-experiment")]
         {
             tuning.validate_endpoint().unwrap();
             let socket=tuning.socket();
             assert!(socket.lab_fec_fragment_stats().is_some());
+            assert_eq!(socket.lab_fec_loss_estimate(),Some((true,false,100_000)));
+            assert!(socket.lab_copy_loss_feedback(smoltcp::time::Instant::ZERO).is_some());
+            assert!(!socket.nagle_enabled());
             assert!(socket.lab_second_copy_probability_inputs().is_none());
         }
         let off: TuningSpec = toml::from_str("fec_enabled = false").unwrap();

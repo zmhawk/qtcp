@@ -7,7 +7,6 @@
 # 生成：openssl rand -hex 32；将结果安全地配置到两端，不要提交密钥。
 # fec_key = "<64 位十六进制字符串>" # 必填，或在下面按入口/peer 分别配置
 # fec_enabled = true          # 明确关闭才只进行普通重传；两端同时配置
-# fec_loss_rate = 0.10        # FEC 冗余计算使用的丢包率估计，0.10 表示 10%
 # fec_success_probability = 0.9999 # 计算重传冗余的目标概率，并非实测保证
 # rate_mbps = "auto"          # "auto" = Smart Brutal；数字 = 有效实收目标 Mbps
 # cold_start_mbps = 40        # 无历史带宽时起点，不是上限
@@ -16,7 +15,6 @@
 # send_mib = 128              # 每条 qtcp 连接的 TCP 发送缓存 MiB
 # h2_receive_mib = 256        # H2 流和连接窗口，省略时跟随 TCP 接收缓存
 # controlled_span_mib = 256   # 逻辑发送跨度；省略时由库计算
-# nagle = false               # Nagle 小包等待默认关闭
 # timeout_secs = 60           # TCP 超时（秒），0 关闭
 
 # 需要主动连接的远端。aws、gcp 都是本机配置中的别名，可以自定义。

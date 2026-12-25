@@ -177,11 +177,41 @@ impl DeferredRx {
     }
 }
 
+/// FEC uses resolved ORIGINAL transmissions, not FEC-assisted retry success.
+/// Refresh on the feedback window's 500 ms cadence; rounding upward to 0.1
+/// percentage points prevents tiny estimation changes from churning plans.
+#[derive(Debug)]
+struct AutoFecLoss {
+    ppm: u32,
+    learned: bool,
+    refreshed: Option<i64>,
+}
+impl Default for AutoFecLoss {
+    fn default() -> Self { Self { ppm: 100_000, learned: false, refreshed: None } }
+}
+impl AutoFecLoss {
+    fn due(&self, now: Instant) -> bool {
+        let tick=now.total_micros().div_euclid(500_000);
+        self.refreshed.is_none_or(|old| tick>old)
+    }
+    fn refresh(&mut self, now: Instant, estimate: Option<u32>) {
+        if !self.due(now) { return; }
+        self.refreshed=Some(now.total_micros().div_euclid(500_000));
+        // Insufficient/expired samples are not proof of a lossless path.
+        // Retain the last qualified estimate, or the cold-start prior.
+        if let Some(ppm)=estimate {
+            self.ppm=ppm.min(1_000_000).div_ceil(1000)*1000;
+            self.learned=true;
+        }
+    }
+}
+
 pub(super) struct Carrier {
     key: hmac::Key,
     reuse_auth: bool,
     auth_scratch: Vec<u8>,
     loss: f64,
+    auto_loss: Option<AutoFecLoss>,
     origin: Option<(TcpSeqNumber, TcpSeqNumber)>,
     rx_read: u64,
     rx: OnlineReceiver,
@@ -264,6 +294,7 @@ impl Carrier {
             reuse_auth: std::env::var("QTCP_LAB_FEC_AUTH_REUSE").as_deref()==Ok("1"),
             auth_scratch: Vec::new(),
             loss,
+            auto_loss: None,
             origin: None,
             rx_read: 0,
             rx: Self::receiver(Self::default_receiver_limits()),
@@ -307,6 +338,7 @@ impl Carrier {
     }
     pub(super) fn note_repair(&mut self) { self.repair_since_optional = true; }
     pub(super) fn reset(&mut self) {
+        if let Some(estimate)=&mut self.auto_loss { *estimate=AutoFecLoss::default(); }
         self.origin = None;
         self.rx_read = 0;
         self.joint_rx_next_service_us = 0;
@@ -456,6 +488,29 @@ impl Socket<'_> {
         }
         self.fec_carrier = Some(Box::new(Carrier::new(&key, loss)));
         true
+    }
+    /// Production FEC uses the same resolved-original loss feedback as
+    /// the mature recovery journal. No negotiated loss hint is needed.
+    pub fn set_fec_carrier_auto(&mut self, config: SlidingConfig, key: [u8; 32]) -> bool {
+        if self.lab_mature.is_none() || !self.set_lab_fec_carrier(config,key,0.1) { return false; }
+        let m=self.lab_mature.as_mut().unwrap();
+        if m.copy_loss_feedback.is_none() { m.copy_loss_feedback=Some(Box::default()); }
+        self.fec_carrier.as_mut().unwrap().auto_loss=Some(AutoFecLoss::default());
+        true
+    }
+    /// Automatic mode, qualified measurement available, planning loss ppm.
+    pub fn lab_fec_loss_estimate(&self) -> Option<(bool,bool,u32)> {
+        let c=self.fec_carrier.as_ref()?;
+        Some(c.auto_loss.as_ref().map_or((false,false,(c.loss*1_000_000.).round() as u32),
+            |a|(true,a.learned,a.ppm)))
+    }
+    pub(super) fn fec_refresh_loss(&mut self, now: Instant) {
+        let Some(c)=self.fec_carrier.as_mut() else { return; };
+        let Some(a)=c.auto_loss.as_mut() else { return; };
+        if !a.due(now) || c.origin.is_none() { return; }
+        let estimate=self.lab_mature.as_ref().and_then(|m|m.copy_loss_feedback.as_ref())
+            .and_then(|f|f.snapshot(now).0);
+        a.refresh(now,estimate);
     }
     /// The experiment uses normal TCP MSS; only optional parity frames
     /// are compressed and, if needed, split across authenticated packets.
@@ -1073,8 +1128,9 @@ impl Socket<'_> {
             });
             return None;
         }
-        let loss = c.loss;
+        if c.pending.is_empty() { self.fec_refresh_loss(now); }
         let c = self.fec_carrier.as_mut().unwrap();
+        let loss = c.auto_loss.as_ref().map_or(c.loss,|a|f64::from(a.ppm)/1_000_000.);
         c.retry = None;
         if c.pending.is_empty() {
             let budget = Budget {
@@ -1255,6 +1311,26 @@ impl Socket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_fec_loss_updates_from_qualified_samples_without_false_idle_zero() {
+        let mut a=AutoFecLoss::default();
+        assert_eq!((a.ppm,a.learned),(100_000,false));
+        a.refresh(Instant::ZERO,None);
+        // At most once per measurement tick.
+        a.refresh(Instant::from_millis(10),Some(0));
+        assert_eq!((a.ppm,a.learned),(100_000,false));
+        a.refresh(Instant::from_millis(500),Some(93_001));
+        assert_eq!((a.ppm,a.learned),(94_000,true));
+        a.refresh(Instant::from_millis(1_000),Some(25_000));
+        assert_eq!(a.ppm,25_000);
+        a.refresh(Instant::from_millis(3_500),None);
+        assert_eq!(a.ppm,25_000);
+        a.refresh(Instant::from_millis(4_000),Some(0));
+        assert_eq!(a.ppm,0);
+        a.refresh(Instant::from_millis(4_500),Some(1_000_000));
+        assert_eq!(a.ppm,1_000_000);
+    }
+
     #[test]
     fn fec_flight_expires_by_deadline_not_emission_order() {
         let mut c = Carrier::new(&[17; 32], 0.1);

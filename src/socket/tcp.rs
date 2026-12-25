@@ -5743,6 +5743,8 @@ impl<'a> Socket<'a> {
                 );
             }
             #[cfg(feature = "repair-fec-experiment")]
+            self.fec_refresh_loss(cx.now());
+            #[cfg(feature = "repair-fec-experiment")]
             if let Some(fec) = self.fec_send.as_mut() {
                 fec.ack(sent_syn, ack_len);
             }
