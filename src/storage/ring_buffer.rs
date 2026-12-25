@@ -356,6 +356,25 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         size_1 + size_2
     }
 
+    /// Copy retired elements that the caller has independently proved are
+    /// still unmodified. Bounds alone cannot prove this: unallocated writes
+    /// may overwrite the retired region. Only the optional TCP FEC history
+    /// owner can establish the absolute lifetime of these bytes.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(crate) fn copy_retired(&self, distance: usize, data: &mut [T]) -> bool
+    where T: Copy {
+        let cap = self.capacity();
+        if data.is_empty() || data.len() > distance || distance > cap - self.length {
+            return false;
+        }
+        let at = self.get_idx(cap - distance);
+        let first = data.len().min(cap - at);
+        data[..first].copy_from_slice(&self.storage[at..at + first]);
+        let remaining = data.len() - first;
+        data[first..].copy_from_slice(&self.storage[..remaining]);
+        true
+    }
+
     /// Dequeue the given number of allocated buffer elements.
     ///
     /// # Panics

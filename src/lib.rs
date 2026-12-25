@@ -183,6 +183,9 @@ pub mod iface;
 pub mod phy;
 #[cfg(feature = "socket")]
 pub mod socket;
+
+#[cfg(feature = "repair-fec-experiment")]
+mod rx_trace;
 pub mod storage;
 pub mod time;
 pub mod wire;

@@ -60,6 +60,10 @@ pub struct LinuxTcpRxStats {
     pub decoded_segments: u64,
     pub coalesced_records: u64,
     pub rejected_records: u64,
+    pub batch_calls: u64,
+    pub batch_records: u64,
+    pub full_batches: u64,
+    pub batch_slots: usize,
 }
 
 /// AF_PACKET receive queue telemetry. Linux resets packet statistics on
@@ -88,6 +92,10 @@ pub struct LinuxTcpTxStats {
     pub deferred_segments: u64,
     pub deferred_sent: u64,
     pub deferred_batch_calls: u64,
+    pub ingress_sack_superseded: u64,
+    /// Successful in-place SACK unions and recycled small deferred buffers.
+    pub ingress_sack_inplace: u64,
+    pub small_deferred_reused: u64,
     pub last_send_errno: i32,
     pub timed_segments: u64,
     /// Kernel-accepted GSO aggregates (one sendmsg per aggregate).
@@ -95,11 +103,20 @@ pub struct LinuxTcpTxStats {
     pub native_gso_fallbacks: u64,
     pub native_gso_last_errno: i32,
     pub native_gso_backpressure: u64,
+    pub native_plain_segments: u64,
+    pub native_plain_batches: u64,
+    pub native_plain_fallbacks: u64,
 }
 
 #[derive(Default)]
 struct LinuxTcpTx {
     ingress_ack_batch: bool,
+    ingress_ack_span_recv: bool,
+    ingress_sack_coalesce: bool,
+    ingress_sack_union: bool,
+    ingress_sack_inplace: bool,
+    small_deferred_pool: bool,
+    recycled_small: Vec<Vec<u8>>,
     unconnected: bool,
     stats: LinuxTcpTxStats,
     pending: VecDeque<(Vec<u8>, Option<u64>)>,
@@ -165,6 +182,8 @@ struct NativeGso {
     fd: OwnedFd,
     destination: libc::sockaddr_ll,
     ethernet: [u8; 14],
+    // Separate explicit opt-in; exact IPv4 pair only.
+    plain_pair: Option<([u8;4],[u8;4])>,
 }
 #[cfg(feature = "segmentation-offload")]
 impl NativeGso {
@@ -192,7 +211,51 @@ impl NativeGso {
         ethernet[..6].copy_from_slice(&next_hop);
         ethernet[6..12].copy_from_slice(&source);
         ethernet[12..14].copy_from_slice(&[8,0]);
-        Ok(Self { fd, destination, ethernet })
+        Ok(Self { fd, destination, ethernet, plain_pair:None })
+    }
+
+    fn plain_eligible(bytes:&[u8], pair:([u8;4],[u8;4])) -> bool {
+        bytes.len()>=40 && bytes[0]==0x45 && bytes[9]==6
+            && bytes[6]&0x3f==0 && bytes[7]==0
+            && usize::from(u16::from_be_bytes([bytes[2],bytes[3]]))==bytes.len()
+            && bytes[12..16]==pair.0 && bytes[16..20]==pair.1
+            && usize::from(bytes[32]>>4)*4>=20
+            && 20+usize::from(bytes[32]>>4)*4<=bytes.len()
+            // Keep SYN/FIN/RST/URG on the ordinary routed control path.
+            && bytes[33]&0x27==0
+    }
+
+    fn eligible(&self, bytes:&[u8], due:Option<u64>)->bool {
+        due.is_none() && self.plain_pair.is_some_and(|pair|Self::plain_eligible(bytes,pair))
+    }
+
+    /// Send already complete IPv4 TCP datagrams over the same explicitly
+    /// selected native link as GSO. No checksum rewriting, aggregation or
+    /// segmentation for these packets. Kernel acceptance remains per
+    /// datagram and the caller retains a partial suffix on backpressure.
+    fn send_plain_batch<'a,const N:usize>(&self, input:impl Iterator<Item=&'a [u8]>, count:usize)->Result<usize,i32> {
+        debug_assert!(count>0 && count<=N);
+        let vnet=[0u8;VNET_LEN];
+        let mut iov:[[libc::iovec;3];N]=unsafe{core::mem::zeroed()};
+        let mut msgs:[libc::mmsghdr;N]=unsafe{core::mem::zeroed()};
+        for (i,bytes) in input.take(count).enumerate() {
+            iov[i]=[
+                libc::iovec{iov_base:vnet.as_ptr().cast_mut().cast(),iov_len:vnet.len()},
+                libc::iovec{iov_base:self.ethernet.as_ptr().cast_mut().cast(),iov_len:self.ethernet.len()},
+                libc::iovec{iov_base:bytes.as_ptr().cast_mut().cast(),iov_len:bytes.len()},
+            ];
+            let msg=&mut msgs[i].msg_hdr;
+            msg.msg_name=(&self.destination as *const libc::sockaddr_ll).cast_mut().cast();
+            msg.msg_namelen=core::mem::size_of_val(&self.destination) as _;
+            msg.msg_iov=iov[i].as_mut_ptr();
+            msg.msg_iovlen=3;
+        }
+        loop {
+            let n=unsafe{libc::sendmmsg(self.fd.as_raw_fd(),msgs.as_mut_ptr(),count as _,libc::MSG_DONTWAIT as _)};
+            if n>=0{return Ok(n as usize);}
+            let errno=io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+            if errno!=libc::EINTR{return Err(errno);}
+        }
     }
 
     fn prepare(frame: &mut [u8], mss: u16, ethernet: &[u8;14]) -> Option<([u8;VNET_LEN], u64)> {
@@ -273,6 +336,145 @@ fn ingress_pure_ack(bytes: &[u8]) -> bool {
         && usize::from(tcp[12] >> 4) * 4 == tcp.len()
 }
 
+/// Very conservative ACK receipt coalescing for controlled laboratory peers.
+/// Only identical cumulative ACK/SEQ/window with a single strictly
+/// expanding, above-ACK SACK range, within an existing ingress syscall
+/// batch. Never fold different holes, DSACK, timestamps, control, window
+/// updates or identical duplicate ACKs. The surviving packet is unchanged.
+#[derive(Clone,Copy)]
+struct AckSacks<'a>{
+    addresses:&'a [u8],
+    tcp:&'a [u8],
+    ranges:[(u32,u32);3],
+    count:usize,
+}
+fn parse_ack_sacks(packet:&[u8])->Option<AckSacks<'_>> {
+    if !ingress_pure_ack(packet){return None;}
+    let (ip,tcp,addresses)=match packet[0]>>4 {
+        4 if packet[0]&15==5 => (&packet[..20],&packet[20..],&packet[12..20]),
+        6 => (&packet[..40],&packet[40..],&packet[8..40]),
+        _=>return None
+    };
+    if (ip[0]>>4==4 && ip[1]!=0) || (ip[0]>>4==6 && (ip[0]&15!=0 || ip[1]&0xf0!=0)){return None;}
+    let ack=u32::from_be_bytes(tcp[8..12].try_into().ok()?);
+    if tcp[14..16]==[0,0]{return None;}
+    let mut opt=&tcp[20..];
+    let mut ranges=[(0u32,0u32);3];
+    let mut count=0usize;
+    while let Some(&kind)=opt.first(){
+        match kind {
+            0=>{if opt.iter().any(|&b|b!=0){return None;}break;},
+            1=>opt=&opt[1..],
+            5 if opt.len()>=10 && count==0=>{
+                let size=usize::from(opt[1]);
+                if !matches!(size,10|18|26)||size>opt.len(){return None;}
+                for block in opt[2..size].chunks_exact(8){
+                    let lo=u32::from_be_bytes(block[..4].try_into().ok()?).wrapping_sub(ack);
+                    let hi=u32::from_be_bytes(block[4..].try_into().ok()?).wrapping_sub(ack);
+                    if lo==0 || lo>=hi || hi>=1u32<<31
+                        || ranges[..count].iter().any(|&(a,b)|lo<b && a<hi){return None;}
+                    ranges[count]=(lo,hi);count+=1;
+                }
+                opt=&opt[size..];
+            },
+            _=>return None,
+        }
+    }
+    (count!=0).then_some(AckSacks{addresses,tcp,ranges,count})
+}
+fn same_ack(a:&AckSacks<'_>,b:&AckSacks<'_>)->bool{
+    a.addresses==b.addresses && a.tcp[..12]==b.tcp[..12] && a.tcp[14..16]==b.tcp[14..16]
+}
+fn extending_sack_ack(old:&[u8],new:&[u8])->bool {
+    let (Some(a),Some(b))=(parse_ack_sacks(old),parse_ack_sacks(new))else{return false;};
+    if !same_ack(&a,&b)||a.count!=1||b.count!=1{return false;}
+    let (ol,oh)=a.ranges[0];let(nl,nh)=b.ranges[0];
+    nl<=ol && oh<=nh && (nl<ol||oh<nh)
+}
+fn checksum_words(bytes:&[u8])->u32{
+    let mut sum=0u32;let mut chunks=bytes.chunks_exact(2);
+    for b in chunks.by_ref(){sum+=u32::from(u16::from_be_bytes([b[0],b[1]]));}
+    if let Some(&b)=chunks.remainder().first(){sum+=u32::from(b)<<8;}
+    sum
+}
+fn checksum_finish(mut sum:u32)->u16{
+    while sum>>16!=0 {sum=(sum&0xffff)+(sum>>16);}
+    !(sum as u16)
+}
+
+/// Union at most the three SACK blocks representable by QTCP's normal
+/// decoder. Every prior receipt remains represented, newest reported block
+/// first. Stop instead of dropping a fourth disjoint interval. No extra
+/// timer, only the existing ingress batch. Recompute both wire checksums.
+#[derive(Clone,Copy)]
+struct SackUnion {
+    ip_len: usize,
+    ack: u32,
+    ranges: [(u32,u32);6],
+    count: usize,
+}
+fn union_sack_plan(old:&[u8],new:&[u8])->Option<SackUnion>{
+    let (a,b)=(parse_ack_sacks(old)?,parse_ack_sacks(new)?);
+    if !same_ack(&a,&b) || b.ranges[..b.count].iter().all(|&(l,r)|a.ranges[..a.count].iter().any(|&(x,y)|x<=l&&r<=y)){return None;}
+    let mut ranges=[(0u32,0u32);6];
+    let mut n=b.count;ranges[..n].copy_from_slice(&b.ranges[..n]);
+    // Append old ranges, merging touching and overlapping ranges. Preserve
+    // the earliest position of the merged intervals (latest packet first).
+    for &(l,r) in &a.ranges[..a.count]{
+        let mut lo=l;let mut hi=r;let mut first=None;let mut i=0;
+        while i<n {
+            let(x,y)=ranges[i];
+            if lo<=y && x<=hi{
+                lo=lo.min(x);hi=hi.max(y);
+                first=Some(first.map_or(i,|j:usize|j.min(i)));
+                ranges.copy_within(i+1..n,i);n-=1;i=0;
+            }else{i+=1;}
+        }
+        let at=first.unwrap_or(n);ranges.copy_within(at..n,at+1);ranges[at]=(lo,hi);n+=1;
+    }
+    if n>3{return None;}
+    let ip_len=new.len()-b.tcp.len();
+    let ack=u32::from_be_bytes(b.tcp[8..12].try_into().ok()?);
+    Some(SackUnion { ip_len, ack, ranges, count:n })
+}
+
+fn write_sack_union(out:&mut Vec<u8>, new:&[u8], plan:SackUnion) {
+    let SackUnion { ip_len, ack, ranges, count:n }=plan;
+    let tcp_len=24+8*n;
+    out.clear();
+    out.extend_from_slice(&new[..ip_len+20]);out.extend_from_slice(&[1,1,5,(2+8*n) as u8]);
+    for &(lo,hi) in &ranges[..n]{
+        out.extend_from_slice(&ack.wrapping_add(lo).to_be_bytes());out.extend_from_slice(&ack.wrapping_add(hi).to_be_bytes());
+    }
+    out[ip_len+12]=(tcp_len as u8/4)<<4;
+    out[ip_len+16..ip_len+18].fill(0);
+    let mut pseudo=6+tcp_len as u32;
+    if ip_len==20{
+        let total=out.len() as u16;out[2..4].copy_from_slice(&total.to_be_bytes());
+        out[10..12].fill(0);let check=checksum_finish(checksum_words(&out[..20]));
+        out[10..12].copy_from_slice(&check.to_be_bytes());pseudo+=checksum_words(&out[12..20]);
+    }else{
+        out[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());pseudo+=checksum_words(&out[8..40]);
+    }
+    let check=checksum_finish(pseudo+checksum_words(&out[ip_len..]));
+    out[ip_len+16..ip_len+18].copy_from_slice(&check.to_be_bytes());
+}
+
+fn union_sack_ack(old:&[u8],new:&[u8])->Option<Vec<u8>>{
+    let plan=union_sack_plan(old,new)?;
+    let mut out=Vec::with_capacity(plan.ip_len+24+8*plan.count);
+    write_sack_union(&mut out,new,plan);
+    Some(out)
+}
+
+/// Reuse the pending datagram allocation only after a complete valid
+/// union has been planned. Failure leaves the original bytes untouched.
+fn union_sack_ack_inplace(old:&mut Vec<u8>,new:&[u8])->bool{
+    let Some(plan)=union_sack_plan(old,new) else { return false; };
+    write_sack_union(old,new,plan);
+    true
+}
+
 impl LinuxTcpTx {
     // false means the kernel has not accepted this packet yet. The caller
     // must retain it, and must not issue newer packets ahead of it.
@@ -293,6 +495,20 @@ impl LinuxTcpTx {
     }
 
     fn try_send_one(&mut self, fd: RawFd, bytes: &[u8], due: Option<u64>) -> bool {
+        #[cfg(feature = "segmentation-offload")]
+        if let Some(native)=self.native_gso.as_ref().filter(|n|n.eligible(bytes,due)) {
+            self.stats.single_calls+=1;
+            if native.send_plain_batch::<1>(core::iter::once(bytes),1)==Ok(1) {
+                self.stats.accepted_segments+=1;
+                self.stats.native_plain_segments+=1;
+                #[cfg(feature = "repair-fec-experiment")]
+                crate::rx_trace::event('S',0,1,0);
+                return true;
+            }
+            // No accepted datagram; the established raw route remains the
+            // fallback. Never retry a kernel-accepted prefix.
+            self.stats.native_plain_fallbacks+=1;
+        }
         let destination = if self.unconnected {
             let Some(destination) = packet_destination(bytes) else {
                 self.stats.invalid_trains += 1;
@@ -317,6 +533,8 @@ impl LinuxTcpTx {
             } else { unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) } };
             if n == bytes.len() as isize {
                 self.stats.accepted_segments += 1;
+                #[cfg(feature = "repair-fec-experiment")]
+                crate::rx_trace::event('S', 0, 1, 0);
                 self.stats.timed_segments += u64::from(due.is_some());
                 return true;
             }
@@ -327,9 +545,51 @@ impl LinuxTcpTx {
         }
     }
 
+    // Retain only a small stash of already-accepted datagram buffers;
+    // this is not a packet/drop limit or a new TX queue.
+    const SMALL_DATAGRAM: usize = 88; // IPv6 + TCP + three SACK blocks
     fn defer(&mut self, bytes: &[u8], due: Option<u64>) {
-        self.pending.push_back((bytes.to_vec(),due));
+        let owned=if self.small_deferred_pool && due.is_none() && bytes.len()<=Self::SMALL_DATAGRAM {
+            match self.recycled_small.pop() {
+                Some(mut buf)=>{
+                    buf.clear();
+                    buf.extend_from_slice(bytes);
+                    self.stats.small_deferred_reused+=1;
+                    buf
+                }
+                None=>Vec::from(bytes),
+            }
+        }else{Vec::from(bytes)};
+        self.pending.push_back((owned,due));
         self.stats.deferred_segments += 1;
+    }
+
+    fn recycle_deferred(&mut self, mut bytes:Vec<u8>, due:Option<u64>) {
+        if self.small_deferred_pool && due.is_none() && bytes.capacity()<=128
+            && self.recycled_small.len()<TX_BATCH*2 {
+            bytes.clear();
+            self.recycled_small.push(bytes);
+        }
+    }
+
+    fn stage_ingress_ack(&mut self,bytes:&[u8]) {
+        if let Some((last,None))=self.pending.back_mut(){
+            if self.ingress_sack_union {
+                if self.ingress_sack_inplace {
+                    if union_sack_ack_inplace(last,bytes) {
+                        self.stats.ingress_sack_inplace+=1;
+                        self.stats.ingress_sack_superseded+=1;
+                        return;
+                    }
+                } else if let Some(merged)=union_sack_ack(last,bytes){
+                    *last=merged;self.stats.ingress_sack_superseded+=1;return;
+                }
+            }
+            if self.ingress_sack_coalesce && extending_sack_ack(last,bytes){
+                last.clear();last.extend_from_slice(bytes);self.stats.ingress_sack_superseded+=1;return;
+            }
+        }
+        self.defer(bytes,None);
     }
 
     fn send_one(&mut self, fd: RawFd, bytes: &[u8]) {
@@ -368,6 +628,32 @@ impl LinuxTcpTx {
             // syscall per segment. Keep order and retain any unaccepted suffix.
             if self.pending.len() > 1 {
                 let count = self.pending.len().min(TX_BATCH);
+                #[cfg(feature = "segmentation-offload")]
+                if let Some(native)=self.native_gso.as_ref() {
+                    let prefix=self.pending.iter().take(count).take_while(|(b,due)|native.eligible(b,*due)).count();
+                    if prefix>=2 {
+                        self.stats.batch_calls+=1;
+                        self.stats.deferred_batch_calls+=1;
+                        match native.send_plain_batch::<TX_BATCH>(self.pending.iter().map(|(b,_)|b.as_slice()),prefix) {
+                            Ok(n) if n!=0=>{
+                                self.stats.accepted_segments+=n as u64;
+                                self.stats.deferred_sent+=n as u64;
+                                self.stats.native_plain_segments+=n as u64;
+                                self.stats.native_plain_batches+=1;
+                                self.stats.partial_batches+=u64::from(n<prefix);
+                                #[cfg(feature = "repair-fec-experiment")]
+                                crate::rx_trace::event('S',0,n,self.pending.len());
+                                for _ in 0..n {
+                                    let (bytes,due)=self.pending.pop_front().unwrap();
+                                    self.recycle_deferred(bytes,due);
+                                }
+                                if n<prefix{return false;}
+                                continue;
+                            }
+                            _=>{self.stats.native_plain_fallbacks+=1;}
+                        }
+                    }
+                }
                 let mut iov: [libc::iovec; TX_BATCH] = unsafe { core::mem::zeroed() };
                 let mut msgs: [libc::mmsghdr; TX_BATCH] = unsafe { core::mem::zeroed() };
                 let mut controls = [TxtimeControl([0;32]); TX_BATCH];
@@ -390,9 +676,12 @@ impl LinuxTcpTx {
                 match self.send_batch(fd, &mut msgs[..count]) {
                     Ok(n) if n != 0 => {
                         self.stats.deferred_sent += n as u64;
+                        #[cfg(feature = "repair-fec-experiment")]
+                        crate::rx_trace::event('S', 0, n, self.pending.len());
                         for _ in 0..n {
-                            let (_, due) = self.pending.pop_front().unwrap();
+                            let (bytes, due) = self.pending.pop_front().unwrap();
                             self.stats.timed_segments += u64::from(due.is_some());
+                            self.recycle_deferred(bytes,due);
                         }
                         if n < count { return false; }
                         continue;
@@ -411,6 +700,7 @@ impl LinuxTcpTx {
                 return false;
             }
             self.stats.deferred_sent += self.stats.accepted_segments - accepted;
+            self.recycle_deferred(bytes,due);
         }
         true
     }
@@ -576,56 +866,123 @@ fn attach_destination(msg: &mut libc::msghdr, destination: &RawAddress) {
 // Nonblocking batched ingress. Each slot can hold a full GRO record;
 // bounds are a per-syscall batch size, not a byte-rate or receive-window cap.
 const RX_BATCH: usize = 32;
+const RX_BATCH_MAX: usize = 128;
 struct RxBatch {
+    slots: usize,
+    calls: u64,
+    received: u64,
+    full: u64,
     records: Vec<u8>,
-    lengths: [usize; RX_BATCH],
+    lengths: [usize; RX_BATCH_MAX],
     next: usize,
     count: usize,
+    #[cfg(feature = "repair-fec-experiment")]
+    timestamp_sample: bool,
+    #[cfg(feature = "repair-fec-experiment")]
+    timestamp_controls: Option<Box<[[usize;8]]>>,
+    #[cfg(feature = "repair-fec-experiment")]
+    timestamps: [Option<u64>;RX_BATCH_MAX],
 }
 impl RxBatch {
     fn new() -> Self {
+        let slots=match std::env::var("QTCP_LAB_RX_BATCH_SLOTS").as_deref() {
+            Ok("64")=>64, Ok("128")=>128, _=>RX_BATCH,
+        };
+        Self::with_slots(slots)
+    }
+    fn with_slots(slots:usize)->Self {
+        assert!(matches!(slots,32|64|128));
         Self {
-            records: vec![0; RX_BATCH * RECORD_LEN],
-            lengths: [0; RX_BATCH],
+            slots,calls:0,received:0,full:0,
+            records: vec![0; slots * RECORD_LEN],
+            lengths: [0; RX_BATCH_MAX],
             next: 0,
             count: 0,
+            #[cfg(feature = "repair-fec-experiment")]
+            timestamp_sample: std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1"),
+            #[cfg(feature = "repair-fec-experiment")]
+            timestamp_controls: (std::env::var("QTCP_LAB_PACKET_RX_EXACT").as_deref()==Ok("1"))
+                .then(||vec![[0usize;8];slots].into_boxed_slice()),
+            #[cfg(feature = "repair-fec-experiment")]
+            timestamps: [None;RX_BATCH_MAX],
         }
+    }
+    #[cfg(feature = "repair-fec-experiment")]
+    fn last_timestamp(&self)->Option<u64> {
+        self.timestamp_controls.as_ref()?;
+        self.next.checked_sub(1).and_then(|i|self.timestamps.get(i).copied().flatten())
+    }
+    fn refill<const N:usize>(&mut self,fd:RawFd)->Option<()> {
+        debug_assert_eq!(self.slots,N);
+        let mut iov: [libc::iovec; N] = unsafe { core::mem::zeroed() };
+        let mut msgs: [libc::mmsghdr; N] = unsafe { core::mem::zeroed() };
+        for (i, slot) in self.records.chunks_exact_mut(RECORD_LEN).enumerate() {
+            iov[i] = libc::iovec {
+                iov_base: slot.as_mut_ptr().cast(),
+                iov_len: slot.len(),
+            };
+            msgs[i].msg_hdr.msg_iov = &mut iov[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        // Only the first record needs an ancillary timestamp to sample
+        // FIFO residence. No control buffer or logging in normal mode.
+        #[cfg(feature = "repair-fec-experiment")]
+        let mut timestamp_control=[0usize; 8];
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(controls)=self.timestamp_controls.as_mut() {
+            for (msg,control) in msgs.iter_mut().zip(controls.iter_mut()) {
+                msg.msg_hdr.msg_control=control.as_mut_ptr().cast();
+                msg.msg_hdr.msg_controllen=core::mem::size_of_val(control) as _;
+            }
+        } else if self.timestamp_sample {
+            msgs[0].msg_hdr.msg_control=timestamp_control.as_mut_ptr().cast();
+            msgs[0].msg_hdr.msg_controllen=core::mem::size_of_val(&timestamp_control) as _;
+        }
+        // Never wait to fill a batch; one ready packet is sufficient.
+        let n = loop {
+            let n = unsafe {
+                libc::recvmmsg(
+                    fd, msgs.as_mut_ptr(), N as _,
+                    libc::MSG_DONTWAIT as _, core::ptr::null_mut(),
+                )
+            };
+            if n > 0 {
+                break n as usize;
+            }
+            if n == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return None;
+            }
+        };
+        #[cfg(feature = "repair-fec-experiment")]
+        if self.timestamp_sample {
+            if let Some(age)=packet_queue_age_us(&msgs[0].msg_hdr) {
+                if age>=1000 {crate::rx_trace::phase_event('U',0,age,n);}
+            }
+        }
+        #[cfg(feature = "repair-fec-experiment")]
+        if self.timestamp_controls.is_some() {
+            for (slot,msg) in self.timestamps.iter_mut().zip(&msgs[..n]) {
+                *slot=packet_arrival_ns(&msg.msg_hdr);
+            }
+        }
+        self.calls+=1; self.received+=n as u64; self.full+=u64::from(n==N);
+        self.next = 0;
+        self.count = n;
+        for (len, msg) in self.lengths.iter_mut().zip(&msgs[..n]) {
+            *len = if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                0
+            } else {
+                msg.msg_len as usize
+            };
+        }
+        Some(())
     }
     fn advance(&mut self, fd: RawFd) -> Option<(usize, usize)> {
         if self.next == self.count {
-            let mut iov: [libc::iovec; RX_BATCH] = unsafe { core::mem::zeroed() };
-            let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { core::mem::zeroed() };
-            for (i, slot) in self.records.chunks_exact_mut(RECORD_LEN).enumerate() {
-                iov[i] = libc::iovec {
-                    iov_base: slot.as_mut_ptr().cast(),
-                    iov_len: slot.len(),
-                };
-                msgs[i].msg_hdr.msg_iov = &mut iov[i];
-                msgs[i].msg_hdr.msg_iovlen = 1;
-            }
-            // Never wait to fill a batch; one ready packet is sufficient.
-            let n = loop {
-                let n = unsafe {
-                    libc::recvmmsg(
-                        fd, msgs.as_mut_ptr(), RX_BATCH as _,
-                        libc::MSG_DONTWAIT as _, core::ptr::null_mut(),
-                    )
-                };
-                if n > 0 {
-                    break n as usize;
-                }
-                if n == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    return None;
-                }
-            };
-            self.next = 0;
-            self.count = n;
-            for (len, msg) in self.lengths.iter_mut().zip(&msgs[..n]) {
-                *len = if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
-                    0
-                } else {
-                    msg.msg_len as usize
-                };
+            match self.slots {
+                64=>self.refill::<64>(fd)?,
+                128=>self.refill::<128>(fd)?,
+                _=>self.refill::<RX_BATCH>(fd)?,
             }
         }
         let i = self.next;
@@ -633,6 +990,32 @@ impl RxBatch {
         let start = i * RECORD_LEN;
         Some((start, self.lengths[i]))
     }
+}
+
+/// Linux kernel RX timestamp, same realtime clock as the lab journal.
+/// The kernel populates a bounded ancillary buffer; reject missing,
+/// truncated or malformed control messages rather than inventing an age.
+#[cfg(feature = "repair-fec-experiment")]
+fn packet_queue_age_us(msg:&libc::msghdr)->Option<usize> {
+    let arrived=std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(packet_arrival_ns(msg)?))?;
+    usize::try_from(std::time::SystemTime::now().duration_since(arrived).ok()?.as_micros()).ok()
+}
+#[cfg(feature = "repair-fec-experiment")]
+fn packet_arrival_ns(msg:&libc::msghdr)->Option<u64> {
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {return None;}
+    let mut cmsg=unsafe{libc::CMSG_FIRSTHDR(msg)};
+    while !cmsg.is_null() {
+        let header=unsafe{&*cmsg};
+        if header.cmsg_level==libc::SOL_SOCKET && header.cmsg_type==libc::SCM_TIMESTAMPNS
+            && (header.cmsg_len as usize) >= unsafe{libc::CMSG_LEN(core::mem::size_of::<libc::timespec>() as u32)} as usize
+        {
+            let ts=unsafe{libc::CMSG_DATA(cmsg).cast::<libc::timespec>().read_unaligned()};
+            if ts.tv_sec<0 || !(0..1_000_000_000).contains(&ts.tv_nsec){return None;}
+            return (ts.tv_sec as u64).checked_mul(1_000_000_000)?.checked_add(ts.tv_nsec as u64);
+        }
+        cmsg=unsafe{libc::CMSG_NXTHDR(msg,cmsg)};
+    }
+    None
 }
 
 // The wildcard backend never accepts a transit packet merely because its
@@ -840,6 +1223,11 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         Ok(Self {
             fd,
             tx: LinuxTcpTx {
+                ingress_ack_span_recv: std::env::var("QTCP_LAB_ACK_SPAN_RECV_BATCH").as_deref()==Ok("1"),
+                ingress_sack_coalesce: std::env::var("QTCP_LAB_INGRESS_SACK_COALESCE").as_deref()==Ok("1"),
+                ingress_sack_union: std::env::var("QTCP_LAB_INGRESS_SACK_UNION").as_deref()==Ok("1"),
+                ingress_sack_inplace: std::env::var("QTCP_LAB_SACK_INPLACE").as_deref()==Ok("1"),
+                small_deferred_pool: std::env::var("QTCP_LAB_SMALL_DEFER_POOL").as_deref()==Ok("1"),
                 unconnected: peer.is_none(),
                 stats: LinuxTcpTxStats {
                     software_batching: cfg!(all(
@@ -927,7 +1315,12 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         }
         let rx = self.rx.as_ref().ok_or_else(|| io::Error::new(
             io::ErrorKind::InvalidInput, "native link GSO requires the scoped Ethernet receive backend"))?;
-        let native = NativeGso::new(interface, source, next_hop)?;
+        let mut native = NativeGso::new(interface, source, next_hop)?;
+        if std::env::var("QTCP_LAB_NATIVE_PLAIN").as_deref()==Ok("1")
+            && let (IpAddr::V4(local),Some(IpAddr::V4(peer)))=(self.local,self.peer)
+        {
+            native.plain_pair=Some((local.octets(),peer.octets()));
+        }
         let mut bound: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
         let mut len = core::mem::size_of_val(&bound) as libc::socklen_t;
         if unsafe { libc::getsockname(rx.as_raw_fd(), (&mut bound as *mut libc::sockaddr_ll).cast(), &mut len) } != 0 {
@@ -1002,6 +1395,10 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             decoded_segments: self.rx_segments,
             coalesced_records: self.rx_coalesced,
             rejected_records: self.rx_rejected,
+            batch_calls: self.rx_batch.calls,
+            batch_records: self.rx_batch.received,
+            full_batches: self.rx_batch.full,
+            batch_slots: self.rx_batch.slots,
         }
     }
 
@@ -1021,6 +1418,10 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         if unsafe { libc::getsockopt(fd, libc::SOL_PACKET, libc::PACKET_STATISTICS,
             stats.as_mut_ptr().cast(), &mut len) } != 0 {
             return Err(io::Error::last_os_error());
+        }
+        #[cfg(feature = "repair-fec-experiment")]
+        if crate::rx_trace::phases_enabled() {
+            crate::rx_trace::phase_event('D', 0, stats[0] as usize, stats[1] as usize);
         }
         self.rx_queue_stats.buffer_bytes = buffer.max(0) as usize;
         self.rx_queue_stats.packets += u64::from(stats[0]);
@@ -1092,15 +1493,29 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         // Linux charges skb overhead against this ceiling; it does not reserve
         // the full buffer's memory at socket creation.
         const RX_QUEUE_REQUEST: i32 = 32 * 1024 * 1024;
-        set(libc::SOL_SOCKET, libc::SO_RCVBUF, RX_QUEUE_REQUEST)?;
+        let request=RX_QUEUE_REQUEST;
+        #[cfg(feature = "repair-fec-experiment")]
+        let request=match std::env::var("QTCP_LAB_PACKET_RX_QUEUE_MIB") {
+            Ok(v)=>v.parse::<i32>().ok().filter(|&m|m>0)
+                .and_then(|m|m.checked_mul(512*1024))
+                .filter(|&n|n<=i32::MAX/2)
+                .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"invalid lab RX queue MiB"))?,
+            Err(_)=>request,
+        };
+        #[cfg(feature = "repair-fec-experiment")]
+        if std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1")
+            || std::env::var("QTCP_LAB_PACKET_RX_EXACT").as_deref()==Ok("1") {
+            set(libc::SOL_SOCKET,libc::SO_TIMESTAMPNS,1)?;
+        }
+        set(libc::SOL_SOCKET, libc::SO_RCVBUF, request)?;
         // SO_RCVBUF may silently clamp at the system limit. If the process
         // already holds CAP_NET_ADMIN, use the per-socket override. CAP_NET_RAW
         // alone still works, with the actual queue size visible via telemetry.
         let mut actual = 0i32;
         let mut len = core::mem::size_of::<i32>() as libc::socklen_t;
         if unsafe { libc::getsockopt(raw, libc::SOL_SOCKET, libc::SO_RCVBUF,
-            (&mut actual as *mut i32).cast(), &mut len) } == 0 && actual < RX_QUEUE_REQUEST * 2 {
-            let _ = set(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, RX_QUEUE_REQUEST);
+            (&mut actual as *mut i32).cast(), &mut len) } == 0 && actual < request * 2 {
+            let _ = set(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, request);
         }
         // This filter sees Ethernet bytes before Linux prepends the virtio metadata.
         // Filter the two configured IPs and the exact direction/port in the kernel.
@@ -1204,7 +1619,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
 
 }
 #[doc(hidden)]
-pub struct Inbound<'a>(&'a [u8], bool);
+pub struct Inbound<'a>(&'a [u8], bool, #[cfg(feature = "repair-fec-experiment")] Option<u64>);
 #[doc(hidden)]
 pub struct Outbound<'a, const MTU: usize> {
     fd: RawFd,
@@ -1232,6 +1647,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
 impl RxToken for Inbound<'_> {
     fn tcp_checksum_prevalidated(&self) -> bool { self.1 }
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        #[cfg(feature = "repair-fec-experiment")]
+        let _arrival=crate::rx_trace::PacketArrivalGuard::new(self.2);
         f(self.0)
     }
 }
@@ -1255,6 +1672,8 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
         }
         let mut bytes = [0; MTU];
         let result = f(&mut bytes[..len]);
+        #[cfg(feature = "repair-fec-experiment")]
+        crate::rx_trace::event('T', 0, len, 0);
         #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp"))]
         if self.tx.stats.software_batching {
             if bytes[0] >> 4 == 6 {
@@ -1284,9 +1703,10 @@ impl<const MTU: usize> TxToken for Outbound<'_, MTU> {
         let due = None;
         if self.ingress && self.tx.ingress_ack_batch && due.is_none()
             && ingress_pure_ack(&bytes[..len]) {
-            // Keep every ACK distinct and ordered. No waiting to fill:
-            // flush before another receive syscall or in poll_tx.
-            self.tx.defer(&bytes[..len],None);
+            // No waiting to fill: flush before another receive syscall or
+            // in poll_tx. The opt-in receiver may supersede strictly covered
+            // consecutive SACK reports rather than add another datagram.
+            self.tx.stage_ingress_ack(&bytes[..len]);
             if self.tx.pending.len() >= TX_BATCH {
                 self.tx.flush_pending(self.fd);
             }
@@ -1327,7 +1747,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
             ) {
                 self.rx_segments += 1;
                 return Some((
-                    Inbound(&self.rx_segment[14..end], true),
+                    Inbound(&self.rx_segment[14..end], true, #[cfg(feature = "repair-fec-experiment")] None),
                     Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
                 ));
             }
@@ -1343,11 +1763,20 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                 return None;
             }
             inspected += 1;
-            // Do not wait for new RX work while an already generated ACK is queued.
-            if self.tx.ingress_ack_batch && self.rx_batch.next == self.rx_batch.count {
+            // Experiment: span consecutive immediately-ready recvmmsg batches
+            // within the *same* caller-owned ACK scope. No extra wait, timer,
+            // or packet limit: flush at TX_BATCH, control traffic, empty RX,
+            // or scope end (cooperative poll yields).
+            if self.tx.ingress_ack_batch && !self.tx.ingress_ack_span_recv
+                && self.rx_batch.next == self.rx_batch.count {
                 self.tx.flush_pending(self.fd.as_raw_fd());
             }
-            let (start, n) = self.rx_batch.advance(fd)?;
+            let Some((start,n))=self.rx_batch.advance(fd) else {
+                if self.tx.ingress_ack_batch && self.tx.ingress_ack_span_recv {
+                    self.tx.flush_pending(self.fd.as_raw_fd());
+                }
+                return None;
+            };
             let record = &mut self.rx_batch.records[start..start + n];
             if self.rx.is_none() {
                 if Self::accepts(self.local, self.peer, self.ports, record) && (!self.local.is_unspecified() || packet_tuple(record).is_some_and(|(_,dst,_)| self.local_addresses.contains(&dst))) {
@@ -1381,7 +1810,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
                     // segment has been consumed. No per-segment heap buffer.
                     self.rx_gro_cursor = Some((split, start + VNET_LEN, n - VNET_LEN));
                     return Some((
-                        Inbound(&self.rx_segment[14..end], true),
+                        Inbound(&self.rx_segment[14..end], true, #[cfg(feature = "repair-fec-experiment")] None),
                         Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
                     ));
                 }
@@ -1396,7 +1825,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
         // The RX token borrows the slot until protocol processing finishes.
         // The TX token borrows only the disjoint transmit state.
         Some((
-            Inbound(&self.rx_batch.records[offset..offset + len], checksum_prevalidated),
+            Inbound(&self.rx_batch.records[offset..offset + len], checksum_prevalidated, #[cfg(feature = "repair-fec-experiment")] self.rx_batch.last_timestamp()),
             Self::outbound_for(self.fd.as_raw_fd(), &mut self.tx, true),
         ))
     }
@@ -1406,6 +1835,12 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
     }
     fn poll_tx(&mut self) -> bool {
         self.tx.flush_pending(self.fd.as_raw_fd())
+    }
+    fn poll_rx_ready(&self) -> bool {
+        if self.rx_buffered() { return true; }
+        let mut fd = libc::pollfd { fd: self.rx_fd(), events: libc::POLLIN, revents: 0 };
+        // Non-consuming probe only; errors never disable regular ingress.
+        (unsafe { libc::poll(&mut fd, 1, 0) > 0 }) && fd.revents & libc::POLLIN != 0
     }
     fn poll_clock(&self) -> Option<fn() -> Instant> {
         Some(|| Instant::from(std::time::Instant::now()))
@@ -1527,6 +1962,122 @@ mod tx_tests {
     }
 
     #[test]
+    fn sack_coalescing_only_replaces_strictly_superseded_receipts() {
+        fn ack(cum:u32,lo:u32,hi:u32)->Vec<u8>{
+            let mut v=pure_v4_ack(cum,0x10).to_vec();
+            v.extend_from_slice(&[1,1,5,10]);
+            v.extend_from_slice(&lo.to_be_bytes());v.extend_from_slice(&hi.to_be_bytes());
+            v[2..4].copy_from_slice(&52u16.to_be_bytes());v[32]=0x80;
+            v[34..36].copy_from_slice(&100u16.to_be_bytes());v
+        }
+        for cum in [100,u32::MAX-100]{
+            let s=|lo:u32,hi:u32|ack(cum,cum.wrapping_add(lo),cum.wrapping_add(hi));
+            let x=s(20,40);let y=s(20,60);
+            assert!(extending_sack_ack(&x,&y));assert!(extending_sack_ack(&x,&s(10,40)));
+            assert!(!extending_sack_ack(&y,&x));assert!(!extending_sack_ack(&x,&x));
+            assert!(!extending_sack_ack(&x,&s(50,60)));assert!(!extending_sack_ack(&x,&s(0,60)));
+            assert!(!extending_sack_ack(&x,&ack(cum,cum.wrapping_sub(5),cum.wrapping_add(60))));
+            let mut changed=y.clone();changed[35]+=1;assert!(!extending_sack_ack(&x,&changed));
+            let mut changed=y.clone();changed[23]+=1;assert!(!extending_sack_ack(&x,&changed));
+            let mut changed=y.clone();changed[40]=8;assert!(!extending_sack_ack(&x,&changed));
+            let mut tx=LinuxTcpTx{ingress_sack_coalesce:true,..Default::default()};
+            tx.stage_ingress_ack(&x);tx.stage_ingress_ack(&y);
+            assert_eq!(tx.pending.len(),1);assert_eq!(tx.pending[0].0,y);
+            assert_eq!(tx.stats.ingress_sack_superseded,1);
+            tx.stage_ingress_ack(&s(70,80));assert_eq!(tx.pending.len(),2);
+            let mut u=LinuxTcpTx{ingress_sack_union:true,..Default::default()};
+            u.stage_ingress_ack(&s(20,40));u.stage_ingress_ack(&s(60,80));
+            u.stage_ingress_ack(&s(100,120));assert_eq!(u.pending.len(),1);
+            let p=&u.pending[0].0;let sacks=parse_ack_sacks(p).unwrap();
+            assert_eq!(sacks.ranges,[(100,120),(60,80),(20,40)]);
+            assert_eq!(checksum_finish(checksum_words(&p[..20])),0);
+            assert_eq!(checksum_finish(6+(p.len()-20)as u32+checksum_words(&p[12..20])+checksum_words(&p[20..])),0);
+            u.stage_ingress_ack(&s(140,160));assert_eq!(u.pending.len(),2);
+            // Bridging two disjoint ranges preserves the union in one block.
+            let both=union_sack_ack(&s(20,40),&s(60,80)).unwrap();
+            let merged=union_sack_ack(&both,&s(40,60)).unwrap();
+            let a=parse_ack_sacks(&merged).unwrap();assert_eq!(a.count,1);assert_eq!(a.ranges[0],(20,80));
+            assert!(union_sack_ack(&merged,&s(25,30)).is_none());
+        }
+    }
+
+    #[test]
+    fn small_deferred_pool_reuses_only_accepted_buffers() {
+        let mut tx=LinuxTcpTx{small_deferred_pool:true,..Default::default()};
+        let a=pure_v4_ack(10,0x10);
+        tx.defer(&a,None);
+        let (bytes,due)=tx.pending.pop_front().unwrap();
+        let ptr=bytes.as_ptr();
+        tx.recycle_deferred(bytes,due);
+        let b=pure_v4_ack(20,0x10);
+        tx.defer(&b,None);
+        assert_eq!(tx.pending[0].0,b);
+        assert_eq!(tx.pending[0].0.as_ptr(),ptr);
+        assert_eq!(tx.stats.small_deferred_reused,1);
+        assert!(tx.recycled_small.is_empty());
+        tx.recycle_deferred(vec![0;1400],None);
+        tx.recycle_deferred(vec![0;40],Some(1));
+        assert!(tx.recycled_small.is_empty());
+    }
+
+    #[test]
+    fn sack_union_matches_byte_receipt_oracle_and_ipv6_checksum() {
+        fn runs(mask:u8)->Vec<(u32,u32)>{
+            let mut out=Vec::new();let mut i=0u32;
+            while i<8 {
+                if mask&(1<<i)==0 {i+=1;continue;}
+                let lo=i;i+=1;
+                while i<8 && mask&(1<<i)!=0{i+=1;}
+                out.push((lo+1,i+1));
+            }
+            out
+        }
+        fn packet(mask:u8,cum:u32,v6:bool)->Vec<u8>{
+            let r=runs(mask);assert!(!r.is_empty()&&r.len()<=3);
+            let mut p=if v6{
+                let mut p=vec![0u8;60];p[0]=0x60;p[6]=6;p[8]=0x20;p[24]=0x30;
+                p[48..52].copy_from_slice(&cum.to_be_bytes());p[53]=0x10;p
+            }else{pure_v4_ack(cum,0x10).to_vec()};
+            let ip=if v6{40}else{20};let tcp=24+8*r.len();
+            p[ip+12]=((tcp/4)as u8)<<4;p[ip+14..ip+16].copy_from_slice(&100u16.to_be_bytes());
+            p.extend_from_slice(&[1,1,5,(2+8*r.len())as u8]);
+            for (a,b) in r{p.extend_from_slice(&cum.wrapping_add(a).to_be_bytes());p.extend_from_slice(&cum.wrapping_add(b).to_be_bytes());}
+            if v6 {p[4..6].copy_from_slice(&(tcp as u16).to_be_bytes());}
+            else {p[2..4].copy_from_slice(&((ip+tcp)as u16).to_be_bytes());}
+            p
+        }
+        for v6 in [false,true]{
+            let cum=u32::MAX-3;
+            for old in 1u8..=255 {
+                if runs(old).len()>3{continue;}
+                let a=packet(old,cum,v6);
+                for new in 1u8..=255 {
+                    if runs(new).len()>3{continue;}
+                    let b=packet(new,cum,v6);
+                    let result=union_sack_ack(&a,&b);
+                    let mut in_place=Vec::with_capacity(88);
+                    in_place.extend_from_slice(&a);
+                    let ptr=in_place.as_ptr();
+                    assert_eq!(union_sack_ack_inplace(&mut in_place,&b),result.is_some());
+                    assert_eq!(in_place.as_ptr(),ptr);
+                    assert_eq!(&in_place,result.as_ref().unwrap_or(&a));
+                    let union=old|new;let expected=union!=old && runs(union).len()<=3;
+                    assert_eq!(result.is_some(),expected,"old={old:#x} new={new:#x}");
+                    let Some(p)=result else{continue;};
+                    let r=parse_ack_sacks(&p).unwrap();
+                    let mut observed=0u8;
+                    for &(l,h) in &r.ranges[..r.count]{for i in l..h{observed|=1<<(i-1);}}
+                    assert_eq!(observed,union);
+                    let ip=if v6{40}else{20};
+                    let addresses=if v6{&p[8..40]}else{&p[12..20]};
+                    assert_eq!(checksum_finish(6+(p.len()-ip)as u32+checksum_words(addresses)+checksum_words(&p[ip..])),0);
+                    if !v6 {assert_eq!(checksum_finish(checksum_words(&p[..20])),0);}
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scoped_ingress_ack_batch_preserves_datagrams_order_and_control_priority() {
         let mut pair=[-1;2];
         assert_eq!(unsafe{libc::socketpair(libc::AF_UNIX,libc::SOCK_DGRAM|libc::SOCK_NONBLOCK,0,pair.as_mut_ptr())},0);
@@ -1576,13 +2127,87 @@ mod tx_tests {
         dev.end_ingress_ack_syscall_batch();
         assert!(!dev.tx.ingress_ack_batch);
         assert_eq!(dev.tx.stats.dropped_segments,0);
+
+        // Exercise two distinct nonblocking receive syscalls. A waiting
+        // ACK stays in the current scope while work is ready, then flushes
+        // immediately when no further incoming packet is ready.
+        dev.tx.ingress_ack_span_recv=true;
+        dev.begin_ingress_ack_syscall_batch();
+        let mut incoming=pure_v4_ack(8,0x10);
+        incoming[12..20].copy_from_slice(&[192,0,2,2,192,0,2,1]);
+        incoming[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        incoming[22..24].copy_from_slice(&443u16.to_be_bytes());
+        for n in [6,7] {
+            let ack=pure_v4_ack(n,0x10);
+            LinuxTcpDevice::<1500>::outbound_for(fd,&mut dev.tx,true).consume(40,|b|b.copy_from_slice(&ack));
+            assert_eq!(unsafe{libc::send(dst.as_raw_fd(),incoming.as_ptr().cast(),incoming.len(),0)},40);
+            assert!(dev.receive(Instant::ZERO).is_some());
+            assert_eq!(dev.tx.pending.len(),(n-5) as usize);
+        }
+        assert!(dev.receive(Instant::ZERO).is_none());
+        assert!(dev.tx.pending.is_empty());
+        for expected in [6,7] {
+            assert_eq!(unsafe{libc::recv(dst.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len(),0)},40);
+            assert_eq!(&buf[..40],&pure_v4_ack(expected,0x10));
+        }
+        dev.end_ingress_ack_syscall_batch();
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn timestamp_sample_parses_realtime_ancillary_and_rejects_truncation() {
+        // Construct a kernel-format control message. A loopback UDP timestamp
+        // may be synthesized at recvmsg rather than send, so deterministic
+        // parser coverage must not assume loopback queue residence semantics.
+        let mut control=[0usize;8];
+        let mut msg:libc::msghdr=unsafe{core::mem::zeroed()};
+        msg.msg_control=control.as_mut_ptr().cast();msg.msg_controllen=core::mem::size_of_val(&control) as _;
+        let size=core::mem::size_of::<libc::timespec>() as u32;
+        let header=unsafe{libc::CMSG_FIRSTHDR(&msg)};
+        assert!(!header.is_null());
+        let arrived=std::time::SystemTime::now().checked_sub(std::time::Duration::from_millis(10)).unwrap()
+            .duration_since(std::time::UNIX_EPOCH).unwrap();
+        let ts=libc::timespec{tv_sec:arrived.as_secs() as _,tv_nsec:arrived.subsec_nanos() as _};
+        unsafe {
+            (*header).cmsg_level=libc::SOL_SOCKET;
+            (*header).cmsg_type=libc::SCM_TIMESTAMPNS;
+            (*header).cmsg_len=libc::CMSG_LEN(size) as _;
+            libc::CMSG_DATA(header).cast::<libc::timespec>().write_unaligned(ts);
+            msg.msg_controllen=libc::CMSG_SPACE(size) as _;
+        }
+        assert_eq!(packet_arrival_ns(&msg),Some(arrived.as_nanos() as u64));
+        assert!(packet_queue_age_us(&msg).is_some_and(|us|us>=5000));
+        msg.msg_flags|=libc::MSG_CTRUNC;
+        assert!(packet_queue_age_us(&msg).is_none());
+        assert!(packet_arrival_ns(&msg).is_none());
+    }
+    #[test]
+    fn expanded_receive_batches_preserve_order_and_do_not_wait() {
+        for slots in [32,64,128] {
+            let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut batch=RxBatch::with_slots(slots);
+            let target=rx.local_addr().unwrap();
+            for i in 0..slots+3 {
+                tx.send_to(&(i as u16).to_be_bytes(),target).unwrap();
+            }
+            for i in 0..slots+3 {
+                let (start,len)=batch.advance(rx.as_raw_fd()).unwrap();
+                assert_eq!(&batch.records[start..start+len],&(i as u16).to_be_bytes());
+            }
+            assert!(batch.advance(rx.as_raw_fd()).is_none());
+            assert_eq!((batch.calls,batch.received,batch.full),(2,(slots+3)as u64,1));
+            tx.send_to(b"ready",target).unwrap();
+            let(start,len)=batch.advance(rx.as_raw_fd()).unwrap();
+            assert_eq!(&batch.records[start..start+len],b"ready");
+        }
     }
 
     #[test]
     fn receive_batch_preserves_datagram_order_without_waiting_to_fill() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut batch = RxBatch::new();
+        let mut batch = RxBatch::with_slots(RX_BATCH);
         for i in 0..(RX_BATCH + 3) {
             tx.send_to(&[i as u8], rx.local_addr().unwrap()).unwrap();
         }
@@ -1772,6 +2397,22 @@ mod tx_tests {
         assert_eq!(tx.stats.deferred_batch_calls, 2);
         assert_eq!(tx.stats.dropped_segments, 0);
         assert!(tx.pending.is_empty());
+    }
+
+    #[test]
+    fn native_plain_selection_is_scoped_to_pair_and_non_control_datagrams() {
+        let pair=([192,0,2,1],[192,0,2,2]);
+        let ack=pure_v4_ack(1,0x10);
+        assert!(NativeGso::plain_eligible(&ack,pair));
+        assert!(!NativeGso::plain_eligible(&ack,(pair.1,pair.0)));
+        for flags in [0x11,0x12,0x14,0x30] {
+            assert!(!NativeGso::plain_eligible(&pure_v4_ack(1,flags),pair));
+        }
+        let mut frag=ack;frag[6]=0x20;
+        assert!(!NativeGso::plain_eligible(&frag,pair));
+        let mut noack=ack;noack[33]=0;
+        assert!(NativeGso::plain_eligible(&noack,pair));
+        assert!(!NativeGso::plain_eligible(&ack[..39],pair));
     }
 
     #[test]

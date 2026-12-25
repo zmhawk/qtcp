@@ -5,6 +5,9 @@ The containers support both pre-allocated memory, without the `std`
 or `alloc` crates being available, and heap-allocated memory.
 */
 
+#[cfg(feature = "std")]
+pub mod experimental_payload;
+
 mod assembler;
 mod packet_buffer;
 mod ring_buffer;

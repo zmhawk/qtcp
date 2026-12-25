@@ -455,6 +455,11 @@ pub trait Device {
         true
     }
 
+    /// Optional non-consuming readiness hint for cooperative hosts.
+    /// True does not promise a valid packet; false must not suppress normal
+    /// receive polling. The default avoids imposing polling on other devices.
+    fn poll_rx_ready(&self) -> bool { false }
+
     /// Optional live monotonic clock for devices that receive real traffic.
     /// Interface::poll maps elapsed clock time to the caller's timestamp
     /// domain, so draining a busy RX queue cannot freeze TCP's ACK clock.

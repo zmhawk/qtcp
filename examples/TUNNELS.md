@@ -139,7 +139,7 @@ listen = "127.0.0.1:1080"
 
 | 调优字段 | 默认值与含义 |
 | --- | --- |
-| `rate_mbps` | `"auto"` 为 Smart Brutal；正整数为固定 IP 层总发包目标，包含正常重传、副本与协议头，不是实收速率 |
+| `rate_mbps` | `"auto"` 为 Smart Brutal（ACK/SACK 实收载荷估计，按近期实际 IP 层发送成本换算发包预算）；正整数为固定 IP 层总发包目标，包含正常重传、副本与协议头，不是实收速率 |
 | `cold_start_mbps` | 40，无已知路径历史时起步速率，不限制上探 |
 | `window_gain` | 2.0，拥塞窗口相对 BDP 倍率（0.5–10.0，精度 0.1） |
 | `receive_mib` / `send_mib` | 256 / 128，每连接 TCP 收发缓存，MiB |

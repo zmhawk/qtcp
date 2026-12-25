@@ -39,6 +39,8 @@ struct Segment {
     sacked: bool,
     lost: bool,
     retries: u8,
+    #[cfg(feature = "repair-fec-experiment")]
+    first_fec_exposures: u16,
     feedback_sampled: u8,
     tail_probed: bool,
 }
@@ -311,6 +313,7 @@ pub(super) struct Engine {
     copy_sack_progress: Option<Instant>,
     pub(super) copy_stall_counts: [u64; 2],
     pub(super) preserve_on_rto: bool,
+    pub(super) renegable_replay_on_rto: bool,
     pub(super) rack_rto_age: bool,
     pub(super) rack_rto_zero_reo: bool,
     rto_reo_fack: Option<TcpSeqNumber>,
@@ -344,6 +347,21 @@ pub(super) struct Engine {
     // recoveries, retransmitted data segments, new data during recovery, time losses,
     // lost retransmissions, DSACK widening events, overflow/ambiguous fallback.
     pub(super) counts: [u64; 7],
+    // Actual successful ordinary journal retransmissions, first / second /
+    // third-or-later, counted in records and payload bytes. Optional copies
+    // skip this path; journal fallback invalidates round attribution.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) repair_rounds: [[u64; 3]; 2],
+    // first exposed records/bytes, second despite exposure records/bytes,
+    // second without exposure records/bytes, total source-row exposures,
+    // exposures after one measured RTT.
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) fec_first_audit: [u64; 8],
+    // Cumulatively retired repaired records. Rows: exactly one ordinary
+    // repair versus two or more. Columns: 0,1–3,4–7,8–15,16+ exposures
+    // before the second ordinary attempt (if any).
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) fec_retired_exposure: [[u64; 5]; 2],
     // First fallback: reason, lo, hi, frontier, ack, record count,
     // first lo, last hi, timestamp. Kept for benchmark diagnosis.
     pub(super) first_fallback: Option<[i64; 9]>,
@@ -436,6 +454,13 @@ impl Engine {
     pub(super) fn has_head(&self, ack: TcpSeqNumber) -> bool {
         self.until.is_none() && self.tx.front().is_some_and(|x| x.lo == ack)
     }
+    pub(super) fn tracked_head_len(&self, ack: TcpSeqNumber) -> Option<usize> {
+        self.tx
+            .front()
+            .filter(|x| self.until.is_none() && x.lo == ack)
+            .map(Segment::len)
+    }
+
     /// If recovery has no declared loss work left, a silent head repair
     /// can need a probe before the coarse RTO. Use its last wire send time.
     pub(super) fn recovery_tail_head(&self, ack: TcpSeqNumber, win: usize)
@@ -503,6 +528,25 @@ impl Engine {
         self.exact_repair_record(lo,len).map(|(attempt,_)|attempt)
     }
 
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) fn audit_first_fec_exposure(&mut self, lo: TcpSeqNumber, len: usize, now: Instant) {
+        if self.until.is_some() { return; }
+        let Ok(i) = self.tx.binary_search_by(|s| {
+            if s.lo == lo { core::cmp::Ordering::Equal }
+            else if s.lo < lo { core::cmp::Ordering::Less }
+            else { core::cmp::Ordering::Greater }
+        }) else { return; };
+        let r = &mut self.tx[i];
+        if r.lo != lo || r.len() != len || r.sacked || r.retries != 1 { return; }
+        if r.first_fec_exposures == 0 {
+            self.fec_first_audit[0] += 1;
+            self.fec_first_audit[1] += len as u64;
+        }
+        r.first_fec_exposures = r.first_fec_exposures.saturating_add(1);
+        self.fec_first_audit[6] += 1;
+        if self.srtt.is_some_and(|rtt| now >= r.sent + rtt) { self.fec_first_audit[7] += 1; }
+    }
+
     pub(super) fn exact_repair_record(&self,lo:TcpSeqNumber,len:usize)->Option<(u8,u64)> {
         if self.until.is_some() { return None; }
         let i = self.tx.binary_search_by(|s| {
@@ -513,6 +557,51 @@ impl Engine {
         let r = &self.tx[i];
         rack_record::retry_number(r.lo==lo,r.len(),len,r.sacked,r.retries)
             .map(|attempt|(attempt,r.record_id))
+    }
+
+    #[cfg(feature = "std")]
+    pub(super) fn storage_first_loss(&self,ack:TcpSeqNumber)->Option<usize>{
+        if !self.lost || self.until.is_some(){return None}
+        self.tx.range(self.repair_floor..).find(|x|x.lost&&!x.sacked)
+            .and_then(|x|(x.lo>=ack).then(||x.lo-ack))
+    }
+
+    /// Snapshot only losses already declared in the selected storage block.
+    /// The read completion does not authorize a retransmit; dispatch always
+    /// selects again against the current RACK/SACK state.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_repair_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize)->Vec<(usize,usize)>{
+        self.storage_read_ranges(ack,lo,hi,false)
+    }
+    /// A block can leave temporary whole-cache residency when all its
+    /// live bytes are accounted for and have already been received,
+    /// declared lost, or retransmitted. This is a storage policy only.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_resolved_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize)->Option<Vec<(usize,usize)>>{
+        if self.until.is_some()||lo>=hi{return None}
+        let left=ack+lo;let right=ack+hi;let mut cursor=left;
+        let mut keep=Vec::new();
+        for s in self.tx.iter().skip(self.tx.partition_point(|s|s.hi<=left)).take_while(|s|s.lo<right){
+            if s.lo>cursor || (!s.sacked&&!s.lost&&s.retries==0){return None}
+            let end=s.hi.min(right);
+            if !s.sacked && cursor<end {keep.push((cursor-ack,end-ack));}
+            cursor=end;
+            if cursor==right{break}
+        }
+        (cursor==right).then_some(keep)
+    }
+
+    /// Optional cache policy: when a block is already being read for a
+    /// declared loss, keep its other *unconfirmed* bytes too. This does not
+    /// authorize retransmission or schedule reads of other unconfirmed blocks.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_read_ranges(&self,ack:TcpSeqNumber,lo:usize,hi:usize,unconfirmed:bool)->Vec<(usize,usize)>{
+        if self.until.is_some() || lo>=hi{return Vec::new()}
+        let left=ack+lo;let right=ack+hi;
+        self.tx.iter().skip(self.tx.partition_point(|s|s.hi<=left))
+            .take_while(|s|s.lo<right)
+            .filter(|s|!s.sacked&&(unconfirmed||s.lost))
+            .map(|s|(s.lo.max(left)-ack,s.hi.min(right)-ack)).collect()
     }
 
     pub(super) fn repair_record_matches(&self,lo:TcpSeqNumber,len:usize,id:u64)->bool {
@@ -665,6 +754,53 @@ impl Engine {
         true
     }
 
+    /// Ordinary SACK may be reneged. In the controlled storage experiment
+    /// keep *transmission identities/ranges*, not old selective receipts.
+    /// Replay the outstanding flight as legacy rewind would, but continue
+    /// accepting fresh RACK evidence throughout that replay. No presumed
+    /// loss is charged to the controller or copy-loss estimator.
+    pub(super) fn replay_renegable_rto(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber, win: usize) -> bool {
+        if !self.renegable_replay_on_rto || self.preserve_on_rto || !self.has_head(ack)
+            || self.tx.front().is_none_or(|x| x.len() > win)
+            || self.tx.back().is_none_or(|x| x.hi != high)
+            || self.identity_counter.checked_add(self.tx.len() as u64).is_none()
+        { return false; }
+        self.rto_head_end = None;
+        self.rto_head_deadline = None;
+        self.rto_first_repair = self.tx.front().map(|x| x.hi);
+        self.rto_time_index = None;
+        self.send_queue = None;
+        if let Some(index) = self.unsacked_index.as_mut() { **index = UnsackedIndex::default(); }
+        if let Some(bits) = self.unsacked_bits.as_mut() { bits.clear(); }
+        if let Some(history) = self.sack_history.as_mut() { history.ack = None; }
+        for (i,x) in self.tx.iter_mut().enumerate() {
+            // An already-scheduled copy/probe must never inherit this
+            // new recovery generation. The current ambiguous attempt is
+            // excluded from feedback, not recorded as a definite loss.
+            x.record_id = rack_record::allocate_identity(&mut self.identity_counter);
+            x.attempt_id = x.record_id;
+            if x.retries < 2 { x.feedback_sampled |= 1u8 << x.retries; }
+            x.sacked = false;
+            x.lost = true;
+            x.tail_probed = false;
+            if let Some(index)=self.unsacked_index.as_mut() { index.ordinals.insert(i as u64); }
+            if let Some(bits)=self.unsacked_bits.as_mut() { bits.push(i); }
+        }
+        pipe_accounting::reset(&mut self.pipe_bytes);
+        self.copy_stall_head = None;
+        self.copy_sack_progress = None;
+        self.head_rescue_probe = None;
+        self.latest = None;
+        self.pending_ack_mark = None;
+        self.mature_at = None;
+        self.repair_floor = 0;
+        self.lost = true;
+        self.rto_scan_until = Some(high);
+        self.rebuild_rto_time_index();
+        self.enter_model_window(high);
+        true
+    }
+
     pub(super) fn rto(&mut self, ack: TcpSeqNumber, high: TcpSeqNumber) {
         let old = self.until;
         self.rto_head_end = None;
@@ -760,6 +896,12 @@ impl Engine {
             }
             if let Some(bits) = self.unsacked_bits.as_mut() { bits.push(self.tx.len()); }
             let identity=rack_record::allocate_identity(&mut self.identity_counter);
+            #[cfg(feature = "repair-fec-experiment")]
+            crate::rx_trace::event('J',lo.0 as u32,hi-lo,0);
+            #[cfg(feature = "repair-fec-experiment")]
+            if (hi.0 as u32)>>16 != (lo.0 as u32)>>16 && crate::rx_trace::phases_enabled() {
+                crate::rx_trace::phase_event('S',hi.0 as u32,hi-lo,0);
+            }
             self.tx.push_back(Segment {
                 lo,
                 hi,
@@ -768,6 +910,8 @@ impl Engine {
                 first_sent: now,
                 sent: now,
                 retries: 0,
+                #[cfg(feature = "repair-fec-experiment")]
+                first_fec_exposures: 0,
                 feedback_sampled: 0,
                 tail_probed: false,
                 lost: false,
@@ -826,6 +970,19 @@ impl Engine {
             tx.sent = now;
             tx.attempt_id=rack_record::allocate_identity(&mut self.identity_counter);
             tx.retries = rack_record::next_retry(tx.retries);
+            #[cfg(feature = "repair-fec-experiment")]
+            crate::rx_trace::event('J',lo.0 as u32,hi-lo,usize::from(tx.retries));
+            #[cfg(feature = "repair-fec-experiment")]
+            {
+                let round = usize::from(tx.retries.saturating_sub(1)).min(2);
+                self.repair_rounds[0][round] += 1;
+                self.repair_rounds[1][round] += (hi-lo) as u64;
+                if round == 1 {
+                    let index = if tx.first_fec_exposures != 0 { 2 } else { 4 };
+                    self.fec_first_audit[index] += 1;
+                    self.fec_first_audit[index+1] += (hi-lo) as u64;
+                }
+            }
             tx.retransmitted(&mut self.pipe_bytes, self.cache_pipe);
             if let Some(index)=self.rto_time_index.as_mut() { index.insert(tx); }
             if let Some(queue) = &mut self.send_queue
@@ -956,6 +1113,11 @@ impl Engine {
         let mut feedback_sample = [0; 4];
         while self.tx.front().is_some_and(|x| x.lo.rack_whole_ack(x.hi,ack)) {
             let mut x = self.tx.pop_front().unwrap();
+            #[cfg(feature = "repair-fec-experiment")]
+            if x.retries != 0 {
+                let bin = match x.first_fec_exposures { 0 => 0, 1..=3 => 1, 4..=7 => 2, 8..=15 => 3, _ => 4 };
+                self.fec_retired_exposure[usize::from(x.retries >= 2)][bin] += 1;
+            }
             if let Some(queue) = &mut self.send_queue {
                 queue.front += 1;
             }
@@ -1438,6 +1600,24 @@ impl Engine {
         }).map(|x| (x.lo, x.len()))
     }
 
+    /// Only the ordinary model-window recovery path may skip a lost
+    /// record whose payload is not resident. RTO head exceptions and PRR
+    /// retain their ordering; this is a read-only candidate selection.
+    #[cfg(feature = "std")]
+    pub(super) fn storage_regular_recovery(&self)->bool{
+        self.until.is_none() && self.rto_head_end.is_none() && self.rto_first_repair.is_none()
+            && self.lost && self.episode.as_ref().is_none_or(|p|!p.prr)
+    }
+    #[cfg(feature = "std")]
+    pub(super) fn next_resident_with_credit(
+        &self,ack:TcpSeqNumber,win:usize,credit:usize,
+        mut ready:impl FnMut(TcpSeqNumber,usize)->bool,
+    )->Option<(TcpSeqNumber,usize)>{
+        if !self.storage_regular_recovery() || !self.in_recovery() || credit==0{return None;}
+        self.tx.range(self.repair_floor..)
+            .filter(|x|x.lost&&!x.sacked&&ack.rack_window(x.lo,x.len(),win)&&x.len()<=credit)
+            .find(|x|ready(x.lo,x.len())).map(|x|(x.lo,x.len()))
+    }
     pub(super) fn next(&self, ack: TcpSeqNumber, win: usize) -> Option<(TcpSeqNumber, usize)> {
         self.next_with_credit(ack, win, self.budget()?)
     }
@@ -1468,6 +1648,60 @@ mod tests {
         Instant::from_millis(n)
     }
 
+
+    #[test]
+    fn renegable_rto_replays_old_sack_and_accepts_only_fresh_sack_across_wrap() {
+        for bitmap in [false,true] {
+            let mut e = Engine { renegable_replay_on_rto:true, cache_pipe:true,
+                unsacked_bits:bitmap.then(Box::default), sack_cursor:bitmap,
+                sack_history:bitmap.then(Box::default), unsacked_index:(!bitmap).then(Box::default),
+                defer_ack_marks:true,..Engine::default() };
+            let base=TcpSeqNumber(i32::MAX-150);
+            let high=base+400;
+            for i in 0..4 {
+                let lo=base+i*100;
+                e.sent(lo,lo+100,lo,ms(1),base);
+            }
+            #[cfg(feature = "std")]
+            assert_eq!(e.storage_resolved_ranges(base,0,400),None);
+            let wire=|n:usize|(base+n).0 as u32;
+            let mut board=LabSackBoard::default();
+            let reports=[Some((wire(100),wire(400))),None,None];
+            board.observe_offsets(base,high,[Some((100,400)),None,None]);
+            e.acknowledge(base,base,ms(301),&board,reports,100);
+            assert!(e.tx[1].sacked && e.tx[2].sacked && e.tx[3].sacked);
+            let old_id=e.tx[1].record_id;
+            assert!(e.replay_renegable_rto(base,high,400));
+            board.clear();
+            assert!(e.has_head(base));
+            assert_eq!(e.pipe(),0);
+            assert_eq!(e.declared_loss_bytes,0);
+            assert_eq!(e.preserved_rtos,0);
+            assert!(e.tx.iter().all(|x|!x.sacked && x.lost));
+            #[cfg(feature = "std")]
+            assert_eq!(e.storage_resolved_ranges(base,0,400),Some(vec![(0,100),(100,200),(200,300),(300,400)]));
+            assert_ne!(e.tx[1].record_id,old_id);
+            assert_eq!(e.next_with_credit(base,400,400),Some((base,100)));
+            e.sent(base,base+100,high,ms(1000),base);
+            assert_eq!(e.pipe(),100);
+            // Only the last record is freshly SACKed. Old advisory receipts
+            // for the middle records cannot suppress their retranmission.
+            let reports=[Some((wire(300),wire(400))),None,None];
+            board.observe_offsets(base,high,[Some((300,400)),None,None]);
+            e.acknowledge(base,base,ms(1300),&board,reports,100);
+            assert!(e.tx[3].sacked);
+            #[cfg(feature = "std")]
+            assert_eq!(e.storage_resolved_ranges(base,0,400),Some(vec![(0,100),(100,200),(200,300)]));
+            assert!(!e.tx[1].sacked && !e.tx[2].sacked);
+            assert_eq!(e.next_with_credit(base,400,400),Some((base+100,100)));
+            e.sent(base+100,base+200,high,ms(1301),base);
+            e.sent(base+200,base+300,high,ms(1302),base);
+            e.acknowledge(high,base,ms(1602),&board,[None;3],100);
+            assert_eq!(e.pipe(),0);
+            assert!(e.tx.is_empty());
+            assert!(!e.in_recovery());
+        }
+    }
 
     #[test]
     fn silent_tail_batches_multiple_unconfirmed_repairs_without_waiting_for_head_ack() {
@@ -1996,9 +2230,19 @@ mod tests {
         assert_eq!(e.next_exact_retransmit_number(high, 100), None);
         e.sent(later, high, high, ms(300), head);
         assert_eq!(e.next_exact_retransmit_number(later, 100), Some(2));
+        #[cfg(feature = "repair-fec-experiment")]
+        {
+            e.audit_first_fec_exposure(later, 100, ms(310));
+            e.audit_first_fec_exposure(later, 100, ms(311));
+            e.audit_first_fec_exposure(head, 100, ms(311)); // never repaired
+        }
         e.sent(later, high, high, ms(600), head);
         assert_eq!(e.next_exact_retransmit_number(later, 100), Some(3));
         assert_eq!(e.next_exact_retransmit_number(head, 100), Some(1));
+        #[cfg(feature = "repair-fec-experiment")]
+        assert_eq!(e.repair_rounds, [[1,1,0],[100,100,0]]);
+        #[cfg(feature = "repair-fec-experiment")]
+        assert_eq!(e.fec_first_audit, [1,100,1,100,0,0,2,0]);
     }
 
     #[test]
@@ -3259,6 +3503,29 @@ mod tests {
         assert!(engine.tx.iter().skip(66).all(|s| s.sacked && !s.lost));
     }
 
+    #[cfg(feature="std")]
+    #[test]
+    fn resident_repair_selection_skips_cold_record_without_retiring_it() {
+        let start=TcpSeqNumber(100);
+        let hi=start+600;
+        let mut m=Engine::default();
+        let mut board=LabSackBoard::default();
+        for i in 0..6 {let lo=start+i*100;m.sent(lo,lo+100,lo,ms(i as i64),start);}
+        let sack=[Some((200,300)),Some((400,700)),None];
+        board.observe(start,hi,sack);
+        m.acknowledge(start,start,ms(305),&board,sack,100);
+        m.mark(ms(377));m.enter_model_window(hi);
+        assert_eq!(m.next_with_credit(start,600,200),Some((start,100)));
+        assert_eq!(m.next_resident_with_credit(start,600,200,|seq,_|seq!=start),Some((start+200,100)));
+        assert_eq!(m.next_resident_with_credit(start,250,200,|seq,_|seq!=start),None);
+        assert_eq!(m.next_resident_with_credit(start,600,99,|_,_|true),None);
+        // Selection left the oldest record lost and its exact retry budget unchanged.
+        assert_eq!(m.next_with_credit(start,600,200),Some((start,100)));
+        m.sent(start+200,start+300,hi,ms(378),start);
+        assert_eq!(m.next_with_credit(start,600,100),Some((start,100)));
+        m.rto_first_repair=Some(start+100);
+        assert_eq!(m.next_resident_with_credit(start,600,200,|_,_|true),None);
+    }
     #[test]
     fn bbr_window_pays_for_two_repairs_before_any_new_ack() {
         let start = TcpSeqNumber(100);

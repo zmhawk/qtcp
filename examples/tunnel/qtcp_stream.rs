@@ -17,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     task::{Context, Poll, Waker},
@@ -30,6 +30,15 @@ use tokio::{
 #[path="../../src/verified/connection_admission.rs"]
 pub(super) mod connection_admission;
 
+// Opt-in cumulative application I/O measurements (one endpoint process).
+// Keep the ordinary data path free of timestamping and per-call logging.
+static STREAM_IO:[AtomicU64;8]=[const {AtomicU64::new(0)};8];
+fn record_stream_io(on:bool,slot:usize,n:usize){
+    if on && n!=0 {
+        STREAM_IO[slot].fetch_add(1,Ordering::Relaxed);
+        STREAM_IO[slot+1].fetch_add(n as u64,Ordering::Relaxed);
+    }
+}
 const MTU: usize = 1400;
 pub const FIRST: u16 = 24000;
 pub const LAST: u16 = 24999;
@@ -112,10 +121,23 @@ struct Shared {
     failed: bool,
 }
 
+/// One-shot signal from the core's existing reader-ready waker. The hosted
+/// reactor publishes the real application waker only after checking the
+/// stream action, so spurious core hints do not repoll a blocked app.
+#[derive(Default)]
+struct SocketReadReady(AtomicBool);
+impl std::task::Wake for SocketReadReady {
+    fn wake(self: Arc<Self>) { self.wake_by_ref(); }
+    fn wake_by_ref(self: &Arc<Self>) { self.0.store(true, Ordering::Release); }
+}
 struct Notify {
     fd: OwnedFd,
     pending: AtomicBool,
     app_waiters: AtomicUsize,
+    storage_read_ready: AtomicBool,
+    yield_on_storage_read: bool,
+    yield_on_rx_head: bool,
+    socket_read_ready: Option<Arc<SocketReadReady>>,
 }
 impl Notify {
     fn new() -> io::Result<Self> {
@@ -128,6 +150,13 @@ impl Notify {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             pending: AtomicBool::new(false),
             app_waiters: AtomicUsize::new(0),
+            storage_read_ready: AtomicBool::new(false),
+            yield_on_storage_read: std::env::var("QTCP_LAB_STORAGE_YIELD_ON_READ").as_deref() == Ok("1")
+                || std::env::var("QTCP_LAB_TIERED_RX_HEAD_WAKE").as_deref()==Ok("1"),
+            yield_on_rx_head: std::env::var("QTCP_LAB_TIERED_RX_HEAD_WAKE").as_deref()==Ok("1"),
+            socket_read_ready: (cfg!(feature = "async")
+                && std::env::var("QTCP_LAB_SOCKET_READ_WAKE").as_deref() == Ok("1"))
+                .then(|| Arc::new(SocketReadReady::default())),
         })
     }
     fn wake(&self) {
@@ -139,6 +168,37 @@ impl Notify {
             }
         }
     }
+    // Completion is published before the callback. Read-ready is
+    // independent of eventfd coalescing and application waiters.
+    fn wake_storage(&self, read: bool) {
+        if self.yield_on_storage_read && read {
+            self.storage_read_ready.store(true, Ordering::Release);
+        }
+        self.wake();
+    }
+    fn wake_rx_head(&self) {
+        if self.yield_on_rx_head {self.wake_storage(true);} else {self.wake();}
+    }
+    fn storage_read_ready(&self) -> bool {
+        self.yield_on_storage_read && self.storage_read_ready.load(Ordering::Acquire)
+    }
+    fn take_storage_read_ready(&self) -> bool {
+        self.yield_on_storage_read && self.storage_read_ready.swap(false, Ordering::AcqRel)
+    }
+    fn arm_socket_read(&self, socket: &mut Socket<'_>) {
+        #[cfg(feature = "async")]
+        if let Some(ready) = &self.socket_read_ready {
+            socket.register_recv_waker(&Waker::from(ready.clone()));
+        }
+        #[cfg(not(feature = "async"))]
+        let _ = socket;
+    }
+    fn socket_read_ready(&self) -> bool {
+        self.socket_read_ready.as_ref().is_some_and(|ready| ready.0.load(Ordering::Acquire))
+    }
+    fn clear_socket_read_ready(&self) {
+        if let Some(ready) = &self.socket_read_ready { ready.0.store(false, Ordering::Release); }
+    }
     fn clear(&self) {
         let mut val = 0u64;
         // Clear before the next protocol poll, which observes any concurrent
@@ -148,6 +208,105 @@ impl Notify {
         }
         self.pending.store(false, Ordering::Release);
     }
+}
+
+// Opt-in experiment only. File creation and all payload I/O happen on
+// the worker; existing tunnels do not acquire a worker without this env.
+fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
+    use smoltcp::storage::experimental_payload::{FileBackend,Store,
+        tx::{Config as TxConfig,TxQueue},worker::{Worker,Pending}};
+    let Some(dir)=std::env::var_os("QTCP_LAB_TIERED_TX_DIR") else{return Ok(())};
+    let number=|name:&str,default:usize|->io::Result<usize>{
+        match std::env::var(name){
+            Ok(v)=>v.parse().map_err(io::Error::other),
+            Err(std::env::VarError::NotPresent)=>Ok(default),
+            Err(e)=>Err(io::Error::other(e)),
+        }
+    };
+    let block=number("QTCP_LAB_TIERED_TX_BLOCK_KIB",256)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let hot=number("QTCP_LAB_TIERED_TX_HOT_MIB",16)?.checked_mul(1024*1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let delay=number("QTCP_LAB_TIERED_TX_DELAY_MS",10)? as u64;
+    let logical=s.send_capacity();
+    static ID:AtomicUsize=AtomicUsize::new(0);
+    let id=ID.fetch_add(1,Ordering::Relaxed);
+    let path=std::path::PathBuf::from(dir).join(format!("qtcp-payload-{}-{}",std::process::id(),id));
+    let capacity=logical.checked_add(block).ok_or(io::ErrorKind::InvalidInput)?;
+    let notify=notify.clone();
+    let default_kib=block.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?/1024;
+    let pending_bytes=number("QTCP_LAB_TIERED_TX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let pending_ops=number("QTCP_LAB_TIERED_TX_IO_OPS",4)?;
+    let direct=std::env::var("QTCP_LAB_TIERED_TX_DIRECT").as_deref()==Ok("1");
+    if direct && (block%4096!=0 || capacity%4096!=0){return Err(io::Error::other("direct storage requires 4 KiB alignment"))}
+    let factory=move || {
+        let backend=if direct {FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
+        backend.map(Store::new)
+    };
+    let max=Pending{ops:pending_ops,bytes:pending_bytes};
+    let worker=if std::env::var_os("QTCP_LAB_TIERED_TX_IO_CONCURRENCY").is_some(){
+        Worker::spawn_parallel_file_factory_read_notifying(factory,max,number("QTCP_LAB_TIERED_TX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_TX_IO_READ_FIRST").as_deref()==Ok("1"),move|read|notify.wake_storage(read))?
+    }else{Worker::spawn_factory_read_notifying(factory,max,move|read|notify.wake_storage(read))?};
+    let mut q=TxQueue::new(TxConfig{logical_bytes:logical,hot_bytes:hot,block_bytes:block,delay_threshold_ms:delay},worker)?;
+    q.set_spill_ahead(number("QTCP_LAB_TIERED_TX_SPILL_AHEAD",1)?)?;
+    q.set_prefetch(std::env::var("QTCP_LAB_TIERED_TX_PREFETCH").as_deref()!=Ok("0"));
+    q.set_prime(std::env::var("QTCP_LAB_TIERED_TX_PRIME").as_deref()==Ok("1"));
+    q.set_gap_prefetch(number("QTCP_LAB_TIERED_TX_GAP_PREFETCH_MS",0)? as u64);
+    q.set_nonblocking_repair(std::env::var("QTCP_LAB_TIERED_TX_NONBLOCKING_REPAIR").as_deref()!=Ok("0"));
+    q.set_pressure_only(std::env::var("QTCP_LAB_TIERED_TX_PRESSURE").as_deref()==Ok("1"));
+    let repair=number("QTCP_LAB_TIERED_TX_REPAIR_KIB",hot/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    q.configure_repair_cache(repair,std::env::var("QTCP_LAB_TIERED_TX_CACHE_WHOLE").as_deref()==Ok("1"))?;
+    q.set_cache_unconfirmed(std::env::var("QTCP_LAB_TIERED_TX_CACHE_UNCONFIRMED").as_deref()==Ok("1"));
+    q.set_trim_resolved(std::env::var("QTCP_LAB_TIERED_TX_TRIM_RESOLVED").as_deref()==Ok("1"));
+    if !s.enable_experimental_tiered_tx(q){return Err(io::Error::other("tiered TX requires an empty traditional SACK socket"))}
+    Ok(())
+}
+
+// Separate RX backing store. It must be installed immediately after the
+// listen/connect reset, before the first ingress packet is processed.
+fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
+    use smoltcp::storage::experimental_payload::{FileBackend,Store,
+        rx::{Config as RxConfig,RxQueue},worker::{Worker,Pending}};
+    let Some(dir)=std::env::var_os("QTCP_LAB_TIERED_RX_DIR") else{return Ok(())};
+    let number=|name:&str,default:usize|->io::Result<usize>{
+        match std::env::var(name){Ok(v)=>v.parse().map_err(io::Error::other),
+            Err(std::env::VarError::NotPresent)=>Ok(default),Err(e)=>Err(io::Error::other(e))}
+    };
+    let block=number("QTCP_LAB_TIERED_RX_BLOCK_KIB",64)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let delay=number("QTCP_LAB_TIERED_RX_DELAY_MS",10)? as u64;
+    let logical=s.recv_capacity();
+    static ID:AtomicUsize=AtomicUsize::new(0);
+    let id=ID.fetch_add(1,Ordering::Relaxed);
+    let path=std::path::PathBuf::from(dir).join(format!("qtcp-rx-payload-{}-{}",std::process::id(),id));
+    let capacity=logical.checked_add(block).ok_or(io::ErrorKind::InvalidInput)?;
+    let direct=std::env::var("QTCP_LAB_TIERED_RX_DIRECT").as_deref()==Ok("1");
+    if direct && (block%4096!=0||capacity%4096!=0){return Err(io::Error::other("RX direct storage requires 4 KiB alignment"))}
+    let notify=notify.clone();
+    let pending_ops=number("QTCP_LAB_TIERED_RX_IO_OPS",4)?;
+    let default_kib=block.checked_mul(pending_ops).ok_or(io::ErrorKind::InvalidInput)?/1024;
+    let pending_bytes=number("QTCP_LAB_TIERED_RX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
+    let factory=move||{
+        let b=if direct{FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
+        b.map(Store::new)
+    };
+    let max=Pending{ops:pending_ops,bytes:pending_bytes};
+    let head_wait=Arc::new(AtomicBool::new(false));
+    let worker_head=head_wait.clone();
+    let worker_notify=notify.clone();
+    let notify_worker=move|read|worker_notify.wake_storage(read || worker_head.load(Ordering::Acquire));
+    let worker=if std::env::var_os("QTCP_LAB_TIERED_RX_IO_CONCURRENCY").is_some(){
+        Worker::spawn_parallel_file_factory_read_notifying(factory,max,number("QTCP_LAB_TIERED_RX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_RX_IO_READ_FIRST").as_deref()==Ok("1"),notify_worker)?
+    }else{Worker::spawn_factory_read_notifying(factory,max,notify_worker)?};
+    let mut q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
+    if notify.yield_on_rx_head {
+        q.set_head_wait_notify(Arc::new(move|waiting|{
+            head_wait.store(waiting,Ordering::Release);
+            if waiting{notify.wake_storage(true);}
+        }))?;
+    }
+    q.set_read_ahead(number("QTCP_LAB_TIERED_RX_READ_AHEAD_KIB",block/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?)?;
+    q.set_gap_prefetch(number("QTCP_LAB_TIERED_RX_GAP_PREFETCH_MS",0)? as u64)?;
+    q.set_spill_ahead(number("QTCP_LAB_TIERED_RX_SPILL_AHEAD",1)?)?;
+    if !s.enable_experimental_tiered_rx(q){return Err(io::Error::other("tiered RX requires a fresh traditional SACK socket"))}
+    Ok(())
 }
 
 type Reply = oneshot::Sender<io::Result<QStream>>;
@@ -204,6 +363,8 @@ pub struct QStream {
     owner: Arc<()>,
     shutdown: bool,
     claimed: bool,
+    cooperative_io: bool,
+    io_stats:bool,
     admission: connection_admission::PeerAdmission,
 }
 impl QStream {
@@ -291,6 +452,8 @@ impl QStream {
             owner:owner.clone(),
             shutdown: false,
             claimed:false,
+            cooperative_io:std::env::var("QTCP_LAB_QSTREAM_COOP").as_deref()==Ok("1"),
+            io_stats:std::env::var("QTCP_LAB_QSTREAM_STATS").as_deref()==Ok("1"),
             admission:connection_admission::peer_admission(false),
         }
     }
@@ -351,6 +514,7 @@ pub async fn relay_plain_tcp(local: tokio::net::TcpStream, wire: QStream) -> io:
 
 impl QStream {
     fn poll_stage(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let coop=if self.cooperative_io {Some(std::task::ready!(tokio::task::coop::poll_proceed(cx)))}else{None};
         let mut shared = self.lock_shared()?;
         let Shared { sockets, active, failed } = &mut *shared;
         if *failed { return Poll::Ready(Err(dead())); }
@@ -364,6 +528,8 @@ impl QStream {
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { self.notify.wake(); }
+            record_stream_io(self.io_stats,2,n);
+            if n!=0 && let Some(coop)=coop {coop.made_progress();}
             Poll::Ready(Ok(n))
         } else if action==StreamWriteAction::Reset {
             Poll::Ready(Err(reset()))
@@ -385,6 +551,7 @@ impl QStream {
                 StreamReadAction::Reset=>return Poll::Ready(Err(reset())),
                 StreamReadAction::Wait=>{
                     rec.read=Some(cx.waker().clone());
+                    self.notify.arm_socket_read(socket);
                     return Poll::Pending;
                 }
                 StreamReadAction::Data=>{}
@@ -399,13 +566,15 @@ impl QStream {
                     result?;
                 }
             }
-            let result = socket.recv(|data| {
+            let result = socket.recv_readonly(|data| {
                 let r = local.try_write(data);
                 (r.as_ref().copied().unwrap_or(0), r)
             }).map_err(io::Error::other)?;
+            let head_due=socket.experimental_rx_service_due();
             let update_due = socket.receive_window_update_due();
             drop(shared);
-            if update_due { self.notify.wake(); }
+            if head_due {self.notify.wake_rx_head();} else if update_due {self.notify.wake();}
+            if let Ok(n)=&result {record_stream_io(self.io_stats,6,*n);}
             match result {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -454,6 +623,10 @@ impl AsyncRead for QStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
+        // Unlike Tokio's native TCP stream, this user-space I/O can be
+        // continuously ready. Charge successful operations to the runtime
+        // budget so rustls/H2 cannot monopolize one executor task.
+        let coop=if this.cooperative_io {Some(std::task::ready!(tokio::task::coop::poll_proceed(cx)))}else{None};
         let mut shared = this.lock_shared()?;
         let Shared {
             sockets,
@@ -469,20 +642,25 @@ impl AsyncRead for QStream {
             StreamReadAction::Data=>{
                 // Copy only actual received bytes into ReadBuf; avoid initializing
                 // the unused capacity (notably rustls's record buffers).
-                socket.recv(|data| {
+                let before=buf.filled().len();
+                socket.recv_readonly(|data| {
                     let n=data.len().min(buf.remaining());
                     buf.put_slice(&data[..n]);
                     (n,())
                 }).map_err(io::Error::other)?;
+                let head_due=socket.experimental_rx_service_due();
                 let update_due=socket.receive_window_update_due();
                 drop(shared);
-                if update_due {this.notify.wake();}
+                if head_due {this.notify.wake_rx_head();} else if update_due {this.notify.wake();}
+                record_stream_io(this.io_stats,0,buf.filled().len()-before);
+                if buf.filled().len()>before && let Some(coop)=coop {coop.made_progress();}
                 Poll::Ready(Ok(()))
             }
             StreamReadAction::Eof=>Poll::Ready(Ok(())),
             StreamReadAction::Reset=>Poll::Ready(Err(reset())),
             StreamReadAction::Wait=>{
                 rec.read=Some(cx.waker().clone());
+                this.notify.arm_socket_read(socket);
                 Poll::Pending
             }
         }
@@ -513,6 +691,7 @@ impl AsyncWrite for QStream {
         if bufs.iter().all(|b| b.is_empty()) { return Poll::Ready(Ok(0)); }
         let this = self.get_mut();
         if this.shutdown { return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())); }
+        let coop=if this.cooperative_io {Some(std::task::ready!(tokio::task::coop::poll_proceed(cx)))}else{None};
         let mut shared = this.lock_shared()?;
         let Shared { sockets, active, failed } = &mut *shared;
         if *failed { return Poll::Ready(Err(dead())); }
@@ -525,6 +704,8 @@ impl AsyncWrite for QStream {
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { this.notify.wake(); }
+            record_stream_io(this.io_stats,4,n);
+            if n!=0 && let Some(coop)=coop {coop.made_progress();}
             Poll::Ready(Ok(n))
         } else if action==StreamWriteAction::Reset {
             Poll::Ready(Err(reset()))
@@ -743,23 +924,75 @@ struct Reactor {
     next_port: u16,
 }
 
+// Diagnostic-only correlation of long reactor phases with the storage
+// completion timestamps. CPU-time excludes descheduling and blocked time.
+struct ReactorTrace {
+    enabled: bool,
+    previous: Option<(&'static str, u64, u64)>,
+}
+impl ReactorTrace {
+    fn new() -> Self {
+        Self { enabled: std::env::var("QTCP_LAB_REACTOR_TRACE").as_deref() == Ok("1"), previous: None }
+    }
+    fn cpu_us() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 { return 0; }
+        (ts.tv_sec as u64).saturating_mul(1_000_000).saturating_add(ts.tv_nsec as u64 / 1000)
+    }
+    fn mark(&mut self, phase: &'static str) {
+        if !self.enabled { return; }
+        let now = smoltcp::storage::experimental_payload::worker::trace_clock_us(std::time::Instant::now());
+        let cpu = Self::cpu_us();
+        if let Some((previous, start, start_cpu)) = self.previous.replace((phase, now, cpu)) {
+            let elapsed = now.saturating_sub(start);
+            if elapsed >= 3_000 {
+                eprintln!("SSD-REACTOR-TRACE phase={previous} start_us={start} end_us={now} wall_us={elapsed} cpu_us={} end_unix_ns={}", cpu.saturating_sub(start_cpu),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            }
+        }
+    }
+}
 impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
         let mut requests_closed=false;
         let mut stat_at = std::time::Instant::now();
+        let queue_trace = std::env::var("QTCP_LAB_RX_QUEUE_TRACE").as_deref()==Ok("1");
+        let mut queue_at = stat_at;
         // Keep syscall batching within one cooperative poll. The off switch
         // is retained for isolated performance and wire-order comparisons.
         let batch_ingress_acks = std::env::var("QTCP_LAB_INGRESS_ACK_BATCH").as_deref() != Ok("0");
+        let ingress_first = std::env::var("QTCP_LAB_INGRESS_FIRST").as_deref() == Ok("1");
+        // Experiment: an otherwise unbounded stream of packets keeps the
+        // socket lock held and delays publication of readable bytes and async
+        // storage completions. A time quantum yields fairness, not a rate cap;
+        // resume immediately after servicing waiters. Zero retains the old loop.
+        let poll_quantum_us = std::env::var("QTCP_LAB_POLL_QUANTUM_US").ok()
+            .map(|v| v.parse::<u64>().expect("invalid cooperative poll quantum")).unwrap_or(0);
+        let poll_quantum = (poll_quantum_us != 0).then(|| std::time::Duration::from_micros(poll_quantum_us));
+        let egress_probe_us = std::env::var("QTCP_LAB_EGRESS_RX_PROBE_US").ok()
+            .map(|v| v.parse::<u64>().expect("invalid egress receive probe interval")).unwrap_or(0);
+        let egress_probe = (egress_probe_us != 0).then(|| smoltcp::time::Duration::from_micros(egress_probe_us));
+        let storage_stats = std::env::var("QTCP_LAB_STORAGE_STATS").as_deref() == Ok("1");
+        let stream_io_stats=std::env::var("QTCP_LAB_QSTREAM_STATS").as_deref()==Ok("1");
         let native_gso_stats = std::env::var("QTCP_TX_STATS").as_deref() == Ok("1")
             || std::env::var_os("QTCP_NATIVE_LINK_GSO_NEXT_HOP").is_some()
             || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1");
+        let mut trace = ReactorTrace::new();
+        #[cfg(feature="repair-fec-experiment")]
+        let fec_egress_fairness=std::env::var("QTCP_LAB_FEC_EGRESS_FAIRNESS").as_deref()==Ok("1");
+        #[cfg(feature="repair-fec-experiment")]
+        let mut last_fec_pass=std::time::Instant::now();
+        #[cfg(feature="repair-fec-experiment")]
+        let mut forced_fec_passes=0u64;
         loop {
+            trace.mark("notify_clear");
             self.notify.clear();
+            trace.mark("lock");
             let mut replies = Vec::new();
             let mut new_inbound = Vec::new();
             let micros = {
                 let mut shared = self.shared.lock().map_err(|_| dead())?;
+                trace.mark("admission");
                 let Shared {
                     sockets, active, ..
                 } = &mut *shared;
@@ -783,6 +1016,7 @@ impl Reactor {
                 {
                     let mut s = self.tuning.socket();
                     s.listen(self.port).map_err(io::Error::other)?;
+                    install_tiered_rx(&mut s,&self.notify)?;
                     awaiting.push(sockets.add(s));
                 }
 
@@ -829,6 +1063,7 @@ impl Reactor {
                         let mut s = tuning.socket();
                         match s.connect(self.iface.context(), (IpAddress::from(self.peer.expect("dial peer validated")), self.port), port) {
                             Ok(()) => {
+                                if let Err(e)=install_tiered_rx(&mut s,&self.notify){replies.push((reply,Err(e)));continue}
                                 let handle = sockets.add(s);
                                 register_dial(active,handle,reply);
                             }
@@ -837,17 +1072,28 @@ impl Reactor {
                     }
                 }
 
+                trace.mark("cooperative_poll");
+                self.notify.clear_socket_read_ready();
                 if batch_ingress_acks { self.dev.begin_ingress_ack_syscall_batch(); }
-                let progressed = matches!(
-                    self.iface.poll_cooperative(qtcp_now(), &mut self.dev, sockets,
-                        || self.notify.app_waiters.load(Ordering::Acquire) != 0),
-                    PollResult::SocketStateChanged
-                );
+                let poll_started = poll_quantum.map(|_| std::time::Instant::now());
+                let quantum_elapsed = || poll_started.zip(poll_quantum).is_some_and(|(started, duration)| started.elapsed() >= duration);
+                let (poll_result, ingress_ready) =
+                    self.iface.poll_cooperative_egress_probe(qtcp_now(), &mut self.dev, sockets,
+                        || self.notify.app_waiters.load(Ordering::Acquire) != 0 || self.notify.storage_read_ready() || self.notify.socket_read_ready() || quantum_elapsed(),
+                        ingress_first, egress_probe);
+                let progressed = matches!(poll_result, PollResult::SocketStateChanged);
                 if batch_ingress_acks { self.dev.end_ingress_ack_syscall_batch(); }
+                trace.mark("rx_service");
                 for i in (0..awaiting.len()).rev() {
                     let h = awaiting[i];
+                    if sockets.get::<Socket>(h).experimental_rx_storage_failed(){return Err(io::Error::other("experimental RX storage worker failed"));}
                     match sockets.get::<Socket>(h).state() {
                         State::Established | State::CloseWait => {
+                            if let Err(e)=install_tiered_tx(sockets.get_mut::<Socket>(h),&self.notify){
+                                eprintln!("experimental tiered TX: {e}");
+                                sockets.get_mut::<Socket>(h).abort();
+                                continue
+                            }
                             awaiting.swap_remove(i);
                             let record=Record::default();
                             let stream=QStream::new(&self.shared,&self.notify,h,&record.owner);
@@ -863,9 +1109,18 @@ impl Reactor {
                         _ => (),
                     }
                 }
+                // Clear before servicing; a concurrent later completion
+                // sets the flag again and interrupts the next cooperative pass.
+                let storage_read_ready = self.notify.take_storage_read_ready();
                 let mut retired = Vec::new();
                 for (&h, rec) in active.iter_mut() {
                     let s = sockets.get_mut::<Socket>(h);
+                    if storage_read_ready { s.service_experimental_tx(); }
+                    s.service_experimental_rx(qtcp_now());
+                    if rec.dial_reply.as_ref().is_some_and(|r|!r.is_closed())
+                        && matches!(s.state(),State::Established|State::CloseWait)
+                        && let Err(e)=install_tiered_tx(s,&self.notify)
+                    {eprintln!("experimental tiered TX: {e}");s.abort();}
                     if let Some(delivery)=rec.poll_dial(s,h,&self.shared,&self.notify) {replies.push(delivery);}
                     if rec.dropped {
                         if s.can_recv() {
@@ -875,13 +1130,35 @@ impl Reactor {
                         continue;
                     }
                     rec.notify_socket(s);
+                    // Re-arm after a spurious signal, e.g. logical contiguity
+                    // arrived but the tiered head is not resident yet.
+                    if rec.read.is_some() { self.notify.arm_socket_read(s); }
                 }
+                trace.mark("egress");
                 let app_waiting = self.notify.app_waiters.load(Ordering::Acquire) != 0;
-                let flushed = !app_waiting && matches!(
-                    self.iface
-                        .poll_egress(qtcp_now(), &mut self.dev, sockets),
+                let readable = self.notify.socket_read_ready();
+                let normal_egress = !app_waiting && !readable && !ingress_ready && !quantum_elapsed();
+                // Ingress-first can repeatedly skip the whole egress phase
+                // even when a repair batch is due. At most one bounded
+                // socket pass per existing cooperative quantum before
+                // releasing the lock; no optional packet bypasses normal
+                // sender priority, pacing, credit or acceptance.
+                #[cfg(feature="repair-fec-experiment")]
+                let forced = fec_egress_fairness && !normal_egress && !readable
+                    && poll_quantum.is_some_and(|q|last_fec_pass.elapsed()>=q)
+                    && active.keys().any(|&h|sockets.get::<Socket>(h).lab_fec_dispatch_due(qtcp_now()));
+                #[cfg(not(feature="repair-fec-experiment"))]
+                let forced=false;
+                #[cfg(feature="repair-fec-experiment")]
+                if forced {
+                    last_fec_pass=std::time::Instant::now();
+                    forced_fec_passes=forced_fec_passes.saturating_add(1);
+                }
+                let flushed = (normal_egress || forced) && matches!(
+                    self.iface.poll_egress(qtcp_now(), &mut self.dev, sockets),
                     PollResult::SocketStateChanged
                 );
+                trace.mark("schedule_unlock");
                 for h in retired {
                     sockets.remove(h);
                     active.remove(&h);
@@ -892,7 +1169,7 @@ impl Reactor {
                     self.dev.tx_pending()) {
                     return Ok(());
                 }
-                if app_waiting {
+                if app_waiting || readable || ingress_ready || quantum_elapsed() {
                     0
                 } else if self.dev.tx_pending() {
                     self.dev
@@ -910,7 +1187,15 @@ impl Reactor {
                     }
                 }
             };
+            trace.mark("stats");
+            if queue_trace && queue_at.elapsed().as_millis() >= 20 {
+                let _ = self.dev.packet_rx_queue_stats();
+                queue_at = std::time::Instant::now();
+            }
             if native_gso_stats && stat_at.elapsed().as_secs() >= 1 {
+                if stream_io_stats{eprintln!("QSTREAM-IO {:?}",STREAM_IO.each_ref().map(|v|v.load(Ordering::Relaxed)));}
+                #[cfg(feature="repair-fec-experiment")]
+                if fec_egress_fairness {eprintln!("FEC-COOPERATIVE-EGRESS {forced_fec_passes}");}
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|
                     self.peer.and_then(|peer| self.iface.brutal_path_bandwidth(addr.address(), IpAddress::from(peer))));
@@ -923,10 +1208,54 @@ impl Reactor {
                         eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} rto_idle_us={} rtos={} brutal={:?}",
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());
+                        if let (Some(model),Some(cost))=(s.lab_brutal_auto_stats(),s.lab_brutal_auto_wire_cost()){
+                            eprintln!("SMART-BRUTAL payload_model={model:?} unique_wire={cost:?}");
+                        }
+                        #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("RX-PEER-MSS {}", s.lab_peer_mss());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("PACE-IDLE-OTHER {:?}",s.lab_pacing_idle_other_reasons());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("PACE-IDLE-ELAPSED {:?}",s.lab_pacing_idle_other_elapsed());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        if let Some(flight)=s.lab_fec_flight_snapshot(qtcp_now()){
+                            eprintln!("FEC-FLIGHT {flight:?}");
+                        }
+                        #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("RX-HOL {:?}", s.lab_rx_hol_stats());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        eprintln!("REPAIR-ROUNDS {:?}", s.lab_repair_round_stats());
+                        #[cfg(feature = "repair-fec-experiment")]
+                        if let Some(stats) = s.lab_fec_carrier_stats() {
+                            eprintln!("FEC-STATS parity_copy_wire_rx_recovered={stats:?}");
+                            eprintln!("FEC-STAGING {:?}", s.lab_fec_staging_stats());
+                            eprintln!("FEC-SCHED {:?}", s.lab_fec_scheduling_stats());
+                            eprintln!("FEC-SOURCES {:?}", s.lab_fec_source_stats());
+                            eprintln!("FEC-CONFIRMED-GAPS {:?}", s.lab_fec_confirmed_gap_stats());
+                            eprintln!("FEC-GAP-CACHE {:?}", s.lab_fec_recent_gap_stats());
+                            eprintln!("FEC-RAM-HISTORY {:?}", s.lab_fec_ram_history_stats());
+                            eprintln!("FEC-PENDING {:?}", s.lab_fec_pending_stats());
+                            eprintln!("FEC-ROW-WIRE {:?}",s.lab_fec_row_wire_stats());
+                            eprintln!("FEC-DECODER {:?}", s.lab_fec_decoder_stats());
+                            eprintln!("FEC-RX-DEFER {:?}", s.lab_fec_rx_defer_stats());
+                            eprintln!("FEC-ASYNC {:?}", s.lab_fec_async_stats());
+                            eprintln!("FEC-EVICTED-PEEL {:?}", s.lab_fec_evicted_peel_stats());
+                            eprintln!("FEC-JOINT {:?}", s.lab_fec_joint_stats());
+                            if let Some(stats)=s.lab_fec_fragment_stats(){eprintln!("FEC-FRAGMENTS {stats:?}");}
+                            eprintln!("FEC-JOINT-SEARCH {:?}", s.lab_fec_joint_search_stats());
+                            eprintln!("FEC-FIRST-AUDIT {:?}", s.lab_fec_first_audit());
+                            eprintln!("FEC-RETIRED-EXPOSURE {:?}", s.lab_fec_retired_exposure());
+                        }
+                        if storage_stats {
+                            eprintln!("STORAGE-STATS snapshot={:?} recovery={:?} mature={:?} fallback={:?} rto_refusal={:?} rx_assembler_drops={} delivery_guard={:?} repair_reads={:?} tiered_tx={:?} tiered_io={:?} tiered_rx={:?} io_execution_peak={:?} io_priority_bypass={:?} rx_head_wait={:?} gap_prefetch={:?} bypassed_repair={:?}",
+                                s.experimental_storage_snapshot(qtcp_now()),s.lab_recovery_counts(),s.lab_mature_counts(),
+                                s.lab_mature_first_fallback(),s.lab_mature_first_rto_refusal(),s.lab_rx_assembler_drops(),s.lab_delivery_guard_snap(),s.experimental_repair_reads(),s.experimental_tiered_tx_stats(),s.experimental_tiered_io_stats(),s.experimental_tiered_rx_stats(),s.experimental_storage_execution_peak(),s.experimental_storage_priority_bypasses(),s.experimental_storage_rx_head_wait(),s.experimental_storage_gap_prefetch(),s.experimental_storage_bypassed_repair());
+                        }
                     }
                 }
                 stat_at = std::time::Instant::now();
             }
+            trace.mark("publish");
             // Deliver outside the lock: a canceled receiver can drop a stream.
             for (reply, value) in replies {
                 publish_reply(reply,value);
@@ -935,6 +1264,7 @@ impl Reactor {
                 if let Err(e)=self.accepted.send(stream) {e.0.cancel_unclaimed();}
             }
 
+            trace.mark("yield_or_prepare");
             // Do not sleep through an already-due send after a pass
             // that made progress; yield the socket lock to the app instead.
             if micros == 0 {
@@ -957,6 +1287,7 @@ impl Reactor {
                 tv_sec: 0,
                 tv_nsec: (micros * 1000) as _,
             };
+            trace.mark("ppoll");
             let rc = unsafe {
                 libc::ppoll(
                     watched.as_mut_ptr(),
@@ -965,6 +1296,7 @@ impl Reactor {
                     std::ptr::null(),
                 )
             };
+            trace.mark("poll_return");
             if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted {
@@ -1100,6 +1432,54 @@ mod stream_tests {
         fn with_socket(&mut self,h:SocketHandle,f:impl FnOnce(&mut Socket<'_>)) {
             f(self.shared.lock().unwrap().sockets.get_mut::<Socket>(h));
         }
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn pending_reader_requests_cooperative_yield_on_core_admission() {
+        let (mut fixture, mut wire) = Fixture::new();
+        Arc::get_mut(&mut wire.notify).unwrap().socket_read_ready =
+            Some(Arc::new(SocketReadReady::default()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut data = [0; 8];
+        let mut buf = ReadBuf::new(&mut data);
+        assert!(matches!(Pin::new(&mut wire).poll_read(&mut cx, &mut buf), Poll::Pending));
+        assert!(!wire.notify.socket_read_ready());
+        fixture.with_socket(fixture.peer, |s| { assert_eq!(s.send_slice(b"hello").unwrap(), 5); });
+        // No hosted Record notification; the core wake itself must signal.
+        fixture.pump(false);
+        assert!(wire.notify.socket_read_ready());
+        wire.notify.clear_socket_read_ready();
+        assert!(matches!(Pin::new(&mut wire).poll_read(&mut cx, &mut buf), Poll::Ready(Ok(()))));
+        assert_eq!(buf.filled(), b"hello");
+        assert!(!wire.notify.socket_read_ready());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cooperative_qstream_yields_without_consuming_ready_bytes() {
+        let (mut fixture,mut wire)=Fixture::new();
+        wire.cooperative_io=true;
+        fixture.with_socket(fixture.peer,|s|{assert_eq!(s.send_slice(b"hello").unwrap(),5);});
+        fixture.pump(false);
+        let mut yielded=false;
+        let mut data=[0u8;5];
+        let mut buf=ReadBuf::new(&mut data);
+        std::future::poll_fn(|cx|{
+            if !yielded {
+                while let Poll::Ready(permit)=tokio::task::coop::poll_proceed(cx) {
+                    permit.made_progress();
+                }
+                assert!(!tokio::task::coop::has_budget_remaining());
+                assert!(matches!(Pin::new(&mut wire).poll_read(cx,&mut buf),Poll::Pending));
+                assert!(buf.filled().is_empty());
+                yielded=true;
+                Poll::Pending
+            }else{
+                Pin::new(&mut wire).poll_read(cx,&mut buf)
+            }
+        }).await.unwrap();
+        assert!(yielded);
+        assert_eq!(buf.filled(),b"hello");
     }
 
     #[tokio::test(start_paused = true)]
