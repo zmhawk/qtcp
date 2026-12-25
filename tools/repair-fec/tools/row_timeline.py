@@ -179,7 +179,7 @@ def analyze(tx_path, rx_path, ow_ms=150):
         ideal=[joint_recoverable(src,deadline,'sent') for src in targets]
         label='received_joint_sufficient' if any(v[0] for v in actual) else 'timely_sent_joint_sufficient' if any(v[0] for v in ideal) else 'timely_sent_joint_insufficient'
         joint[label]+=length
-        detail.append(dict(seq=cuts[j],bytes=length,first_to_second_ms=None if first_t is None else (deadline-first_t)/1e6,first_parity_after_first_ms=None if first_t is None or first_tx is None else (first_tx-first_t)/1e6,max_plan_queue_us=max_queue,reason=labels[best],admission_after_second_ms=None if arr[j] is None else (arr[j]-deadline)/1e6,joint=label,joint_actual=actual,joint_ideal=ideal,groups=reasons))
+        detail.append(dict(seq=cuts[j],bytes=length,first_ns=first_t,second_ns=deadline,first_to_second_ms=None if first_t is None else (deadline-first_t)/1e6,first_parity_after_first_ms=None if first_t is None or first_tx is None else (first_tx-first_t)/1e6,max_plan_queue_us=max_queue,reason=labels[best],admission_after_second_ms=None if arr[j] is None else (arr[j]-deadline)/1e6,joint=label,joint_actual=actual,joint_ideal=ideal,groups=reasons))
     return dict(first_repair_bytes=total_first,second_before_admission_bytes=sum(classification.values()),classification_bytes=dict(classification),joint_bytes=dict(joint),groups=len(groups),rows_sent=sum(map(len,outgoing.values())),rows_processed=sum(map(len,ingress.values())),register_outcomes=dict(outcomes),detail=detail)
 
 def test_synthetic():

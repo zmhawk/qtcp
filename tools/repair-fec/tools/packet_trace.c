@@ -31,6 +31,7 @@ struct __attribute__((packed)) rec {
 };
 static uint64_t records,malformed;
 static int sender_mode;
+static int forward_only;
 static void capture(FILE *out,const struct tpacket3_hdr *h){
     const unsigned char *eth=(const unsigned char *)h+h->tp_mac;
     size_t n=h->tp_snaplen;
@@ -44,12 +45,18 @@ static void capture(FILE *out,const struct tpacket3_hdr *h){
     int outgoing=sll->sll_pkttype==PACKET_OUTGOING;
     if(sender_mode){if(outgoing ? u16(t)!=41000 : u16(t+2)!=41000)return;}
     else if(outgoing ? u16(t+2)!=41000 : u16(t)!=41000)return;
+    // Optional single-flow forward-only mode: skip ACK traffic and
+    // retain only the TCP metadata needed to match data packet identity.
+    if(forward_only && (u16(t)!=41000 || iplen==ihl+thl || ((t[13]&0x30)==0x20)))return;
     r.seq=u32(t+4);r.ack=u32(t+8);r.payload=iplen-ihl-thl;r.iplen=iplen;r.ipid=u16(ip+4);r.src=u16(t);r.dst=u16(t+2);r.checksum=u16(t+16);r.win=u16(t+14);r.flags=t[13];
-    if(n>=14+ihl+thl){for(size_t j=20;j<thl;){uint8_t kind=t[j];if(kind==0)break;if(kind==1){j++;continue;}if(j+1>=thl||t[j+1]<2||j+t[j+1]>thl)break;uint8_t len=t[j+1];if(kind==5&&(len-2)%8==0){r.sack_n=(len-2)/8;if(r.sack_n>4)r.sack_n=4;for(unsigned i=0;i<2*r.sack_n;i++)r.sack[i]=u32(t+j+2+4*i);}j+=len;}}
-    if(fwrite(&r,sizeof(r),1,out)!=1){perror("write trace");stop=1;}else records++;
+    if(!forward_only && n>=14+ihl+thl){for(size_t j=20;j<thl;){uint8_t kind=t[j];if(kind==0)break;if(kind==1){j++;continue;}if(j+1>=thl||t[j+1]<2||j+t[j+1]>thl)break;uint8_t len=t[j+1];if(kind==5&&(len-2)%8==0){r.sack_n=(len-2)/8;if(r.sack_n>4)r.sack_n=4;for(unsigned i=0;i<2*r.sack_n;i++)r.sack[i]=u32(t+j+2+4*i);}j+=len;}}
+    // Forward metadata layout is the prefix ending at flags/sack count,
+    // with no SACK range array. All payload remains uncaptured/unwritten.
+    if(fwrite(&r,forward_only ? 32 : sizeof(r),1,out)!=1){perror("write trace");stop=1;}else records++;
 }
 int main(int argc,char **argv){
-    if(argc!=4){fprintf(stderr,"usage: %s interface metadata-file sender|receiver\n",argv[0]);return 2;}
+    if(argc!=4 && argc!=5){fprintf(stderr,"usage: %s interface metadata-file sender|receiver [forward]\n",argv[0]);return 2;}
+    forward_only=argc==5 && !strcmp(argv[4],"forward");if(argc==5&&!forward_only)return 2;
     sender_mode=!strcmp(argv[3],"sender");if(!sender_mode&&strcmp(argv[3],"receiver"))return 2;
     signal(SIGTERM,finish);signal(SIGINT,finish);
     int fd=socket(AF_PACKET,SOCK_RAW,htons(ETH_P_ALL));if(fd<0){perror("socket");return 1;}
@@ -62,6 +69,11 @@ int main(int argc,char **argv){
       BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,41000,0,1),BPF_STMT(BPF_RET|BPF_K,96),BPF_STMT(BPF_RET|BPF_K,0)};
     /* non-IP or non-TCP should jump to drop, not accept. */
     filter[1].jf=8;filter[3].jf=6;
+    if(forward_only) {
+        // Source port only, no reverse ACK duplication. Header snaplen
+        // stays 96 to tolerate IPv4/TCP options.
+        filter[6].jf=3;
+    }
     struct sock_fprog prog={.len=sizeof(filter)/sizeof(filter[0]),.filter=filter};
     if(setsockopt(fd,SOL_SOCKET,SO_ATTACH_FILTER,&prog,sizeof(prog))){perror("filter");return 1;}
     struct ifreq ifr={0};strncpy(ifr.ifr_name,argv[1],IFNAMSIZ-1);
@@ -75,7 +87,7 @@ int main(int argc,char **argv){
     size_t ring_size=req.tp_block_size*req.tp_block_nr;void *ring=mmap(NULL,ring_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);if(ring==MAP_FAILED){perror("mmap");return 1;}
     FILE *out=fopen(argv[2],"wb");if(!out){perror("open trace");return 1;}setvbuf(out,NULL,_IOFBF,1<<20);
     unsigned b=0;struct pollfd p={.fd=fd,.events=POLLIN};
-    fprintf(stderr,"trace ready interface=%s record_size=%zu\n",argv[1],sizeof(struct rec));
+    fprintf(stderr,"trace ready interface=%s record_size=%zu\n",argv[1],forward_only ? (size_t)32 : sizeof(struct rec));
     for(;;){struct tpacket_block_desc *blk=(struct tpacket_block_desc *)((char*)ring+b*req.tp_block_size);
       if(!(atomic_load_explicit((_Atomic uint32_t*)&blk->hdr.bh1.block_status,memory_order_acquire)&TP_STATUS_USER)){
         if(stop)break;poll(&p,1,100);continue;}
