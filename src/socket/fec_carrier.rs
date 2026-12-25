@@ -222,6 +222,9 @@ pub(super) struct Carrier {
     // emitted packets, plan-to-emit sum/max us, parity rows not credited
     // because the geometry changed before wire dispatch
     pending_stats: [u64; 4],
+    // Completed logical parity rows, descriptor/header bytes, CRC32 bytes,
+    // coded payload bytes. Excludes outer TCP/IP/HMAC/fragment headers.
+    row_wire_stats: [u64; 4],
     // auth rejection, geometry, MTU, malformed, conflict, integrity, codec
     rx_errors: [u64; 7],
     storage_idle: bool,
@@ -290,6 +293,7 @@ impl Carrier {
             source_lookups: [0; 5],
             recent_gaps: None,
             pending_stats: [0; 4],
+            row_wire_stats: [0; 4],
             rx_errors: [0; 7],
             storage_idle: false,
             interleave: false,
@@ -323,6 +327,7 @@ impl Carrier {
         self.schedule_trace_ms = None;
         self.source_lookups = [0; 5];
         self.pending_stats = [0; 4];
+        self.row_wire_stats = [0; 4];
         self.rx_errors = [0; 7];
         self.repair_since_optional = false;
         if let Some(cache) = &mut self.recent_gaps { cache.clear(); }
@@ -668,6 +673,9 @@ impl Socket<'_> {
     }
     pub fn lab_fec_pending_stats(&self) -> Option<[u64; 4]> {
         self.fec_carrier.as_ref().map(|c| c.pending_stats)
+    }
+    pub fn lab_fec_row_wire_stats(&self) -> Option<[u64; 4]> {
+        self.fec_carrier.as_ref().map(|c| c.row_wire_stats)
     }
     pub fn set_lab_fec_confirmed_gap_cache(&mut self, enabled: bool) -> bool {
         if self.state != State::Closed { return false; }
@@ -1192,6 +1200,18 @@ impl Socket<'_> {
             return;
         }
         let p=c.pending.pop_front().unwrap();
+        if let Extra::Parity { frame, .. } = &p.extra {
+            // Only after all physical parts are accepted. This records actual
+            // logical row metadata, rather than assuming every sliding group
+            // contains the configured maximum number of sources.
+            if qtcp_repair_fec_experiment::wire::parity_row_identity(frame).is_some() {
+                let width=u16::from_be_bytes([frame[4],frame[5]]) as usize;
+                let meta=frame.len().saturating_sub(width);
+                for (sum,n) in c.row_wire_stats.iter_mut().zip([1,meta as u64,4*u64::from(frame[1]),width as u64]) {
+                    *sum=sum.saturating_add(n);
+                }
+            }
+        }
         if crate::rx_trace::fec_rows_enabled() {
             if let (Some((origin, _)), Extra::Parity { frame, .. }) = (c.origin, &p.extra) {
                 crate::rx_trace::fec_row_tx(frame, origin.0 as u32, delay);

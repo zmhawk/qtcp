@@ -103,6 +103,9 @@ pub struct LinuxTcpTxStats {
     pub native_gso_fallbacks: u64,
     pub native_gso_last_errno: i32,
     pub native_gso_backpressure: u64,
+    pub native_plain_segments: u64,
+    pub native_plain_batches: u64,
+    pub native_plain_fallbacks: u64,
 }
 
 #[derive(Default)]
@@ -179,6 +182,8 @@ struct NativeGso {
     fd: OwnedFd,
     destination: libc::sockaddr_ll,
     ethernet: [u8; 14],
+    // Separate explicit opt-in; exact IPv4 pair only.
+    plain_pair: Option<([u8;4],[u8;4])>,
 }
 #[cfg(feature = "segmentation-offload")]
 impl NativeGso {
@@ -206,7 +211,51 @@ impl NativeGso {
         ethernet[..6].copy_from_slice(&next_hop);
         ethernet[6..12].copy_from_slice(&source);
         ethernet[12..14].copy_from_slice(&[8,0]);
-        Ok(Self { fd, destination, ethernet })
+        Ok(Self { fd, destination, ethernet, plain_pair:None })
+    }
+
+    fn plain_eligible(bytes:&[u8], pair:([u8;4],[u8;4])) -> bool {
+        bytes.len()>=40 && bytes[0]==0x45 && bytes[9]==6
+            && bytes[6]&0x3f==0 && bytes[7]==0
+            && usize::from(u16::from_be_bytes([bytes[2],bytes[3]]))==bytes.len()
+            && bytes[12..16]==pair.0 && bytes[16..20]==pair.1
+            && usize::from(bytes[32]>>4)*4>=20
+            && 20+usize::from(bytes[32]>>4)*4<=bytes.len()
+            // Keep SYN/FIN/RST/URG on the ordinary routed control path.
+            && bytes[33]&0x27==0
+    }
+
+    fn eligible(&self, bytes:&[u8], due:Option<u64>)->bool {
+        due.is_none() && self.plain_pair.is_some_and(|pair|Self::plain_eligible(bytes,pair))
+    }
+
+    /// Send already complete IPv4 TCP datagrams over the same explicitly
+    /// selected native link as GSO. No checksum rewriting, aggregation or
+    /// segmentation for these packets. Kernel acceptance remains per
+    /// datagram and the caller retains a partial suffix on backpressure.
+    fn send_plain_batch<'a,const N:usize>(&self, input:impl Iterator<Item=&'a [u8]>, count:usize)->Result<usize,i32> {
+        debug_assert!(count>0 && count<=N);
+        let vnet=[0u8;VNET_LEN];
+        let mut iov:[[libc::iovec;3];N]=unsafe{core::mem::zeroed()};
+        let mut msgs:[libc::mmsghdr;N]=unsafe{core::mem::zeroed()};
+        for (i,bytes) in input.take(count).enumerate() {
+            iov[i]=[
+                libc::iovec{iov_base:vnet.as_ptr().cast_mut().cast(),iov_len:vnet.len()},
+                libc::iovec{iov_base:self.ethernet.as_ptr().cast_mut().cast(),iov_len:self.ethernet.len()},
+                libc::iovec{iov_base:bytes.as_ptr().cast_mut().cast(),iov_len:bytes.len()},
+            ];
+            let msg=&mut msgs[i].msg_hdr;
+            msg.msg_name=(&self.destination as *const libc::sockaddr_ll).cast_mut().cast();
+            msg.msg_namelen=core::mem::size_of_val(&self.destination) as _;
+            msg.msg_iov=iov[i].as_mut_ptr();
+            msg.msg_iovlen=3;
+        }
+        loop {
+            let n=unsafe{libc::sendmmsg(self.fd.as_raw_fd(),msgs.as_mut_ptr(),count as _,libc::MSG_DONTWAIT as _)};
+            if n>=0{return Ok(n as usize);}
+            let errno=io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+            if errno!=libc::EINTR{return Err(errno);}
+        }
     }
 
     fn prepare(frame: &mut [u8], mss: u16, ethernet: &[u8;14]) -> Option<([u8;VNET_LEN], u64)> {
@@ -446,6 +495,20 @@ impl LinuxTcpTx {
     }
 
     fn try_send_one(&mut self, fd: RawFd, bytes: &[u8], due: Option<u64>) -> bool {
+        #[cfg(feature = "segmentation-offload")]
+        if let Some(native)=self.native_gso.as_ref().filter(|n|n.eligible(bytes,due)) {
+            self.stats.single_calls+=1;
+            if native.send_plain_batch::<1>(core::iter::once(bytes),1)==Ok(1) {
+                self.stats.accepted_segments+=1;
+                self.stats.native_plain_segments+=1;
+                #[cfg(feature = "repair-fec-experiment")]
+                crate::rx_trace::event('S',0,1,0);
+                return true;
+            }
+            // No accepted datagram; the established raw route remains the
+            // fallback. Never retry a kernel-accepted prefix.
+            self.stats.native_plain_fallbacks+=1;
+        }
         let destination = if self.unconnected {
             let Some(destination) = packet_destination(bytes) else {
                 self.stats.invalid_trains += 1;
@@ -565,6 +628,32 @@ impl LinuxTcpTx {
             // syscall per segment. Keep order and retain any unaccepted suffix.
             if self.pending.len() > 1 {
                 let count = self.pending.len().min(TX_BATCH);
+                #[cfg(feature = "segmentation-offload")]
+                if let Some(native)=self.native_gso.as_ref() {
+                    let prefix=self.pending.iter().take(count).take_while(|(b,due)|native.eligible(b,*due)).count();
+                    if prefix>=2 {
+                        self.stats.batch_calls+=1;
+                        self.stats.deferred_batch_calls+=1;
+                        match native.send_plain_batch::<TX_BATCH>(self.pending.iter().map(|(b,_)|b.as_slice()),prefix) {
+                            Ok(n) if n!=0=>{
+                                self.stats.accepted_segments+=n as u64;
+                                self.stats.deferred_sent+=n as u64;
+                                self.stats.native_plain_segments+=n as u64;
+                                self.stats.native_plain_batches+=1;
+                                self.stats.partial_batches+=u64::from(n<prefix);
+                                #[cfg(feature = "repair-fec-experiment")]
+                                crate::rx_trace::event('S',0,n,self.pending.len());
+                                for _ in 0..n {
+                                    let (bytes,due)=self.pending.pop_front().unwrap();
+                                    self.recycle_deferred(bytes,due);
+                                }
+                                if n<prefix{return false;}
+                                continue;
+                            }
+                            _=>{self.stats.native_plain_fallbacks+=1;}
+                        }
+                    }
+                }
                 let mut iov: [libc::iovec; TX_BATCH] = unsafe { core::mem::zeroed() };
                 let mut msgs: [libc::mmsghdr; TX_BATCH] = unsafe { core::mem::zeroed() };
                 let mut controls = [TxtimeControl([0;32]); TX_BATCH];
@@ -1226,7 +1315,12 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         }
         let rx = self.rx.as_ref().ok_or_else(|| io::Error::new(
             io::ErrorKind::InvalidInput, "native link GSO requires the scoped Ethernet receive backend"))?;
-        let native = NativeGso::new(interface, source, next_hop)?;
+        let mut native = NativeGso::new(interface, source, next_hop)?;
+        if std::env::var("QTCP_LAB_NATIVE_PLAIN").as_deref()==Ok("1")
+            && let (IpAddr::V4(local),Some(IpAddr::V4(peer)))=(self.local,self.peer)
+        {
+            native.plain_pair=Some((local.octets(),peer.octets()));
+        }
         let mut bound: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
         let mut len = core::mem::size_of_val(&bound) as libc::socklen_t;
         if unsafe { libc::getsockname(rx.as_raw_fd(), (&mut bound as *mut libc::sockaddr_ll).cast(), &mut len) } != 0 {
@@ -2303,6 +2397,22 @@ mod tx_tests {
         assert_eq!(tx.stats.deferred_batch_calls, 2);
         assert_eq!(tx.stats.dropped_segments, 0);
         assert!(tx.pending.is_empty());
+    }
+
+    #[test]
+    fn native_plain_selection_is_scoped_to_pair_and_non_control_datagrams() {
+        let pair=([192,0,2,1],[192,0,2,2]);
+        let ack=pure_v4_ack(1,0x10);
+        assert!(NativeGso::plain_eligible(&ack,pair));
+        assert!(!NativeGso::plain_eligible(&ack,(pair.1,pair.0)));
+        for flags in [0x11,0x12,0x14,0x30] {
+            assert!(!NativeGso::plain_eligible(&pure_v4_ack(1,flags),pair));
+        }
+        let mut frag=ack;frag[6]=0x20;
+        assert!(!NativeGso::plain_eligible(&frag,pair));
+        let mut noack=ack;noack[33]=0;
+        assert!(NativeGso::plain_eligible(&noack,pair));
+        assert!(!NativeGso::plain_eligible(&ack[..39],pair));
     }
 
     #[test]

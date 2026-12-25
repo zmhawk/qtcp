@@ -1232,6 +1232,7 @@ impl Reactor {
                             eprintln!("FEC-GAP-CACHE {:?}", s.lab_fec_recent_gap_stats());
                             eprintln!("FEC-RAM-HISTORY {:?}", s.lab_fec_ram_history_stats());
                             eprintln!("FEC-PENDING {:?}", s.lab_fec_pending_stats());
+                            eprintln!("FEC-ROW-WIRE {:?}",s.lab_fec_row_wire_stats());
                             eprintln!("FEC-DECODER {:?}", s.lab_fec_decoder_stats());
                             eprintln!("FEC-RX-DEFER {:?}", s.lab_fec_rx_defer_stats());
                             eprintln!("FEC-ASYNC {:?}", s.lab_fec_async_stats());
