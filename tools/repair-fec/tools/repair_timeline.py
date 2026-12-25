@@ -7,10 +7,11 @@ untracked/fallback records, final partial trace buffers may censor late events.
 import argparse, collections, json, pathlib, unittest
 
 def read(p):
-    for line in pathlib.Path(p).read_text().splitlines():
-        try:
-            t,k,s,n,r=line.split();yield int(t),k,int(s),int(n),int(r)
-        except ValueError:continue
+    with pathlib.Path(p).open() as stream:
+        for line in stream:
+            try:
+                t,k,s,n,r=line.split();yield int(t),k,int(s),int(n),int(r)
+            except ValueError:continue
 
 def analyze(tx,rx):
     tx=list(tx);rx=list(rx)
@@ -23,8 +24,13 @@ def analyze(tx,rx):
     cv=lambda s:(s-origin)&0xffffffff
     limit=max(cv(e[2])+e[3] for e in tx)
     if limit>=2**31:raise ValueError('outside half-space')
-    rx=[e for e in rx if e[1] in ('I','F') and e[3]>0 and cv(e[2])+e[3]<=limit]
-    ordinary_wire=[e for e in ordinary_wire if e[3]>0 and cv(e[2])+e[3]<=limit]
+    # Sparse repair-only traces need not cover the stream tail; clip an
+    # admission overlapping the final tracked repair, do not discard it.
+    def tracked(events):
+        return [(t,k,s,min(n,limit-cv(s)),r)
+                for t,k,s,n,r in events if n>0 and cv(s)<limit]
+    rx=tracked(e for e in rx if e[1] in ('I','F'))
+    ordinary_wire=tracked(ordinary_wire)
     events=sorted(tx+rx+ordinary_wire+receiver_acks+sender_acks,key=lambda e:(e[0],{'J':0,'V':1,'F':2,'I':3,'A':4,'B':5,'W':6,'L':7,'K':8}[e[1]]))
     points={0,limit}
     for _,k,s,n,r in events:
@@ -64,7 +70,8 @@ def analyze(tx,rx):
                     c['second_after_admission_bytes']+=size
                     c['second_after_'+('fec' if kind[i]=='F' else 'ordinary')+'_admission_bytes']+=size
                     rt=reports['A'][i];st=reports['K'][i]
-                    if rt is None:c['second_admitted_not_reported_bytes']+=size
+                    if rt is None:
+                        if have_phase['A']:c['second_admitted_not_reported_bytes']+=size
                     else:
                         c['second_admitted_reported_bytes']+=size
                         gap=(t-rt)/1e6
@@ -76,7 +83,12 @@ def analyze(tx,rx):
                     delta=(t-admitted[i])/1e6
                     ages[next((f'<{v}ms' for v in (10,50,100,150,250,300,450,600,1000) if delta<v),'>=1000ms')]+=size
                 else:c['second_before_admission_bytes']+=size
-            elif round_no>=3:c['third_plus_repair_bytes']+=size
+            elif round_no>=3:
+                c['third_plus_repair_bytes']+=size
+                if admitted[i] is not None and admitted[i]<t:
+                    c['third_plus_after_admission_bytes']+=size
+                    c['third_plus_after_'+('fec' if kind[i]=='F' else 'ordinary')+'_admission_bytes']+=size
+                else:c['third_plus_before_admission_bytes']+=size
     repair_intervals=collections.defaultdict(collections.Counter)
     ack_path=collections.defaultdict(collections.Counter)
     def hist(counter,ns,size,bounds=(1,5,10,20,50,100,150,200,250,300,350,400,450,600,900)):
@@ -87,9 +99,10 @@ def analyze(tx,rx):
         if t is None:continue
         w=reports['W'][i];k=reports['K'][i];size=cuts[i+1]-cuts[i]
         outcome=('not_admitted' if admitted[i] is None or admitted[i]>=t
-            else ('wire_pending' if w is None or w>=t
-                  else ('raw_pending' if reports['L'][i] is None or reports['L'][i]>=t
-                        else ('validated_pending' if k is None or k>=t else 'validated'))))
+            else ('admitted_no_wire_trace' if not have_phase['W']
+                  else ('wire_pending' if w is None or w>=t
+                        else ('raw_pending' if reports['L'][i] is None or reports['L'][i]>=t
+                              else ('validated_pending' if k is None or k>=t else 'validated')))))
         if repair1[i] is not None:
             hist(repair_intervals[outcome],t-repair1[i],size)
         if admitted[i] is not None and admitted[i]<t:
@@ -142,6 +155,15 @@ class Tests(unittest.TestCase):
         tx=[(0,'J',0xfffffff8,16,0),(100,'J',0xfffffff8,16,1),(300,'J',0xfffffff8,16,2)]
         rx=[(200,'F',0xfffffff8,4,0),(201,'I',0xfffffff8,4,0),(220,'I',0xfffffffc,4,0),(400,'I',0,8,0)]
         a=analyze(tx,rx);self.assertEqual(a['second_after_admission_pct'],50);self.assertEqual(a['counts']['second_after_fec_admission_bytes'],4);self.assertEqual(a['counts']['second_before_admission_bytes'],8)
+    def test_sparse_new_origin_and_third_round_admission(self):
+        tx=[(0,'J',0xfffffff8,8,0),(100,'J',0,8,1),(200,'J',0,8,2),(300,'J',0,8,3)]
+        rx=[(150,'I',0,4,0),(250,'F',4,2,0),(350,'I',6,2,0)]
+        a=analyze(tx,rx)['counts']
+        self.assertEqual(a['second_before_admission_bytes'],4)
+        self.assertEqual(a['third_plus_after_admission_bytes'],6)
+        self.assertEqual(a['third_plus_after_fec_admission_bytes'],2)
+        self.assertEqual(a['third_plus_before_admission_bytes'],2)
+        self.assertNotIn('second_admitted_not_reported_bytes',a)
     def test_separate_wire_admission_and_ack_delays(self):
         ms=1_000_000
         tx=[(0,'J',10,10,0),(100*ms,'J',10,10,1),(475*ms,'J',10,10,2),
