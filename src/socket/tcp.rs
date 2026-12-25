@@ -4885,6 +4885,7 @@ impl<'a> Socket<'a> {
         let mut ack_len = 0;
         let mut ack_of_fin = false;
         let mut ack_all = false;
+        let mut old_ack = false;
 
         // Reject unacceptable acknowledgements before any cache, receipt,
         // congestion-control, or connection state can be mutated.
@@ -4965,7 +4966,18 @@ impl<'a> Socket<'a> {
                 match self.local_seq_no.cumulative_ack(high, ack_number, self.tx_queued(), sent_fin) {
                     CumulativeAck::Old => {
                         net_debug!("old ACK {} below {}", ack_number, self.local_seq_no);
-                        return None;
+                        // The ACK concerns the reverse stream only. A reordered
+                        // segment may still contain new in-window bytes in the
+                        // forward stream. Ignore its stale ACK, SACK and window
+                        // feedback, but preserve normal receive validation.
+                        if matches!(self.state, State::Established | State::FinWait1 | State::FinWait2)
+                            && matches!(repr.control, TcpControl::None | TcpControl::Psh | TcpControl::Fin)
+                            && (!repr.payload.is_empty() || repr.control == TcpControl::Fin)
+                        {
+                            old_ack = true;
+                        } else {
+                            return None;
+                        }
                     }
                     CumulativeAck::Invalid => {
                         net_debug!("unacceptable ACK {} outside sent range {}..{}", ack_number, self.local_seq_no, high);
@@ -5253,7 +5265,8 @@ impl<'a> Socket<'a> {
         // retransmit cursor's payload edge (conservative across non-preserving
         // RTO, where the recovery journal may have been discarded). A
         // cumulative ACK may still validly advance beyond this cursor.
-        let data_ack = repr.ack_number.map(|ack| ack - usize::from(ack_of_fin));
+        let accepted_ack = if old_ack { None } else { repr.ack_number };
+        let data_ack = accepted_ack.map(|ack| ack - usize::from(ack_of_fin));
         let (receipts, receipt_offsets) = if self.remote_has_sack && payload_tx && !sent_syn {
             data_ack.map_or(([None; 3], [None; 3]),
                 |ack| ack.filter_receipts(payload_end, repr.sack_ranges))
@@ -5287,12 +5300,13 @@ impl<'a> Socket<'a> {
             _ => self.remote_win_scale.unwrap_or(0),
         };
         let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
-        let is_window_update = new_remote_win_len != self.remote_win_len;
-        self.remote_win_len = new_remote_win_len;
-
-        self.congestion_controller
-            .inner_mut()
-            .set_remote_window(new_remote_win_len);
+        let is_window_update = !old_ack && new_remote_win_len != self.remote_win_len;
+        if !old_ack {
+            self.remote_win_len = new_remote_win_len;
+            self.congestion_controller
+                .inner_mut()
+                .set_remote_window(new_remote_win_len);
+        }
 
         #[cfg(feature = "alloc")]
         if payload_tx && !sent_syn {
@@ -5366,7 +5380,7 @@ impl<'a> Socket<'a> {
             self.tx_waker.wake();
         }
 
-        if let Some(ack_number) = repr.ack_number {
+        if let Some(ack_number) = accepted_ack {
             if self.lab_tlp.enabled
                 && payload_tx
                 && self.lab_tlp.ack(
@@ -5630,7 +5644,7 @@ impl<'a> Socket<'a> {
             && !self.pending_fast_retransmit
             && self.lab_recovery_end.is_none()
             && matches!(self.timer, Timer::Retransmit { .. })
-            && repr.ack_number.is_some()
+            && accepted_ack.is_some()
             && self.lab_sack_hint(self.local_seq_no, self.remote_last_seq, receipts, 0) > 0
         {
             if is_window_update {
@@ -11136,6 +11150,44 @@ mod test {
                 ..SEND_TEMPL
             }
         );
+    }
+
+    #[test]
+    fn stale_reverse_ack_does_not_discard_fresh_receive_data_or_mutate_sender() {
+        for base in [TcpSeqNumber(100), TcpSeqNumber(i32::MAX - 2)] {
+            let mut s = socket_established();
+            s.local_seq_no = base;
+            s.remote_last_seq = base;
+            s.remote_win_len = 6;
+            s.send_slice(b"abcdef").unwrap();
+            recv!(s, [TcpRepr {
+                seq_number: base, ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"abcdef", ..RECV_TEMPL
+            }]);
+            send!(s, time 2, TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(base + 3),
+                window_len: 1234, ..SEND_TEMPL
+            });
+            assert_eq!(s.local_seq_no, base + 3);
+            assert_eq!(s.send_queue(), 3);
+            let prev_ack = s.local_rx_last_ack;
+            let prev_win = s.remote_win_len;
+            let prev_cursor = s.remote_last_seq;
+            send(&mut s, Instant::from_millis(3), &TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(base),
+                payload: b"fresh", window_len: 1,
+                sack_ranges: [Some(((base+3).0 as u32, (base+6).0 as u32)), None, None],
+                ..SEND_TEMPL
+            });
+            assert_eq!(s.local_seq_no, base + 3);
+            assert_eq!(s.remote_last_seq, prev_cursor);
+            assert_eq!(s.local_rx_last_ack, prev_ack);
+            assert_eq!(s.remote_win_len, prev_win);
+            assert_eq!(s.send_queue(), 3);
+            let mut data = [0; 5];
+            assert_eq!(s.recv_slice(&mut data), Ok(5));
+            assert_eq!(&data, b"fresh");
+        }
     }
 
     #[test]
