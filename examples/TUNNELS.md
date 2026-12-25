@@ -180,22 +180,4 @@ FEC 只保护已经正常发出的重传，不延迟或取消普通重传。成�
 
 旧命令、模拟链路与底层收发诊断仅用于隔离测试，见 [TUNNELS-LAB.md](TUNNELS-LAB.md)。实际部署使用上述 TOML 配置。
 
-### Experimental Linux kernel pacing
-
-专用测试 Ethernet 链路可通过 `QTCP_NATIVE_LINK_GSO=1` 显式选择原生 GSO；库自动根据内核路由及邻居表识别源 MAC 和下一跳，无需手填。独立后台路由监控订阅网卡、IPv4/IPv6 地址、路由、策略和邻居变化，通知到达后使旧结果失效并重新解析，每秒定期刷新；超过两秒未刷新的结果也会失效。启动时邻居未解析、路径失效或发送失败会回退原路由发送，路径恢复后自动恢复 GSO。监听端可省略 `peer` 并配置明确的 `interface`，按实际 IP 数据包的源地址与目的地址分别缓存路由；首次遇到某个对端时先走普通 IP 发送，后台解析成功后使用 GSO。每个设备最多缓存 256 条地址对路由，30 秒未使用即回收。`native_gso_route_ready` 表示至少有一条可用路径，`native_gso_cached_routes`、`native_gso_ready_routes` 和 `native_gso_route_fallbacks` 分别报告缓存数、可用数和因路由不可用而回退的批次数。它走 AF_PACKET 链路层发送而不是普通 IP OUTPUT，必须确认链路和安全策略允许，不适合直接替换一般公网路由模式。默认仍是正常 IP 路由；配置专用传输命名空间后自动启用 IPv4/IPv6 原生 GSO，见路由与防火墙部署说明。设置 `QTCP_TX_STATS=1` 可以只读查看发送缓冲容量、批次、重试和丢弃等设备统计，不改变发送策略。Pacing 的 `idle_by_gate` 按进入空闲时的原因累计未使用微秒：发送队列空、两个窗口同时耗尽、拥塞窗口、接收窗口、重传记录空间不足、其他；其中 `rto_idle_us` 单独统计进入等待 RTO 队首确认时开始的空闲时间，属于上述空闲时间的子集；`rx_queue` 报告 Linux AF_PACKET 实际接收缓存及累积内核丢弃计数（不等同于 TCP 接收窗口）。诊断不改变发送预算。原有 `QTCP_NATIVE_LINK_GSO_NEXT_HOP=<下一跳MAC>` 仅用于明确指定专用链路。
-
-`QTCP_KERNEL_TXTIME=1` opts the tunnel example into `SO_TXTIME` on Linux.
-The example verifies a root `fq` qdisc on the configured interface using
-`tc`; if it cannot verify the qdisc or enable the socket option, the
-established user-space pacing remains active. It does not modify qdisc or
-host settings. The library exposes `LinuxTcpDevice::enable_kernel_txtime`
-for applications that have verified their own egress qdisc and provide a
-monotonic stack clock. Only the controlled-peer Smart Brutal path uses
-timed trains; the ordinary congestion and receive-window constraints
-remain. Short RTTs that cannot accommodate one train within the recovery
-timing budget fall back to user-space pacing.
-
-同时启用 `QTCP_NATIVE_LINK_GSO=1` 和 `QTCP_KERNEL_TXTIME=1` 时，IPv4 链路 GSO 在 AF_PACKET 套接字上采用 `SCM_TXTIME`。单批最多 16 个分段，首尾原定发送时刻相距不超过 200 微秒，聚合包以最后一个分段的原定时刻作为最早发送时刻。每个分段仍按原来的 IP/TCP 线字节预算计费。低速或过大的批次、路由不可用、套接字定时不受支持或聚合提交失败时，保留逐段定时的软件批量发送。`native_gso_timed_trains`、`native_gso_timed_segments`、`native_gso_timing_fallbacks` 分别统计有定时的原生聚合、其逻辑分段数和定时条件不满足的回退批次数。实际突发间隔和吞吐取决于 qdisc 与网卡。
-
-This is an experimental backend, not the default; throughput and CPU
-benefits depend on the workload and kernel.
+链路 GSO 的独立传输命名空间、NAT 和防火墙实验见 [TUNNELS-ROUTER.md](TUNNELS-ROUTER.md)。

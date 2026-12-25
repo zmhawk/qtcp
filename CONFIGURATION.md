@@ -20,7 +20,7 @@ Linux 接收路径默认使用非阻塞 `recvmmsg` 批量获取报文，不等�
 需要 `CAP_NET_RAW`。双栈应用可使用 `LinuxTcpDevice::new_ip` 与 `listen_ip`；后者使用 `0.0.0.0` 或 `::` 时只接收本机拥有的地址，定期刷新地址列表。应用驱动 Interface 时需启用 AnyIP，并隔离对应地址族的系统 TCP。它不接管路由、防火墙或系统 TCP 的 RST。 AF_PACKET 接收队列默认申请 32 MiB（Linux 通常将记账值加倍）；具备 CAP_NET_ADMIN 时，如普通套接字受系统上限裁剪，会自动尝试仅此套接字的 RCVBUFFORCE，不修改全系统参数。可通过 `packet_rx_queue_stats()` 查看实际队列容量及累计接收丢包。应用若提供
 自定义 `Device`，需要自行交给协议栈正常的数据报；不会自动适配网卡元数据。
 
-专用 Ethernet 链路可显式调用 `LinuxTcpDevice::enable_native_link_gso_auto(interface)` 开启原生 IPv4 TCP GSO：库通过内核 rtnetlink 查询实际有向 IPv4 路由，检查路径 MTU、出站接口并从邻居表读取下一跳 MAC，无需人工配置地址。解析失败或不适用时保留普通路由发送。已有手工地址接口 `enable_native_link_gso` 仍可供明确控制的设备使用。此模式将最多 65535 字节的 IP 聚合交给内核分段。提交失败时仍走原有路由分段发送，统计原生提交、回退、反压和 errno。该接口必须与接收设备一致；调用方负责正确的源 MAC、下一跳、MTU 和链路策略。**它不是普通 IPv4 OUTPUT 路径，不默认启用，也不适用于需要 IP OUTPUT 防火墙、NAT 或策略路由处理的发送链路。** 不改变宿主机 qdisc、路由或网卡卸载配置。
+专用 Ethernet 链路可显式调用 `LinuxTcpDevice::enable_native_link_gso_auto(interface)` 开启原生 IPv4/IPv6 TCP GSO：后台按实际源地址、目标地址查询内核路由、路径 MTU、出站接口和 ARP/NDP 邻居表；通配监听也可使用。解析不可用、缓存失效或提交失败时保留普通路由发送；路由恢复后自动恢复原生 GSO。已有手工地址接口 `enable_native_link_gso` 仍供明确控制的设备使用。库不会改变宿主 qdisc、路由、网卡卸载配置。**AF_PACKET 链路发送仍绕开本命名空间的普通 IP OUTPUT 防火墙或 NAT 路径，不是其等价替代。** 如需宿主防火墙与 NAT，隧道示例支持独立传输网络命名空间与专用 veth，使用宿主 FORWARD 路径；见 [TUNNELS-ROUTER.md](examples/TUNNELS-ROUTER.md)。
 
 
 启用 `std` 的实际构建，TCP 乱序重组默认容纳 **8192 个不连续区间**，不依赖下游的
