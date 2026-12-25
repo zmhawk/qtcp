@@ -60,6 +60,10 @@ pub struct LinuxTcpRxStats {
     pub decoded_segments: u64,
     pub coalesced_records: u64,
     pub rejected_records: u64,
+    pub batch_calls: u64,
+    pub batch_records: u64,
+    pub full_batches: u64,
+    pub batch_slots: usize,
 }
 
 /// AF_PACKET receive queue telemetry. Linux resets packet statistics on
@@ -708,32 +712,45 @@ fn attach_destination(msg: &mut libc::msghdr, destination: &RawAddress) {
 // Nonblocking batched ingress. Each slot can hold a full GRO record;
 // bounds are a per-syscall batch size, not a byte-rate or receive-window cap.
 const RX_BATCH: usize = 32;
+const RX_BATCH_MAX: usize = 128;
 struct RxBatch {
+    slots: usize,
+    calls: u64,
+    received: u64,
+    full: u64,
     records: Vec<u8>,
-    lengths: [usize; RX_BATCH],
+    lengths: [usize; RX_BATCH_MAX],
     next: usize,
     count: usize,
     #[cfg(feature = "repair-fec-experiment")]
     timestamp_sample: bool,
     #[cfg(feature = "repair-fec-experiment")]
-    timestamp_controls: Option<Box<[[usize;8];RX_BATCH]>>,
+    timestamp_controls: Option<Box<[[usize;8]]>>,
     #[cfg(feature = "repair-fec-experiment")]
-    timestamps: [Option<u64>;RX_BATCH],
+    timestamps: [Option<u64>;RX_BATCH_MAX],
 }
 impl RxBatch {
     fn new() -> Self {
+        let slots=match std::env::var("QTCP_LAB_RX_BATCH_SLOTS").as_deref() {
+            Ok("64")=>64, Ok("128")=>128, _=>RX_BATCH,
+        };
+        Self::with_slots(slots)
+    }
+    fn with_slots(slots:usize)->Self {
+        assert!(matches!(slots,32|64|128));
         Self {
-            records: vec![0; RX_BATCH * RECORD_LEN],
-            lengths: [0; RX_BATCH],
+            slots,calls:0,received:0,full:0,
+            records: vec![0; slots * RECORD_LEN],
+            lengths: [0; RX_BATCH_MAX],
             next: 0,
             count: 0,
             #[cfg(feature = "repair-fec-experiment")]
             timestamp_sample: std::env::var("QTCP_LAB_PACKET_RX_AGE").as_deref()==Ok("1"),
             #[cfg(feature = "repair-fec-experiment")]
             timestamp_controls: (std::env::var("QTCP_LAB_PACKET_RX_EXACT").as_deref()==Ok("1"))
-                .then(||Box::new([[0usize;8];RX_BATCH])),
+                .then(||vec![[0usize;8];slots].into_boxed_slice()),
             #[cfg(feature = "repair-fec-experiment")]
-            timestamps: [None;RX_BATCH],
+            timestamps: [None;RX_BATCH_MAX],
         }
     }
     #[cfg(feature = "repair-fec-experiment")]
@@ -741,67 +758,77 @@ impl RxBatch {
         self.timestamp_controls.as_ref()?;
         self.next.checked_sub(1).and_then(|i|self.timestamps.get(i).copied().flatten())
     }
+    fn refill<const N:usize>(&mut self,fd:RawFd)->Option<()> {
+        debug_assert_eq!(self.slots,N);
+        let mut iov: [libc::iovec; N] = unsafe { core::mem::zeroed() };
+        let mut msgs: [libc::mmsghdr; N] = unsafe { core::mem::zeroed() };
+        for (i, slot) in self.records.chunks_exact_mut(RECORD_LEN).enumerate() {
+            iov[i] = libc::iovec {
+                iov_base: slot.as_mut_ptr().cast(),
+                iov_len: slot.len(),
+            };
+            msgs[i].msg_hdr.msg_iov = &mut iov[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        // Only the first record needs an ancillary timestamp to sample
+        // FIFO residence. No control buffer or logging in normal mode.
+        #[cfg(feature = "repair-fec-experiment")]
+        let mut timestamp_control=[0usize; 8];
+        #[cfg(feature = "repair-fec-experiment")]
+        if let Some(controls)=self.timestamp_controls.as_mut() {
+            for (msg,control) in msgs.iter_mut().zip(controls.iter_mut()) {
+                msg.msg_hdr.msg_control=control.as_mut_ptr().cast();
+                msg.msg_hdr.msg_controllen=core::mem::size_of_val(control) as _;
+            }
+        } else if self.timestamp_sample {
+            msgs[0].msg_hdr.msg_control=timestamp_control.as_mut_ptr().cast();
+            msgs[0].msg_hdr.msg_controllen=core::mem::size_of_val(&timestamp_control) as _;
+        }
+        // Never wait to fill a batch; one ready packet is sufficient.
+        let n = loop {
+            let n = unsafe {
+                libc::recvmmsg(
+                    fd, msgs.as_mut_ptr(), N as _,
+                    libc::MSG_DONTWAIT as _, core::ptr::null_mut(),
+                )
+            };
+            if n > 0 {
+                break n as usize;
+            }
+            if n == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return None;
+            }
+        };
+        #[cfg(feature = "repair-fec-experiment")]
+        if self.timestamp_sample {
+            if let Some(age)=packet_queue_age_us(&msgs[0].msg_hdr) {
+                if age>=1000 {crate::rx_trace::phase_event('U',0,age,n);}
+            }
+        }
+        #[cfg(feature = "repair-fec-experiment")]
+        if self.timestamp_controls.is_some() {
+            for (slot,msg) in self.timestamps.iter_mut().zip(&msgs[..n]) {
+                *slot=packet_arrival_ns(&msg.msg_hdr);
+            }
+        }
+        self.calls+=1; self.received+=n as u64; self.full+=u64::from(n==N);
+        self.next = 0;
+        self.count = n;
+        for (len, msg) in self.lengths.iter_mut().zip(&msgs[..n]) {
+            *len = if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                0
+            } else {
+                msg.msg_len as usize
+            };
+        }
+        Some(())
+    }
     fn advance(&mut self, fd: RawFd) -> Option<(usize, usize)> {
         if self.next == self.count {
-            let mut iov: [libc::iovec; RX_BATCH] = unsafe { core::mem::zeroed() };
-            let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { core::mem::zeroed() };
-            for (i, slot) in self.records.chunks_exact_mut(RECORD_LEN).enumerate() {
-                iov[i] = libc::iovec {
-                    iov_base: slot.as_mut_ptr().cast(),
-                    iov_len: slot.len(),
-                };
-                msgs[i].msg_hdr.msg_iov = &mut iov[i];
-                msgs[i].msg_hdr.msg_iovlen = 1;
-            }
-            // Only the first record needs an ancillary timestamp to sample
-            // FIFO residence. No control buffer or logging in normal mode.
-            #[cfg(feature = "repair-fec-experiment")]
-            let mut timestamp_control=[0usize; 8];
-            #[cfg(feature = "repair-fec-experiment")]
-            if let Some(controls)=self.timestamp_controls.as_mut() {
-                for (msg,control) in msgs.iter_mut().zip(controls.iter_mut()) {
-                    msg.msg_hdr.msg_control=control.as_mut_ptr().cast();
-                    msg.msg_hdr.msg_controllen=core::mem::size_of_val(control) as _;
-                }
-            } else if self.timestamp_sample {
-                msgs[0].msg_hdr.msg_control=timestamp_control.as_mut_ptr().cast();
-                msgs[0].msg_hdr.msg_controllen=core::mem::size_of_val(&timestamp_control) as _;
-            }
-            // Never wait to fill a batch; one ready packet is sufficient.
-            let n = loop {
-                let n = unsafe {
-                    libc::recvmmsg(
-                        fd, msgs.as_mut_ptr(), RX_BATCH as _,
-                        libc::MSG_DONTWAIT as _, core::ptr::null_mut(),
-                    )
-                };
-                if n > 0 {
-                    break n as usize;
-                }
-                if n == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    return None;
-                }
-            };
-            #[cfg(feature = "repair-fec-experiment")]
-            if self.timestamp_sample {
-                if let Some(age)=packet_queue_age_us(&msgs[0].msg_hdr) {
-                    if age>=1000 {crate::rx_trace::phase_event('U',0,age,n);}
-                }
-            }
-            #[cfg(feature = "repair-fec-experiment")]
-            if self.timestamp_controls.is_some() {
-                for (slot,msg) in self.timestamps.iter_mut().zip(&msgs[..n]) {
-                    *slot=packet_arrival_ns(&msg.msg_hdr);
-                }
-            }
-            self.next = 0;
-            self.count = n;
-            for (len, msg) in self.lengths.iter_mut().zip(&msgs[..n]) {
-                *len = if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
-                    0
-                } else {
-                    msg.msg_len as usize
-                };
+            match self.slots {
+                64=>self.refill::<64>(fd)?,
+                128=>self.refill::<128>(fd)?,
+                _=>self.refill::<RX_BATCH>(fd)?,
             }
         }
         let i = self.next;
@@ -1206,6 +1233,10 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             decoded_segments: self.rx_segments,
             coalesced_records: self.rx_coalesced,
             rejected_records: self.rx_rejected,
+            batch_calls: self.rx_batch.calls,
+            batch_records: self.rx_batch.received,
+            full_batches: self.rx_batch.full,
+            batch_slots: self.rx_batch.slots,
         }
     }
 
@@ -1931,10 +1962,32 @@ mod tx_tests {
         assert!(packet_arrival_ns(&msg).is_none());
     }
     #[test]
+    fn expanded_receive_batches_preserve_order_and_do_not_wait() {
+        for slots in [32,64,128] {
+            let rx=UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tx=UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut batch=RxBatch::with_slots(slots);
+            let target=rx.local_addr().unwrap();
+            for i in 0..slots+3 {
+                tx.send_to(&(i as u16).to_be_bytes(),target).unwrap();
+            }
+            for i in 0..slots+3 {
+                let (start,len)=batch.advance(rx.as_raw_fd()).unwrap();
+                assert_eq!(&batch.records[start..start+len],&(i as u16).to_be_bytes());
+            }
+            assert!(batch.advance(rx.as_raw_fd()).is_none());
+            assert_eq!((batch.calls,batch.received,batch.full),(2,(slots+3)as u64,1));
+            tx.send_to(b"ready",target).unwrap();
+            let(start,len)=batch.advance(rx.as_raw_fd()).unwrap();
+            assert_eq!(&batch.records[start..start+len],b"ready");
+        }
+    }
+
+    #[test]
     fn receive_batch_preserves_datagram_order_without_waiting_to_fill() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut batch = RxBatch::new();
+        let mut batch = RxBatch::with_slots(RX_BATCH);
         for i in 0..(RX_BATCH + 3) {
             tx.send_to(&[i as u8], rx.local_addr().unwrap()).unwrap();
         }
