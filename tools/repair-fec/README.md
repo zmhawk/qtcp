@@ -2,6 +2,14 @@
 
 See [HANDOFF.md](HANDOFF.md) for the SSD baseline, network results and reproduction steps. This branch keeps traditional renegable SACK and asynchronous retransmit reads. Only the opt-in lab carrier adds authenticated GF8 protection after ordinary retransmission. Offline planner results and previous network trials below are historical context.
 
+## Preferred experimental storage layout
+
+Use SSD for the sending queue and RAM for the receiving queue. Storage is
+independent per direction; the experimental TX backend remains opt-in, and
+the RX SSD backend is not required. Compare against RAM/RAM using the same
+FEC and link configuration. This is a benchmark and development preference,
+not an automatic production storage or link-layer configuration.
+
 ## Reuse
 
 `vendor/fec-classic` is the optimized local GF(256) RS library
