@@ -234,6 +234,7 @@ pub struct Batcher {
     pub dropped_batches: u64,
     stats: StagingStats,
     cumulative_offset: u64,
+    trace: Option<fn(char, u64, u64, usize)>,
 }
 impl Batcher {
     pub fn new(config: Config) -> Result<Self, InvalidInput> {
@@ -245,10 +246,23 @@ impl Batcher {
             dropped_batches: 0,
             stats: StagingStats::default(),
             cumulative_offset: 0,
+            trace: None,
         })
     }
     pub fn config(&self) -> Config {
         self.config
+    }
+    /// Optional metadata-only observer. C=captured, Q=queue pressure,
+    /// E=expired, A=cumulatively pruned, H=handed to planner.
+    pub fn set_trace(&mut self, trace: fn(char, u64, u64, usize)) {
+        self.trace = Some(trace);
+    }
+    fn trace_batch(&self, event: char, batch: &Batch) {
+        if let Some(trace) = self.trace {
+            for source in &batch.sources {
+                trace(event, batch.id, source.offset, source.payload.len());
+            }
+        }
     }
     pub fn clear(&mut self) {
         self.current = None;
@@ -289,9 +303,11 @@ impl Batcher {
                 if let Some(index) = victim {
                     let old = self.ready.remove(index).unwrap();
                     self.stats.queue_full += old.payload_bytes as u64;
+                    self.trace_batch('Q', &old);
                     self.ready.push_back(batch);
                 } else {
                     self.stats.queue_full += batch.payload_bytes as u64;
+                    self.trace_batch('Q', &batch);
                 }
             }
         }
@@ -307,6 +323,7 @@ impl Batcher {
         {
             let b = self.ready.pop_front().unwrap();
             self.stats.expired += b.payload_bytes as u64;
+            self.trace_batch('E', &b);
         }
     }
     fn flush_due(&mut self, now: u64) {
@@ -369,6 +386,9 @@ impl Batcher {
         self.stats.captured += payload.len() as u64;
         b.payload_bytes += payload.len();
         b.last_sent_us = now;
+        if let Some(trace) = self.trace {
+            trace('C', b.id, offset, payload.len());
+        }
         b.sources.push(SentRepair {
             offset,
             payload: payload.to_vec(),
@@ -385,9 +405,16 @@ impl Batcher {
     /// ordinary erasure event for the planner's probability model.
     pub fn prune_cumulative(&mut self, ack_offset: u64) {
         self.cumulative_offset = self.cumulative_offset.max(ack_offset);
+        let trace = self.trace;
         let mut prune = |b: &mut Batch| {
             let before = b.payload_bytes;
-            b.sources.retain(|s| s.offset >= ack_offset);
+            b.sources.retain(|s| {
+                let keep = s.offset >= ack_offset;
+                if !keep && let Some(trace) = trace {
+                    trace('A', b.id, s.offset, s.payload.len());
+                }
+                keep
+            });
             b.payload_bytes = b.sources.iter().map(|s| s.payload.len()).sum();
             self.stats.cumulative_pruned += (before - b.payload_bytes) as u64;
         };
@@ -406,6 +433,7 @@ impl Batcher {
         self.flush_due(now);
         let batch = self.ready.pop_front()?;
         self.stats.handed_to_planner += batch.payload_bytes as u64;
+        self.trace_batch('H', &batch);
         let age = now.saturating_sub(batch.opened_us);
         self.stats.planned_batches += 1;
         self.stats.planner_age_sum_us += age;
@@ -422,6 +450,32 @@ mod tests {
             extra_packets: 30,
             extra_wire_bytes: 45_000,
         }
+    }
+    #[test]
+    fn trace_observes_unique_capture_and_terminal_lifetimes() {
+        use std::cell::RefCell;
+        thread_local! {
+            static EVENTS: RefCell<Vec<(char, u64, u64, usize)>> = const { RefCell::new(Vec::new()) };
+        }
+        fn observe(k: char, id: u64, offset: u64, size: usize) {
+            EVENTS.with(|e| e.borrow_mut().push((k, id, offset, size)));
+        }
+        let mut b = Batcher::new(Config {
+            max_sources: 1, max_ready_batches: 1, max_ready_age_us: Some(100),
+            ..Config::default()
+        }).unwrap();
+        b.set_trace(observe);
+        b.record_sent(0, 0, &[3; 4], 44);
+        b.record_sent(1, 4, &[4; 4], 44);
+        assert!(b.take_ready(101).is_none());
+        b.record_sent(102, 8, &[5; 4], 44);
+        b.prune_cumulative(9);
+        b.record_sent(103, 12, &[6; 4], 44);
+        assert!(b.take_ready(104).is_some());
+        EVENTS.with(|e| assert_eq!(&*e.borrow(), &[
+            ('C',0,0,4), ('C',1,4,4), ('Q',1,4,4), ('E',0,0,4),
+            ('C',2,8,4), ('A',2,8,4), ('C',3,12,4), ('H',3,12,4)
+        ]));
     }
     #[test]
     fn uniform_target_both_rounds_and_single_copy() {

@@ -3068,9 +3068,12 @@ impl<'a> Socket<'a> {
         if self.state != State::Closed {
             return false;
         }
-        let Ok(batches) = qtcp_repair_fec_experiment::sender::Batcher::new(config) else {
+        let Ok(mut batches) = qtcp_repair_fec_experiment::sender::Batcher::new(config) else {
             return false;
         };
+        if std::env::var("QTCP_LAB_FEC_STAGE_TRACE").as_deref() == Ok("1") {
+            batches.set_trace(crate::rx_trace::fec_stage);
+        }
         self.fec_send = Some(alloc::boxed::Box::new(FecSendState {
             batches,
             rolling: None,
@@ -3094,9 +3097,12 @@ impl<'a> Socket<'a> {
         let Ok(rolling) = RollingSender::new(config) else {
             return false;
         };
-        let Ok(batches) = Batcher::new(config.batch) else {
+        let Ok(mut batches) = Batcher::new(config.batch) else {
             return false;
         };
+        if std::env::var("QTCP_LAB_FEC_STAGE_TRACE").as_deref() == Ok("1") {
+            batches.set_trace(crate::rx_trace::fec_stage);
+        }
         self.fec_send = Some(alloc::boxed::Box::new(FecSendState {
             batches,
             rolling: Some(rolling),

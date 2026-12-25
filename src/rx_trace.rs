@@ -98,3 +98,13 @@ pub(crate) fn fec_row_rx(frame: &[u8], status: usize) {
         }
     });
 }
+
+// Optional sender staging lifetime, absolute stream coordinate (not wire SEQ).
+pub(crate) fn fec_stage(kind: char, batch: u64, offset: u64, len: usize) {
+    LOG.with(|log| {
+        if let Some(out) = log.borrow_mut().as_mut() {
+            let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            writeln!(out, "{ns} S {kind} {batch} {offset} {len}").expect("write FEC staging trace");
+        }
+    });
+}
