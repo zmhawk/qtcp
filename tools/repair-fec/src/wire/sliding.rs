@@ -195,6 +195,7 @@ pub struct OnlineReceiver {
     joint_limit: usize,
     joint_grace_ticks: u64,
     joint_coalesce: bool,
+    joint_partial: bool,
     joint_search_stats: [u64; 4], // searches, visited groups, duplicate queued edges, coalesced seeds
     joint_waiting: BTreeSet<u64>,
     sync_profiles: CodecProfiles,
@@ -205,6 +206,7 @@ pub struct OnlineReceiver {
     // fresh rows, duplicate, stale, limit reject, expired groups,
     // evicted groups, removed basis rows, optional-state resets
     stats: [u64; 8],
+    trace: Option<fn(char, u64, usize, usize)>,
 }
 impl OnlineReceiver {
     pub fn new(limits: Limits) -> Self {
@@ -228,6 +230,7 @@ impl OnlineReceiver {
             joint_limit:0,
             joint_grace_ticks:0,
             joint_coalesce:false,
+            joint_partial:false,
             joint_search_stats:[0;4],
             joint_waiting:BTreeSet::new(),
             sync_profiles:CodecProfiles::default(),
@@ -235,7 +238,17 @@ impl OnlineReceiver {
             highest_group: None,
             row_cache: BTreeMap::new(),
             stats: [0; 8],
+            trace: None,
         }
+    }
+    /// Metadata-only optional observer: W=missing/rows, X=dropped group
+    /// missing/rows, B=busy component, J=search unknown/rows, L=clipped,
+    /// S/s=peel/joint submit, D/d=peel/joint completion, Z=retired.
+    pub fn set_trace(&mut self, trace: fn(char,u64,usize,usize)) {
+        self.trace = Some(trace);
+    }
+    fn trace(&self, kind:char, id:u64, a:usize, b:usize) {
+        if let Some(trace)=self.trace {trace(kind,id,a,b);}
     }
     pub fn stats(&self) -> [u64; 8] { self.stats }
     pub fn gap_cache_stats(&self) -> (u64, usize) { (self.gap_skips, self.confirmed_gaps.len()) }
@@ -272,6 +285,13 @@ impl OnlineReceiver {
         if !self.groups.is_empty() || self.joint_limit==0{return false;}
         self.joint_coalesce=enabled;true
     }
+    /// A rank-deficient component may still uniquely determine some sources.
+    /// Optional exact-solve experiment; the existing component bound, worker
+    /// budget, checksum verification and generation checks remain unchanged.
+    pub fn set_joint_partial(&mut self,enabled:bool)->bool {
+        if !self.groups.is_empty() || self.joint_limit==0{return false;}
+        self.joint_partial=enabled;true
+    }
     pub fn joint_search_stats(&self)->[u64;4]{self.joint_search_stats}
     pub fn joint_stats(&self)->[u64;4]{self.joint_stats}
     pub fn async_pending(&self)->bool{self.peel_worker.as_ref().is_some_and(|w|w.inflight!=0||!self.peel_waiting.is_empty()||!self.joint_waiting.is_empty())}
@@ -287,6 +307,10 @@ impl OnlineReceiver {
     }
     fn remove_group(&mut self, id: u64) -> bool {
         let Some(g) = self.groups.remove(&id) else { return false; };
+        if self.trace.is_some() && let Some(rows)=g.peel_parity.as_ref() {
+            let missing=g.geometry.sources.iter().filter(|s|!self.known.contains_key(*s)).count();
+            self.trace('X',id,missing,rows.iter().flatten().count());
+        }
         self.expiry.remove(&(g.first_seen, id));
         self.peel_waiting.remove(&id);
         self.joint_waiting.remove(&id);
@@ -520,7 +544,7 @@ impl OnlineReceiver {
     }
     fn peel_done(&mut self,id:u64) {
         self.joint_waiting.remove(&id);
-        if let Some(g)=self.groups.get_mut(&id) && g.peel_parity.take().is_some(){self.peel_pending-=1;}
+        if let Some(g)=self.groups.get_mut(&id) && g.peel_parity.take().is_some(){self.peel_pending-=1;self.trace('Z',id,0,0);}
     }
     fn merge_peel(&mut self,id:u64,solved:Vec<(Source,Vec<u8>)>,work:&mut BTreeSet<u64>,out:&mut Vec<Recovered>)->Result<(),WireError>{
         // Worker candidates are immutable, verified-by-CRC data. Recheck
@@ -547,7 +571,7 @@ impl OnlineReceiver {
             let Some(g)=self.groups.get(&id) else{continue;};let Some(parity)=g.peel_parity.as_ref()else{continue;};
             // Leave components with an ordinary fast solve already in flight
             // to that job. Do not enqueue duplicate work on the same sources.
-            if g.peel_job.is_some(){return;}
+            if g.peel_job.is_some(){self.trace('B',seed,id as usize,0);return;}
             let missing:Vec<_>=g.geometry.sources.iter().filter(|s|!self.known.contains_key(*s)).cloned().collect();
             if missing.is_empty(){continue;}
             if ids.len()>=self.joint_limit||all_sources.len()+g.geometry.sources.iter().filter(|s|!all_sources.contains(*s)).count()>self.joint_limit {
@@ -579,7 +603,9 @@ impl OnlineReceiver {
                 if self.joint_waiting.remove(id){self.joint_search_stats[3]+=1;}
             }
         }
-        if ids.len()<2||rows<unknown.len(){return;}
+        self.trace('J',seed,unknown.len(),rows);
+        if clipped {self.trace('L',seed,all_sources.len(),ids.len());}
+        if ids.len()<2||(!self.joint_partial && rows<unknown.len()){return;}
         // Stable component signature regardless of which member was the
         // trigger; an unsuccessful rank attempt is not repeated without
         // a changed group, new parity, or newly known source.
@@ -601,6 +627,7 @@ impl OnlineReceiver {
         if let Some(nonce)=self.peel_worker.as_mut().unwrap().try_submit(job){
             self.joint_stats[0]+=1;
             for id in ids {
+                self.trace('s',id,nonce as usize,unknown.len());
                 let g=self.groups.get_mut(&id).unwrap();g.peel_job=Some(nonce);g.joint_stamp=Some(stamp);
                 if self.joint_coalesce && self.joint_waiting.remove(&id){self.joint_search_stats[3]+=1;}
             }
@@ -616,6 +643,7 @@ impl OnlineReceiver {
                 continue;
             }
             let missing:Vec<_>=g.geometry.sources.iter().enumerate().filter_map(|(i,s)|(!self.known.contains_key(s)).then_some(i)).collect();
+            if self.trace.is_some(){self.trace('W',id,missing.len(),parity.iter().flatten().count());}
             if missing.is_empty(){self.peel_done(id);self.peel_waiting.remove(&id);continue;}
             if parity.iter().flatten().count()<missing.len(){if self.joint_limit!=0{joint_candidates.insert(id);}continue;}
             if self.joint_coalesce{self.joint_waiting.remove(&id);}
@@ -625,7 +653,7 @@ impl OnlineReceiver {
             shards.extend(parity.iter().cloned());
             let job=PeelJob{id,nonce:0,geometry:g.geometry.clone(),missing,shards,enqueued:std::time::Instant::now(),joint:None};
             if let Some(w)=self.peel_worker.as_mut(){
-                if let Some(nonce)=w.try_submit(job){self.groups.get_mut(&id).unwrap().peel_job=Some(nonce);self.peel_waiting.remove(&id);}
+                if let Some(nonce)=w.try_submit(job){self.trace('S',id,nonce as usize,0);self.groups.get_mut(&id).unwrap().peel_job=Some(nonce);self.peel_waiting.remove(&id);}
                 else{self.peel_waiting.insert(id);}
             }else{
                 let solved=solve_peel(job,&mut self.sync_profiles).solved?;self.merge_peel(id,solved,&mut work,&mut out)?;
@@ -644,11 +672,12 @@ impl OnlineReceiver {
             while let Some(result)=self.peel_worker.as_mut().unwrap().try_complete(){
                 if result.joint_ids.is_empty(){
                     let current=self.groups.get(&result.id).is_some_and(|g|g.peel_job==Some(result.nonce)&&g.peel_parity.is_some());
-                    if current {self.groups.get_mut(&result.id).unwrap().peel_job=None;self.merge_peel(result.id,result.solved?,&mut work,&mut out)?;}
+                    if current {self.trace('D',result.id,result.nonce as usize,result.solved.as_ref().map_or(0,Vec::len));self.groups.get_mut(&result.id).unwrap().peel_job=None;self.merge_peel(result.id,result.solved?,&mut work,&mut out)?;}
                     else{self.peel_worker.as_mut().unwrap().stats[3]+=1;}
                 }else{
                     let mut current=false;
                     for id in result.joint_ids {
+                        self.trace('d',id,result.nonce as usize,result.solved.as_ref().map_or(0,Vec::len));
                         if let Some(g)=self.groups.get_mut(&id) && g.peel_job==Some(result.nonce){g.peel_job=None;current=true;work.insert(id);}
                     }
                     if current {
@@ -667,20 +696,49 @@ impl OnlineReceiver {
             out.extend(self.peel_solve(work)?);
             // Graph discovery also stays out of the ordinary receive hot
             // path. Only the idle/egress service runs one bounded search.
-            if budget_us>=200 && self.peel_worker.as_ref().is_some_and(|w|w.room()) {
-                if let Some(&id)=self.joint_waiting.first() {
-                    let due=self.groups.get(&id).is_none_or(|g|
-                        now.saturating_sub(g.first_seen)>=self.joint_grace_ticks);
-                    if due {
-                        self.joint_waiting.remove(&id);
-                        self.try_joint_rescue(id);
-                    }
-                }
-            }
+            if budget_us>=200 {self.service_due_joint(now);}
             Ok(out)
         })();
         if result.is_err(){self.discard_optional_state();}
         result
+    }
+    /// Service one eligible joint graph without draining unrelated worker
+    /// results. The expensive payload solve still runs asynchronously.
+    /// A reactor may call this at a cooperative receive cadence so an active
+    /// ingress stream cannot starve all cross-window graph discovery.
+    pub fn service_due_joint(&mut self,now:u64)->bool {
+        if self.peel_worker.as_ref().is_none_or(|w|!w.room()){return false;}
+        let Some(&id)=self.joint_waiting.first() else{return false;};
+        let due=self.groups.get(&id).is_none_or(|g|
+            now.saturating_sub(g.first_seen)>=self.joint_grace_ticks);
+        if !due{return false;}
+        self.joint_waiting.remove(&id);
+        self.try_joint_rescue(id);
+        true
+    }
+    /// Prioritize a source that spans the actual contiguous receive frontier.
+    /// Other pending components still use the ordinary idle service.
+    pub fn service_due_joint_at(&mut self,now:u64,offset:u64)->bool {
+        if self.joint_waiting.is_empty() || self.peel_worker.as_ref().is_none_or(|w|!w.room()){
+            return false;
+        }
+        let lo=Source{offset:offset.saturating_sub(self.max_source_len),len:0,checksum:0};
+        let hi=Source{offset,len:u16::MAX,checksum:u32::MAX};
+        let mut selected=None;
+        for (source,ids) in self.peel_groups.range(lo..=hi) {
+            if !source.end().is_some_and(|end|end>offset)||self.known.contains_key(source){continue;}
+            for &id in ids {
+                if self.joint_waiting.contains(&id)&&self.groups.get(&id).is_some_and(|g|
+                    now.saturating_sub(g.first_seen)>=self.joint_grace_ticks)
+                {
+                    selected=Some(selected.map_or(id,|old:u64|old.min(id)));
+                }
+            }
+        }
+        let Some(id)=selected else{return false;};
+        self.joint_waiting.remove(&id);
+        self.try_joint_rescue(id);
+        true
     }
     fn peel_refresh(&mut self, active:impl IntoIterator<Item=Source>,mut lookup:impl FnMut(&Source)->SourceLookup,mut work:BTreeSet<u64>)->Result<Vec<Recovered>,WireError>{
         for s in active {
@@ -979,6 +1037,38 @@ mod tests {
             while rx.async_pending(){out.extend(rx.service_async_peeling(3+grace).unwrap());assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
             out.sort_by_key(|r|r.offset);assert_eq!(out,vec![Recovered{offset:1500,bytes:data[1].clone()},Recovered{offset:3000,bytes:data[2].clone()}]);
             assert_eq!(rx.joint_stats()[0],1);assert_eq!(rx.joint_stats()[1],1);assert_eq!(rx.joint_stats()[2],2);
+        }
+    }
+    #[test]
+    fn underdetermined_component_can_still_uniquely_recover_a_source() {
+        let data=fixture();
+        // k=3 row0 is XOR. A: known0 + x + y. B: x + y + z.
+        // Subtract the two equations to recover z, despite rank 2 < 3 unknowns.
+        let a=encode_group(10,&refs(&data,0,3),1,1444).unwrap();
+        let b=encode_group(11,&refs(&data,1,4),1,1444).unwrap();
+        let lookup=|s:&Source|(s.offset==0).then(||data[0].clone());
+        for partial in [false,true] {
+            let mut rx=OnlineReceiver::new(limits());assert!(rx.enable_peeling());
+            assert!(rx.enable_async_peeling(2));assert!(rx.enable_joint_rescue(16));
+            assert!(rx.set_joint_partial(partial));assert!(rx.set_joint_grace(5));
+            assert!(rx.accept(1,&a[0], |_|true,lookup).unwrap().is_empty());
+            assert!(rx.accept(2,&b[0], |_|true,lookup).unwrap().is_empty());
+            assert!(!rx.service_due_joint(5));
+            assert!(!rx.service_due_joint_at(7,6000)); // no source at frontier
+            if partial {
+                assert!(rx.service_due_joint_at(7,4500)); // actual missing z
+            } else {
+                assert!(rx.service_due_joint(6)); // works without an egress poll
+            }
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+            let mut out=vec![];
+            while rx.async_pending(){
+                out.extend(rx.service_async_peeling(7).unwrap());
+                assert!(std::time::Instant::now()<deadline);
+                std::thread::yield_now();
+            }
+            if partial {assert_eq!(out,vec![Recovered{offset:4500,bytes:data[3].clone()}]);}
+            else {assert!(out.is_empty());}
         }
     }
     #[test]

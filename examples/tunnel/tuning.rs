@@ -198,6 +198,9 @@ impl Tuning {
                 if let Ok(limit)=std::env::var("QTCP_LAB_FEC_RX_JOINT_SOURCES") {assert!(s.set_lab_fec_joint_rescue(limit.parse().expect("invalid FEC joint rescue bound")));}
                 if let Ok(us)=std::env::var("QTCP_LAB_FEC_RX_JOINT_GRACE_US") {assert!(s.set_lab_fec_joint_grace(us.parse().expect("invalid joint grace")));}
                 if std::env::var("QTCP_LAB_FEC_RX_JOINT_COALESCE").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_coalesce(true));}
+                if std::env::var("QTCP_LAB_FEC_RX_JOINT_PARTIAL").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_partial(true));}
+                if let Ok(us)=std::env::var("QTCP_LAB_FEC_RX_JOINT_INGRESS_US") {assert!(s.set_lab_fec_joint_ingress(us.parse().expect("invalid joint ingress interval")));}
+                if std::env::var("QTCP_LAB_FEC_RX_JOINT_HEAD_ONLY").as_deref()==Ok("1") {assert!(s.set_lab_fec_joint_head_only());}
                 if std::env::var("QTCP_LAB_FEC_INTERLEAVE").as_deref() == Ok("1") {
                     assert!(s.set_lab_fec_interleave(true));
                 }

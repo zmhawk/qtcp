@@ -1026,6 +1026,10 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             stats.as_mut_ptr().cast(), &mut len) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(feature = "repair-fec-experiment")]
+        if crate::rx_trace::phases_enabled() {
+            crate::rx_trace::phase_event('D', 0, stats[0] as usize, stats[1] as usize);
+        }
         self.rx_queue_stats.buffer_bytes = buffer.max(0) as usize;
         self.rx_queue_stats.packets += u64::from(stats[0]);
         self.rx_queue_stats.dropped += u64::from(stats[1]);

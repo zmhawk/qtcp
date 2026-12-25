@@ -108,3 +108,13 @@ pub(crate) fn fec_stage(kind: char, batch: u64, offset: u64, len: usize) {
         }
     });
 }
+
+/// Optional group-local receive decoder lifecycle (same realtime as row events).
+pub(crate) fn fec_decode(kind:char, group:u64, a:usize, b:usize) {
+    LOG.with(|log| {
+        if let Some(out)=log.borrow_mut().as_mut() {
+            let ns=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            writeln!(out,"{ns} R {kind} {group} {a} {b}").expect("write FEC decode trace");
+        }
+    });
+}

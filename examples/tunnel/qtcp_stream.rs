@@ -929,6 +929,8 @@ impl Reactor {
         let mut awaiting = Vec::new();
         let mut requests_closed=false;
         let mut stat_at = std::time::Instant::now();
+        let queue_trace = std::env::var("QTCP_LAB_RX_QUEUE_TRACE").as_deref()==Ok("1");
+        let mut queue_at = stat_at;
         // Keep syscall batching within one cooperative poll. The off switch
         // is retained for isolated performance and wire-order comparisons.
         let batch_ingress_acks = std::env::var("QTCP_LAB_INGRESS_ACK_BATCH").as_deref() != Ok("0");
@@ -1136,6 +1138,10 @@ impl Reactor {
                 }
             };
             trace.mark("stats");
+            if queue_trace && queue_at.elapsed().as_millis() >= 20 {
+                let _ = self.dev.packet_rx_queue_stats();
+                queue_at = std::time::Instant::now();
+            }
             if native_gso_stats && stat_at.elapsed().as_secs() >= 1 {
                 let tx = self.dev.tx_stats();
                 let history = self.iface.ip_addrs().first().and_then(|addr|

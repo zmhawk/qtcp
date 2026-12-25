@@ -178,6 +178,10 @@ pub(super) struct Carrier {
     joint_rx_limit: Option<usize>,
     joint_rx_grace_us: u64,
     joint_rx_coalesce: bool,
+    joint_rx_partial: bool,
+    joint_rx_ingress_us: Option<u64>,
+    joint_rx_head_only: bool,
+    joint_rx_next_service_us: u64,
     deferred_rx: Option<DeferredRx>,
     pending: VecDeque<Pending>,
     flight: VecDeque<(Instant, usize)>,
@@ -220,13 +224,20 @@ impl Carrier {
             max_frame: 65535,
         }
     }
+    fn receiver(limits: Limits) -> OnlineReceiver {
+        let mut rx=OnlineReceiver::new(limits);
+        if std::env::var("QTCP_LAB_FEC_DECODE_TRACE").as_deref()==Ok("1") {
+            rx.set_trace(crate::rx_trace::fec_decode);
+        }
+        rx
+    }
     fn new(key: &[u8; 32], loss: f64) -> Self {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, key),
             loss,
             origin: None,
             rx_read: 0,
-            rx: OnlineReceiver::new(Self::default_receiver_limits()),
+            rx: Self::receiver(Self::default_receiver_limits()),
             rx_limits: Self::default_receiver_limits(),
             peeling_rx: false,
             cache_confirmed_gaps: false,
@@ -234,6 +245,10 @@ impl Carrier {
             joint_rx_limit: None,
             joint_rx_grace_us: 0,
             joint_rx_coalesce: false,
+            joint_rx_partial: false,
+            joint_rx_ingress_us: None,
+            joint_rx_head_only: false,
+            joint_rx_next_service_us: 0,
             deferred_rx: None,
             pending: VecDeque::new(),
             flight: VecDeque::new(),
@@ -257,10 +272,11 @@ impl Carrier {
     pub(super) fn reset(&mut self) {
         self.origin = None;
         self.rx_read = 0;
-        self.rx = OnlineReceiver::new(self.rx_limits);
+        self.joint_rx_next_service_us = 0;
+        self.rx = Self::receiver(self.rx_limits);
         if self.peeling_rx {self.rx.enable_peeling();}
         if let Some(jobs)=self.async_rx_jobs{self.rx.enable_async_peeling(jobs);}
-        if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);self.rx.set_joint_grace(self.joint_rx_grace_us);self.rx.set_joint_coalesce(self.joint_rx_coalesce);}
+        if let Some(limit)=self.joint_rx_limit{self.rx.enable_joint_rescue(limit);self.rx.set_joint_grace(self.joint_rx_grace_us);self.rx.set_joint_coalesce(self.joint_rx_coalesce);self.rx.set_joint_partial(self.joint_rx_partial);}
         if let Some(q)=&mut self.deferred_rx {q.reset();}
         self.pending.clear();
         self.flight.clear();
@@ -410,7 +426,7 @@ impl Socket<'_> {
     pub fn set_lab_fec_peeling_receiver(&mut self, enabled:bool)->bool {
         if self.state!=State::Closed{return false;}
         let Some(c)=self.fec_carrier.as_mut() else{return false;};
-        c.peeling_rx=enabled;c.rx=OnlineReceiver::new(c.rx_limits);
+        c.peeling_rx=enabled;c.rx=Carrier::receiver(c.rx_limits);
         if enabled {c.rx.enable_peeling()} else {true}
     }
     pub fn set_lab_fec_async_receiver(&mut self, jobs:usize)->bool {
@@ -433,6 +449,25 @@ impl Socket<'_> {
         if self.state!=State::Closed{return false;}
         let Some(c)=self.fec_carrier.as_mut()else{return false;};
         if !c.rx.set_joint_coalesce(enabled){return false;}c.joint_rx_coalesce=enabled;true
+    }
+    pub fn set_lab_fec_joint_partial(&mut self,enabled:bool)->bool{
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        if !c.rx.set_joint_partial(enabled){return false;}c.joint_rx_partial=enabled;true
+    }
+    /// Maximum frequency of receive-path joint graph scheduling (one
+    /// bounded search per interval). Zero is not a valid enabled interval.
+    pub fn set_lab_fec_joint_ingress(&mut self,interval_us:u64)->bool {
+        if self.state!=State::Closed || interval_us==0{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        if c.joint_rx_limit.is_none(){return false;}
+        c.joint_rx_ingress_us=Some(interval_us);true
+    }
+    pub fn set_lab_fec_joint_head_only(&mut self)->bool {
+        if self.state!=State::Closed{return false;}
+        let Some(c)=self.fec_carrier.as_mut()else{return false;};
+        if c.joint_rx_ingress_us.is_none(){return false;}
+        c.joint_rx_head_only=true;true
     }
     pub fn lab_fec_joint_search_stats(&self)->Option<[u64;4]>{self.fec_carrier.as_ref().map(|c|c.rx.joint_search_stats())}
     pub fn lab_fec_joint_stats(&self)->Option<[u64;4]>{self.fec_carrier.as_ref().map(|c|c.rx.joint_stats())}
@@ -458,7 +493,7 @@ impl Socket<'_> {
         if self.state != State::Closed || max_groups == 0 || max_sources < 2 || ttl_us == 0 { return false; }
         let Some(c) = self.fec_carrier.as_mut() else { return false; };
         c.rx_limits = Limits { max_groups, max_sources, ttl_ticks: ttl_us, ..Carrier::default_receiver_limits() };
-        c.rx = OnlineReceiver::new(c.rx_limits);
+        c.rx = Carrier::receiver(c.rx_limits);
         if c.peeling_rx {c.rx.enable_peeling();}
         if let Some(jobs)=c.async_rx_jobs {if !c.rx.enable_async_peeling(jobs){return false;}}
         true
@@ -703,6 +738,21 @@ impl Socket<'_> {
     /// Cheap ready flag avoids polling an empty worker on each packet.
     /// Never wait for a worker and use the same real receipt/window checks.
     fn fec_drain_ready(&mut self,c:&mut Carrier,now:Instant,ip:&IpRepr,repr:&TcpRepr)->bool {
+        let tick=now.total_micros().max(0) as u64;
+        if let Some(interval)=c.joint_rx_ingress_us
+            && tick>=c.joint_rx_next_service_us
+        {
+            // Head lookup itself can touch the range index. Pace those
+            // checks too, even if no eligible work was found.
+            if c.joint_rx_head_only {
+                c.joint_rx_next_service_us=tick.saturating_add(interval);
+                if let Some(head)=c.rx_read.checked_add(self.rx_len() as u64) {
+                    c.rx.service_due_joint_at(tick,head);
+                }
+            } else if c.rx.service_due_joint(tick) {
+                c.joint_rx_next_service_us=tick.saturating_add(interval);
+            }
+        }
         if !c.rx.async_result_ready() {return false;}
         let Some((_,origin))=c.origin else{return false;};
         let got=match c.rx.service_async_peeling_budget(now.total_micros().max(0) as u64,50){Ok(v)=>v,Err(e)=>{c.note_rx_error(e);return false;}};
