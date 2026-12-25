@@ -297,58 +297,10 @@
     ]
   },
   "auto": {
-    "baseline_commit": "4afd1fda",
-    "candidate_commit": "b6b7e72f",
     "forward_bottleneck_mbps": 500,
     "steady_metric": "from first sample after 10 seconds of body to completion",
     "runs": [
       {
-        "version": "before",
-        "seed": 9271,
-        "loss_percent": 0,
-        "verified_bytes": 2147483648,
-        "body_mbps": 468.40559947361385,
-        "steady_mbps": 480.905868410864,
-        "wire_mbps": 481.1716292420902,
-        "rx_drop": 0,
-        "p999_ms": 13.394933,
-        "max_ms": 49.047631,
-        "ge300": 0,
-        "tx_cpu_gib": 9.135278786584063,
-        "rx_cpu_gib": 11.760358897671438
-      },
-      {
-        "version": "before",
-        "seed": 9271,
-        "loss_percent": 10,
-        "verified_bytes": 2147483648,
-        "body_mbps": 322.29186793174625,
-        "steady_mbps": 342.5660121746027,
-        "wire_mbps": 421.5361816338321,
-        "rx_drop": 0,
-        "p999_ms": 23.647854,
-        "max_ms": 1450.391176,
-        "ge300": 5,
-        "tx_cpu_gib": 17.7505417035432,
-        "rx_cpu_gib": 17.530534989471114
-      },
-      {
-        "version": "before",
-        "seed": 9272,
-        "loss_percent": 10,
-        "verified_bytes": 2147483648,
-        "body_mbps": 322.8198916859167,
-        "steady_mbps": 352.7775717925602,
-        "wire_mbps": 426.4119798212203,
-        "rx_drop": 0,
-        "p999_ms": 27.14114,
-        "max_ms": 1805.7606250000001,
-        "ge300": 4,
-        "tx_cpu_gib": 17.640538346507157,
-        "rx_cpu_gib": 17.440532242805258
-      },
-      {
-        "version": "current",
         "seed": 9271,
         "loss_percent": 0,
         "verified_bytes": 2147483648,
@@ -363,7 +315,6 @@
         "rx_cpu_gib": 12.105369426557207
       },
       {
-        "version": "current",
         "seed": 9271,
         "loss_percent": 10,
         "verified_bytes": 2147483648,
@@ -378,7 +329,6 @@
         "rx_cpu_gib": 16.530504470961638
       },
       {
-        "version": "current",
         "seed": 9272,
         "loss_percent": 10,
         "verified_bytes": 2147483648,
@@ -392,6 +342,7 @@
         "tx_cpu_gib": 15.965487228003784,
         "rx_cpu_gib": 16.560505386516922
       }
-    ]
+    ],
+    "source_commit": "b6b7e72f"
   }
 }
