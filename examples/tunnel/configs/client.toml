@@ -32,7 +32,7 @@ ca = "server-ca.pem"           # 验证服务端证书的 CA
 server_name = "tunnel.example" # 验证服务端证书的 DNS/IP SAN
 cert = "client-nas.pem"        # 对应远端 [clients.nas] 的公开叶证书
 key = "client-nas.key"         # nas 的客户端私钥
-# enabled = true              # H2 默认开启 TLS；TCP 按需开启
+# enabled = true              # TCP 和 H2 均默认 TLS 1.3
 
 # 远端级调优，例如指定固定的有效实收目标。
 # [peers.aws.tuning]

@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc as async_mpsc, oneshot},
+    sync::{mpsc as async_mpsc, oneshot, Semaphore, OwnedSemaphorePermit},
 };
 
 #[path="../../src/verified/connection_admission.rs"]
@@ -47,6 +47,7 @@ pub const LAST: u16 = 24999;
 struct Record {
     // Record lifetime identity, independent of the recyclable SocketHandle.
     owner: Arc<()>,
+    accept_slot: Option<OwnedSemaphorePermit>,
     h2_delivery: Option<(Arc<super::http2::PeerActivity>, u64)>,
     dial_reply: Option<Reply>,
     read: Option<Waker>,
@@ -439,6 +440,7 @@ impl QStream {
         if let Ok(mut shared)=self.lock_shared()
             && let Some(rec)=shared.active.get_mut(&self.handle) {
             rec.dropped=true;
+            rec.accept_slot.take();
             rec.cancel_waiters();
             shared.sockets.get_mut::<Socket>(self.handle).abort();
         }
@@ -766,6 +768,7 @@ impl Drop for QStream {
             if let Some(rec) = shared.active.get_mut(&self.handle)
                 && !rec.dropped {
                 rec.dropped = true;
+                rec.accept_slot.take();
                 rec.cancel_waiters();
                 let socket=shared.sockets.get_mut::<Socket>(self.handle);
                 if connection_admission::publication_drop_aborts(self.claimed,self.admission) {
@@ -801,6 +804,14 @@ pub fn start_with_storage(
     (Dialer, async_mpsc::UnboundedReceiver<QStream>),
     Box<dyn std::error::Error + Send + Sync>,
 > {
+    start_with_shared_listener_limit(dial,interface,local,peer,port,limit,tuning,require_peer_admission,send_cache,None)
+}
+
+pub(super) fn start_with_shared_listener_limit(
+    dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16,
+    limit: usize, tuning: Tuning, require_peer_admission: bool, send_cache: Option<SendCache>,
+    accept_slots: Option<Arc<Semaphore>>,
+) -> Result<(Dialer, async_mpsc::UnboundedReceiver<QStream>), Box<dyn std::error::Error+Send+Sync>> {
     if Some(local) == peer || (dial && peer.is_none()) || port == 0 || (FIRST..=LAST).contains(&port) {
         return Err("use distinct peer IP addresses and qtcp port outside 24000–24999".into());
     }
@@ -906,6 +917,7 @@ pub fn start_with_storage(
                 tuning,
                 limit,
                 require_peer_admission,
+                accept_slots,
                 send_cache,
                 shared: shared.clone(),
                 notify,
@@ -940,6 +952,7 @@ struct Reactor {
     port: u16,
     limit: usize,
     require_peer_admission: bool,
+    accept_slots: Option<Arc<Semaphore>>,
     send_cache: Option<SendCache>,
     shared: Arc<Mutex<Shared>>,
     notify: Arc<Notify>,
@@ -980,6 +993,7 @@ impl ReactorTrace {
 impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
+        let mut awaiting_slots:BTreeMap<SocketHandle,OwnedSemaphorePermit>=BTreeMap::new();
         let mut requests_closed=false;
         let mut stat_at = std::time::Instant::now();
         let queue_trace = std::env::var("QTCP_LAB_RX_QUEUE_TRACE").as_deref()==Ok("1");
@@ -1041,6 +1055,10 @@ impl Reactor {
                 // Example-level connection bound, not a congestion-control limit.
                 while !self.dial && owner_open
                     && connection_admission::has_room(active.len(),live,awaiting.len(),self.limit)
+                    // A dual-stack group keeps one idle socket per family
+                    // rather than allocating two full idle pools.
+                    && self.accept_slots.as_ref().is_none_or(|slots|
+                        slots.available_permits()>0 && !awaiting.iter().any(|&h|sockets.get::<Socket>(h).state()==State::Listen))
                 {
                     let mut s = self.tuning.socket();
                     s.listen(self.port).map_err(io::Error::other)?;
@@ -1115,7 +1133,19 @@ impl Reactor {
                 for i in (0..awaiting.len()).rev() {
                     let h = awaiting[i];
                     if sockets.get::<Socket>(h).experimental_rx_storage_failed(){return Err(io::Error::other("experimental RX storage worker failed"));}
-                    match sockets.get::<Socket>(h).state() {
+                    let state=sockets.get::<Socket>(h).state();
+                    // One shared capacity across IPv4 and IPv6, including
+                    // handshakes; idle listening sockets hold no reservation.
+                    if matches!(state,State::SynReceived|State::Established|State::CloseWait)
+                        && let Some(slots)=&self.accept_slots
+                        && !awaiting_slots.contains_key(&h)
+                    {
+                        match slots.clone().try_acquire_owned() {
+                            Ok(permit)=>{awaiting_slots.insert(h,permit);}
+                            Err(_)=>{sockets.get_mut::<Socket>(h).abort();continue;}
+                        }
+                    }
+                    match state {
                         State::Established | State::CloseWait => {
                             if let Err(e)=install_tiered_tx(sockets.get_mut::<Socket>(h),&self.notify,self.send_cache.as_ref()){
                                 eprintln!("experimental tiered TX: {e}");
@@ -1123,7 +1153,7 @@ impl Reactor {
                                 continue
                             }
                             awaiting.swap_remove(i);
-                            let record=Record::default();
+                            let record=Record{accept_slot:awaiting_slots.remove(&h),..Record::default()};
                             let stream=QStream::new(&self.shared,&self.notify,h,&record.owner);
                             active.insert(h,record);
                             new_inbound.push(if self.require_peer_admission {
@@ -1132,6 +1162,7 @@ impl Reactor {
                         }
                         State::Closed if sockets.get::<Socket>(h).transport_reclaimable() => {
                             awaiting.swap_remove(i);
+                            awaiting_slots.remove(&h);
                             sockets.remove(h);
                         }
                         _ => (),

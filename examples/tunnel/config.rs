@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -22,6 +22,7 @@ pub struct Settings {
     pub mode: Mode,
     pub interface: String,
     pub local_ip: IpAddr,
+    pub dual_stack: bool,
     pub peer_ip: Option<IpAddr>,
     pub wire_port: u16,
     pub listen: Option<SocketAddr>,
@@ -167,17 +168,14 @@ fn certificate_path(base: &Path, value: Option<&PathBuf>, field: &str) -> Result
 
 impl TlsSpec {
     fn build(&self, base: &Path, mode: Mode, protocol: Protocol, requires_mtls: bool) -> Result<TlsConfig, Error> {
-        let enabled = self.enabled.unwrap_or(protocol == Protocol::H2 ||
-            self.cert.is_some() || self.key.is_some() || self.ca.is_some());
+        let enabled = self.enabled.unwrap_or(true);
         if !enabled {
             if requires_mtls { return Err("dynamic CONNECT or client permissions require mutually authenticated TLS 1.3".into()); }
             if self.ca.is_some() || self.server_name.is_some() || self.cert.is_some()
                 || self.key.is_some() || self.client_ca.is_some() {
                 return Err("TLS credentials supplied with tls.enabled=false".into());
             }
-            return TlsConfig::parse(mode == Mode::Dial,
-                &if protocol == Protocol::H2 { vec!["--h2c".to_owned()] } else { vec![] },
-                protocol == Protocol::H2);
+            return Ok(TlsConfig::Plain);
         }
         let mut args = vec!["--tls".to_owned()];
         match mode {
@@ -294,12 +292,15 @@ impl Forward {
 }
 
 impl FileConfig {
+    fn dual_stack(&self) -> bool {
+        self.mode==Mode::Accept && self.peer.is_none() && self.local_ip.is_none()
+    }
     fn validate(&self) -> Result<(), Error> {
         if self.port == 0 || (super::qtcp_stream::FIRST..=super::qtcp_stream::LAST).contains(&self.port) {
             return Err("port must be nonzero and outside the qtcp local source-port pool".into());
         }
         if !super::qtcp_stream::connection_admission::valid_connection_limit(
-            self.mode==Mode::Dial,self.max_connections,tokio::sync::Semaphore::MAX_PERMITS) {
+            self.mode==Mode::Dial || self.dual_stack(),self.max_connections,tokio::sync::Semaphore::MAX_PERMITS) {
             return Err("max_connections must be positive and fit the dial semaphore".into());
         }
         if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IP)".into()); }
@@ -420,6 +421,9 @@ impl RootConfig {
 }
 
 impl Settings {
+    pub fn local_ips(&self) -> impl Iterator<Item=IpAddr> {
+        std::iter::once(self.local_ip).chain(self.dual_stack.then_some(Ipv6Addr::UNSPECIFIED.into()))
+    }
     /// Peers initiate qtcp connections. The optional local listener accepts
     /// them. Both roles can coexist in the same process without a mode flag.
     pub fn load_all(path: &Path) -> Result<Vec<(String, Self)>, Error> {
@@ -450,6 +454,7 @@ impl Settings {
 
     fn from_config(config: FileConfig, base: &Path, defaults: Tuning) -> Result<Self, Error> {
         config.validate()?;
+        let dual_stack=config.dual_stack();
         let requires_mtls = config.has_dynamic() || config.clients.is_some() || match config.mode { Mode::Dial => !config.services.is_empty(), Mode::Accept => !config.forwards.is_empty() };
         let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, requires_mtls)?;
         let client_permissions = config.clients.map(|clients| ClientPermissions::load(base, clients)).transpose()?;
@@ -488,7 +493,7 @@ impl Settings {
             }
         }
         Ok(Self {
-            protocol: config.protocol, mode: config.mode, interface, local_ip, peer_ip: config.peer,
+            protocol: config.protocol, mode: config.mode, interface, local_ip, dual_stack, peer_ip: config.peer,
             wire_port: config.port, listen: None, target: None, dynamic: false,
             socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
             max_connections: config.max_connections, tuning, send_cache, service_tuning, forward_tuning,
@@ -512,7 +517,7 @@ impl Settings {
         if !app.ip().is_loopback() || app.port() == 0 { return Err("legacy invocation requires loopback app endpoint; use TOML for other endpoints".into()); }
         let fixed_bps = std::env::var("QTCP_BRUTAL_BPS").ok().map(|s| s.parse::<u64>()).transpose()?;
         Ok(Self {
-            protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?,
+            protocol, mode, interface: interface.clone(), local_ip: local_ip.parse()?, dual_stack:false,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
             dynamic: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
@@ -590,6 +595,8 @@ protocol="tcp"
 port=41000
 interface="test"
 local_ip="192.0.2.2"
+[listen.tls]
+enabled=false
 
 [peers.one]
 protocol="tcp"
@@ -597,6 +604,8 @@ port=41000
 peer="192.0.2.1"
 interface="test"
 local_ip="192.0.2.2"
+[peers.one.tls]
+enabled=false
 
 [peers.two]
 protocol="tcp"
@@ -604,6 +613,8 @@ port=42000
 peer="198.51.100.1"
 interface="test"
 local_ip="192.0.2.2"
+[peers.two.tls]
+enabled=false
 
 [services.web]
 target="127.0.0.1:80"
@@ -667,6 +678,8 @@ port=41000
 peer="192.0.2.1"
 interface="test"
 local_ip="192.0.2.2"
+[peers.main.tls]
+enabled=false
 [peers.main.tuning]
 window_gain=3.0
 [forwards.web]
@@ -709,6 +722,8 @@ protocol="tcp"
 port=41000
 interface="test"
 local_ip="192.0.2.2"
+[listen.tls]
+enabled=false
 [services.web]
 target="127.0.0.1:8080"
 "#;
@@ -887,6 +902,32 @@ dynamic=true
         assert_eq!(parse_route("192.0.2.1 via 192.0.2.254 dev eth0 src 192.0.2.2 uid 0\n cache", None, None).unwrap(), ("eth0".into(), "192.0.2.2".parse().unwrap()));
         assert_eq!(parse_route("192.0.2.1 from 192.0.2.2 dev eth0 uid 0", None, Some("192.0.2.2".parse().unwrap())).unwrap().0, "eth0");
         assert_eq!(parse_route("2001:db8::2 via fe80::1 dev eth0 src 2001:db8::1", None, None).unwrap(), ("eth0".into(), "2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn omitted_listener_address_is_dual_stack_and_explicit_family_is_respected() {
+        let config="[defaults]\nfec_enabled=false\n[listen]\nprotocol='tcp'\nport=41000\n[listen.tls]\nenabled=false\n[services.web]\ntarget='127.0.0.1:80'";
+        let groups=Settings::from_root(root(config),Path::new(".")).unwrap();
+        assert!(groups[0].1.dual_stack);
+        assert_eq!(groups[0].1.local_ips().collect::<Vec<_>>(),vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED),IpAddr::V6(Ipv6Addr::UNSPECIFIED)]);
+        let v6=config.replace("port=41000","port=41000\nlocal_ip='::'");
+        let groups=Settings::from_root(root(&v6),Path::new(".")).unwrap();
+        assert!(!groups[0].1.dual_stack);
+        assert_eq!(groups[0].1.local_ips().collect::<Vec<_>>(),vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)]);
+        let v4=config.replace("port=41000","port=41000\nlocal_ip='0.0.0.0'");
+        let groups=Settings::from_root(root(&v4),Path::new(".")).unwrap();
+        assert!(!groups[0].1.dual_stack);
+        assert_eq!(groups[0].1.local_ips().collect::<Vec<_>>(),vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)]);
+    }
+
+    #[test]
+    fn tcp_tls_defaults_to_enabled_and_plaintext_requires_explicit_opt_out() {
+        for mode in [Mode::Accept,Mode::Dial] {
+            assert!(TlsSpec::default().build(Path::new("."),mode,Protocol::Tcp,false).is_err());
+            assert!(matches!(TlsSpec{enabled:Some(false),..Default::default()}.build(Path::new("."),mode,Protocol::Tcp,false).unwrap(),TlsConfig::Plain));
+        }
+        assert!(TlsConfig::parse(true,&[],false).is_err());
+        assert!(matches!(TlsConfig::parse(true,&["--plaintext".into()],false).unwrap(),TlsConfig::Plain));
     }
 
     #[test]

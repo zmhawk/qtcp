@@ -361,13 +361,22 @@ mod linux {
         }
         let _firewall = Firewall::install(&config)?;
         let is_dial = config.mode == Mode::Dial;
-        let (dialer, mut inbound) = qtcp_stream::start_with_storage(
+        let accept_slots=config.dual_stack.then(||Arc::new(Semaphore::new(config.max_connections)));
+        let local_ips=config.local_ips().collect::<Vec<_>>();
+        let (dialer, mut inbound) = qtcp_stream::start_with_shared_listener_limit(
             is_dial, &config.interface, config.local_ip, config.peer_ip,
             config.wire_port, config.max_connections, config.tuning,
-            matches!(&config.tls,TlsConfig::Accept(_)), config.send_cache.clone(),
+            matches!(&config.tls,TlsConfig::Accept(_)), config.send_cache.clone(),accept_slots.clone(),
         )?;
+        let mut second_listener=if let Some(&ip)=local_ips.get(1) {
+            Some(qtcp_stream::start_with_shared_listener_limit(
+                false,&config.interface,ip,None,config.wire_port,
+                config.max_connections,config.tuning,matches!(&config.tls,TlsConfig::Accept(_)),
+                config.send_cache.clone(),accept_slots,
+            )?)
+        } else {None};
         eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, services={}, forwards={}",
-            config.protocol, config.mode, config.local_ip,
+            config.protocol, config.mode, if config.dual_stack {"0.0.0.0 + ::".to_string()}else{config.local_ip.to_string()},
             config.peer_ip.map(|peer| peer.to_string()).unwrap_or_else(|| "any IP in listener family".into()), config.wire_port,
             config.interface, config.tls.enabled(), config.services.len(), config.forwards.len());
         if is_dial {
@@ -434,6 +443,13 @@ mod linux {
                     inbound = inbound.recv() => match inbound {
                         Some(io) => io,
                         None => return Err("qtcp listener stopped".into()),
+                    },
+                    second = async {
+                        if let Some((_,incoming))=&mut second_listener { incoming.recv().await }
+                        else { std::future::pending::<Option<QStream>>().await }
+                    } => match second {
+                        Some(io)=>io,
+                        None=>return Err("qtcp IPv6 listener stopped".into()),
                     },
                 };
                 let io=io.claim();

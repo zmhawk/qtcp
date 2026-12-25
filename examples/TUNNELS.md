@@ -4,7 +4,7 @@
 
 | 协议 | 作用 | TLS |
 | --- | --- | --- |
-| `tcp` | 每条业务流独立建立透明 TCP 隧道 | 默认关闭，可启用 TLS 1.3 |
+| `tcp` | 每条业务流独立建立透明 TCP 隧道 | 默认 TLS 1.3 |
 | `h2` | HTTP/2 CONNECT，多路复用，固定映射或任意 TCP 目标 | 默认 TLS 1.3；任意目标和反向注册必须 mTLS |
 
 两端必须运行兼容的 qtcp，隧道使用传统 SACK 和重传 FEC，不回退普通 TCP 客户端。FEC 默认启用，两端需配置相同的认证密钥；请同时升级两端。
@@ -43,7 +43,7 @@ sudo ./qtcp_tunnel -c client.toml
 
 这些表彼此独立，不把 services、forwards 或 clients 嵌套在 listen / peers 内。连接的 `protocol` 和 `port` 必填，主动连接还需 `peer`。不需要 mode 或 reverse 方向开关。两端网络端口必须一致。
 
-主动连接的本机 IP 和网卡默认由系统路由识别；多网卡环境可显式设置 `interface` 和 `local_ip`。监听端省略 `local_ip` 时默认监听 `0.0.0.0`（所有本机 IPv4），设为 `::` 则监听所有本机 IPv6，可指定实际地址或网卡收窄范围；通配监听自动更新本机地址，不要求地址变化后重启。IPv4 和 IPv6 可分别启动监听端点，主动端可配置多个不同地址族的 peers。可选填 `listen.peer` 限定固定来源。客户端 IP 改变后，重新连接仍使用同一证书身份。程序需要 Linux、iproute2、iptables/ip6tables、CAP_NET_RAW 与 CAP_NET_ADMIN（通常 sudo）；自动管理仅匹配本端 qtcp 流的内核 TCP 隔离规则，不修改全局防火墙策略、路由、qdisc 或 sysctl。正常退出清理自身规则。若强制 SIGKILL，可按 `qtcp-tunnel-<pid>` 注释清理遗留规则。
+主动连接的本机 IP 和网卡默认由系统路由识别；多网卡环境可显式设置 `interface` 和 `local_ip`。监听端未指定 `peer` 且省略 `local_ip` 时默认同时监听 `0.0.0.0` 和 `::`，双栈共享服务、认证及连接限额。显式设置 `0.0.0.0` 或 `::` 仅监听对应地址族，也可指定实际地址或网卡收窄范围；通配监听自动更新本机地址。主动端可配置不同地址族的 peers。可选填 `listen.peer` 限定固定来源。客户端 IP 改变后，重新连接仍使用同一证书身份。程序需要 Linux、iproute2、iptables/ip6tables、CAP_NET_RAW 与 CAP_NET_ADMIN（通常 sudo）；自动管理仅匹配本端 qtcp 流的内核 TCP 隔离规则，不修改全局防火墙策略、路由、qdisc 或 sysctl。正常退出清理自身规则。若强制 SIGKILL，可按 `qtcp-tunnel-<pid>` 注释清理遗留规则。
 
 ## 正向映射
 
@@ -117,7 +117,7 @@ TCP 维持待用 qtcp/TLS 连接；H2 在已有会话上维持待用 CONNECT 流
 
 TLS 1.3 验证证书链和私钥持有证明。客户端使用 `[peers.NAME.tls]`；本机网络入口使用 `[listen.tls]`。配置 `client_ca` 后必须显式配置 `[clients.NAME]`，仅通过 CA 验证不会授予服务权限。每个命名客户端使用其公开叶证书（不是私钥）与权限列表；可由多个设备共用。未列出的证书、错误证书、越权服务一律拒绝。显式空的 `[clients]` 表拒绝所有客户端；省略整个权限表时配置客户端 CA 会直接报错。更新叶证书需同步更新授权配置。
 
-固定目标可在受信网络显式选择无客户端认证的 TLS 或明文；此时所有未指定主动发布 peers 的本地服务供能连入该入口的对端访问，并不具备逐客户端授权。明确发布给主动远端的服务不会因此自动开放给无认证的入站连接。任意 TCP 目标和反向注册不允许无客户端认证。监听公网业务端口需确保真实后端也具备相应访问控制。证书和私钥路径相对配置文件，也支持绝对路径。私钥和密码不得提交版本库。
+TCP 与 H2 均默认启用 TLS 1.3；固定目标可在受信网络显式配置 `enabled = false` 选择明文。无客户端认证的 TLS 可以用于固定目标；此时所有未指定主动发布 peers 的本地服务供能连入该入口的对端访问，并不具备逐客户端授权。明确发布给主动远端的服务不会因此自动开放给无认证的入站连接。任意 TCP 目标和反向注册不允许无客户端认证。监听公网业务端口需确保真实后端也具备相应访问控制。证书和私钥路径相对配置文件，也支持绝对路径。私钥和密码不得提交版本库。
 
 ## H2 特性
 
@@ -176,7 +176,7 @@ delay_ms = 10
 | peer `peer` | 必填，对端 IPv4 或 IPv6 地址 |
 | listen `peer` | 可选，限定来访来源 IP |
 | endpoint `max_connections` | 底层 qtcp 连接数，默认 8，不是 H2 CONNECT 流数 |
-| endpoint `interface` / `local_ip` | 主动端按路由识别；监听端默认全本机 IPv4，可指定 `::` 为全部本机 IPv6 |
+| endpoint `interface` / `local_ip` | 主动端按路由识别；监听端默认 IPv4 + IPv6，指定 `0.0.0.0` 或 `::` 限定地址族 |
 | endpoint `send_cache` | 可选的异步 SSD 发送缓存配置，接收端仍使用内存 |
 | endpoint `manage_firewall` | 默认 true；false 表示自行隔离系统 TCP |
 | `services.NAME.target` | 发布本机固定后端 |

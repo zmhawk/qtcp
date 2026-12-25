@@ -36,14 +36,13 @@ fn roots(path: &str) -> Result<RootCertStore, Error> {
 
 impl TlsConfig {
     pub fn parse(dial: bool, args: &[String], h2: bool) -> Result<Self, Error> {
-        // H2 uses TLS unless explicitly requested to run h2c. Raw TCP
-        // preserves its opt-in TLS behavior.
+        // Both tunnel protocols use TLS unless explicitly opting out.
         let args = match args {
             [flag] if h2 && flag == "--h2c" => return Ok(Self::Plain),
-            [] if !h2 => return Ok(Self::Plain),
+            [flag] if !h2 && flag == "--plaintext" => return Ok(Self::Plain),
             [flag, rest @ ..] if flag == "--tls" => rest,
             _ if h2 => args,
-            _ => return Err("expected --tls or no TLS arguments".into()),
+            _ => return Err("TCP tunnel requires --tls credentials or explicit --plaintext".into()),
         };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         match (dial, args) {

@@ -68,7 +68,7 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 ## 使用
 
 - [Rust 库接入与配置](CONFIGURATION.md)
-- [qtcp Tunnel 示例](examples/TUNNELS.md)：透明 TCP 与 HTTP/2 CONNECT 固定目标转发，支持 TLS 1.3。
+- [qtcp Tunnel 示例](examples/TUNNELS.md)：透明 TCP 与 HTTP/2 CONNECT 固定目标转发，默认启用 TLS 1.3。
 - [实验工具与复测](tools/rust-tcp-sender/README.md)
 
 ## 形式化验证
