@@ -64,7 +64,7 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 全部 12 GiB 逐字节校验通过，无额外本地接收队列丢包。10% 丢包时当前版本实发约 484 Mbps，约占瓶颈带宽的 97%。
 
-[逐轮吞吐、CPU、尾延迟与实发速率数据](tools/repair-fec/benchmarks/2026-12-25-throughput.json) · [更早 Linux BBR 与 TCP Brutal 对照](docs/tcp-brutal-goodput.svg)（测试拓扑与配置不同，不与本表直接比较）
+[逐轮吞吐、CPU、尾延迟与实发速率数据](tools/repair-fec/benchmarks/2026-12-25-throughput.json)
 
 ## 使用
 
