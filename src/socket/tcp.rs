@@ -2420,6 +2420,13 @@ impl<'a> Socket<'a> {
         }
         let old_length = self.tx_queued();
         let (size, result) = f(&mut self.tx_buffer);
+        #[cfg(feature = "repair-fec-experiment")]
+        if size>0 && crate::rx_trace::phases_enabled() {
+            let end=(self.local_seq_no+old_length.saturating_add(size)).0 as u32;
+            if end>>16 != end.wrapping_sub(size as u32)>>16 {
+                crate::rx_trace::phase_event('E',end,size,old_length.saturating_add(size));
+            }
+        }
         if size > 0 {
             Self::on_enqueued(old_length, self.remote_win_len, &self.rtte, &mut self.remote_last_ts, &mut self.timer);
         }
@@ -5681,6 +5688,11 @@ impl<'a> Socket<'a> {
                 if let Some(c) = self.fec_carrier.as_mut() {
                     c.start(ack_number, self.remote_seq_no);
                 }
+            }
+            #[cfg(feature = "repair-fec-experiment")]
+            if !sent_syn && ack_len>0 && (ack_number.0 as u32)>>16 != (self.local_seq_no.0 as u32)>>16
+                && crate::rx_trace::phases_enabled() {
+                crate::rx_trace::phase_event('A',ack_number.0 as u32,ack_len,self.tx_queued());
             }
             self.local_seq_no = ack_number;
         }

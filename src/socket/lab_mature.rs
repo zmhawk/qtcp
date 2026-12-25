@@ -898,6 +898,10 @@ impl Engine {
             let identity=rack_record::allocate_identity(&mut self.identity_counter);
             #[cfg(feature = "repair-fec-experiment")]
             crate::rx_trace::event('J',lo.0 as u32,hi-lo,0);
+            #[cfg(feature = "repair-fec-experiment")]
+            if (hi.0 as u32)>>16 != (lo.0 as u32)>>16 && crate::rx_trace::phases_enabled() {
+                crate::rx_trace::phase_event('S',hi.0 as u32,hi-lo,0);
+            }
             self.tx.push_back(Segment {
                 lo,
                 hi,

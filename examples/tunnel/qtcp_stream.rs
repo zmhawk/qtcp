@@ -354,6 +354,7 @@ pub struct QStream {
     owner: Arc<()>,
     shutdown: bool,
     claimed: bool,
+    cooperative_io: bool,
     admission: connection_admission::PeerAdmission,
 }
 impl QStream {
@@ -441,6 +442,7 @@ impl QStream {
             owner:owner.clone(),
             shutdown: false,
             claimed:false,
+            cooperative_io:std::env::var("QTCP_LAB_QSTREAM_COOP").as_deref()==Ok("1"),
             admission:connection_admission::peer_admission(false),
         }
     }
@@ -501,6 +503,7 @@ pub async fn relay_plain_tcp(local: tokio::net::TcpStream, wire: QStream) -> io:
 
 impl QStream {
     fn poll_stage(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let coop=if self.cooperative_io {Some(std::task::ready!(tokio::task::coop::poll_proceed(cx)))}else{None};
         let mut shared = self.lock_shared()?;
         let Shared { sockets, active, failed } = &mut *shared;
         if *failed { return Poll::Ready(Err(dead())); }
@@ -514,6 +517,7 @@ impl QStream {
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { self.notify.wake(); }
+            if n!=0 && let Some(coop)=coop {coop.made_progress();}
             Poll::Ready(Ok(n))
         } else if action==StreamWriteAction::Reset {
             Poll::Ready(Err(reset()))
@@ -606,6 +610,10 @@ impl AsyncRead for QStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
+        // Unlike Tokio's native TCP stream, this user-space I/O can be
+        // continuously ready. Charge successful operations to the runtime
+        // budget so rustls/H2 cannot monopolize one executor task.
+        let coop=if this.cooperative_io {Some(std::task::ready!(tokio::task::coop::poll_proceed(cx)))}else{None};
         let mut shared = this.lock_shared()?;
         let Shared {
             sockets,
@@ -621,6 +629,7 @@ impl AsyncRead for QStream {
             StreamReadAction::Data=>{
                 // Copy only actual received bytes into ReadBuf; avoid initializing
                 // the unused capacity (notably rustls's record buffers).
+                let before=buf.filled().len();
                 socket.recv_readonly(|data| {
                     let n=data.len().min(buf.remaining());
                     buf.put_slice(&data[..n]);
@@ -630,6 +639,7 @@ impl AsyncRead for QStream {
                 let update_due=socket.receive_window_update_due();
                 drop(shared);
                 if head_due {this.notify.wake_rx_head();} else if update_due {this.notify.wake();}
+                if buf.filled().len()>before && let Some(coop)=coop {coop.made_progress();}
                 Poll::Ready(Ok(()))
             }
             StreamReadAction::Eof=>Poll::Ready(Ok(())),
@@ -667,6 +677,7 @@ impl AsyncWrite for QStream {
         if bufs.iter().all(|b| b.is_empty()) { return Poll::Ready(Ok(0)); }
         let this = self.get_mut();
         if this.shutdown { return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())); }
+        let coop=if this.cooperative_io {Some(std::task::ready!(tokio::task::coop::poll_proceed(cx)))}else{None};
         let mut shared = this.lock_shared()?;
         let Shared { sockets, active, failed } = &mut *shared;
         if *failed { return Poll::Ready(Err(dead())); }
@@ -679,6 +690,7 @@ impl AsyncWrite for QStream {
             socket.lab_delivery_workload(true);
             drop(shared);
             if wake && n != 0 { this.notify.wake(); }
+            if n!=0 && let Some(coop)=coop {coop.made_progress();}
             Poll::Ready(Ok(n))
         } else if action==StreamWriteAction::Reset {
             Poll::Ready(Err(reset()))
@@ -1386,6 +1398,33 @@ mod stream_tests {
         assert!(matches!(Pin::new(&mut wire).poll_read(&mut cx, &mut buf), Poll::Ready(Ok(()))));
         assert_eq!(buf.filled(), b"hello");
         assert!(!wire.notify.socket_read_ready());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cooperative_qstream_yields_without_consuming_ready_bytes() {
+        let (mut fixture,mut wire)=Fixture::new();
+        wire.cooperative_io=true;
+        fixture.with_socket(fixture.peer,|s|{assert_eq!(s.send_slice(b"hello").unwrap(),5);});
+        fixture.pump(false);
+        let mut yielded=false;
+        let mut data=[0u8;5];
+        let mut buf=ReadBuf::new(&mut data);
+        std::future::poll_fn(|cx|{
+            if !yielded {
+                while let Poll::Ready(permit)=tokio::task::coop::poll_proceed(cx) {
+                    permit.made_progress();
+                }
+                assert!(!tokio::task::coop::has_budget_remaining());
+                assert!(matches!(Pin::new(&mut wire).poll_read(cx,&mut buf),Poll::Pending));
+                assert!(buf.filled().is_empty());
+                yielded=true;
+                Poll::Pending
+            }else{
+                Pin::new(&mut wire).poll_read(cx,&mut buf)
+            }
+        }).await.unwrap();
+        assert!(yielded);
+        assert_eq!(buf.filled(),b"hello");
     }
 
     #[tokio::test(start_paused = true)]

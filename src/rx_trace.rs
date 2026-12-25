@@ -7,6 +7,7 @@ std::thread_local! {
     static LIGHT: bool = std::env::var("QTCP_LAB_RX_TRACE_LIGHT").as_deref() == Ok("1");
     // Single-connection repair/admission correlation, no ACK or packet journal.
     static REPAIR_ONLY: bool = std::env::var("QTCP_LAB_RX_TRACE_REPAIR_ONLY").as_deref() == Ok("1");
+    static PHASE_ONLY: bool = std::env::var("QTCP_LAB_RX_TRACE_PHASE_ONLY").as_deref() == Ok("1");
     static FEC_ROWS: bool = std::env::var("QTCP_LAB_RX_TRACE_FEC_ROWS").as_deref() == Ok("1");
     static LAST_TX_GROUP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FIRST_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -40,12 +41,14 @@ pub(crate) fn phase_event(kind:char,seq:u32,a:usize,b:usize) {
     }
 }
 
-pub(crate) fn detail_enabled() -> bool { !LIGHT.with(|value| *value) && !REPAIR_ONLY.with(|value| *value) }
+pub(crate) fn detail_enabled() -> bool { !LIGHT.with(|value| *value) && !REPAIR_ONLY.with(|value| *value) && !PHASE_ONLY.with(|value| *value) }
 
 pub(crate) fn event(kind: char, seq: u32, a: usize, b: usize) {
     LOG.with(|log| {
         if let Some(out) = log.borrow_mut().as_mut() {
-            if REPAIR_ONLY.with(|mode| *mode) {
+            if PHASE_ONLY.with(|mode| *mode) {
+                if kind!='J' || b!=0 || FIRST_NEW.with(|first| first.replace(true)){return;}
+            } else if REPAIR_ONLY.with(|mode| *mode) {
                 // Keep the first new-data record as sequence origin. All
                 // ordinary repair rounds and actual receive admissions stay.
                 if !matches!(kind, 'J' | 'I' | 'F') { return; }
@@ -57,6 +60,9 @@ pub(crate) fn event(kind: char, seq: u32, a: usize, b: usize) {
                 .unwrap()
                 .as_nanos();
             writeln!(out, "{ns} {kind} {seq} {a} {b}").expect("write RX trace");
+            // In phase-only mode the origin is the only line. Preserve it
+            // even when the lab terminates the reactor without a Drop.
+            if PHASE_ONLY.with(|mode| *mode) {out.flush().expect("flush phase origin");}
         }
     });
 }
