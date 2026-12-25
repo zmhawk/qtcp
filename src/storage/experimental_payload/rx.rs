@@ -46,7 +46,10 @@ pub struct RxQueue {
     reads: Vec<(RequestId, u64, ExtentId)>,
     urgent_head: Option<RequestId>,
     head_wait_since:Option<std::time::Instant>,
+    head_wait_notify: Option<Arc<dyn Fn(bool)+Send+Sync>>,
     head_wait:[u64;3],
+    #[cfg(feature="repair-fec-experiment")]
+    trace_head_gate: Option<(u64,usize)>,
     cold_index: BTreeSet<u64>,
     loaded: usize,
     read_ahead_bytes: usize,
@@ -93,7 +96,10 @@ impl RxQueue {
             reads: Vec::new(),
             urgent_head:None,
             head_wait_since:None,
+            head_wait_notify:None,
             head_wait:[0;3],
+            #[cfg(feature="repair-fec-experiment")]
+            trace_head_gate: None,
             cold_index: BTreeSet::new(),
             loaded: 0,
             read_ahead_bytes: cfg.block_bytes,
@@ -137,13 +143,44 @@ impl RxQueue {
         }
         s
     }
+    /// Signal cold-head transitions to an event-driven adapter. The
+    /// adapter can yield ingress and drain outstanding I/O completions,
+    /// without polling the file or delaying network admission.
+    pub fn set_head_wait_notify(&mut self,notify:Arc<dyn Fn(bool)+Send+Sync>)->io::Result<()>{
+        if !self.pristine(){return Err(io::ErrorKind::InvalidInput.into());}
+        self.head_wait_notify=Some(notify);Ok(())
+    }
     fn observe_head_wait(&mut self){
         let cold=self.ready!=0&&!self.failed&&self.blocks.get(&self.head()).is_some_and(|b|matches!(b.data,Data::Cold(_)));
         if cold{
-            if self.head_wait_since.is_none(){self.head_wait_since=Some(std::time::Instant::now());self.head_wait[0]+=1;}
+            if self.head_wait_since.is_none(){
+                self.head_wait_since=Some(std::time::Instant::now());self.head_wait[0]+=1;
+                if let Some(notify)=&self.head_wait_notify{notify(true);}
+            }
+            #[cfg(feature="repair-fec-experiment")]
+            if crate::rx_trace::phases_enabled(){
+                let max=self.worker.max_pending();let pending=self.worker.pending();
+                let gate=if self.pending_read(self.head()){2}
+                    else if self.loaded+self.reads.len()>=self.read_ahead_bytes/self.cfg.block_bytes{1}
+                    else if pending.ops>=max.ops || self.cfg.block_bytes>max.bytes.saturating_sub(pending.bytes){3}
+                    else if !self.cold_index.contains(&self.head()){6}
+                    else if !self.releases.is_empty(){4}else{5};
+                if self.trace_head_gate!=Some((self.head(),gate)) {
+                    self.trace_head_gate=Some((self.head(),gate));
+                    let packed=((self.loaded.min(65535) as u64)<<48)|((self.reads.len().min(65535) as u64)<<32)|((pending.ops.min(65535) as u64)<<16)|(self.releases.len().min(65535) as u64);
+                    crate::rx_trace::phase_event('Y',self.head() as u32,gate,packed as usize);
+                }
+            }
         }else if let Some(since)=self.head_wait_since.take(){
+            if let Some(notify)=&self.head_wait_notify{notify(false);}
+            #[cfg(feature="repair-fec-experiment")]
+            {self.trace_head_gate=None;}
             let us=since.elapsed().as_micros().min(u64::MAX as u128) as u64;
             self.head_wait[1]=self.head_wait[1].saturating_add(us);self.head_wait[2]=self.head_wait[2].max(us);
+            #[cfg(feature="repair-fec-experiment")]
+            if us>=5_000 && crate::rx_trace::phases_enabled() {
+                crate::rx_trace::phase_event('Z',self.base as u32,us as usize,self.ready);
+            }
         }
     }
     pub fn stats(&self) -> [u64; 6] {
@@ -726,6 +763,22 @@ mod tests {
         assert!(q.reserve(0, 8));
         assert!(q.write_missing(0, b"12345678", 1));
         q.enqueue(16)
+    }
+    #[test]
+    fn cold_head_notifies_on_demand_and_residency_without_changing_bytes() {
+        let mut q=queue(RamBackend::new(40).unwrap());
+        let state=Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed=state.clone();
+        q.set_head_wait_notify(Arc::new(move |waiting| observed.lock().unwrap().push(waiting))).unwrap();
+        fill(&mut q);
+        until(&mut q,|q|q.stats()[3]==8);
+        assert!(state.lock().unwrap().is_empty());
+        q.consume(8);
+        assert!(!q.readable());
+        assert_eq!(*state.lock().unwrap(),vec![true]);
+        until(&mut q,|q|q.readable());
+        assert_eq!(*state.lock().unwrap(),vec![true,false]);
+        assert_eq!(q.bytes(8),b"abcdefgh");
     }
     #[test]
     fn application_access_while_spill_in_flight_preserves_remaining_hot_data() {

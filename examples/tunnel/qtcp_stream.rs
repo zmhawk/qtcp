@@ -127,6 +127,7 @@ struct Notify {
     app_waiters: AtomicUsize,
     storage_read_ready: AtomicBool,
     yield_on_storage_read: bool,
+    yield_on_rx_head: bool,
     socket_read_ready: Option<Arc<SocketReadReady>>,
 }
 impl Notify {
@@ -141,7 +142,9 @@ impl Notify {
             pending: AtomicBool::new(false),
             app_waiters: AtomicUsize::new(0),
             storage_read_ready: AtomicBool::new(false),
-            yield_on_storage_read: std::env::var("QTCP_LAB_STORAGE_YIELD_ON_READ").as_deref() == Ok("1"),
+            yield_on_storage_read: std::env::var("QTCP_LAB_STORAGE_YIELD_ON_READ").as_deref() == Ok("1")
+                || std::env::var("QTCP_LAB_TIERED_RX_HEAD_WAKE").as_deref()==Ok("1"),
+            yield_on_rx_head: std::env::var("QTCP_LAB_TIERED_RX_HEAD_WAKE").as_deref()==Ok("1"),
             socket_read_ready: (cfg!(feature = "async")
                 && std::env::var("QTCP_LAB_SOCKET_READ_WAKE").as_deref() == Ok("1"))
                 .then(|| Arc::new(SocketReadReady::default())),
@@ -163,6 +166,9 @@ impl Notify {
             self.storage_read_ready.store(true, Ordering::Release);
         }
         self.wake();
+    }
+    fn wake_rx_head(&self) {
+        if self.yield_on_rx_head {self.wake_storage(true);} else {self.wake();}
     }
     fn storage_read_ready(&self) -> bool {
         self.yield_on_storage_read && self.storage_read_ready.load(Ordering::Acquire)
@@ -273,10 +279,20 @@ fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
         b.map(Store::new)
     };
     let max=Pending{ops:pending_ops,bytes:pending_bytes};
+    let head_wait=Arc::new(AtomicBool::new(false));
+    let worker_head=head_wait.clone();
+    let worker_notify=notify.clone();
+    let notify_worker=move|read|worker_notify.wake_storage(read || worker_head.load(Ordering::Acquire));
     let worker=if std::env::var_os("QTCP_LAB_TIERED_RX_IO_CONCURRENCY").is_some(){
-        Worker::spawn_parallel_file_factory_read_notifying(factory,max,number("QTCP_LAB_TIERED_RX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_RX_IO_READ_FIRST").as_deref()==Ok("1"),move|read|notify.wake_storage(read))?
-    }else{Worker::spawn_factory_read_notifying(factory,max,move|read|notify.wake_storage(read))?};
+        Worker::spawn_parallel_file_factory_read_notifying(factory,max,number("QTCP_LAB_TIERED_RX_IO_CONCURRENCY",1)?,std::env::var("QTCP_LAB_TIERED_RX_IO_READ_FIRST").as_deref()==Ok("1"),notify_worker)?
+    }else{Worker::spawn_factory_read_notifying(factory,max,notify_worker)?};
     let mut q=RxQueue::new(RxConfig{logical_bytes:logical,block_bytes:block,delay_ms:delay},worker)?;
+    if notify.yield_on_rx_head {
+        q.set_head_wait_notify(Arc::new(move|waiting|{
+            head_wait.store(waiting,Ordering::Release);
+            if waiting{notify.wake_storage(true);}
+        }))?;
+    }
     q.set_read_ahead(number("QTCP_LAB_TIERED_RX_READ_AHEAD_KIB",block/1024)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?)?;
     q.set_gap_prefetch(number("QTCP_LAB_TIERED_RX_GAP_PREFETCH_MS",0)? as u64)?;
     q.set_spill_ahead(number("QTCP_LAB_TIERED_RX_SPILL_AHEAD",1)?)?;
@@ -538,9 +554,10 @@ impl QStream {
                 let r = local.try_write(data);
                 (r.as_ref().copied().unwrap_or(0), r)
             }).map_err(io::Error::other)?;
-            let update_due = socket.receive_window_update_due() || socket.experimental_rx_service_due();
+            let head_due=socket.experimental_rx_service_due();
+            let update_due = socket.receive_window_update_due();
             drop(shared);
-            if update_due { self.notify.wake(); }
+            if head_due {self.notify.wake_rx_head();} else if update_due {self.notify.wake();}
             match result {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -609,9 +626,10 @@ impl AsyncRead for QStream {
                     buf.put_slice(&data[..n]);
                     (n,())
                 }).map_err(io::Error::other)?;
-                let update_due=socket.receive_window_update_due() || socket.experimental_rx_service_due();
+                let head_due=socket.experimental_rx_service_due();
+                let update_due=socket.receive_window_update_due();
                 drop(shared);
-                if update_due {this.notify.wake();}
+                if head_due {this.notify.wake_rx_head();} else if update_due {this.notify.wake();}
                 Poll::Ready(Ok(()))
             }
             StreamReadAction::Eof=>Poll::Ready(Ok(())),

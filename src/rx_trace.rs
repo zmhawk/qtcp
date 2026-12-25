@@ -20,6 +20,26 @@ std::thread_local! {
 pub(crate) fn enabled() -> bool {LOG.with(|log| log.borrow().is_some())}
 
 /// Timeline mode excludes unrelated diagnostics and costly range counting.
+// Read/consume can run on a different Tokio worker than ingress. A
+// separate process-wide phase journal avoids racing thread-local create_new.
+static PHASE_LOG: std::sync::OnceLock<Option<std::sync::Mutex<BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+fn phase_log() -> Option<&'static std::sync::Mutex<BufWriter<std::fs::File>>> {
+    PHASE_LOG.get_or_init(|| {
+        if std::env::var("QTCP_LAB_RX_TRACE_PHASES").as_deref()!=Ok("1"){return None;}
+        std::env::var_os("QTCP_LAB_RX_TRACE").map(|mut path|{
+            path.push(".phases");
+            std::sync::Mutex::new(BufWriter::new(std::fs::File::create_new(path).expect("create exclusive phase trace")))
+        })
+    }).as_ref()
+}
+pub(crate) fn phases_enabled() -> bool { phase_log().is_some() }
+pub(crate) fn phase_event(kind:char,seq:u32,a:usize,b:usize) {
+    if let Some(log)=phase_log() {
+        let ns=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        writeln!(log.lock().unwrap(),"{ns} {kind} {seq} {a} {b}").expect("write phase trace");
+    }
+}
+
 pub(crate) fn detail_enabled() -> bool { !LIGHT.with(|value| *value) && !REPAIR_ONLY.with(|value| *value) }
 
 pub(crate) fn event(kind: char, seq: u32, a: usize, b: usize) {

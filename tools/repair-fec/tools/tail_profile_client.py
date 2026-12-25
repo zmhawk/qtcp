@@ -13,13 +13,16 @@ def metrics(x,y):
         d[k+'_cpu_pct_one_core']=100*cpu/dt;d[k+'_cpu_seconds_per_gib']=cpu/(n/2**30) if n else None
     return d
 begin=snap(0);c=http.client.HTTPConnection('127.0.0.1',10821,timeout=120);c.request('GET','/blob',headers={'Connection':'close'});r=c.getresponse();assert r.status==200 and int(r.getheader('Content-Length'))==size
-h=hashlib.sha256();total=0;start=prev=a=b=None;gaps=[];last_read=None;first_byte=None
+h=hashlib.sha256();total=0;start=prev=a=b=None;gaps=[];last_read=None;first_byte=None;last_wall=None;stalls=[];trace_phase=os.environ.get("QTCP_LAB_TAIL_PHASES")=="1"
 try:
     while data:=r.read(65536):
         h.update(data);total+=len(data);now=time.monotonic()
-        if last_read is not None: gaps.append((now-last_read)*1000)
+        wall=time.time_ns() if trace_phase else None
+        if last_read is not None:
+            gap=(now-last_read)*1000;gaps.append(gap)
+            if trace_phase and gap>=100:stalls.append({'start_ns':last_wall,'end_ns':wall,'ms':gap,'body_end':total})
         else: first_byte=(now-begin['time'])*1000
-        last_read=now
+        last_read=now;last_wall=wall
         if start is None:
             start=prev=snap(total)
             if marker:=os.environ.get('QTCP_PROFILE_READY'):
@@ -37,5 +40,6 @@ d={'verified_bytes':total,'full':metrics(begin,end),'body':metrics(start,end),'s
 v=sorted(gaps)
 def q(p): return v[min(len(v)-1, max(0, int(__import__('math').ceil(p*len(v)))-1))] if v else None
 thresholds=[50,100,150,250,300,450,600,900]
+if trace_phase: print('STALLS '+json.dumps(stalls),flush=True)
 print('TAIL '+json.dumps({'first_64k_ms':first_byte,'intervals':len(gaps),'p95_ms':q(.95),'p99_ms':q(.99),'p999_ms':q(.999),'max_ms':max(v,default=0),'counts_ge_ms':{str(t):sum(g>=t for g in v) for t in thresholds},'sum_stall_ge_ms':{str(t):sum(g for g in v if g>=t) for t in thresholds}}),flush=True)
 print(json.dumps(d),flush=True)

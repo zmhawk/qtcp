@@ -1076,13 +1076,16 @@ struct LabRxHol {
 }
 #[cfg(feature = "repair-fec-experiment")]
 impl LabRxHol {
-    fn admission(&mut self, now: Instant, advanced: bool, still_gap: bool, recovered: bool) {
+    fn admission(&mut self, now: Instant, advanced: bool, still_gap: bool, recovered: bool, frontier: u32) {
         if advanced && let Some(start) = self.since.take() {
             let us = if now >= start { (now - start).total_micros() as u64 } else { 0 };
             let a = &mut self.resolved[usize::from(recovered)];
             a[0] += 1;
             a[1] += us;
             a[2] = a[2].max(us);
+            if us>=50_000 && crate::rx_trace::phases_enabled() {
+                crate::rx_trace::phase_event('H',frontier,us as usize,usize::from(recovered));
+            }
             for (i, threshold) in [50_000, 100_000, 150_000, 250_000, 300_000, 450_000, 600_000, 900_000].into_iter().enumerate() {
                 a[i+3] += u64::from(us >= threshold);
             }
@@ -2868,6 +2871,13 @@ impl<'a> Socket<'a> {
         let (size, result) = f(&mut self.rx_buffer);
         self.remote_seq_no = self.remote_seq_no.after_receive_read(_old_length, size);
         #[cfg(feature = "repair-fec-experiment")]
+        if size>0 && crate::rx_trace::phases_enabled() {
+            let end=self.remote_seq_no.0 as u32;
+            if end>>16 != end.wrapping_sub(size as u32)>>16 {
+                crate::rx_trace::phase_event('Q',end,size,_old_length.saturating_sub(size));
+            }
+        }
+        #[cfg(feature = "repair-fec-experiment")]
         if let Some(c) = self.fec_carrier.as_mut() {
             c.read(size);
         }
@@ -2908,6 +2918,13 @@ impl<'a> Socket<'a> {
                 .unwrap()
                 .dequeue_with(f);
             self.remote_seq_no = self.remote_seq_no.after_receive_read(old, n);
+            #[cfg(feature = "repair-fec-experiment")]
+            if n>0 && crate::rx_trace::phases_enabled() {
+                let end=self.remote_seq_no.0 as u32;
+                if end>>16 != end.wrapping_sub(n as u32)>>16 {
+                    crate::rx_trace::phase_event('Q',end,n,old.saturating_sub(n));
+                }
+            }
             #[cfg(feature = "repair-fec-experiment")]
             if let Some(c) = self.fec_carrier.as_mut() {
                 c.read(n);
@@ -5897,7 +5914,14 @@ impl<'a> Socket<'a> {
         }
 
         #[cfg(feature = "repair-fec-experiment")]
-        self.lab_rx_hol.admission(now, contig_len != 0, !self.assembler.is_empty(), recovered);
+        {
+            let end=(self.remote_seq_no+self.rx_len()).0 as u32;
+            if contig_len>0 && crate::rx_trace::phases_enabled()
+                && end>>16 != end.wrapping_sub(contig_len as u32)>>16 {
+                crate::rx_trace::phase_event('N',end,contig_len,self.rx_len());
+            }
+            self.lab_rx_hol.admission(now, contig_len != 0, !self.assembler.is_empty(), recovered,end);
+        }
         Ok(assembler_was_empty)
     }
 
@@ -10114,10 +10138,10 @@ mod test {
     #[test]
     fn rx_hol_counts_one_gap_lifetime_per_contiguous_advance() {
         let mut t=LabRxHol::default();
-        t.admission(Instant::from_millis(10),false,true,false);
-        t.admission(Instant::from_millis(50),false,true,false);
-        t.admission(Instant::from_millis(320),true,true,true);
-        t.admission(Instant::from_millis(940),true,false,false);
+        t.admission(Instant::from_millis(10),false,true,false,0);
+        t.admission(Instant::from_millis(50),false,true,false,0);
+        t.admission(Instant::from_millis(320),true,true,true,0);
+        t.admission(Instant::from_millis(940),true,false,false,0);
         assert_eq!(t.resolved[1], [1,310000,310000,1,1,1,1,1,0,0,0]);
         assert_eq!(t.resolved[0], [1,620000,620000,1,1,1,1,1,1,1,0]);
         assert_eq!(t.since,None);
