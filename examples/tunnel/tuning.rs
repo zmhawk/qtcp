@@ -172,6 +172,7 @@ impl Tuning {
                 if let Ok(age) = std::env::var("QTCP_LAB_FEC_READY_AGE_US") {
                     config.batch.max_ready_age_us = Some(age.parse().expect("invalid FEC batch queue age"));
                 }
+                config.independent_batches = std::env::var("QTCP_LAB_FEC_INDEPENDENT_BATCHES").as_deref() == Ok("1");
                 config.batch.prefer_fresh_ready = std::env::var("QTCP_LAB_FEC_FRESH_READY").as_deref() == Ok("1");
                 assert!(s.set_lab_fec_carrier(config, key, loss));
                 if std::env::var("QTCP_LAB_FEC_RX_PEELING").as_deref()==Ok("1") {assert!(s.set_lab_fec_peeling_receiver(true));}

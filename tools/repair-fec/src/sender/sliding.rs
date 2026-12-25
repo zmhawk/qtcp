@@ -15,6 +15,8 @@ pub struct SlidingConfig {
     pub window_sources: usize,
     /// Fixed-window reference whose wire cost supplies the parity credit.
     pub reference_sources: usize,
+    /// Diagnostic: protect only the actual sealed fresh cohort, with no overlap.
+    pub independent_batches: bool,
 }
 impl Default for SlidingConfig {
     fn default() -> Self {
@@ -25,6 +27,7 @@ impl Default for SlidingConfig {
             },
             window_sources: 32,
             reference_sources: 16,
+            independent_batches: false,
         }
     }
 }
@@ -199,6 +202,79 @@ impl RollingSender {
             planned_tail_goal: tail,
         })
     }
+    fn cached_plan(
+        &mut self,
+        loss: f64,
+        reference: &[(usize, usize)],
+        max_wire: usize,
+        outer: usize,
+        budget: Budget,
+    ) -> Result<crate::Plan, PrepareError> {
+        let key = (
+            loss.to_bits(),
+            reference.to_vec(),
+            max_wire,
+            outer,
+            budget.extra_packets,
+        );
+        // Cheapest satisfying plan remains cheapest when only the byte budget
+        // changes and the previously chosen plan still fits. Do not reuse an
+        // unmet-target plan or change the caller's packet budget.
+        let plan = if let Some(plan) = self
+            .reference_cache
+            .get(&key)
+            .filter(|p| p.meets_goals && p.extra_wire_bytes <= budget.extra_wire_bytes)
+        {
+            plan.clone()
+        } else {
+            let p = plan_wire(
+                loss,
+                Goals::from_group_success(self.config.batch.repair_success_probability)?,
+                reference,
+                max_wire,
+                outer,
+                budget,
+            )?;
+            if self.reference_cache.len() >= 16 {
+                self.reference_cache.pop_first();
+            }
+            self.reference_cache.insert(key, p.clone());
+            p
+        };
+        Ok(plan)
+    }
+
+    fn independent(
+        &mut self,
+        mut batch: Batch,
+        loss: f64,
+        max_wire: usize,
+        outer: usize,
+        budget: Budget,
+    ) -> Result<Prepared, PrepareError> {
+        batch.sources.sort_unstable_by_key(|s| s.offset);
+        let sizes: Vec<_> = batch
+            .sources
+            .iter()
+            .map(|s| (s.payload.len(), s.wire_bytes))
+            .collect();
+        self.history.clear();
+        self.credit_q32 = 0;
+        self.idle_deadline_us = None;
+        self.changed()?;
+        batch.id = self.group()?;
+        let plan = self.cached_plan(loss, &sizes, max_wire, outer, budget)?;
+        let (plan, packets) =
+            batch.prepare_planned(plan, max_wire, outer, Some(&mut self.encoder_cache))?;
+        Ok(Prepared {
+            generation: self.generation,
+            indices: vec![None; packets.len()],
+            packets,
+            reference_goal_met: plan.meets_goals,
+            planned_tail_goal: None,
+        })
+    }
+
     /// Each advance earns bytes from the same-target fixed reference. When a
     /// batch is timer-limited (fewer than stride), use its actual small-group
     /// geometry instead of assuming later repairs. No per-window 0.9999 target.
@@ -221,6 +297,9 @@ impl RollingSender {
             .any(|s| s.payload.is_empty() || s.offset.checked_add(s.payload.len() as u64).is_none())
         {
             return Err(InvalidInput.into());
+        }
+        if self.config.independent_batches {
+            return self.independent(batch, loss, max_wire, outer, budget);
         }
         // A new retry overlapping an earlier source starts a fresh coding
         // geometry: do not represent duplicate bytes as independent symbols.
@@ -294,37 +373,7 @@ impl RollingSender {
                 .saturating_mul(reference_n)
                 .div_ceil(fresh),
         };
-        let key = (
-            loss.to_bits(),
-            reference.clone(),
-            max_wire,
-            outer,
-            rb.extra_packets,
-        );
-        // Cheapest satisfying plan remains cheapest when only the byte budget
-        // changes and the previously chosen plan still fits. Do not reuse an
-        // unmet-target plan or change the caller's packet budget.
-        let plan = if let Some(plan) = self
-            .reference_cache
-            .get(&key)
-            .filter(|p| p.meets_goals && p.extra_wire_bytes <= rb.extra_wire_bytes)
-        {
-            plan.clone()
-        } else {
-            let p = plan_wire(
-                loss,
-                Goals::from_group_success(self.config.batch.repair_success_probability)?,
-                &reference,
-                max_wire,
-                outer,
-                rb,
-            )?;
-            if self.reference_cache.len() >= 16 {
-                self.reference_cache.pop_first();
-            }
-            self.reference_cache.insert(key, p.clone());
-            p
-        };
+        let plan = self.cached_plan(loss, &reference, max_wire, outer, rb)?;
         let added = (plan.extra_wire_bytes as u128 * q32() * fresh as u128) / reference_n as u128;
         self.credit_q32 = self.credit_q32.saturating_add(added);
         // Keep fractional carry, but no multi-window backlog of stale optional
@@ -515,6 +564,93 @@ mod tests {
             }
         }
         assert_eq!(restored.len(), 8);
+    }
+    #[test]
+    fn independent_batches_protect_only_the_actual_sealed_cohort() {
+        let c = SlidingConfig {
+            batch: Config {
+                max_sources: 16,
+                ..Config::default()
+            },
+            independent_batches: true,
+            ..SlidingConfig::default()
+        };
+        let mut s = RollingSender::new(c).unwrap();
+        for (start, n) in [(0, 16), (16, 5), (21, 16)] {
+            let b = batch(c, start, n, 960);
+            let (_, expected) = batch(c, start, n, 960)
+                .prepare(c.batch, 0.1, 1500, 56, budget())
+                .unwrap();
+            let p = s.advance(b, 0.1, 1500, 56, budget()).unwrap();
+            assert!(p.reference_goal_met);
+            assert_eq!(
+                p.wire_bytes(),
+                expected.iter().map(Extra::wire_bytes).sum::<usize>()
+            );
+            assert!(p.indices.iter().all(Option::is_none));
+            assert_eq!(s.window_len(), 0);
+            assert_eq!(s.idle_deadline_us(), None);
+            assert!(
+                s.finish_idle(10_000, 0.1, 1500, 56, budget())
+                    .unwrap()
+                    .packets
+                    .is_empty()
+            );
+            let mut rx = OnlineReceiver::new(Limits {
+                max_groups: 8,
+                max_sources: 88,
+                ttl_ticks: 100,
+                max_frame: 1444,
+            });
+            let mut recovered = BTreeSet::new();
+            for e in p.packets {
+                if let Extra::Parity { frame, .. } = e {
+                    assert_eq!(usize::from(frame[1]), n);
+                    for r in rx
+                        .accept(
+                            0,
+                            &frame,
+                            |src| {
+                                let i = src.offset as usize / 1500;
+                                assert!((start..start + n).contains(&i));
+                                true
+                            },
+                            |src| {
+                                let i = src.offset as usize / 1500;
+                                (i != start).then(|| {
+                                    (0..960).map(|j| ((i * 13 + j * 71) % 251) as u8).collect()
+                                })
+                            },
+                        )
+                        .unwrap()
+                    {
+                        recovered.insert(r.offset);
+                        assert_eq!(
+                            r.bytes,
+                            (0..960)
+                                .map(|j| ((start * 13 + j * 71) % 251) as u8)
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+            assert_eq!(recovered, BTreeSet::from([(start * 1500) as u64]));
+        }
+        let p = s
+            .advance(
+                batch(c, 40, 16, 960),
+                0.1,
+                1500,
+                56,
+                Budget {
+                    extra_packets: 0,
+                    extra_wire_bytes: 0,
+                },
+            )
+            .unwrap();
+        assert!(p.packets.is_empty());
+        assert!(!p.reference_goal_met);
+        assert!(s.idle_deadline_us().is_none());
     }
     #[test]
     fn tail_counts_only_confirmed_rows_and_never_reuses_them() {

@@ -14616,6 +14616,7 @@ mod test {
             },
             window_sources: 4,
             reference_sources: 4,
+            independent_batches: false,
         };
         assert!(s.set_lab_sliding_repair_fec_config(config));
         assert!(s.set_fixed_brutal(100_000_000, SmartBrutalConfig::default()));
@@ -14820,6 +14821,7 @@ mod test {
             },
             window_sources: 4,
             reference_sources: 4,
+            independent_batches: false,
         };
         let start = LOCAL_SEQ + 1;
         let peer = REMOTE_SEQ + 1;
@@ -14993,7 +14995,7 @@ mod test {
         use qtcp_repair_fec_experiment::sender::{Config,sliding::SlidingConfig};
         for interleave in [false,true] {
             let mut s=socket_established_with_buffer_sizes(8192,8192); s.state=State::Closed;
-            let c=SlidingConfig{batch:Config{max_sources:2,..Config::default()},window_sources:4,reference_sources:4};
+            let c=SlidingConfig{batch:Config{max_sources:2,..Config::default()},window_sources:4,reference_sources:4,independent_batches:false};
             assert!(s.set_lab_fec_carrier(c,[8;32],0.1)); assert!(s.set_lab_fec_interleave(interleave));
             assert!(s.set_fixed_brutal(100_000_000,SmartBrutalConfig{repair_copies:false,..SmartBrutalConfig::default()}));
             assert!(s.set_experimental_traditional_sack());

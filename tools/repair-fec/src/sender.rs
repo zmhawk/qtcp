@@ -3,7 +3,7 @@
 //! does not change TCP loss marks, timer, pacing, or normal retry eligibility.
 use crate::{
     Budget, Goals, InvalidInput, Plan, Redundancy,
-    wire::{WireError, encode_group, plan_wire},
+    wire::{EncoderCache, WireError, encode_group, encode_group_cached, plan_wire},
 };
 use std::collections::VecDeque;
 
@@ -149,6 +149,17 @@ impl Batch {
             parity_outer_bytes,
             budget,
         )?;
+        self.prepare_planned(plan, max_wire, parity_outer_bytes, None)
+    }
+
+    // Caller supplies the plan for this exact sorted source geometry.
+    fn prepare_planned(
+        self,
+        plan: Plan,
+        max_wire: usize,
+        parity_outer_bytes: usize,
+        cache: Option<&mut EncoderCache>,
+    ) -> Result<(Plan, Vec<Extra>), PrepareError> {
         let mut extra = Vec::new();
         let mut copy = |s: &SentRepair, n: u16| {
             for _ in 0..n {
@@ -175,9 +186,19 @@ impl Batch {
                     .iter()
                     .map(|s| (s.offset, s.payload.as_slice()))
                     .collect();
-                for frame in
-                    encode_group(self.id, &refs, *parity as u8, max_wire - parity_outer_bytes)?
-                {
+                let frames = match cache {
+                    Some(cache) => encode_group_cached(
+                        cache,
+                        self.id,
+                        &refs,
+                        *parity as u8,
+                        max_wire - parity_outer_bytes,
+                    ),
+                    None => {
+                        encode_group(self.id, &refs, *parity as u8, max_wire - parity_outer_bytes)
+                    }
+                }?;
+                for frame in frames {
                     let wire_bytes = frame.len() + parity_outer_bytes;
                     extra.push(Extra::Parity { frame, wire_bytes });
                 }
@@ -240,7 +261,9 @@ impl Batcher {
     pub fn stats(&self) -> StagingStats {
         self.stats
     }
-    pub fn has_ready(&self) -> bool { !self.ready.is_empty() }
+    pub fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
     pub fn pending_sources(&self) -> usize {
         self.current.as_ref().map_or(0, |b| b.sources.len())
             + self.ready.iter().map(|b| b.sources.len()).sum::<usize>()
@@ -257,8 +280,12 @@ impl Batcher {
                 // Ordinary repair already emitted. Replacing stale optional
                 // work cannot drop or block a normal TCP retransmission.
                 let victim = if self.config.prefer_fresh_ready {
-                    self.ready.iter().position(|b| !b.sources.iter().any(|s| s.offset == self.cumulative_offset))
-                } else { None };
+                    self.ready
+                        .iter()
+                        .position(|b| !b.sources.iter().any(|s| s.offset == self.cumulative_offset))
+                } else {
+                    None
+                };
                 if let Some(index) = victim {
                     let old = self.ready.remove(index).unwrap();
                     self.stats.queue_full += old.payload_bytes as u64;
@@ -270,8 +297,14 @@ impl Batcher {
         }
     }
     fn evict_expired(&mut self, now: u64) {
-        let Some(limit) = self.config.max_ready_age_us else { return; };
-        while self.ready.front().is_some_and(|b| now.saturating_sub(b.opened_us) > limit) {
+        let Some(limit) = self.config.max_ready_age_us else {
+            return;
+        };
+        while self
+            .ready
+            .front()
+            .is_some_and(|b| now.saturating_sub(b.opened_us) > limit)
+        {
             let b = self.ready.pop_front().unwrap();
             self.stats.expired += b.payload_bytes as u64;
         }
@@ -490,8 +523,13 @@ mod tests {
     }
     #[test]
     fn fresh_overload_keeps_head_batch_and_replaces_old_non_head() {
-        let mut b = Batcher::new(Config { max_sources: 1, max_ready_batches: 2,
-            prefer_fresh_ready: true, ..Config::default() }).unwrap();
+        let mut b = Batcher::new(Config {
+            max_sources: 1,
+            max_ready_batches: 2,
+            prefer_fresh_ready: true,
+            ..Config::default()
+        })
+        .unwrap();
         b.record_sent(1, 0, &[1; 4], 44);
         b.record_sent(2, 4, &[2; 4], 44);
         b.record_sent(3, 8, &[3; 4], 44);
@@ -501,8 +539,13 @@ mod tests {
     }
     #[test]
     fn freshness_bound_drops_expired_batches_without_displacing_fresh_work() {
-        let mut b = Batcher::new(Config { max_sources: 1, max_ready_batches: 1,
-            max_ready_age_us: Some(10), ..Config::default() }).unwrap();
+        let mut b = Batcher::new(Config {
+            max_sources: 1,
+            max_ready_batches: 1,
+            max_ready_age_us: Some(10),
+            ..Config::default()
+        })
+        .unwrap();
         b.record_sent(0, 0, &[1; 4], 44);
         b.record_sent(11, 4, &[2; 4], 44);
         assert_eq!(b.stats().expired, 4);
