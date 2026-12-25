@@ -3,7 +3,7 @@
 本仓选取了上游经典 GF8 的一小部分源码，内核在 `crates/fec-classic`。
 逐文件来源、差异与原许可证见 [UPSTREAM.md](crates/fec-classic/UPSTREAM.md) 和 [LICENSE-MIT](crates/fec-classic/LICENSE-MIT)。
 其余上游由 Cargo 锁版本；不 vendoring 整库。
-仓库自己的许可未对外授予（未公开发布）。
+本工程源码作为研究存档公开；本地实现自身未另行授予许可证，第三方代码仍遵循其原许可证。
 
 | 依赖 | 用途 | 上游版本/源提交 | 上游许可 |
 |---|---|---|---|

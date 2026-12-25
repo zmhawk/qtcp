@@ -85,4 +85,4 @@ cargo bench --locked --bench upstream -- 1024 1000 --leopard16
 [results/README.md](results/README.md)，来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 固定档位仍是默认用法。可选的 [fec-selector](crates/fec-selector/README.md) 是独立的发送端策略 crate，
-从实测锚点按配置启动建表；不把反馈、模型或网络带进编解码器。当前未公开发布。
+从实测锚点按配置启动建表；不把反馈、模型或网络带进编解码器。源码作为研究存档公开，尚未发布软件包。
