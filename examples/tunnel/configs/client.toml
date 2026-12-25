@@ -28,10 +28,8 @@ port = 41000       # 必填远端 qtcp 端口
 # manage_firewall = true     # 自动管理 qtcp 专用端口隔离规则
 
 [peers.aws.tls]
-ca = "server-ca.pem"           # 验证服务端证书的 CA
-server_name = "tunnel.example" # 验证服务端证书的 DNS/IP SAN
-cert = "client-nas.pem"        # 对应远端 [clients.nas] 的公开叶证书
-key = "client-nas.key"         # nas 的客户端私钥
+server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替换为 AWS 实际公钥指纹
+key = "client-nas.key" # 本机私钥；将公钥指纹配置给服务器
 # enabled = true              # TCP 和 H2 均默认 TLS 1.3
 
 # 远端级调优，例如指定固定的有效实收目标。
@@ -46,7 +44,7 @@ key = "client-nas.key"         # nas 的客户端私钥
 # block_kib = 1024
 # delay_ms = 10
 
-# 第二个远端。亦可使用相同客户端身份，但远端须信任并授权该证书。
+# 第二个远端。亦可复用同一客户端私钥，但远端须信任并授权对应公钥指纹。
 [peers.gcp]
 protocol = "h2"
 peer = "198.51.100.1" # 示例 IPv4，实际使用时替换
@@ -57,9 +55,7 @@ port = 41000
 # fec_key = "<与 gcp 入口一致的 64 位十六进制密钥>"
 
 [peers.gcp.tls]
-ca = "gcp-server-ca.pem"    # 用于验证 GCP 服务端证书的 CA
-server_name = "gcp.example"
-cert = "client-nas.pem"     # 此示例在两个远端复用 nas 身份
+server_fingerprint = "SHA256:BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ" # 替换为 GCP 实际公钥指纹
 key = "client-nas.key"
 
 # 在本机发布一个服务，并显式指定要主动发布到的 peers。

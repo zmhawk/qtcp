@@ -470,9 +470,11 @@ mod linux {
     pub async fn run() -> Result<(), Error> {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let groups = match args.as_slice() {
+            [command,path] if command=="keygen" => {println!("{}",super::tls_config::generate_key(path)?);return Ok(());}
+            [command,path] if command=="fingerprint" => {println!("{}",super::tls_config::fingerprint_file(path)?);return Ok(());}
             [flag, path] if flag == "-c" || flag == "--config" => Settings::load_all(Path::new(path))?,
             [flag] if flag == "-h" || flag == "--help" => {
-                println!("Usage: qtcp_tunnel -c config.toml\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
+                println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
                 return Ok(());
             }
             [] => Settings::load_all(Path::new("qtcp.toml"))?,

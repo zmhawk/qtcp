@@ -23,7 +23,7 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 ## 兼容性
 
-正式支持和性能验收以 **qtcp ↔ qtcp** 双端受控连接为准。不支持标准 TCP 对端，不提供确认语义回退，也不以替换操作系统内核 TCP 为目标。纯 Rust 标准 TCP 兼容性研究保留在实验分支 `experiments/rust-tcp-compat`。两端须使用兼容的 qtcp 版本。隧道认证由上层 TLS/访问控制负责。
+正式支持和性能验收以 **qtcp ↔ qtcp** 双端受控连接为准。不支持标准 TCP 对端，不提供确认语义回退，也不以替换操作系统内核 TCP 为目标。纯 Rust 标准 TCP 兼容性研究保留在实验分支 `experiments/rust-tcp-compat`。两端须使用兼容的 qtcp 版本。隧道默认使用 TLS 1.3 原始公钥双向认证及服务访问控制。
 
 ## 性能测试
 

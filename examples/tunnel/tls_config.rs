@@ -94,3 +94,7 @@ impl TlsConfig {
         !matches!(self, Self::Plain)
     }
 }
+
+#[path="tls_rpk.rs"]
+pub(super) mod rpk;
+pub use rpk::{Fingerprint, fingerprint_file, generate_key};

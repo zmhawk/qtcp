@@ -1,5 +1,5 @@
 //! Configuration belongs to the example, not the TCP protocol core.
-use super::{permissions::{ClientPermissions, ClientSpec}, services, socks5::SocksAuth, tls_config::TlsConfig, tuning::{Tuning, TuningSpec}};
+use super::{permissions::{ClientPermissions, ClientSpec}, services, socks5::SocksAuth, tls_config::{self,TlsConfig,Fingerprint}, tuning::{Tuning, TuningSpec}};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -153,6 +153,7 @@ struct TlsSpec {
     enabled: Option<bool>,
     ca: Option<PathBuf>,
     server_name: Option<String>,
+    server_fingerprint: Option<Fingerprint>,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
@@ -167,15 +168,37 @@ fn certificate_path(base: &Path, value: Option<&PathBuf>, field: &str) -> Result
 }
 
 impl TlsSpec {
-    fn build(&self, base: &Path, mode: Mode, protocol: Protocol, requires_mtls: bool) -> Result<TlsConfig, Error> {
+    /// The presence of explicit legacy X.509 settings selects that mode;
+    /// otherwise use mutually authenticated raw public keys by default.
+    fn raw_public_keys(&self)->bool {
+        self.enabled.unwrap_or(true) && (self.server_fingerprint.is_some() ||
+            (self.ca.is_none() && self.cert.is_none() && self.client_ca.is_none() && self.server_name.is_none()))
+    }
+    fn build(&self, base: &Path, mode: Mode, protocol: Protocol, requires_mtls: bool,
+        permissions:Option<&ClientPermissions>) -> Result<TlsConfig, Error> {
         let enabled = self.enabled.unwrap_or(true);
         if !enabled {
             if requires_mtls { return Err("dynamic CONNECT or client permissions require mutually authenticated TLS 1.3".into()); }
             if self.ca.is_some() || self.server_name.is_some() || self.cert.is_some()
-                || self.key.is_some() || self.client_ca.is_some() {
+                || self.key.is_some() || self.client_ca.is_some() || self.server_fingerprint.is_some() {
                 return Err("TLS credentials supplied with tls.enabled=false".into());
             }
             return Ok(TlsConfig::Plain);
+        }
+        if self.raw_public_keys() {
+            if self.ca.is_some() || self.server_name.is_some() || self.cert.is_some() || self.client_ca.is_some() {
+                return Err("raw public key TLS cannot mix CA/cert/server_name fields with fingerprint mode".into());
+            }
+            let private_key=certificate_path(base,self.key.as_ref(),"key")?;
+            return match mode {
+                Mode::Dial=>tls_config::rpk::dial(&private_key,self.server_fingerprint.ok_or("tls.server_fingerprint is required")?,protocol==Protocol::H2),
+                Mode::Accept=>{
+                    if self.server_fingerprint.is_some(){return Err("tls.server_fingerprint is dial-only".into());}
+                    let pins=permissions.and_then(ClientPermissions::fingerprints)
+                        .ok_or("raw public key accept requires explicit [clients.NAME] fingerprint permissions")?;
+                    tls_config::rpk::accept(&private_key,pins,protocol==Protocol::H2)
+                }
+            };
         }
         let mut args = vec!["--tls".to_owned()];
         match mode {
@@ -456,8 +479,9 @@ impl Settings {
         config.validate()?;
         let dual_stack=config.dual_stack();
         let requires_mtls = config.has_dynamic() || config.clients.is_some() || match config.mode { Mode::Dial => !config.services.is_empty(), Mode::Accept => !config.forwards.is_empty() };
-        let tls = config.tls.unwrap_or_default().build(base, config.mode, config.protocol, requires_mtls)?;
-        let client_permissions = config.clients.map(|clients| ClientPermissions::load(base, clients)).transpose()?;
+        let tls_spec=config.tls.unwrap_or_default();
+        let client_permissions=config.clients.map(|clients|ClientPermissions::load(base,clients,tls_spec.raw_public_keys())).transpose()?;
+        let tls=tls_spec.build(base,config.mode,config.protocol,requires_mtls,client_permissions.as_ref())?;
         let (interface, local_ip) = route(config.peer, config.interface.as_deref(), config.local_ip)?;
         if Some(local_ip) == config.peer { return Err("qtcp endpoints must use distinct IP addresses".into()); }
         let tuning = config.tuning.unwrap_or_default().resolve(defaults)?;
@@ -543,7 +567,9 @@ mod tests {
         // It may connect to another server configured with that same template.
         let nas = &server.clients.as_ref().unwrap()["nas"];
         for peer in client.peers.values() {
-            assert_eq!(peer.tls.as_ref().unwrap().cert.as_ref(), Some(&nas.cert));
+            assert!(nas.fingerprint.is_some());
+            assert!(peer.tls.as_ref().unwrap().server_fingerprint.is_some());
+            assert!(peer.tls.as_ref().unwrap().key.is_some());
         }
         for forward in client.forwards.values() {
             assert!(nas.services.contains(&forward.service));
@@ -850,7 +876,7 @@ services=["web"]
         let config = endpoint(server, "listen");
         assert!(config.validate().is_ok());
         assert!(config.clients.is_some());
-        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::Tcp, true).is_err());
+        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::Tcp, true,None).is_err());
         let unknown = endpoint(&server.replace(r#"["web"]"#, r#"["unknown"]"#), "listen");
         assert!(unknown.validate().is_err());
         assert!(root("[clients.a]\ncert='client.pem'").partition().is_err());
@@ -923,8 +949,8 @@ dynamic=true
     #[test]
     fn tcp_tls_defaults_to_enabled_and_plaintext_requires_explicit_opt_out() {
         for mode in [Mode::Accept,Mode::Dial] {
-            assert!(TlsSpec::default().build(Path::new("."),mode,Protocol::Tcp,false).is_err());
-            assert!(matches!(TlsSpec{enabled:Some(false),..Default::default()}.build(Path::new("."),mode,Protocol::Tcp,false).unwrap(),TlsConfig::Plain));
+            assert!(TlsSpec::default().build(Path::new("."), mode, Protocol::Tcp, false,None).is_err());
+            assert!(matches!(TlsSpec{enabled:Some(false),..Default::default()}.build(Path::new("."), mode, Protocol::Tcp, false,None).unwrap(),TlsConfig::Plain));
         }
         assert!(TlsConfig::parse(true,&[],false).is_err());
         assert!(matches!(TlsConfig::parse(true,&["--plaintext".into()],false).unwrap(),TlsConfig::Plain));
@@ -960,7 +986,7 @@ listen="0.0.0.0:1080"
 dynamic=true
 "#, "peers.main");
         assert!(client.validate().is_ok());
-        assert!(TlsSpec::default().build(Path::new("."), Mode::Dial, Protocol::H2, true).is_err());
+        assert!(TlsSpec::default().build(Path::new("."), Mode::Dial, Protocol::H2, true,None).is_err());
         let peer = endpoint(r#"
 [listen]
 protocol="h2"
@@ -970,6 +996,6 @@ dynamic=true
 target="127.0.0.1:8080"
 "#, "listen");
         assert!(peer.validate().is_err());
-        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::H2, true).is_err());
+        assert!(TlsSpec::default().build(Path::new("."), Mode::Accept, Protocol::H2, true,None).is_err());
     }
 }
