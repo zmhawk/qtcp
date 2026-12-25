@@ -29,7 +29,7 @@ defmt = { version = "1", optional = true, features = ["ip_in_core"] }
 cfg-if = "1.0.0"
 heapless = "0.9"
 # Local, opt-in repair FEC experiment; never enabled by default.
-qtcp-repair-fec-experiment = { path = "tools/repair-fec", optional = true }
+qtcp-repair-fec-experiment = { path = "crates/repair-fec", optional = true }
 ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
