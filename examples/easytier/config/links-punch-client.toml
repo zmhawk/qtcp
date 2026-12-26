@@ -1,0 +1,11 @@
+[defaults]
+fec_key = "CHANGE_ME"
+
+[punch]
+# TCP STUN reflector on the reachable relay (not its virtual IP).
+stun_server = "192.0.2.1:3478"
+
+[[peers]]
+# Stable bootstrap / fallback relay. Each client uses the same configuration.
+peer = "192.0.2.1"
+port = 41000

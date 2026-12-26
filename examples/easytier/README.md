@@ -39,8 +39,24 @@ ping 10.77.0.1
 
 `[[listen]]` 和 `[[peers]]` 支持多条链路，可各自设置接口、源 IP、端口、连接数和 `[...tuning]` 覆盖。源地址与接口缺省使用 Linux 路由查询；IPv4、IPv6 可分别指定监听地址。程序管理限定 qtcp 元组的 INPUT 规则，正常退出时清理。请勿在已有内核 TCP 服务的相同端口上同时运行。
 
+## 自动 NAT 打洞与中继回退
+
+若 A、B 都在 NAT 后面，先运行一台两端均可访问的 qtcp 中继。三台使用同一 EasyTier 网络身份及 FEC 密钥：
+
+- 中继：`node-relay.toml` + `links-punch-relay.toml`。
+- A、B：分别使用 `node-a.toml` / `node-b.toml`，链路配置均使用 `links-punch-client.toml`。
+- 将示例中的 `192.0.2.1` 换成中继真实底层地址；中继需要可达的 TCP 41000（qtcp）及 3478（TCP STUN）端口。也可使用已有可达的 TCP STUN 服务，省略中继配置中的 `stun_listen`。
+
+示例从 EasyTier 路由表自动发现仅通过中继可达的节点，通过现有认证组网交换 TCP STUN 映射地址，两端在固定源端口上同时打开 qtcp。成功后由 EasyTier 路由选择直连；失败时保留原中继，不影响已有连接。打洞设置在 `[punch]`，未配置则不尝试。无需为每个新节点手动配置对端地址。
+
+支持允许 TCP 同时打开且映射稳定的 NAT，不保证穿透对称 NAT、禁止 TCP 打洞的防火墙或所有运营商网络。自动发现和协调不要求修改 EasyTier 上游；独立 RPC 域避免与其原生 TCP 打洞混淆。
+
 ## 当前边界
 
 EasyTier 上游目前未在通用 URL 校验器中开放任意自定义 scheme；这个示例通过公开的 `create_native_instance`、`TcpTunnelUpgrader`、`PeerManager::add_client_tunnel / add_tunnel_as_server` 接口显式注册连接，管理元数据标记为 `qtcp`。因此 qtcp 地址放在独立链路 TOML 中，而不是原生 EasyTier 的 `[[peer]]` 中。
 
-示例中的 qtcp 链路负责可靠传输；EasyTier 的 Noise 握手、认证、加密、路由与组网照常工作，不额外叠加 TLS。主动端断开后自动重连。示例配置关闭原生打洞与自动直连，以便保证仅通过配置的 qtcp 链路组网。当前不实现 qtcp 的 NAT 打洞、动态直连发现或 EasyTier CLI 的自定义 URL 协议注册。需要时仍可在 EasyTier 配置中显式使用它的原生传输。
+示例中的 qtcp 链路负责可靠传输；EasyTier 的 Noise 握手、认证、加密、路由与组网照常工作，不额外叠加 TLS。主动端断开后自动重连。示例配置关闭原生 UDP/TCP 打洞，以便组网链路只使用 qtcp；需要时可通过 `[punch]` 启用 qtcp 自动直连。当前不注册 EasyTier CLI 的自定义 URL 协议。需要时仍可在 EasyTier 配置中显式使用它的原生传输。
+
+## 验收
+
+`cargo test --locked` 运行 Linux 单元测试。另有 `tests/nat-smoke.sh`，需在独立的、无外部网络的特权 Linux 容器中执行（容器预装 iproute2、iptables、iputils、Python 3，`QTCP_BIN` 指向 Linux 示例二进制）。分别执行 `direct`、`fallback` 两种模式，验证双 NAT 直连、中继断开后的数据完整性，以及打洞失败时的中继回退。脚本拒绝在已有网卡或网络命名空间的环境执行。

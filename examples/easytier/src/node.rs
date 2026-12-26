@@ -66,6 +66,8 @@ struct LinkSpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkConfig {
+    punch: Option<crate::punch::PunchSpec>,
+    stun_listen: Option<SocketAddr>,
     #[serde(default)]
     defaults: TuningSpec,
     #[serde(default)]
@@ -85,16 +87,34 @@ struct Endpoint {
     tuning: Tuning,
 }
 impl LinkConfig {
-    fn load(path: &Path) -> Result<Vec<Endpoint>> {
+    fn load(
+        path: &Path,
+    ) -> Result<(
+        Vec<Endpoint>,
+        Option<crate::punch::PunchSettings>,
+        Option<SocketAddr>,
+    )> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         Self::parse(&text)
     }
-    fn parse(text: &str) -> Result<Vec<Endpoint>> {
+    fn parse(
+        text: &str,
+    ) -> Result<(
+        Vec<Endpoint>,
+        Option<crate::punch::PunchSettings>,
+        Option<SocketAddr>,
+    )> {
         // The parse error may include the FEC key in the source snippet.
         let spec: Self =
             toml::from_str(text).map_err(|_| anyhow!("invalid qtcp link configuration"))?;
         let defaults = bridge(spec.defaults.resolve(Tuning::default()))?;
+        let punch = spec.punch.map(|p| p.resolve(defaults)).transpose()?;
+        let stun = spec.stun_listen;
+        ensure!(
+            stun.is_none_or(|a| a.port() != 0 && !a.ip().is_multicast()),
+            "invalid TCP STUN listener"
+        );
         let mut endpoints = Vec::new();
         let mut keys = BTreeSet::new();
         for (mode, links) in [(Mode::Accept, spec.listen), (Mode::Dial, spec.peers)] {
@@ -161,10 +181,10 @@ impl LinkConfig {
             }
         }
         ensure!(
-            !endpoints.is_empty(),
-            "configure at least one [[listen]] or [[peers]] link"
+            !endpoints.is_empty() || punch.is_some(),
+            "configure at least one [[listen]], [[peers]], or [punch] link"
         );
-        Ok(endpoints)
+        Ok((endpoints, punch, stun))
     }
 }
 
@@ -174,6 +194,7 @@ struct QtcpSocket {
     stream: QStream,
     local: SocketAddr,
     remote: SocketAddr,
+    _punch: Option<crate::punch::PunchGuard>,
 }
 impl AsyncRead for QtcpSocket {
     fn poll_read(
@@ -222,6 +243,12 @@ impl VirtualTcpSocket for QtcpSocket {
 }
 
 fn tunnel(stream: QStream) -> Result<Box<dyn Tunnel>> {
+    tunnel_with_punch(stream, None)
+}
+pub(super) fn tunnel_with_punch(
+    stream: QStream,
+    punch: Option<crate::punch::PunchGuard>,
+) -> Result<Box<dyn Tunnel>> {
     let (local, remote) = stream.addresses()?;
     let local_url = url::Url::parse(&format!("qtcp://{local}"))?;
     let remote_url = url::Url::parse(&format!("qtcp://{remote}"))?;
@@ -235,6 +262,7 @@ fn tunnel(stream: QStream) -> Result<Box<dyn Tunnel>> {
         stream,
         local,
         remote,
+        _punch: punch,
     })?)
 }
 
@@ -430,7 +458,7 @@ pub async fn run() -> Result<()> {
         bail!("usage: qtcp-easytier <easytier.toml> <qtcp-links.toml>");
     }
     let config = load_easytier(Path::new(&args[0]))?;
-    let endpoints = LinkConfig::load(Path::new(&args[1]))?;
+    let (endpoints, punch, stun) = LinkConfig::load(Path::new(&args[1]))?;
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Resolve and open physical routes before EasyTier installs virtual ones.
@@ -464,6 +492,13 @@ pub async fn run() -> Result<()> {
                 tasks.spawn_on(dial_loop(manager, dialer, tuning, address), &runtime);
             }
         }
+    }
+    if let Some(stun) = stun {
+        tasks.spawn_on(crate::punch::stun_server(stun), &runtime);
+    }
+    if let Some(punch) = punch {
+        let manager = manager.clone();
+        tasks.spawn_on(crate::punch::run(manager, punch), &runtime);
     }
     let result = tokio::select! {
         _=tokio::signal::ctrl_c()=>Ok(()),
@@ -508,7 +543,7 @@ port=41001
 rate_mbps=200
 "#
         );
-        let links = LinkConfig::parse(&config).unwrap();
+        let (links, _, _) = LinkConfig::parse(&config).unwrap();
         assert_eq!(links.len(), 2);
         assert!(
             links
@@ -525,6 +560,23 @@ rate_mbps=200
                 .is_err()
         );
         assert!(LinkConfig::parse(&config.replace(&key, "bad")).is_err());
+    }
+
+    #[test]
+    fn punch_configuration_inherits_tuning_and_validates_stun_endpoint() {
+        let key = "ab".repeat(32);
+        let config = format!(
+            r#"
+[defaults]
+fec_key="{key}"
+[punch]
+stun_server="192.0.2.1:3478"
+"#
+        );
+        let (links, punch, stun) = LinkConfig::parse(&config).unwrap();
+        assert!(links.is_empty() && punch.is_some() && stun.is_none());
+        assert!(LinkConfig::parse(&config.replace("192.0.2.1:3478", "0.0.0.0:3478")).is_err());
+        assert!(LinkConfig::parse(&config.replace("192.0.2.1:3478", "192.0.2.1:0")).is_err());
     }
 
     #[test]

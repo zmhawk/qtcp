@@ -2853,7 +2853,9 @@ name = "qtcp-easytier"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
+ "bytecodec",
  "bytes",
  "easytier",
  "easytier-core",
@@ -2869,6 +2871,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "smoltcp 0.14.0",
+ "stun_codec",
  "tikv-jemallocator",
  "tokio",
  "tokio-rustls",

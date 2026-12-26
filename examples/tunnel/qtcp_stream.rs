@@ -823,14 +823,37 @@ pub(super) fn start_with_shared_listener_limit(
     limit: usize, tuning: Tuning, require_peer_admission: bool, send_cache: Option<SendCache>,
     accept_slots: Option<Arc<Semaphore>>,
 ) -> Result<(Dialer, async_mpsc::UnboundedReceiver<QStream>), Box<dyn std::error::Error+Send+Sync>> {
-    if Some(local) == peer || (dial && peer.is_none()) || port == 0 || (FIRST..=LAST).contains(&port) {
-        return Err("use distinct peer IP addresses and qtcp port outside 24000–24999".into());
+    start_endpoint(dial,interface,local,peer,port,limit,tuning,require_peer_admission,send_cache,accept_slots,None)
+}
+
+/// One exact local/remote tuple for an outbound simultaneous TCP open.
+/// The caller must reserve the source port and suppress kernel TCP only
+/// for this tuple for the lifetime of the stream.
+pub(super) fn start_punch(
+    interface:&str,local:std::net::SocketAddr,remote:std::net::SocketAddr,tuning:Tuning,
+) -> Result<Dialer,Box<dyn std::error::Error+Send+Sync>> {
+    if local.port()==0 || local.ip().is_unspecified() || local.is_ipv4()!=remote.is_ipv4() {
+        return Err("invalid simultaneous-open local endpoint".into());
     }
+    let (dialer,accepted)=start_endpoint(true,interface,local.ip(),Some(remote.ip()),remote.port(),1,tuning,false,None,None,Some(local.port()))?;
+    drop(accepted);
+    Ok(dialer)
+}
+
+fn start_endpoint(
+    dial:bool,interface:&str,local:IpAddr,peer:Option<IpAddr>,port:u16,limit:usize,tuning:Tuning,
+    require_peer_admission:bool,send_cache:Option<SendCache>,accept_slots:Option<Arc<Semaphore>>,
+    fixed_source:Option<u16>,
+) -> Result<(Dialer,async_mpsc::UnboundedReceiver<QStream>),Box<dyn std::error::Error+Send+Sync>> {
+    if Some(local) == peer || (dial && peer.is_none()) || port == 0 || (fixed_source.is_none() && (FIRST..=LAST).contains(&port)) {
+        return Err("use distinct peer IP addresses and valid qtcp ports".into());
+    }
+    let (local_first,local_last)=fixed_source.map_or((FIRST,LAST),|p|(p,p));
     let ports = if dial {
         LinuxTcpPorts::Dial {
             peer_port: port,
-            local_first: FIRST,
-            local_last: LAST,
+            local_first,
+            local_last,
         }
     } else {
         LinuxTcpPorts::Accept { local_port: port }
@@ -936,7 +959,8 @@ pub(super) fn start_with_shared_listener_limit(
                 dev,
                 rx,
                 accepted,
-                next_port: FIRST + u16::from_ne_bytes([seed[0], seed[1]]) % (LAST - FIRST + 1),
+                next_port: local_first + u16::from_ne_bytes([seed[0], seed[1]]) % (local_last - local_first + 1),
+                local_first,local_last,
             }
             .run();
             if let Err(e) = result {
@@ -972,6 +996,8 @@ struct Reactor {
     rx: mpsc::Receiver<(Tuning, Reply)>,
     accepted: async_mpsc::UnboundedSender<QStream>,
     next_port: u16,
+    local_first:u16,
+    local_last:u16,
 }
 
 // Diagnostic-only correlation of long reactor phases with the storage
@@ -1099,9 +1125,9 @@ impl Reactor {
                             ));
                             continue;
                         }
-                        let port = (FIRST..=LAST).find_map(|_| {
+                        let port = (self.local_first..=self.local_last).find_map(|_| {
                             let p = self.next_port;
-                            self.next_port = connection_admission::next_port(FIRST,LAST,p);
+                            self.next_port = connection_admission::next_port(self.local_first,self.local_last,p);
                             (!active.keys().any(|&h| {
                                 sockets
                                     .get::<Socket>(h)

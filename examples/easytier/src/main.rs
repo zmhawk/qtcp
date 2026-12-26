@@ -49,6 +49,8 @@ mod tuning;
 
 #[cfg(target_os = "linux")]
 mod node;
+#[cfg(target_os = "linux")]
+mod punch;
 
 #[cfg(target_os = "linux")]
 #[tokio::main]

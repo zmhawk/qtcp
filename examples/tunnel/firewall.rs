@@ -57,6 +57,27 @@ impl Firewall {
         config.local_ips().map(|ip| Self::install_endpoint(config.mode,&config.interface,ip,
             config.peer_ip,config.wire_port)).collect()
     }
+    /// Reserve a single raw TCP tuple, not the entire ephemeral port range.
+    /// The caller holds the normal TCP STUN socket on this source port.
+    pub(super) fn install_punch(interface:&str,local:std::net::SocketAddr,
+        remote:std::net::SocketAddr)->io::Result<Self> {
+        if local.port()==0 || remote.port()==0 || local.is_ipv4()!=remote.is_ipv4()
+            || local.ip().is_unspecified() || remote.ip().is_unspecified() || remote.ip().is_multicast() {
+            return Err(io::Error::other("invalid qtcp simultaneous-open tuple"));
+        }
+        let lock_name=format!("qtcp-punch-{local}-{remote}");
+        let lock=UnixListener::bind_addr(&SocketAddr::from_abstract_name(lock_name.as_bytes())?)?;
+        let (program,prefix)=if local.is_ipv6(){("ip6tables",128)}else{("iptables",32)};
+        let mut rule=Vec::new();
+        if !interface.is_empty(){rule.extend(["-i".into(),interface.to_owned()]);}
+        rule.extend(["-d".into(),format!("{}/{prefix}",local.ip()),"-s".into(),
+            format!("{}/{prefix}",remote.ip()),"-p".into(),"tcp".into(),
+            "--sport".into(),remote.port().to_string(),"--dport".into(),local.port().to_string(),
+            "-m".into(),"comment".into(),"--comment".into(),format!("qtcp-punch-{}",std::process::id()),
+            "-j".into(),"DROP".into()]);
+        command(program,"-I",&rule)?;
+        Ok(Self{rule,program,_lock:lock,_port:None})
+    }
     /// Scoped raw TCP ownership shared by the tunnel and embedded examples.
     pub(super) fn install_endpoint(mode:Mode,interface:&str,local_ip:IpAddr,
         peer_ip:Option<IpAddr>,wire_port:u16) -> io::Result<Self> {
