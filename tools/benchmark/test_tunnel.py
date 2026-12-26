@@ -124,6 +124,9 @@ class DurationTests(unittest.TestCase):
         self.assertGreater(result["body"]["bytes"],0)
         self.assertGreaterEqual(result["duration"]["drain_bytes"],0)
         self.assertEqual(result["verified_bytes"]%CHUNK,0)
+        invalid=copy.deepcopy(result)
+        invalid["measurement_window_complete"]=False
+        with self.assertRaises(RuntimeError):verify_duration_result(invalid,.02,.05)
 
     def test_duration_rejects_premature_eof(self):
         blob=b"".join(i.to_bytes(8,"big")+b for i,b in enumerate(fixture()[:2]))

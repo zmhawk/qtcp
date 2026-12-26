@@ -422,6 +422,9 @@ def verify_duration_result(result,warmup,measure):
         or d.get("warmup_seconds")!=warmup or d.get("measure_seconds")!=measure
         or not measure-0.05<=d.get("actual_measure_seconds",-1)<=measure+0.5
         or result["body"]["bytes"]!=d.get("measured_bytes")
+        or not math.isclose(result["body"]["seconds"],d.get("actual_measure_seconds",-1),abs_tol=1e-6)
+        or not math.isclose(result["body"]["mbps"],result["body"]["bytes"]*8/result["body"]["seconds"]/1e6,rel_tol=1e-6,abs_tol=1e-6)
+        or not result["verified_bytes"]>0 or result["verified_bytes"]%CHUNK!=0
         or result["verified_bytes"]!=sum(d.get(k,-1) for k in ("warmup_bytes","measured_bytes","drain_bytes"))
         or any(d.get(k,-1)<0 for k in ("warmup_bytes","measured_bytes","drain_bytes"))):
         raise RuntimeError("incomplete or inconsistent duration measurement")
@@ -707,7 +710,10 @@ def run_case(args, case, seed):
                 for role,ns in (("tx",R),("rx",L)):
                     stats=cmd("ip","netns","exec",ns,"nstat","-az",capture=True)
                     result["kernel_tcp_counters"][role]={k:int(v) for k,v in re.findall(r"^(TcpExt\w+)\s+(\d+)",stats,re.M) if k in names}
-                result["comparison_memory_pressure"]=any(v.get("TcpExtTCPMemoryPressures",0)>0 or v.get("TcpExtTCPAbortOnMemory",0)>0 for v in result["kernel_tcp_counters"].values())
+                required={"TcpExtTCPMemoryPressures","TcpExtTCPAbortOnMemory"}
+                if any(not required.issubset(v) for v in result["kernel_tcp_counters"].values()):
+                    raise RuntimeError("kernel memory pressure counters unavailable")
+                result["comparison_memory_pressure"]=any(v["TcpExtTCPMemoryPressures"]>0 or v["TcpExtTCPAbortOnMemory"]>0 for v in result["kernel_tcp_counters"].values())
             result.update(case=case,seed=seed,loss_percent=loss,jitter_ms=jitter,reorder_percent=reorder,
                           forward_shaper=netem_stats(qdisc(J,"jm")),
                           forward_impairment=netem_stats(qdisc(M,"ml")),
