@@ -1160,6 +1160,11 @@ impl Reactor {
                 if batch_ingress_acks { self.dev.begin_ingress_ack_syscall_batch(); }
                 let poll_started = poll_quantum.map(|_| std::time::Instant::now());
                 let quantum_elapsed = || poll_started.zip(poll_quantum).is_some_and(|(started, duration)| started.elapsed() >= duration);
+                // Keep the existing prompt wake behavior whenever a
+                // connection is repairing or holds out-of-order data.
+                // Check once per bounded pass, not for each received packet.
+                let batch_soft_wake = poll_quantum.is_some()
+                    && active.keys().all(|&h| !sockets.get::<Socket>(h).recovery_work_pending());
                 let (poll_result, ingress_ready) =
                     self.iface.poll_cooperative_buffered_ingress(qtcp_now(), &mut self.dev, sockets,
                         |buffered| {
@@ -1171,7 +1176,7 @@ impl Reactor {
                             let app_ready = self.notify.app_waiters.load(Ordering::Acquire) != 0
                                 || self.notify.socket_read_ready();
                             self.notify.storage_read_ready() || quantum_elapsed()
-                                || (app_ready && !(poll_quantum.is_some() && buffered))
+                                || (app_ready && !(batch_soft_wake && buffered))
                         },
                         ingress_first, egress_probe);
                 let progressed = matches!(poll_result, PollResult::SocketStateChanged);

@@ -3792,6 +3792,21 @@ impl<'a> Socket<'a> {
         self.rx_len()
     }
 
+    /// Cooperative scheduling hint: there is a receive reassembly gap or
+    /// an active send recovery episode. Hosts should prioritize callbacks
+    /// and repair scheduling rather than batching application wakeups in
+    /// this state. This does not itself declare loss or change TCP state.
+    pub fn recovery_work_pending(&self) -> bool {
+        if !self.assembler.is_empty() || self.pending_fast_retransmit {
+            return true;
+        }
+        #[cfg(feature = "alloc")]
+        if let Some(recovery) = &self.lab_mature {
+            return recovery.in_recovery() || recovery.has_loss();
+        }
+        false
+    }
+
     fn set_state(&mut self, state: State) {
         if self.state != state {
             tcp_trace!("state={}=>{}", self.state, state);
@@ -18916,6 +18931,27 @@ mod test {
         assert_eq!(s.recv_slice(&mut got).unwrap(), 6);
         assert_eq!(&got[..6], b"prefix");
         assert_eq!(s.recv_slice(&mut got), Err(RecvError::InvalidState));
+    }
+
+    #[test]
+    fn recovery_work_hint_tracks_receive_gap_until_filled() {
+        let mut s = socket_established();
+        let base = REMOTE_SEQ + 1;
+        s.remote_has_sack = true;
+        assert!(!s.recovery_work_pending());
+        send!(s, TcpRepr {
+            seq_number: base + 3, ack_number: Some(LOCAL_SEQ + 1),
+            payload: b"def", ..SEND_TEMPL
+        });
+        assert!(s.recovery_work_pending());
+        send!(s, time 1, TcpRepr {
+            seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
+            payload: b"abc", ..SEND_TEMPL
+        });
+        assert!(!s.recovery_work_pending());
+        let mut received = [0; 6];
+        assert_eq!(s.recv_slice(&mut received), Ok(6));
+        assert_eq!(&received, b"abcdef");
     }
 
     #[test]
