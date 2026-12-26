@@ -41,47 +41,11 @@ H2 + TLS 1.3 双向公钥认证，生产默认调优配置，固定有效实收�
 
 无损伤两轮外部链路均未丢包，但接收端本机 packet socket 分别丢 25.6 万、22.4 万包；因此不代表链路带宽上限。[逐轮数据与配置](docs/benchmarks/2026-12-26-tunnel-defaults.json)（源码 `1a11cfb2`，Native GSO 实际为零）。
 
-### 历史裸协议对照
+### 裸协议对照
 
-以下为旧版裸协议实验的实测结果，不代表默认隧道性能。
+固定档：qtcp vs TCP Brutal（有效实收目标 1,000 Mbps，2 Gbps 瓶颈）；自动档：qtcp vs Linux BBR（500 Mbps 瓶颈）。统一使用实际默认配置；内核 TCP 不强制增大缓冲区或修改全局内存阈值。新一轮同持续时间的完整配对测试待完成，此处暂不列对照成绩。
 
-| 测试参数 | 设置 |
-| --- | --- |
-| 测试机 | KVM，2 vCPU，Intel Core i3-8100 @ 3.60 GHz，1.85 GiB RAM，Linux 7.3.10 |
-| 拓扑 | 相同 Linux namespace / 双 veth / tc netem，RTT 300 ms，MTU 1500，损伤仅在正向 |
-| 测试方式 | 单连接、裸数据流，不启用 TLS；每轮 2 GiB，随机种子 9271 / 9272，逐字节校验 |
-| qtcp | 双端内存，数据方向发送/接收各 128 MiB、反向各 16 MiB，窗口增益 2，Native GSO，重传 FEC（W32 / stride 8） |
-| Linux TCP | 内核 TCP BBR / TCP Brutal v2.0.2；发送缓冲 128 MiB，接收缓冲（内核计账）256 MiB |
-
-有效实收吞吐统计首 64 KiB 后至传输结束；P99.9 为应用层每 64 KiB 数据交付间隔。图表均为两轮测试结果的算术平均值。
-
-### 千兆固定速率：qtcp vs TCP Brutal
-
-正向瓶颈 2 Gbps，双方均配置固定有效实收目标 1,000 Mbps。
-
-![固定速率有效吞吐对照](docs/benchmarks/fixed-rate-goodput.svg)
-
-| 链路条件 | qtcp 实收 (Mbps) | TCP Brutal 实收 (Mbps) | qtcp P99.9 (ms) | TCP Brutal P99.9 (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| 无损伤 | 993.0 | 990.6 | 7.0 | 3.5 |
-| 10% 丢包 | 967.8 | 469.4 | 49.9 | 312.3 |
-| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 819.9 | 288.8 | 133.7 | 518.4 |
-
-### 自动探速：qtcp vs Linux BBR
-
-正向瓶颈 500 Mbps，双方均自动探测可用带宽，不指定发送速率。
-
-![自动探速有效吞吐对照](docs/benchmarks/auto-rate-goodput.svg)
-
-| 链路条件 | qtcp Smart Brutal 实收 (Mbps) | Linux BBR 实收 (Mbps) | qtcp Smart Brutal P99.9 (ms) | Linux BBR P99.9 (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| 无损伤 | 467.9 | 428.8 | 13.4 | 15.0 |
-| 10% 丢包 | 353.6 | 321.1 | 44.0 | 357.8 |
-| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 371.9 | 254.4 | 53.3 | 505.6 |
-
-自动组仅 10% 丢包场景中，qtcp 的瓶颈队列发生额外丢包。
-
-全部 24 轮、48 GiB 数据逐字节校验通过。[逐轮吞吐、尾延迟、整机 CPU 与实际链路流量](docs/benchmarks/2026-12-25-protocol-comparison.json)。
+[qtcp 固定档逐轮数据](docs/benchmarks/2026-12-26-qtcp-fixed.json) · [qtcp 自动档逐轮数据](docs/benchmarks/2026-12-26-qtcp-auto.json)
 
 ## 使用
 
