@@ -21,6 +21,8 @@ import time
 CHUNK = 64 * 1024
 CASES = {"clean": (0, 0, 0), "loss": (10, 0, 0), "harsh": (10, 5, 1)}
 SCHEMA = 3
+ET_BACKENDS = ("et-qtcp", "et-bbr", "et-cubic-smoke")
+ET_UPSTREAM = "f7d6fc8787a89407ea69a82c8570928bce96fc5f"
 HERE = Path(__file__).resolve()
 
 
@@ -193,10 +195,12 @@ def duration_serve(connection, blob):
     print(f"DURATION_VERIFIED {total}", flush=True)
 
 
-def duration_listener(blob_path):
+def duration_listener(blob_path, address="127.0.0.1", cc=None):
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", 18080))
+        if cc:
+            listener.setsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,cc.encode())
+        listener.bind((address, 18080))
         listener.listen(1)
         connection, _ = listener.accept()
         with connection:
@@ -315,12 +319,14 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
     return result
 
 
-def duration_client(blob_path,warmup,measure,tx,rx,kernel=False,send_bytes=0,receive_bytes=0):
+def duration_client(blob_path,warmup,measure,tx,rx,kernel=False,send_bytes=0,receive_bytes=0,address_override=None,cc=None):
     blob=Path(blob_path).read_bytes()
     begin=snap(0,tx,rx)
-    address=("192.0.2.2",41000) if kernel else ("127.0.0.1",10821)
+    address=address_override or (("192.0.2.2",41000) if kernel else ("127.0.0.1",10821))
     with socket.socket() as connection:
         connection.settimeout(120)
+        if cc:
+            connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,cc.encode())
         if kernel:
             connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
             kernel_buffers(connection,send_bytes,receive_bytes)
@@ -496,6 +502,66 @@ listen = "127.0.0.1:10821"
         (work/side/"qtcp.toml").chmod(0o600)
 
 
+def easytier_configs(work, args):
+    """Same pinned ET instance, TUN, security, and application for both transports."""
+    secret, key = secrets.token_hex(32), secrets.token_hex(32)
+    for i, side in enumerate(("server", "client"), 1):
+        listen = '["tcp://192.0.2.2:41000"]' if i == 1 and args.backend != "et-qtcp" else "[]"
+        text = f'''hostname="{side}"
+ipv4="10.77.0.{i}/24"
+listeners={listen}
+[network_identity]
+network_name="qtcp-et-benchmark"
+network_secret="{secret}"
+[secure_mode]
+enabled=true
+[flags]
+enable_encryption=true
+disable_p2p=true
+disable_tcp_hole_punching=true
+disable_udp_hole_punching=true
+disable_upnp=true
+'''
+        if i == 2 and args.backend != "et-qtcp":
+            text += '\n[[peer]]\nuri="tcp://192.0.2.2:41000"\n'
+        link = f'[defaults]\nfec_key="{key}"\n'
+        if i == 1:
+            link += '[[listen]]\nlocal_ip="192.0.2.2"\nport=41000\nmax_connections=1\n'
+        else:
+            link += '[[peers]]\npeer="192.0.2.2"\nport=41000\nmax_connections=1\n'
+        for name, value in (("et.toml", text), ("links.toml", link)):
+            path = work / side / name
+            path.write_text(value)
+            path.chmod(0o600)
+
+
+def et_kernel_state(ns, cc, tx_bytes, rx_bytes):
+    # Only the outer EasyTier TCP connection, not the virtual-network payload.
+    state = cmd("ip", "netns", "exec", ns, "ss", "-Htinm",
+                "( sport = :41000 or dport = :41000 )", capture=True)
+    return verify_et_kernel_state(state,cc,tx_bytes,rx_bytes)
+
+
+def verify_et_kernel_state(state, cc, tx_bytes, rx_bytes):
+    if not state or not re.search(r"\b" + re.escape(cc) + r"\s+wscale:", state):
+        raise RuntimeError(f"EasyTier outer connection is not using {cc}: {state}")
+    memory = re.search(r"skmem:\([^)]*rb(\d+),[^)]*tb(\d+)", state)
+    if not memory or tuple(map(int, memory.groups())) != (2*rx_bytes, 2*tx_bytes):
+        raise RuntimeError(f"EasyTier outer socket buffer capacity differs: {state}")
+    if len(re.findall(r"\bESTAB\b", state)) != 1:
+        raise RuntimeError(f"expected exactly one direct EasyTier TCP connection: {state}")
+    return state.strip()
+
+
+def et_virtual_link(ns, address):
+    interfaces = json.loads(cmd("ip","-n",ns,"-j","addr","show",capture=True))
+    matching = [i for i in interfaces if any(a.get("local")==address for a in i.get("addr_info",[]))]
+    if len(matching)!=1 or matching[0]["ifname"] in ("lo","eth0"):
+        raise RuntimeError("EasyTier virtual interface missing")
+    link=matching[0]
+    return {k:link[k] for k in ("mtu","txqlen","qdisc")}
+
+
 def qdisc(netns, dev):
     data = json.loads(cmd("ip", "netns", "exec", netns, "tc", "-j", "-s", "qdisc", "show", "dev", dev, capture=True))
     return next(x for x in data if x["kind"] == "netem")
@@ -655,6 +721,41 @@ def run_case(args, case, seed):
                     time.sleep(.1)
                 else:raise RuntimeError("listeners did not start")
                 receiver=spawn(L,[sys.executable,HERE,"_duration_receive",blob,*timing,*(p.pid for p in tunnels)] if timed else [sys.executable,HERE,"_receive",size,*(p.pid for p in tunnels)],"result.log",base_env)
+            elif args.backend in ET_BACKENDS:
+                easytier_configs(work,args)
+                # Limit changes to the two isolated endpoint namespaces. The
+                # inner application uses cubic explicitly in both modes; outer
+                # TCP inherits the selected controller and equal nominal limits.
+                txb,rxb=(args.matched_buffers[k] for k in ("tx_bytes","rx_bytes"))
+                et_cc="bbr" if args.backend=="et-bbr" else "cubic"
+                for ns in (R,L):
+                    for key,value in (("tcp_wmem",f"4096 {2*txb} {2*txb}"),
+                                      ("tcp_rmem",f"4096 {2*rxb} {2*rxb}"),
+                                      ("tcp_congestion_control",et_cc)):
+                        cmd("ip","netns","exec",ns,"sysctl","-qw",f"net.ipv4.{key}={value}")
+                tunnels=[spawn(ns,[args.binary,work/side/"et.toml",
+                                     work/side/"links.toml" if args.backend=="et-qtcp" else "--native-only"],
+                               side+".log",base_env) for ns,side in zip((R,L),("server","client"))]
+                for _ in range(60):
+                    if any(p.poll() is not None for p in tunnels):
+                        raise RuntimeError("EasyTier node terminated before peer connection")
+                    ready=subprocess.run(["ip","netns","exec",L,"ping","-c","1","-W","1","10.77.0.1"],
+                                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+                    if ready:break
+                    time.sleep(.2)
+                else:raise RuntimeError("EasyTier virtual-IP peer not reachable")
+                et_links=[et_virtual_link(ns,f"10.77.0.{i}") for i,ns in enumerate((R,L),1)]
+                if et_links[0]!=et_links[1]:raise RuntimeError("virtual link configuration differs")
+                et_mtu=[link["mtu"] for link in et_links]
+                if args.backend!="et-qtcp":
+                    et_initial=[et_kernel_state(ns,et_cc,txb,rxb) for ns in (R,L)]
+                sender=spawn(R,[sys.executable,HERE,"_et_duration_serve",blob],"backend.log",base_env)
+                for _ in range(100):
+                    if sender.poll() is not None:raise RuntimeError("ET payload server failed")
+                    if cmd("ip","netns","exec",R,"ss","-H","-ltn","sport = :18080",capture=True):break
+                    time.sleep(.1)
+                else:raise RuntimeError("ET payload listener did not start")
+                receiver=spawn(L,[sys.executable,HERE,"_et_duration_receive",blob,*timing,*(p.pid for p in tunnels)],"result.log",base_env)
             elif args.backend=="direct-qtcp":
                 direct_configs(work,args)
                 sender=spawn(R,[args.binary,work/"server"/"qtcp.toml","server-duration" if timed else "server",blob,"duration" if timed else args.size_mib],"server.log",env_for(hops[0]))
@@ -686,7 +787,7 @@ def run_case(args, case, seed):
             if result["verification"]!="exact":raise RuntimeError("wrong verification mode")
             if timed:
                 marker=f"DURATION_VERIFIED {result['verified_bytes']}"
-                source_log=work/("backend.log" if args.backend=="tunnel" else "server.log")
+                source_log=work/("backend.log" if args.backend=="tunnel" or args.backend in ET_BACKENDS else "server.log")
                 for _ in range(300):
                     if marker in source_log.read_text().splitlines():break
                     if sender.poll() is not None:raise RuntimeError("sender did not acknowledge verified duration transfer")
@@ -697,7 +798,7 @@ def run_case(args, case, seed):
             # Make sure the optional device diagnostic sample has been emitted.
             # This sleep is outside the measured application transfer.
             time.sleep(1.1)
-            logs = [(work/"server.log").read_text(),(work/("client.log" if args.backend=="tunnel" else "result.log")).read_text()]
+            logs = [(work/"server.log").read_text(),(work/("client.log" if args.backend=="tunnel" or args.backend in ET_BACKENDS else "result.log")).read_text()]
             if args.backend in ("linux-bbr","tcp-brutal"):
                 buffers=[json.loads(line[10:]) for line in logs[0].splitlines() if line.startswith("KERNEL_TX ")]
                 result["kernel_tx_buffers_initial"],result["kernel_tx_buffers"]=buffers[0],buffers[-1]
@@ -706,12 +807,36 @@ def run_case(args, case, seed):
             if args.backend=="direct-qtcp":
                 result["qtcp_buffers"]={role:next(json.loads(line.split(" ",1)[1]) for line in log.splitlines() if line.startswith("QTCP_BUFFERS "))
                                         for role,log in zip(("tx","rx"),logs)}
-            if args.backend!="tunnel":
+            if args.backend in ET_BACKENDS:
+                result["et_virtual_mtu"]=et_mtu
+                result["et_virtual_links"]=et_links
+                if et_links!=[et_virtual_link(ns,f"10.77.0.{i}") for i,ns in enumerate((R,L),1)]:
+                    raise RuntimeError("virtual link configuration changed during trial")
+                result["et_send_queue_full_drops"]={role:max([int(n) for n in re.findall(r"ET-SEND-QUEUE-FULL (\d+)",log)] or [0])
+                                                     for role,log in zip(("tx","rx"),logs)}
+                result["et_tun_stats"]={}
+                for ns,i in ((R,1),(L,2)):
+                    entries=json.loads(cmd("ip","-n",ns,"-s","-j","addr","show",capture=True))
+                    dev=next(x for x in entries if any(a.get("local")==f"10.77.0.{i}" for a in x.get("addr_info",[])))
+                    result["et_tun_stats"][str(i)]=dev.get("stats64",dev.get("stats"))
+
+                if args.backend=="et-qtcp":
+                    if "qtcp accepted authenticated EasyTier peer" not in logs[0] or "qtcp connected authenticated EasyTier peer" not in logs[1]:
+                        raise RuntimeError("EasyTier qtcp peer admission not observed")
+                    result["qtcp_buffers"]={role:next(json.loads(line.split(" ",1)[1]) for line in log.splitlines() if line.startswith("QTCP_BUFFERS "))
+                                            for role,log in zip(("tx","rx"),logs)}
+                    verify_matched_buffers(result,txb,rxb)
+                else:
+                    result["et_tcp_initial"]=et_initial
+                    result["et_tcp_final"]=[et_kernel_state(ns,et_cc,txb,rxb) for ns in (R,L)]
+                    result["et_tcp_cc"]=et_cc
+                result["matched_buffers_verified"]=True
+            elif args.backend!="tunnel":
                 verify_matched_buffers(result,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"])
             if args.backend=="tunnel" and "authenticated qtcp client [benchmark]" not in logs[0]:
                 raise RuntimeError("mutual-authentication not observed")
             counts = [max_stat(log,"native_gso_trains") for log in logs]
-            if args.backend in ("tunnel","direct-qtcp") and counts[0] == 0:
+            if args.backend in ("tunnel","direct-qtcp","et-qtcp") and counts[0] == 0:
                 raise RuntimeError("default Native GSO did not transmit any aggregate")
             # The default profile inherits runtime defaults, including future GSO changes.
             # Actual counters are recorded; never force a default feature off.
@@ -730,7 +855,7 @@ def run_case(args, case, seed):
                 if stats is None:raise RuntimeError(f"ip link statistics unavailable: {role}")
                 links[role]={direction:{field:int(stats[direction].get(field,0)) for field in ("bytes","packets","errors","dropped")}
                              for direction in ("rx","tx")}
-            if args.backend in ("linux-bbr","tcp-brutal"):
+            if args.backend in ("linux-bbr","tcp-brutal",*ET_BACKENDS):
                 names=("TcpExtTCPMemoryPressures","TcpExtTCPMemoryPressuresChrono","TcpExtTCPAbortOnMemory",
                        "TcpExtTCPRcvCollapsed","TcpExtTCPRcvQDrop","TcpExtTCPBacklogDrop","TcpExtTCPZeroWindowDrop")
                 result["kernel_tcp_counters"]={}
@@ -818,8 +943,8 @@ def reference_check(result, previous, maximum):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--backend",choices=("tunnel","direct-qtcp","linux-bbr","tcp-brutal"),default="tunnel")
-    p.add_argument("--binary",type=lambda v:str(Path(v).resolve()),help="qtcp_tunnel for tunnel; qtcp_stream_bench for every raw backend to identify real qtcp defaults")
+    p.add_argument("--backend",choices=("tunnel","direct-qtcp","linux-bbr","tcp-brutal",*ET_BACKENDS),default="tunnel")
+    p.add_argument("--binary",type=lambda v:str(Path(v).resolve()),help="qtcp_tunnel for tunnel; qtcp-easytier for ET; qtcp_stream_bench for raw backends / real qtcp default capacities")
     p.add_argument("--output",required=True,type=lambda v:str(Path(v).resolve()))
     p.add_argument("--ethtool",default=shutil.which("ethtool") or "ethtool",help="ethtool executable (for isolated test links)")
     p.add_argument("--source-commit",help="commit used to build the binary; otherwise current checkout HEAD")
@@ -855,7 +980,7 @@ def main():
         not 0 <= args.max_regression_percent <= 100):
         raise ValueError("invalid benchmark parameters")
     if not args.binary:
-        raise ValueError("--binary required: qtcp_tunnel for tunnel, qtcp_stream_bench for every raw backend")
+        raise ValueError("--binary required: qtcp_tunnel, qtcp-easytier, or qtcp_stream_bench matching the backend")
     if args.backend!="tunnel":
         # Read the exact library defaults from the same compiled qtcp binary
         # instead of copying them into the harness. Kernel peer nominal buffer
@@ -864,12 +989,14 @@ def main():
         for field in ("tx_bytes","rx_bytes"):
             n=args.matched_buffers[field]
             if not isinstance(n,int) or not 0<n<2**30:raise ValueError("invalid qtcp default buffer capacity")
+    if args.backend in ET_BACKENDS and (args.rate!="auto" or args.size_mib is not None or args.native_gso):
+        raise ValueError("EasyTier requires automatic bandwidth and duration test with default GSO")
     if args.backend=="linux-bbr" and args.rate!="auto":
         raise ValueError("Linux BBR requires --rate auto")
     if args.backend=="tcp-brutal" and args.rate=="auto":
         raise ValueError("TCP Brutal requires a fixed effective receive rate")
-    if args.backend in ("linux-bbr","tcp-brutal") and sys.platform=="linux":
-        cc = "bbr" if args.backend=="linux-bbr" else "brutal"
+    if args.backend in ("linux-bbr","tcp-brutal","et-bbr") and sys.platform=="linux":
+        cc = "brutal" if args.backend=="tcp-brutal" else "bbr"
         available = Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split()
         if cc not in available:
             raise RuntimeError(f"{cc} is not loaded; this benchmark never loads host kernel modules")
@@ -921,6 +1048,13 @@ def main():
     if args.backend!="tunnel":
         settings["matched_buffers"]={**args.matched_buffers,"linux_accounting_factor":2}
         settings["tuning"]="production defaults" if args.backend=="direct-qtcp" else "matched qtcp default nominal buffers; Linux double accounting; TCP_NODELAY; requested CC"
+    if args.backend in ET_BACKENDS:
+        settings.update(protocol="EasyTier virtual IPv4 TCP",tls="EasyTier secure mode and encryption",
+                        easytier_upstream=ET_UPSTREAM,inner_tcp_cc="cubic",
+                        storage="production defaults" if args.backend=="et-qtcp" else "kernel socket",
+                        tuning="production defaults" if args.backend=="et-qtcp" else "matched qtcp nominal buffers; Linux double accounting; selected outer CC",
+                        native_gso_policy="auto" if args.backend=="et-qtcp" else "kernel",
+                        profile="easytier-auto")
     result = {"schema":SCHEMA,"source_commit":source,"binary_sha256":hashlib.sha256(Path(args.binary).read_bytes()).hexdigest() if args.binary else None,
               "benchmark_harness_sha256":hashlib.sha256(HERE.read_bytes()).hexdigest(),
               "environment":{**environment(),"host_tcp_mem_pages":[int(x) for x in args._host_tcp_mem.split()]},
@@ -965,6 +1099,10 @@ if __name__ == "__main__":
         duration_listener(sys.argv[2])
     elif len(sys.argv)>1 and sys.argv[1]=="_duration_receive":
         duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]))
+    elif len(sys.argv)>1 and sys.argv[1]=="_et_duration_serve":
+        duration_listener(sys.argv[2],"10.77.0.1","cubic")
+    elif len(sys.argv)>1 and sys.argv[1]=="_et_duration_receive":
+        duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]),address_override=("10.77.0.1",18080),cc="cubic")
     elif len(sys.argv)>1 and sys.argv[1]=="_kernel_duration_receive":
         duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),os.getpid(),True,int(sys.argv[6]),int(sys.argv[7]))
     elif len(sys.argv)>1 and sys.argv[1]=="_kernel_serve":

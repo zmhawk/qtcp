@@ -64,3 +64,7 @@ EasyTier 上游目前未在通用 URL 校验器中开放任意自定义 scheme�
 ### Linux 发送路径
 
 默认自动使用 Native GSO，按实际路由及邻居状态回退普通 IP 发送；无需额外配置。直接链路层发送绕过宿主 IP OUTPUT / POSTROUTING（含本机 NAT）。若依赖这些宿主规则，可在 qtcp 链路配置的 `[defaults]` 中设置 `native_gso = false`，也可按链路或打洞 tuning 覆盖。不会修改宿主路由或 qdisc。
+
+### 对照测试
+
+`qtcp-easytier <easytier.toml> --native-only` 启动同一版本的原生 EasyTier 实例，显式配置原生监听/对端，不创建 qtcp 链路。用于仅替换外层传输的[端到端性能对照](../../tools/benchmark/README.md)。`--print-default-buffers` 输出编译后二进制实际默认名义发送/接收容量，便于公平配置 Linux 对照。

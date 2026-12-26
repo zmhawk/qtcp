@@ -377,6 +377,10 @@ fn open_links(endpoints: Vec<Endpoint>) -> Result<(Vec<Firewall>, Vec<RunningLin
         // EasyTier performs its own authenticated Noise handshake and peer
         // admission. No extra TLS layer or plaintext local relay is inserted.
         // The socket remains bounded by configured connection and memory limits.
+        eprintln!(
+            "QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}",
+            endpoint.tuning.buffers.tx_bytes(), endpoint.tuning.buffers.rx_bytes()
+        );
         let (dialer, accepted) = bridge(qtcp_stream::start_with_storage(
             endpoint.mode == Mode::Dial,
             &endpoint.interface,
@@ -454,11 +458,29 @@ fn parse_easytier(text: &str) -> Result<TomlConfig> {
 
 pub async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--print-default-buffers" {
+        let buffers = Tuning::default().buffers;
+        println!(
+            "{{\"tx_bytes\":{},\"rx_bytes\":{}}}",
+            buffers.tx_bytes(), buffers.rx_bytes()
+        );
+        return Ok(());
+    }
     if args.len() != 2 {
-        bail!("usage: qtcp-easytier <easytier.toml> <qtcp-links.toml>");
+        bail!("usage: qtcp-easytier <easytier.toml> <qtcp-links.toml|--native-only>");
     }
     let config = load_easytier(Path::new(&args[0]))?;
-    let (endpoints, punch, stun) = LinkConfig::load(Path::new(&args[1]))?;
+    // Native-only leaves the upstream EasyTier transports in charge. Both
+    // modes instantiate exactly the same overlay, authentication and TUN.
+    let (endpoints, punch, stun) = if args[1] == "--native-only" {
+        ensure!(
+            config.get_listeners().is_some_and(|v| !v.is_empty()) || !config.get_peers().is_empty(),
+            "native-only requires explicit EasyTier listeners or peers"
+        );
+        (Vec::new(), None, None)
+    } else {
+        LinkConfig::load(Path::new(&args[1]))?
+    };
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Resolve and open physical routes before EasyTier installs virtual ones.
@@ -471,6 +493,23 @@ pub async fn run() -> Result<()> {
         .runtime_handle()
         .unwrap_or_else(tokio::runtime::Handle::current);
     let mut tasks = JoinSet::new();
+    if std::env::var_os("QTCP_TX_STATS").is_some() {
+        let stats = manager.stats_manager();
+        tasks.spawn_on(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                // Export only this aggregate counter, not peer identities or
+                // the complete EasyTier metric registry.
+                let metrics = stats.export_prometheus();
+                let drops = metrics.lines().filter_map(|line| {
+                    let (name, value) = line.rsplit_once(' ')?;
+                    (name == "peer_send_queue_full" || name.starts_with("peer_send_queue_full{"))
+                        .then(|| value.parse::<u64>().ok()).flatten()
+                }).sum::<u64>();
+                eprintln!("ET-SEND-QUEUE-FULL {drops}");
+            }
+        }, &runtime);
+    }
     for link in links {
         let manager = manager.clone();
         match link {
@@ -504,7 +543,7 @@ pub async fn run() -> Result<()> {
         _=tokio::signal::ctrl_c()=>Ok(()),
         _=term.recv()=>Ok(()),
         _=instance.wait()=>Ok(()),
-        task=tasks.join_next()=>{
+        task=tasks.join_next(), if !tasks.is_empty()=>{
             match task {
                 Some(Ok(result))=>result,
                 Some(Err(error))=>Err(error.into()),

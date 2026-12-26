@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare matching bare-transport trials; never mix tunnel and raw scores."""
+"""Compare matching bare-transport or EasyTier overlay trials; never mix profiles."""
 import argparse
 import hashlib
 import json
@@ -58,8 +58,17 @@ def paired(a,b):
         raise ValueError("incompatible comparison schemas")
     x,y=a["settings"],b["settings"]
     pair=(x["backend"],y["backend"])
-    if pair not in (("direct-qtcp","tcp-brutal"),("direct-qtcp","linux-bbr")):
-        raise ValueError("expected direct-qtcp then tcp-brutal or linux-bbr")
+    et=pair==("et-qtcp","et-bbr")
+    if not et and pair not in (("direct-qtcp","tcp-brutal"),("direct-qtcp","linux-bbr")):
+        raise ValueError("expected raw qtcp vs kernel or EasyTier qtcp vs EasyTier BBR")
+    if et:
+        if a["schema"]!=3 or b["schema"]!=3 or x.get("rate_mbps")!="auto":
+            raise ValueError("EasyTier comparison requires duration-based automatic profiles")
+        for key in ("easytier_upstream","inner_tcp_cc","profile","diagnostics"):
+            if x.get(key) is None or x.get(key)!=y.get(key):
+                raise ValueError(f"mismatched EasyTier {key}")
+        if x.get("profile")!="easytier-auto" or x.get("measurement")!="duration":
+            raise ValueError("unexpected EasyTier profile")
     if a["schema"]==3 or b["schema"]==3:
         if a["schema"]!=3 or b["schema"]!=3:
             raise ValueError("duration/matched buffer schema cannot mix with legacy measurements")
@@ -100,10 +109,31 @@ def paired(a,b):
                 raise ValueError(f"actual buffers not verified in {key}")
             if bb[key].get("comparison_memory_pressure",True):
                 raise ValueError(f"kernel memory pressure invalidates comparison in {key}")
-            from tunnel import verify_matched_buffers,verify_duration_result
+            from tunnel import verify_matched_buffers,verify_duration_result,verify_et_kernel_state
+            check=x["matched_buffers"]
+            if et:
+                q,k=aa[key],bb[key]
+                if (not q.get("et_virtual_links") or q["et_virtual_links"]!=k.get("et_virtual_links")
+                    or not q.get("et_virtual_mtu") or q["et_virtual_mtu"]!=k.get("et_virtual_mtu")
+                    or not all(r.get("et_tun_stats") for r in (q,k))
+                    or any("diagnostic_tun_txqueuelen" in r for r in (q,k))):
+                    raise ValueError(f"mismatched or diagnostic EasyTier virtual links in {key}")
+                if k.get("et_tcp_cc")!="bbr" or not q.get("native_gso_trains",{}).get("tx"):
+                    raise ValueError("EasyTier default Native GSO or BBR not observed")
+                verify_matched_buffers(q,check["tx_bytes"],check["rx_bytes"])
+                for field in ("et_tcp_initial","et_tcp_final"):
+                    states=k.get(field,[])
+                    if len(states)!=2:raise ValueError("missing EasyTier outer socket state")
+                    for state in states:
+                        verify_et_kernel_state(state,"bbr",check["tx_bytes"],check["rx_bytes"])
+                # Both overlay modes carry an inner TCP workload. Reject host
+                # memory pressure, but preserve measured local TUN drops.
+                if q.get("comparison_memory_pressure",True):
+                    raise ValueError("EasyTier qtcp inner TCP memory pressure")
+            else:
+                for run in (aa[key],bb[key]):
+                    verify_matched_buffers(run,check["tx_bytes"],check["rx_bytes"])
             for run in (aa[key],bb[key]):
-                check=x["matched_buffers"]
-                verify_matched_buffers(run,check["tx_bytes"],check["rx_bytes"])
                 if duration:verify_duration_result(run,x["warmup_seconds"],x["measure_seconds"])
         fields=("loss_percent","jitter_ms","reorder_percent","verification","netdev_offloads")
         if not duration:fields+=("verified_bytes",)
@@ -122,7 +152,9 @@ def chart(rows,settings,reference):
     labels={"clean":("无损伤",""),"loss":("10% 丢包",""),
             "harsh":("10% 丢包","5 ms 抖动 · 1% 乱序")}
     fixed=reference=="tcp-brutal"
-    title="固定速率：qtcp vs TCP Brutal" if fixed else "自动探速：qtcp Smart Brutal vs Linux BBR"
+    title=("固定速率：qtcp vs TCP Brutal" if fixed else
+           "EasyTier 自动探速：qtcp vs Linux BBR" if reference=="et-bbr" else
+           "自动探速：qtcp Smart Brutal vs Linux BBR")
     legends=("qtcp","TCP Brutal") if fixed else ("qtcp Smart Brutal","Linux BBR")
     peak=max(max(r["qtcp_mbps"],r["reference_mbps"]) for r in rows)
     nominal=settings["rate_mbps"] if fixed else settings["bottleneck_mbps"]

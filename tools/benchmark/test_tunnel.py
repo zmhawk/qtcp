@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 import types
 import unittest
-from tunnel import configs, fixture, quantile, reference_check, SCHEMA, CHUNK, duration_block, duration_serve, duration_receive, verify_duration_result, verify_matched_buffers
+from tunnel import easytier_configs, configs, fixture, quantile, reference_check, SCHEMA, CHUNK, duration_block, duration_serve, duration_receive, verify_duration_result, verify_matched_buffers
 
 
 class BenchmarkProfileTests(unittest.TestCase):
@@ -34,6 +34,27 @@ class BenchmarkProfileTests(unittest.TestCase):
             configs(work,args,"a"*64,"server-fp","client-fp")
             cfg=tomllib.loads((work/"server"/"qtcp.toml").read_text())
             self.assertIn("peer",cfg["listen"])
+
+    def test_easytier_comparison_switches_only_outer_transport(self):
+        with tempfile.TemporaryDirectory() as path:
+            work=Path(path)
+            for side in ("server","client"):
+                (work/side).mkdir()
+            qtcp=types.SimpleNamespace(backend="et-qtcp")
+            easytier_configs(work,qtcp)
+            q=[tomllib.loads((work/side/"et.toml").read_text()) for side in ("server","client")]
+            link=[tomllib.loads((work/side/"links.toml").read_text()) for side in ("server","client")]
+            self.assertEqual(link[0]["defaults"],link[1]["defaults"])
+            self.assertEqual(set(link[0]["defaults"]),{"fec_key"})
+            self.assertEqual(q[0]["listeners"],[])
+            self.assertEqual(q[1]["listeners"],[])
+            easytier_configs(work,types.SimpleNamespace(backend="et-bbr"))
+            k=[tomllib.loads((work/side/"et.toml").read_text()) for side in ("server","client")]
+            self.assertEqual(k[0]["listeners"],["tcp://192.0.2.2:41000"])
+            self.assertEqual(k[1]["peer"],[{"uri":"tcp://192.0.2.2:41000"}])
+            for a,b in zip(q,k):
+                for key in ("ipv4","flags","secure_mode"):
+                    self.assertEqual(a[key],b[key])
 
     def test_reference_rejects_mismatched_profiles_or_environment(self):
         old={"schema":SCHEMA,"settings":{"profile":"production-defaults"},"environment":{"kernel":"test"},
@@ -88,6 +109,32 @@ class PairTests(unittest.TestCase):
         changed=copy.deepcopy(new)
         changed["benchmark_harness_sha256"]="unknown"
         self.assertFalse(compatible_reference_provenance(changed,old))
+
+    def test_pair_easytier_only_identical_overlay_and_real_outer_bbr(self):
+        import json
+        from compare import paired
+        base=Path(__file__).resolve().parents[2]/"docs"/"benchmarks"/"fec-send-cohort"
+        q=json.loads((base/"fixed.json").read_text())
+        q["settings"].update(backend="et-qtcp", rate_mbps="auto", profile="easytier-auto",
+                             protocol="EasyTier virtual IPv4 TCP",tls="EasyTier secure mode and encryption",
+                             easytier_upstream="pinned",inner_tcp_cc="cubic",diagnostics="QTCP_TX_STATS=1")
+        q["benchmark_harness_sha256"]="same-test"
+        for r in q["runs"]:
+            r.update(et_virtual_links=[{"mtu":1352,"txqlen":500,"qdisc":"fq_codel"}]*2,
+                     et_virtual_mtu=[1352,1352], et_tun_stats={"1":{},"2":{}},
+                     comparison_memory_pressure=False)
+        k=copy.deepcopy(q)
+        k["settings"]["backend"]="et-bbr"
+        check=q["settings"]["matched_buffers"]
+        state=f"ESTAB 0 0 skmem:(r0,rb{2*check['rx_bytes']},t0,tb{2*check['tx_bytes']}) bbr wscale:14,14"
+        for r in k["runs"]:
+            r.update(et_tcp_initial=[state,state],et_tcp_final=[state,state],et_tcp_cc="bbr")
+        self.assertEqual(len(paired(q,k)),3)
+        k["runs"][0]["et_virtual_links"][0]["txqlen"]=4096
+        with self.assertRaises(ValueError):paired(q,k)
+        k=copy.deepcopy(q)
+        k["settings"]["backend"]="et-cubic-smoke"
+        with self.assertRaises(ValueError):paired(q,k)
 
     def test_pair_only_identical_raw_profiles(self):
         from compare import paired, chart
