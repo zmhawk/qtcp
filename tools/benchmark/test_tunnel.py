@@ -1,10 +1,16 @@
 import copy
+import contextlib
+import io
+import socket
+import threading
+import time
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import tomllib
 import types
 import unittest
-from tunnel import configs, fixture, quantile, reference_check, SCHEMA
+from tunnel import configs, fixture, quantile, reference_check, SCHEMA, CHUNK, duration_block, duration_serve, duration_receive, verify_duration_result, verify_matched_buffers
 
 
 class BenchmarkProfileTests(unittest.TestCase):
@@ -60,7 +66,7 @@ class PairTests(unittest.TestCase):
     def test_pair_only_identical_raw_profiles(self):
         from compare import paired, chart
         import xml.etree.ElementTree as ET
-        x={"schema":SCHEMA,"complete":True,"environment":{"cpu":"test"},
+        x={"schema":2,"complete":True,"environment":{"cpu":"test"},
            "settings":{"backend":"direct-qtcp","topology":"one","rtt_ms":300,"link_mtu":1500,
                        "bottleneck_mbps":2000,"payload_mib":2048,"rate_mbps":1000,
                        "protocol":"bare","tls":"none","cases":["clean"],"seeds":[9271],
@@ -90,6 +96,58 @@ class PairTests(unittest.TestCase):
         self.assertEqual(paired(x,y)[0]["reference_mbps"],700)
         y["source_commit"]="different"
         with self.assertRaises(ValueError):paired(x,y)
+
+
+class DurationTests(unittest.TestCase):
+    @staticmethod
+    def snapshot(total,*_):
+        now=time.monotonic()
+        return (now,total,0,0,0)
+
+    def test_duration_protocol_verifies_drain_and_partial_boundaries(self):
+        blob=b"".join(i.to_bytes(8,"big")+b for i,b in enumerate(fixture()[:2]))
+        a,b=socket.socketpair()
+        a.settimeout(3);b.settimeout(3)
+        errors=[]
+        def server():
+            try:
+                with a:duration_serve(a,blob)
+            except BaseException as exc:errors.append(exc)
+        thread=threading.Thread(target=server)
+        thread.start()
+        with b, patch("tunnel.snap",self.snapshot),patch("tunnel.rss",lambda _:0),patch("tunnel.os.sysconf",lambda _:100),contextlib.redirect_stdout(io.StringIO()):
+            result=duration_receive(b,blob,.02,.05,1,2,self.snapshot(0))
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(errors)
+        verify_duration_result(result,.02,.05)
+        self.assertGreater(result["body"]["bytes"],0)
+        self.assertGreaterEqual(result["duration"]["drain_bytes"],0)
+        self.assertEqual(result["verified_bytes"]%CHUNK,0)
+
+    def test_duration_rejects_premature_eof(self):
+        blob=b"".join(i.to_bytes(8,"big")+b for i,b in enumerate(fixture()[:2]))
+        a,b=socket.socketpair()
+        def server():
+            with a:
+                a.recv(1)
+                a.sendall(duration_block(blob,0)[:CHUNK//2])
+        thread=threading.Thread(target=server);thread.start()
+        with b,patch("tunnel.snap",self.snapshot),patch("tunnel.rss",lambda _:0):
+            with self.assertRaisesRegex(RuntimeError,"premature EOF"):
+                duration_receive(b,blob,.1,.1,1,2,self.snapshot(0))
+        thread.join(3)
+
+    def test_matched_buffer_checks_actual_values(self):
+        tx,rx=128*1024**2,256*1024**2
+        q={"qtcp_buffers":{role:{"tx_bytes":tx,"rx_bytes":rx} for role in ("tx","rx")}}
+        verify_matched_buffers(q,tx,rx)
+        self.assertTrue(q["matched_buffers_verified"])
+        k={role:{"tx_accounted_bytes":2*tx,"rx_accounted_bytes":2*rx,"rx_window_clamp_bytes":rx}
+           for role in ("kernel_tx_buffers","kernel_tx_buffers_initial","kernel_rx_buffers")}
+        verify_matched_buffers(k,tx,rx)
+        k["kernel_rx_buffers"]["rx_accounted_bytes"]//=2
+        with self.assertRaises(RuntimeError):verify_matched_buffers(k,tx,rx)
 
 
 if __name__=="__main__":

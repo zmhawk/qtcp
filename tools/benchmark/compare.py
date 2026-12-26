@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def paired(a,b):
-    if not a.get("complete") or not b.get("complete") or a["schema"] not in (1,2) or b["schema"] not in (1,2):
+    if not a.get("complete") or not b.get("complete") or a["schema"] not in (1,2,3) or b["schema"] not in (1,2,3):
         raise ValueError("both results must be complete with a supported schema")
     # Schema 2 removes artificial kernel buffer forcing and adds host TCP
     # memory/netdev diagnostics. A schema-1 *qtcp* trial is unchanged by the
@@ -24,6 +24,15 @@ def paired(a,b):
     pair=(x["backend"],y["backend"])
     if pair not in (("direct-qtcp","tcp-brutal"),("direct-qtcp","linux-bbr")):
         raise ValueError("expected direct-qtcp then tcp-brutal or linux-bbr")
+    if a["schema"]==3 or b["schema"]==3:
+        if a["schema"]!=3 or b["schema"]!=3:
+            raise ValueError("duration/matched buffer schema cannot mix with legacy measurements")
+        if (x.get("measurement")!=y.get("measurement") or
+            x.get("warmup_seconds")!=y.get("warmup_seconds") or
+            x.get("measure_seconds")!=y.get("measure_seconds") or
+            not x.get("matched_buffers") or x["matched_buffers"]!=y.get("matched_buffers") or
+            a["source_commit"]!=b["source_commit"] or a["binary_sha256"]!=b["binary_sha256"]):
+            raise ValueError("measurement mode, buffers or qtcp binary differ")
     for key in ("topology","rtt_ms","link_mtu","bottleneck_mbps","payload_mib",
                 "rate_mbps","protocol","tls","cases","seeds"):
         if x[key]!=y[key]:
@@ -46,7 +55,20 @@ def paired(a,b):
     if aa.keys()!=bb.keys() or set(aa)!={(c,s) for c in x["cases"] for s in x["seeds"]}:
         raise ValueError("mismatched case matrix")
     for key in aa:
-        for field in ("loss_percent","jitter_ms","reorder_percent","verified_bytes","verification","netdev_offloads"):
+        duration=x.get("measurement")=="duration"
+        if a["schema"]==3:
+            if not aa[key].get("matched_buffers_verified") or not bb[key].get("matched_buffers_verified"):
+                raise ValueError(f"actual buffers not verified in {key}")
+            if bb[key].get("comparison_memory_pressure",True):
+                raise ValueError(f"kernel memory pressure invalidates comparison in {key}")
+            from tunnel import verify_matched_buffers,verify_duration_result
+            for run in (aa[key],bb[key]):
+                check=x["matched_buffers"]
+                verify_matched_buffers(run,check["tx_bytes"],check["rx_bytes"])
+                if duration:verify_duration_result(run,x["warmup_seconds"],x["measure_seconds"])
+        fields=("loss_percent","jitter_ms","reorder_percent","verification","netdev_offloads")
+        if not duration:fields+=("verified_bytes",)
+        for field in fields:
             if aa[key][field]!=bb[key][field]:
                 raise ValueError(f"mismatched {field} in {key}")
     return [{ "case":case, "qtcp_mbps":statistics.mean(aa[case,s]["body"]["mbps"] for s in x["seeds"]),
@@ -79,7 +101,8 @@ def chart(rows,settings,reference):
         out.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" rx="2" fill="{color}"/>')
     colors=("#1d64b5","#bb651b")
     txt(24,35,title,23,weight=700)
-    txt(24,60,f'正向瓶颈 {settings["bottleneck_mbps"]} Mbps · RTT {settings["rtt_ms"]} ms · 每轮 {settings["payload_mib"]/1024:g} GiB',13,"#5c677a")
+    window=(f'预热 {settings["warmup_seconds"]:g}s + 测量 {settings["measure_seconds"]:g}s' if settings.get("measurement")=="duration" else f'每轮 {settings["payload_mib"]/1024:g} GiB')
+    txt(24,60,f'正向瓶颈 {settings["bottleneck_mbps"]} Mbps · RTT {settings["rtt_ms"]} ms · {window}',13,"#5c677a")
     for i,(label,color) in enumerate(zip(legends,colors)):
         rect(24+210*i,79,15,12,color)
         txt(47+210*i,90,label,14,weight=600)

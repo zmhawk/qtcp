@@ -20,7 +20,7 @@ import time
 
 CHUNK = 64 * 1024
 CASES = {"clean": (0, 0, 0), "loss": (10, 0, 0), "harsh": (10, 5, 1)}
-SCHEMA = 2
+SCHEMA = 3
 HERE = Path(__file__).resolve()
 
 
@@ -137,18 +137,220 @@ def direct_fixture(work):
     return path
 
 
-def kernel_serve(cc, rate, blob_path, size):
+# Duration mode has its own benchmark-only framing. No transport behavior is
+# changed. STOP is a reverse control byte, not a socket reset; the sender
+# completes its current block, emits a full, unambiguous end record and waits
+# for the byte-for-byte verification acknowledgement.
+DURATION_START = b"\x03"
+DURATION_STOP = b"\x04"
+DURATION_ACK = b"\x02"
+END_INDEX = 2**64 - 1
+
+
+def duration_block(blob, index):
+    if not blob or len(blob) % CHUNK or not 0 <= index < END_INDEX:
+        raise ValueError("invalid duration fixture or block index")
+    at = (index % (len(blob) // CHUNK)) * CHUNK
+    return index.to_bytes(8, "big") + blob[at+8:at+CHUNK]
+
+
+def duration_end(total):
+    return END_INDEX.to_bytes(8, "big") + total.to_bytes(8, "big") + bytes(CHUNK-16)
+
+
+def duration_serve(connection, blob):
+    import threading
+    if connection.recv(1) != DURATION_START:
+        raise RuntimeError("invalid duration START")
+    stop = threading.Event()
+    errors = []
+
+    def control():
+        try:
+            if connection.recv(1) != DURATION_STOP:
+                raise RuntimeError("missing duration STOP")
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            stop.set()
+
+    thread = threading.Thread(target=control, daemon=True)
+    thread.start()
+    index = 0
+    while not stop.is_set():
+        connection.sendall(duration_block(blob, index))
+        index += 1
+    thread.join()
+    if errors:
+        raise errors[0]
+    total = index * CHUNK
+    connection.sendall(duration_end(total))
+    reply = bytearray(9)
+    recv_exact(connection, memoryview(reply))
+    if reply != DURATION_ACK + total.to_bytes(8, "big"):
+        raise RuntimeError("duration verification ACK mismatch")
+    print(f"DURATION_VERIFIED {total}", flush=True)
+
+
+def duration_listener(blob_path):
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 18080))
+        listener.listen(1)
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(600)
+            duration_serve(connection, Path(blob_path).read_bytes())
+
+
+def duration_metric(a, b):
+    if b[1] > a[1]:
+        return metric(a, b)
+    if b[1] != a[1] or b[0] <= a[0]:
+        raise RuntimeError("invalid duration measurement")
+    return {"seconds": b[0]-a[0], "bytes": 0, "mbps": 0.0,
+            **{f"{name}_cpu_seconds_per_gib": None for name in ("tx","rx","whole_vm")}}
+
+
+def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=False):
+    """Verify all delivered data, including partial boundary blocks and drain.
+
+    Actual user-space read completion timestamps define delivery, not packet
+    arrival. A read waking after a boundary is accounted on its later side.
+    Fixed deadlines wake even when the transport delivers no payload.
+    """
+    connection.sendall(DURATION_START)
+    buf = bytearray(CHUNK)
+    view = memoryview(buf)
+    total = pos = index = 0
+    first = start = end = None
+    last_delivery = None
+    gaps = []
+    ended = False
+
+    def advance(now):
+        nonlocal start, end, last_delivery
+        if first is None:
+            return
+        if start is None and now >= first + warmup:
+            start = snap(total, tx, rx)
+            last_delivery = start[0]
+        if end is None and now >= first + warmup + measure:
+            end = snap(total, tx, rx)
+            if start is None or end[0]-start[0] < measure-0.05 or end[0]-start[0] > measure+0.5:
+                raise RuntimeError("duration measurement deadlines were not reached accurately")
+            gaps.append(max(0.0, (end[0]-last_delivery)*1000))
+            connection.settimeout(120)
+            connection.sendall(DURATION_STOP)
+
+    while not ended:
+        now = time.monotonic()
+        advance(now)
+        if end is None:
+            if first is None:
+                connection.settimeout(120)
+            else:
+                deadline = first + warmup + (measure if start is not None else 0)
+                connection.settimeout(max(0.000001, deadline-now))
+        else:
+            connection.settimeout(120)
+        try:
+            count = connection.recv_into(view[pos:])
+        except socket.timeout:
+            if first is None or end is not None:
+                raise
+            advance(time.monotonic())
+            continue
+        if not count:
+            raise RuntimeError("premature EOF before duration END")
+        now = time.monotonic()
+        if first is None:
+            first = now
+        advance(now)
+        total += count
+        pos += count
+        if pos != CHUNK:
+            continue
+        if buf[:8] == END_INDEX.to_bytes(8,"big"):
+            if end is None:
+                raise RuntimeError("duration END before measurement cutoff")
+            total -= CHUNK
+            if buf != duration_end(total):
+                raise RuntimeError("duration END or byte count mismatch")
+            ended = True
+            continue
+        if buf != duration_block(blob,index):
+            raise RuntimeError(f"duration byte mismatch at block {index}")
+        if start is not None and end is None:
+            gaps.append(max(0.0,(now-last_delivery)*1000))
+            last_delivery = now
+        index += 1
+        pos = 0
+    if total != index*CHUNK or start is None or end is None or total < end[1]:
+        raise RuntimeError("duration delivery accounting mismatch")
+    finish = snap(total,tx,rx)
+    peak=[rss(tx),rss(rx)]
+    connection.sendall(DURATION_ACK+total.to_bytes(8,"big"))
+    gaps.sort()
+    result={"verified_bytes":total,"verification":"exact","full":duration_metric(begin,finish),
+            "body":duration_metric(start,end),"measurement_window_complete":True,
+            "duration":{"warmup_seconds":warmup,"measure_seconds":measure,
+                        "actual_measure_seconds":end[0]-start[0],"first_payload_seconds":first-begin[0],
+                        "warmup_bytes":start[1],"measured_bytes":end[1]-start[1],
+                        "drain_bytes":total-end[1],"actual_total_seconds":finish[0]-begin[0]},
+            "p999_delivery_gap_ms":quantile(gaps,.999),"max_delivery_gap_ms":gaps[-1],
+            "delivery_gaps_ge_300ms":sum(x>=300 for x in gaps),
+            "tx_peak_rss_kib":peak[0],"rx_peak_rss_kib":peak[1]}
+    if kernel:
+        result.update(rx_socket_buffer_bytes=connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF),
+                      rx_window_clamp_bytes=connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP),
+                      kernel_rx_buffers=kernel_buffer_state(connection))
+    print(json.dumps(result),flush=True)
+    return result
+
+
+def duration_client(blob_path,warmup,measure,tx,rx,kernel=False,send_bytes=0,receive_bytes=0):
+    blob=Path(blob_path).read_bytes()
+    begin=snap(0,tx,rx)
+    address=("192.0.2.2",41000) if kernel else ("127.0.0.1",10821)
+    with socket.socket() as connection:
+        connection.settimeout(120)
+        if kernel:
+            connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+            kernel_buffers(connection,send_bytes,receive_bytes)
+        connection.connect(address)
+        if kernel:kernel_buffers(connection,send_bytes,receive_bytes)
+        duration_receive(connection,blob,warmup,measure,tx,rx,begin,kernel)
+
+
+def kernel_buffers(connection, send_bytes, receive_bytes):
+    """Match nominal payload budget; Linux reports twice the requested bytes."""
+    if send_bytes and receive_bytes:
+        connection.setsockopt(socket.SOL_SOCKET,32,send_bytes) # SO_SNDBUFFORCE
+        connection.setsockopt(socket.SOL_SOCKET,33,receive_bytes) # SO_RCVBUFFORCE
+        connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP,receive_bytes)
+
+
+def kernel_buffer_state(connection):
+    return {"tx_accounted_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF),
+            "rx_accounted_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF),
+            "rx_window_clamp_bytes":connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP)}
+
+
+def kernel_serve(cc, rate, blob_path, size, send_bytes=0, receive_bytes=0):
     blob = Path(blob_path).read_bytes()
     addr=("192.0.2.2",41000)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         listener.setsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,cc.encode())
+        kernel_buffers(listener,send_bytes,receive_bytes)
         listener.bind(addr)
         listener.listen(1)
         connection,_=listener.accept()
         with connection:
             connection.settimeout(120)
             connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+            kernel_buffers(connection,send_bytes,receive_bytes)
             if cc=="brutal":
                 config=struct.pack("=QIQ",int(rate)*125000,20,0)
                 connection.setsockopt(socket.IPPROTO_TCP,23301,config)
@@ -159,17 +361,22 @@ def kernel_serve(cc, rate, blob_path, size):
                 print("BRUTAL_VERSION 2.0.2",flush=True)
             if connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,16).rstrip(b"\0")!=cc.encode():
                 raise RuntimeError("requested congestion controller not active")
-            print("KERNEL_TX "+json.dumps({"socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF)}),flush=True)
-            if connection.recv(1)!=b"\x01":raise RuntimeError("missing start")
-            view=memoryview(blob)
-            for i in range(size//len(blob)):
-                connection.sendall(i.to_bytes(8,"big")+blob[8:CHUNK])
-                for j in range(CHUNK,len(blob),CHUNK): connection.sendall(view[j:j+CHUNK])
-            if connection.recv(1)!=b"\x02":raise RuntimeError("missing verification ack")
-            print("KERNEL_TX "+json.dumps({"socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF)}),flush=True)
+            print("KERNEL_TX "+json.dumps(kernel_buffer_state(connection)),flush=True)
+            if size=="duration":
+                connection.settimeout(600)
+                duration_serve(connection,blob)
+            else:
+                size=int(size)
+                if connection.recv(1)!=b"\x01":raise RuntimeError("missing start")
+                view=memoryview(blob)
+                for i in range(size//len(blob)):
+                    connection.sendall(i.to_bytes(8,"big")+blob[8:CHUNK])
+                    for j in range(CHUNK,len(blob),CHUNK): connection.sendall(view[j:j+CHUNK])
+                if connection.recv(1)!=b"\x02":raise RuntimeError("missing verification ack")
+            print("KERNEL_TX "+json.dumps(kernel_buffer_state(connection)),flush=True)
 
 
-def kernel_receive(blob_path,size,tx):
+def kernel_receive(blob_path,size,tx,send_bytes=0,receive_bytes=0):
     blob=Path(blob_path).read_bytes()
     buf=bytearray(CHUNK);view=memoryview(buf)
     rx=os.getpid();begin=snap(0,tx,rx)
@@ -177,7 +384,9 @@ def kernel_receive(blob_path,size,tx):
     with socket.socket() as connection:
         connection.settimeout(120)
         connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        kernel_buffers(connection,send_bytes,receive_bytes)
         connection.connect(("192.0.2.2",41000))
+        kernel_buffers(connection,send_bytes,receive_bytes)
         connection.sendall(b"\x01")
         for offset in range(0,size,CHUNK):
             recv_exact(connection,view)
@@ -203,7 +412,34 @@ def kernel_receive(blob_path,size,tx):
                           "delivery_gaps_ge_300ms":sum(x>=300 for x in gaps),
                           "tx_peak_rss_kib":peak[0],"rx_peak_rss_kib":peak[1],
                           "rx_socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF),
-                          "rx_window_clamp_bytes":connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP)}),flush=True)
+                          "rx_window_clamp_bytes":connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP),
+                          "kernel_rx_buffers":kernel_buffer_state(connection)}),flush=True)
+
+
+def verify_duration_result(result,warmup,measure):
+    d=result.get("duration",{})
+    if (not result.get("measurement_window_complete") or result["verification"]!="exact"
+        or d.get("warmup_seconds")!=warmup or d.get("measure_seconds")!=measure
+        or not measure-0.05<=d.get("actual_measure_seconds",-1)<=measure+0.5
+        or result["body"]["bytes"]!=d.get("measured_bytes")
+        or result["verified_bytes"]!=sum(d.get(k,-1) for k in ("warmup_bytes","measured_bytes","drain_bytes"))
+        or any(d.get(k,-1)<0 for k in ("warmup_bytes","measured_bytes","drain_bytes"))):
+        raise RuntimeError("incomplete or inconsistent duration measurement")
+
+
+def verify_matched_buffers(result,tx_bytes,rx_bytes):
+    expected={"tx_bytes":tx_bytes,"rx_bytes":rx_bytes}
+    if "qtcp_buffers" in result:
+        if any(result["qtcp_buffers"][role]!=expected for role in ("tx","rx")):
+            raise RuntimeError("actual qtcp buffers differ from compiled defaults")
+    else:
+        for role in ("kernel_tx_buffers","kernel_tx_buffers_initial","kernel_rx_buffers"):
+            actual=result[role]
+            if actual["tx_accounted_bytes"]!=2*tx_bytes or actual["rx_accounted_bytes"]!=2*rx_bytes:
+                raise RuntimeError(f"{role}: kernel socket buffer does not match qtcp default (double accounting)")
+            if not 0<actual["rx_window_clamp_bytes"]<=rx_bytes:
+                raise RuntimeError(f"{role}: unexpected receive window clamp")
+    result["matched_buffers_verified"]=True
 
 
 def direct_configs(work,args):
@@ -370,12 +606,15 @@ def run_case(args, case, seed):
                 env=base_env.copy()
                 if hop: env["QTCP_NATIVE_LINK_GSO_NEXT_HOP"]=hop
                 return env
-            size=args.size_mib*1024*1024
+            timed=args.size_mib is None
+            size=None if timed else args.size_mib*1024*1024
+            blob=direct_fixture(work) if timed or args.backend!="tunnel" else None
+            timing=[args.warmup_seconds,args.measure_seconds]
             host_start=host_ticks()
             if args.backend=="tunnel":
                 fp=[cmd(args.binary,"keygen",work/side/"qtcp.key",capture=True).strip() for side in ("server","client")]
                 configs(work,args,secrets.token_hex(32),*fp)
-                sender=spawn(R,[sys.executable,HERE,"_serve",size],"backend.log",base_env)
+                sender=spawn(R,[sys.executable,HERE,"_duration_serve",blob] if timed else [sys.executable,HERE,"_serve",size],"backend.log",base_env)
                 tunnels=[spawn(ns,[args.binary,"-c",work/side/"qtcp.toml"],side+".log",env_for(hop))
                          for ns,side,hop in zip((R,L),("server","client"),hops)]
                 for _ in range(100):
@@ -385,25 +624,23 @@ def run_case(args, case, seed):
                         break
                     time.sleep(.1)
                 else:raise RuntimeError("listeners did not start")
-                receiver=spawn(L,[sys.executable,HERE,"_receive",size,*(p.pid for p in tunnels)],"result.log",base_env)
+                receiver=spawn(L,[sys.executable,HERE,"_duration_receive",blob,*timing,*(p.pid for p in tunnels)] if timed else [sys.executable,HERE,"_receive",size,*(p.pid for p in tunnels)],"result.log",base_env)
             elif args.backend=="direct-qtcp":
                 direct_configs(work,args)
-                blob=direct_fixture(work)
-                sender=spawn(R,[args.binary,work/"server"/"qtcp.toml","server",blob,args.size_mib],"server.log",env_for(hops[0]))
+                sender=spawn(R,[args.binary,work/"server"/"qtcp.toml","server-duration" if timed else "server",blob,"duration" if timed else args.size_mib],"server.log",env_for(hops[0]))
                 time.sleep(1)
                 if sender.poll() is not None:raise RuntimeError("direct qtcp sender failed")
                 env=env_for(hops[1]);env.update(QTCP_BENCH_EXPECT_BLOB=str(blob),QTCP_BENCH_SERVER_PID=str(sender.pid))
-                receiver=spawn(L,[args.binary,work/"client"/"qtcp.toml","client","exact",size],"result.log",env)
+                receiver=spawn(L,[args.binary,work/"client"/"qtcp.toml","client-duration" if timed else "client","exact",f"{timing[0]},{timing[1]}" if timed else size],"result.log",env)
             else:
                 cc="bbr" if args.backend=="linux-bbr" else "brutal"
-                blob=direct_fixture(work)
-                sender=spawn(R,[sys.executable,HERE,"_kernel_serve",cc,args.rate,blob,size],"server.log",base_env)
+                sender=spawn(R,[sys.executable,HERE,"_kernel_serve",cc,args.rate,blob,"duration" if timed else size,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"]],"server.log",base_env)
                 for _ in range(100):
                     if sender.poll() is not None:raise RuntimeError(f"{cc} sender failed; kernel module must be loaded before running")
                     if cmd("ip","netns","exec",R,"ss","-H","-ltn","sport = :41000",capture=True):break
                     time.sleep(.1)
                 else:raise RuntimeError("kernel listener did not start")
-                receiver=spawn(L,[sys.executable,HERE,"_kernel_receive",blob,size,sender.pid],"result.log",base_env)
+                receiver=spawn(L,[sys.executable,HERE,"_kernel_duration_receive",blob,*timing,sender.pid,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"]] if timed else [sys.executable,HERE,"_kernel_receive",blob,size,sender.pid,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"]],"result.log",base_env)
             receiver.wait(timeout=args.timeout)
             if receiver.returncode:raise RuntimeError("payload transfer verification failed")
             if args.backend!="direct-qtcp":
@@ -411,20 +648,36 @@ def run_case(args, case, seed):
                 if sender.returncode:raise RuntimeError("backend did not receive confirmation")
             text=(work/"result.log").read_text()
             result=next(json.loads(line) for line in text.splitlines() if line.startswith('{"verified_bytes"'))
-            if args.backend=="direct-qtcp":
+            if args.backend=="direct-qtcp" and not timed:
                 tail=next(json.loads(line[5:]) for line in text.splitlines() if line.startswith("TAIL "))
                 result.update(p999_delivery_gap_ms=tail["p999_ms"],max_delivery_gap_ms=tail["max_ms"],
                               delivery_gaps_ge_300ms=tail["counts_ge_ms"]["300"])
                 result["whole_vm_cpu_seconds_per_gib_full"]=(host_ticks()-host_start)/os.sysconf("SC_CLK_TCK")/(size/2**30)
-            if result["verified_bytes"]!=size or result["verification"]!="exact":raise RuntimeError("wrong verified byte count or mode")
+            if result["verification"]!="exact":raise RuntimeError("wrong verification mode")
+            if timed:
+                marker=f"DURATION_VERIFIED {result['verified_bytes']}"
+                source_log=work/("backend.log" if args.backend=="tunnel" else "server.log")
+                for _ in range(300):
+                    if marker in source_log.read_text().splitlines():break
+                    if sender.poll() is not None:raise RuntimeError("sender did not acknowledge verified duration transfer")
+                    time.sleep(.1)
+                else:raise RuntimeError("sender duration ACK not observed")
+                verify_duration_result(result,args.warmup_seconds,args.measure_seconds)
+            elif result["verified_bytes"]!=size:raise RuntimeError("wrong verified byte count")
             # Make sure the optional device diagnostic sample has been emitted.
             # This sleep is outside the measured application transfer.
             time.sleep(1.1)
             logs = [(work/"server.log").read_text(),(work/("client.log" if args.backend=="tunnel" else "result.log")).read_text()]
             if args.backend in ("linux-bbr","tcp-brutal"):
-                buffers=[json.loads(line[10:])["socket_buffer_bytes"] for line in logs[0].splitlines() if line.startswith("KERNEL_TX ")]
-                result["tx_socket_buffer_initial_bytes"],result["tx_socket_buffer_bytes"]=buffers[0],buffers[-1]
+                buffers=[json.loads(line[10:]) for line in logs[0].splitlines() if line.startswith("KERNEL_TX ")]
+                result["kernel_tx_buffers_initial"],result["kernel_tx_buffers"]=buffers[0],buffers[-1]
+                result["tx_socket_buffer_initial_bytes"],result["tx_socket_buffer_bytes"]=buffers[0]["tx_accounted_bytes"],buffers[-1]["tx_accounted_bytes"]
                 if args.backend=="tcp-brutal": result["tcp_brutal_version"]="2.0.2"
+            if args.backend=="direct-qtcp":
+                result["qtcp_buffers"]={role:next(json.loads(line.split(" ",1)[1]) for line in log.splitlines() if line.startswith("QTCP_BUFFERS "))
+                                        for role,log in zip(("tx","rx"),logs)}
+            if args.backend!="tunnel":
+                verify_matched_buffers(result,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"])
             if args.backend=="tunnel" and "authenticated qtcp client [benchmark]" not in logs[0]:
                 raise RuntimeError("mutual-authentication not observed")
             counts = [max_stat(log,"native_gso_trains") for log in logs]
@@ -435,7 +688,7 @@ def run_case(args, case, seed):
             if args.keep_logs:
                 out = Path(args.keep_logs)
                 out.mkdir(exist_ok=True,parents=True)
-                for side in ("server","client","result"):
+                for side in ("server","client","result","backend"):
                     if (work/(side+".log")).exists():
                         shutil.copyfile(work/(side+".log"),out/f"{case}-{seed}-{side}.log")
             links={}
@@ -454,6 +707,7 @@ def run_case(args, case, seed):
                 for role,ns in (("tx",R),("rx",L)):
                     stats=cmd("ip","netns","exec",ns,"nstat","-az",capture=True)
                     result["kernel_tcp_counters"][role]={k:int(v) for k,v in re.findall(r"^(TcpExt\w+)\s+(\d+)",stats,re.M) if k in names}
+                result["comparison_memory_pressure"]=any(v.get("TcpExtTCPMemoryPressures",0)>0 or v.get("TcpExtTCPAbortOnMemory",0)>0 for v in result["kernel_tcp_counters"].values())
             result.update(case=case,seed=seed,loss_percent=loss,jitter_ms=jitter,reorder_percent=reorder,
                           forward_shaper=netem_stats(qdisc(J,"jm")),
                           forward_impairment=netem_stats(qdisc(M,"ml")),
@@ -511,7 +765,9 @@ def reference_check(result, previous, maximum):
         old = prior[key]
         if old["netdev_offloads"] != sample["netdev_offloads"]:
             raise ValueError("reference netdev offloads differ")
-        delta = (sample["body"]["mbps"]/old["body"]["mbps"]-1)*100
+        prior_mbps=old["body"]["mbps"]
+        if prior_mbps==0:raise ValueError("zero-throughput reference cannot define a percentage regression")
+        delta = (sample["body"]["mbps"]/prior_mbps-1)*100
         checks.append({"case":key[0],"seed":key[1],"body_mbps_change_percent":delta,
                        "pass":delta >= -maximum})
     return checks
@@ -520,11 +776,13 @@ def reference_check(result, previous, maximum):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--backend",choices=("tunnel","direct-qtcp","linux-bbr","tcp-brutal"),default="tunnel")
-    p.add_argument("--binary",type=lambda v:str(Path(v).resolve()),help="qtcp_tunnel or qtcp_stream_bench executable; not needed for kernel backends")
+    p.add_argument("--binary",type=lambda v:str(Path(v).resolve()),help="qtcp_tunnel for tunnel; qtcp_stream_bench for every raw backend to identify real qtcp defaults")
     p.add_argument("--output",required=True,type=lambda v:str(Path(v).resolve()))
     p.add_argument("--ethtool",default=shutil.which("ethtool") or "ethtool",help="ethtool executable (for isolated test links)")
     p.add_argument("--source-commit",help="commit used to build the binary; otherwise current checkout HEAD")
-    p.add_argument("--size-mib",type=int,default=2048)
+    p.add_argument("--size-mib",type=int,help="fixed-size legacy transfer; by default measure duration")
+    p.add_argument("--warmup-seconds",type=float,default=10)
+    p.add_argument("--measure-seconds",type=float,default=30)
     p.add_argument("--rate",default="1000",help="effective received Mbps, or auto")
     p.add_argument("--bottleneck",type=int,default=2000)
     p.add_argument("--cases",nargs="+",choices=CASES,default=list(CASES))
@@ -542,14 +800,25 @@ def parser():
 
 def main():
     args = parser().parse_args()
-    if (args.size_mib <= 0 or args.timeout <= 0 or args.bottleneck <= 0 or
+    if (args.size_mib is not None and args.size_mib <= 0 or args.timeout <= 0 or args.bottleneck <= 0 or
+        not math.isfinite(args.warmup_seconds) or not math.isfinite(args.measure_seconds) or
+        args.warmup_seconds<0 or args.measure_seconds<=0 or
+        args.size_mib is None and args.warmup_seconds+args.measure_seconds+1>=args.timeout or
         args.rate != "auto" and (not args.rate.isdecimal() or int(args.rate)<=0) or
         len(set(args.seeds)) != len(args.seeds) or not all(0 < n < 2**32 for n in args.seeds) or
         len(set(args.cases)) != len(args.cases) or not math.isfinite(args.max_regression_percent) or
         not 0 <= args.max_regression_percent <= 100):
         raise ValueError("invalid benchmark parameters")
-    if args.backend in ("tunnel","direct-qtcp") and not args.binary:
-        raise ValueError("--binary required for qtcp")
+    if not args.binary:
+        raise ValueError("--binary required: qtcp_tunnel for tunnel, qtcp_stream_bench for every raw backend")
+    if args.backend!="tunnel":
+        # Read the exact library defaults from the same compiled qtcp binary
+        # instead of copying them into the harness. Kernel peer nominal buffer
+        # requests are identical to the qtcp endpoint payload capacities.
+        args.matched_buffers=json.loads(cmd(args.binary,"--print-default-buffers",capture=True))
+        for field in ("tx_bytes","rx_bytes"):
+            n=args.matched_buffers[field]
+            if not isinstance(n,int) or not 0<n<2**30:raise ValueError("invalid qtcp default buffer capacity")
     if args.backend=="linux-bbr" and args.rate!="auto":
         raise ValueError("Linux BBR requires --rate auto")
     if args.backend=="tcp-brutal" and args.rate=="auto":
@@ -595,6 +864,12 @@ def main():
                 "profile":("experimental-native-gso" if args.native_gso else "production-defaults") if args.backend=="tunnel" else ("direct-native-gso" if args.native_gso else "direct-transport"),
                 "native_gso":args.native_gso,"diagnostics":"QTCP_TX_STATS=1",
                 "cases":list(args.cases),"seeds":list(args.seeds)}
+    settings.update(measurement="duration" if args.size_mib is None else "fixed-size")
+    if args.size_mib is None:
+        settings.update(warmup_seconds=args.warmup_seconds,measure_seconds=args.measure_seconds)
+    if args.backend!="tunnel":
+        settings["matched_buffers"]={**args.matched_buffers,"linux_accounting_factor":2}
+        settings["tuning"]="production defaults" if args.backend=="direct-qtcp" else "matched qtcp default nominal buffers; Linux double accounting; TCP_NODELAY; requested CC"
     result = {"schema":SCHEMA,"source_commit":source,"binary_sha256":hashlib.sha256(Path(args.binary).read_bytes()).hexdigest() if args.binary else None,
               "environment":{**environment(),"host_tcp_mem_pages":[int(x) for x in args._host_tcp_mem.split()]},
               "settings":settings,"complete":False,"runs":[]}
@@ -634,9 +909,15 @@ if __name__ == "__main__":
         serve(int(sys.argv[2]))
     elif len(sys.argv)>1 and sys.argv[1]=="_receive":
         receive(*map(int,sys.argv[2:]))
+    elif len(sys.argv)>1 and sys.argv[1]=="_duration_serve":
+        duration_listener(sys.argv[2])
+    elif len(sys.argv)>1 and sys.argv[1]=="_duration_receive":
+        duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]))
+    elif len(sys.argv)>1 and sys.argv[1]=="_kernel_duration_receive":
+        duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),os.getpid(),True,int(sys.argv[6]),int(sys.argv[7]))
     elif len(sys.argv)>1 and sys.argv[1]=="_kernel_serve":
-        kernel_serve(*sys.argv[2:5],int(sys.argv[5]))
+        kernel_serve(*sys.argv[2:6],int(sys.argv[6]),int(sys.argv[7]))
     elif len(sys.argv)>1 and sys.argv[1]=="_kernel_receive":
-        kernel_receive(sys.argv[2],int(sys.argv[3]),int(sys.argv[4]))
+        kernel_receive(sys.argv[2],int(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]))
     else:
         sys.exit(main())

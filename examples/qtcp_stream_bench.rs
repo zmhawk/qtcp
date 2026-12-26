@@ -6,6 +6,8 @@
 #[global_allocator]
 static ALLOCATOR:tikv_jemallocator::Jemalloc=tikv_jemallocator::Jemalloc;
 #[cfg(target_os="linux")]
+#[path="benchmark/duration.rs"] mod duration;
+#[cfg(target_os="linux")]
 #[path="tunnel/config.rs"] mod config;
 #[cfg(target_os="linux")]
 #[path="tunnel/firewall.rs"] mod firewall;
@@ -143,45 +145,65 @@ async fn receive_data(mut wire:impl AsyncRead+AsyncWrite+Unpin,want:&str,expecte
 async fn main()->Result<(),Error>{
     // Exact documentation/benchmark addresses only: no production invocation.
     let args:Vec<_>=std::env::args().skip(1).collect();
+    if args==["--print-default-buffers"] {
+        let buffers=tuning::Tuning::default().buffers;
+        println!("{{\"tx_bytes\":{},\"rx_bytes\":{}}}",buffers.tx_bytes(),buffers.rx_bytes());
+        return Ok(());
+    }
     if args.len()!=4{return Err("usage: qtcp_stream_bench CONFIG server BLOB REPEATS | CONFIG client SHA256 BYTES (server PID via QTCP_BENCH_SERVER_PID)".into());}
     let mut groups=Settings::load_all(Path::new(&args[0]))?;
     if groups.len()!=1{return Err("one isolated benchmark group required".into());}
     let (_,config)=groups.pop().unwrap();
     let a:IpAddr="192.0.2.2".parse()?;let b:IpAddr="198.18.3.2".parse()?;
     let dial=config.mode==Mode::Dial;
+    let timed=matches!(args[1].as_str(),"server-duration"|"client-duration");
     if config.protocol!=Protocol::Tcp || config.max_connections!=1
-        || (dial&&(args[1]!="client"||config.local_ip!=b||config.peer_ip!=Some(a)))
-        || (!dial&&(args[1]!="server"||config.local_ip!=a||config.peer_ip!=Some(b))){
+        || (dial&&(!matches!(args[1].as_str(),"client"|"client-duration")||config.local_ip!=b||config.peer_ip!=Some(a)))
+        || (!dial&&(!matches!(args[1].as_str(),"server"|"server-duration")||config.local_ip!=a||config.peer_ip!=Some(b))){
         return Err("benchmark requires exact isolated endpoints and one TCP connection".into());
     }
+    println!("QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}",config.tuning.buffers.tx_bytes(),config.tuning.buffers.rx_bytes());
     let blob=if dial{None}else{Some(fs::read(&args[2])?)};
     let _firewall=firewall::Firewall::install(&config)?;
     let (dialer,mut inbound)=qtcp_stream::start_with_storage(dial,&config.interface,config.local_ip,config.peer_ip,config.wire_port,1,config.tuning,matches!(&config.tls,TlsConfig::Accept(_)),config.send_cache.clone())?;
     if dial {
-        let size:usize=args[3].parse()?;if size<2*CHUNK{return Err("benchmark too short".into());}
+        let (size,timing)=if timed {
+            let (warm,measure)=args[3].split_once(',').ok_or("duration requires warmup,measure seconds")?;
+            let warm=Duration::try_from_secs_f64(warm.parse()?)?;
+            let measure=Duration::try_from_secs_f64(measure.parse()?)?;
+            if measure.is_zero(){return Err("zero measurement interval".into());}
+            (0,Some((warm,measure)))
+        } else {
+            let size:usize=args[3].parse()?;if size<2*CHUNK{return Err("benchmark too short".into());}(size,None)
+        };
         let pid:u32=std::env::var("QTCP_BENCH_SERVER_PID")?.parse()?;
         // Load the known fixture before timing. SHA256 remains default;
         // exact mode is isolated test-only and requires this reference file.
         let expected=std::env::var_os("QTCP_BENCH_EXPECT_BLOB").map(fs::read).transpose()?;
         let begin=snap(0,pid)?;
+        let begin_host=if timed{duration::host_cpu()?}else{0};
         let wire=tokio::time::timeout(Duration::from_secs(10),dialer.connect(config.tuning)).await??;
         match config.tls {
-            TlsConfig::Plain=>receive_data(wire,&args[2],expected.as_deref(),size,pid,begin).await?,
+            TlsConfig::Plain=>if let Some((warm,measure))=timing {
+                duration::receive(wire,expected.as_deref().ok_or("duration fixture required")?,warm,measure,pid,begin,begin_host).await?
+            } else {receive_data(wire,&args[2],expected.as_deref(),size,pid,begin).await?},
             TlsConfig::Dial(tls,name)=>{
                 let wire=tokio_rustls::TlsConnector::from(tls).connect(name,wire).await?;
-                receive_data(wire,&args[2],expected.as_deref(),size,pid,begin).await?;
+                if let Some((warm,measure))=timing {
+                    duration::receive(wire,expected.as_deref().ok_or("duration fixture required")?,warm,measure,pid,begin,begin_host).await?;
+                } else {receive_data(wire,&args[2],expected.as_deref(),size,pid,begin).await?;}
             }
             _=>return Err("wrong TLS role".into())
         }
     }else{
-        let repeats:usize=args[3].parse()?;let blob=blob.ok_or("missing source")?;
+        let repeats:usize=if timed{0}else{args[3].parse()?};let blob=blob.ok_or("missing source")?;
         let wire=inbound.recv().await.ok_or("benchmark listener stopped")?.claim();
         match config.tls {
-            TlsConfig::Plain=>serve_data(wire,&blob,repeats).await?,
+            TlsConfig::Plain=>if timed{duration::serve(wire,&blob).await?}else{serve_data(wire,&blob,repeats).await?},
             TlsConfig::Accept(tls)=>{
                 let mut wire=tokio_rustls::TlsAcceptor::from(tls).accept(wire).await?;
                 wire.get_mut().0.authorize_peer();
-                serve_data(wire,&blob,repeats).await?;
+                if timed{duration::serve(wire,&blob).await?;}else{serve_data(wire,&blob,repeats).await?;}
             }
             _=>return Err("wrong TLS role".into())
         }
