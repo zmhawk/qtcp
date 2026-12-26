@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Reproducible qtcp tunnel benchmark; one isolated lab, real production entrypoint."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+CHUNK = 64 * 1024
+CASES = {"clean": (0, 0, 0), "loss": (10, 0, 0), "harsh": (10, 5, 1)}
+SCHEMA = 1
+HERE = Path(__file__).resolve()
+
+
+def cmd(*args, capture=False, env=None):
+    return subprocess.run([str(a) for a in args], check=True, text=True,
+                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          env=env).stdout
+
+
+def fixture():
+    # Deterministic, distinct chunks; absolute chunk index makes repetition
+    # position-sensitive. Every received byte is checked, not only the length.
+    return [hashlib.shake_256(i.to_bytes(8, "big")).digest(CHUNK - 8) for i in range(64)]
+
+
+def serve(size):
+    blocks = fixture()
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 18080))
+        listener.listen(1)
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(120)
+            if connection.recv(1) != b"\x01":
+                raise RuntimeError("incorrect benchmark request")
+            for i in range(size // CHUNK):
+                connection.sendall(i.to_bytes(8, "big") + blocks[i % 64])
+            if connection.recv(1) != b"\x02":
+                raise RuntimeError("receiver did not verify payload")
+
+
+def recv_exact(connection, view):
+    while view:
+        n = connection.recv_into(view)
+        if not n:
+            raise RuntimeError("premature EOF")
+        view = view[n:]
+
+
+def ticks(pid):
+    s = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(s[11]) + int(s[12])
+
+
+def host_ticks():
+    row = [int(n) for n in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
+    return sum(row[i] for i in (0, 1, 2, 5, 6))
+
+
+def rss(pid):
+    return int(re.search(r"^VmHWM:\s+(\d+)", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
+
+
+def snap(total, tx, rx):
+    return (time.monotonic(), total, ticks(tx), ticks(rx), host_ticks())
+
+
+def metric(a, b):
+    seconds, count = b[0] - a[0], b[1] - a[1]
+    if count <= 0:
+        return None
+    hz = os.sysconf("SC_CLK_TCK")
+    gib = count / 2**30
+    return {"seconds": seconds, "bytes": count, "mbps": count * 8 / seconds / 1e6,
+            **{f"{name}_cpu_seconds_per_gib": (b[i] - a[i]) / hz / gib
+               for i, name in ((2, "tx"), (3, "rx"), (4, "whole_vm"))}}
+
+
+def quantile(sorted_values, p):
+    return sorted_values[max(0, math.ceil(p * len(sorted_values)) - 1)]
+
+
+def receive(size, tx, rx):
+    blocks = fixture()
+    buf = bytearray(CHUNK)
+    view = memoryview(buf)
+    gaps = []
+    start = steady = last = None
+    begin = snap(0, tx, rx)
+    with socket.create_connection(("127.0.0.1", 10821), timeout=120) as connection:
+        connection.sendall(b"\x01")
+        for i in range(size // CHUNK):
+            recv_exact(connection, view)
+            if buf[:8] != i.to_bytes(8, "big") or buf[8:] != blocks[i % 64]:
+                raise RuntimeError(f"byte mismatch at chunk {i}")
+            now = time.monotonic()
+            if last is not None:
+                gaps.append((now - last) * 1000)
+            last = now
+            total = (i + 1) * CHUNK
+            if start is None:
+                start = snap(total, tx, rx)
+            if steady is None and now - start[0] >= 10:
+                steady = snap(total, tx, rx)
+        end = snap(size, tx, rx)
+        peak = [rss(tx), rss(rx)]
+        connection.sendall(b"\x02")
+    gaps.sort()
+    print(json.dumps({"verified_bytes": size, "verification": "exact",
+          "full": metric(begin, end), "body": metric(start, end),
+          "steady_after_10s": metric(steady, end) if steady else None,
+          "p999_delivery_gap_ms": quantile(gaps, .999),
+          "max_delivery_gap_ms": gaps[-1], "delivery_gaps_ge_300ms": sum(x >= 300 for x in gaps),
+          "tx_peak_rss_kib": peak[0], "rx_peak_rss_kib": peak[1]}), flush=True)
+
+
+def direct_fixture(work):
+    # Match qtcp_stream_bench's cycle marker and chunk oracle. One MiB is
+    # enough to verify all bytes independently of a large RAM test fixture.
+    data = b"".join(i.to_bytes(8,"big")+block for i,block in enumerate(fixture()[:16]))
+    path = work/"direct.bin"
+    path.write_bytes(data)
+    return path
+
+
+def kernel_serve(cc, rate, blob_path, size):
+    blob = Path(blob_path).read_bytes()
+    addr=("192.0.2.2",41000)
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        listener.setsockopt(socket.SOL_SOCKET,32,64*1024**2) # SO_SNDBUFFORCE
+        listener.setsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,cc.encode())
+        listener.bind(addr)
+        listener.listen(1)
+        connection,_=listener.accept()
+        with connection:
+            connection.settimeout(120)
+            connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+            if cc=="brutal":
+                config=struct.pack("=QIQ",int(rate)*125000,20,0)
+                connection.setsockopt(socket.IPPROTO_TCP,23301,config)
+                assert connection.getsockopt(socket.IPPROTO_TCP,23301,20)==config
+                version=struct.unpack("=I",connection.getsockopt(socket.IPPROTO_TCP,23302,4))[0]
+                if version!=0x20002:
+                    raise RuntimeError(f"expected TCP Brutal 2.0.2, got {version:#x}")
+                print("BRUTAL_VERSION 2.0.2",flush=True)
+            if connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,16).rstrip(b"\0")!=cc.encode():
+                raise RuntimeError("requested congestion controller not active")
+            print("KERNEL_TX "+json.dumps({"socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF)}),flush=True)
+            if connection.recv(1)!=b"\x01":raise RuntimeError("missing start")
+            view=memoryview(blob)
+            for i in range(size//len(blob)):
+                connection.sendall(i.to_bytes(8,"big")+blob[8:CHUNK])
+                for j in range(CHUNK,len(blob),CHUNK): connection.sendall(view[j:j+CHUNK])
+            if connection.recv(1)!=b"\x02":raise RuntimeError("missing verification ack")
+
+
+def kernel_receive(blob_path,size,tx):
+    blob=Path(blob_path).read_bytes()
+    buf=bytearray(CHUNK);view=memoryview(buf)
+    rx=os.getpid();begin=snap(0,tx,rx)
+    gaps=[];start=steady=last=None
+    with socket.socket() as connection:
+        connection.settimeout(120)
+        connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        connection.setsockopt(socket.SOL_SOCKET,33,128*1024**2) # SO_RCVBUFFORCE
+        connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP,128*1024**2)
+        connection.connect(("192.0.2.2",41000))
+        connection.sendall(b"\x01")
+        for offset in range(0,size,CHUNK):
+            recv_exact(connection,view)
+            at=offset%len(blob)
+            if at==0:
+                good=buf[:8]==(offset//len(blob)).to_bytes(8,"big") and buf[8:]==blob[8:CHUNK]
+            else:
+                good=buf==blob[at:at+CHUNK]
+            if not good:raise RuntimeError(f"byte mismatch at {offset}")
+            now=time.monotonic()
+            if last is not None:gaps.append((now-last)*1000)
+            last=now
+            total=offset+CHUNK
+            if start is None:start=snap(total,tx,rx)
+            if steady is None and now-start[0]>=10:steady=snap(total,tx,rx)
+        end=snap(size,tx,rx)
+        peak=[rss(tx),rss(rx)]
+        connection.sendall(b"\x02")
+        gaps.sort()
+        print(json.dumps({"verified_bytes":size,"verification":"exact","full":metric(begin,end),"body":metric(start,end),
+                          "steady_after_10s":metric(steady,end) if steady else None,
+                          "p999_delivery_gap_ms":quantile(gaps,.999),"max_delivery_gap_ms":gaps[-1],
+                          "delivery_gaps_ge_300ms":sum(x>=300 for x in gaps),
+                          "tx_peak_rss_kib":peak[0],"rx_peak_rss_kib":peak[1],
+                          "rx_socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF)}),flush=True)
+
+
+def direct_configs(work,args):
+    common=f'[defaults]\nfec_key = "{secrets.token_hex(32)}"\n'
+    if args.rate!="auto":common+=f"rate_mbps = {args.rate}\n"
+    server=common+"""
+[listen]
+protocol = "tcp"
+port = 41000
+interface = "eth0"
+local_ip = "192.0.2.2"
+peer = "198.18.3.2"
+max_connections = 1
+[listen.tls]
+enabled = false
+[services.payload]
+target = "127.0.0.1:18080"
+"""
+    client=common+"""
+[peers.benchmark]
+protocol = "tcp"
+port = 41000
+interface = "eth0"
+local_ip = "198.18.3.2"
+peer = "192.0.2.2"
+max_connections = 1
+[peers.benchmark.tls]
+enabled = false
+[forwards.payload]
+peer = "benchmark"
+service = "payload"
+listen = "127.0.0.1:10821"
+"""
+    for side, text in (("server",server),("client",client)):
+        (work/side/"qtcp.toml").write_text(text)
+        (work/side/"qtcp.toml").chmod(0o600)
+
+
+def qdisc(netns, dev):
+    data = json.loads(cmd("ip", "netns", "exec", netns, "tc", "-j", "-s", "qdisc", "show", "dev", dev, capture=True))
+    return next(x for x in data if x["kind"] == "netem")
+
+
+def netem_stats(q):
+    # Current iproute2 emits bytes/packets/drops as top-level counters.
+    for field in ("bytes", "packets", "drops"):
+        if field not in q:
+            raise RuntimeError(f"tc JSON missing {field}")
+    return {k: q[k] for k in ("bytes", "packets", "drops")}
+
+
+def configs(work, args, fec_key, server_fp, client_fp):
+    # Only mandatory identity/service fields and the fixed-rate test variable.
+    # Do not duplicate the production tuning defaults here.
+    common = f'[defaults]\nfec_key = "{fec_key}"\n'
+    if args.rate != "auto":
+        common += f"rate_mbps = {args.rate}\n"
+    server = common + f'''
+[listen]
+protocol = "{args.protocol}"
+port = 41000
+interface = "eth0"
+'''
+    # Native GSO is a distinct experimental profile. The current direct-link
+    # implementation needs an explicitly scoped IPv4 peer.
+    if args.native_gso:
+        server += 'local_ip = "192.0.2.2"\npeer = "198.18.3.2"\n'
+    server += f'''
+[clients.benchmark]
+fingerprint = "{client_fp}"
+services = ["payload"]
+[services.payload]
+target = "127.0.0.1:18080"
+'''
+    client = common + f'''
+[peers.benchmark]
+protocol = "{args.protocol}"
+peer = "192.0.2.2"
+port = 41000
+[peers.benchmark.tls]
+server_fingerprint = "{server_fp}"
+[forwards.payload]
+peer = "benchmark"
+service = "payload"
+listen = "127.0.0.1:10821"
+'''
+    (work / "server" / "qtcp.toml").write_text(server)
+    (work / "client" / "qtcp.toml").write_text(client)
+    for side in ("server", "client"):
+        (work / side / "qtcp.toml").chmod(0o600)
+
+
+def max_stat(log, key):
+    return max((int(v) for v in re.findall(rf"\b{re.escape(key)}: (\d+)", log)), default=0)
+
+
+def rx_drops(log):
+    return max((int(v) for v in re.findall(r"rx_queue=Ok\(Some\(LinuxPacketRxQueueStats \{[^}]*dropped: (\d+)", log)), default=0)
+
+
+def run_case(args, case, seed):
+    loss, jitter, reorder = CASES[case]
+    token = secrets.token_hex(3)
+    R, J, M, L = ("qb" + role + token for role in "rjml")
+    namespaces = []
+    procs = []
+    with tempfile.TemporaryDirectory(prefix="qtcp-benchmark-") as directory:
+        work = Path(directory)
+        try:
+            for ns in (R, J, M, L):
+                cmd("ip", "netns", "add", ns)
+                namespaces.append(ns)
+                cmd("ip", "-n", ns, "link", "set", "lo", "up")
+            for ns, a, peer, b in [(R, "eth0", J, "rs"), (J, "jm", M, "rs"), (M, "ml", L, "eth0")]:
+                cmd("ip", "-n", ns, "link", "add", a, "type", "veth", "peer", "name", b, "netns", peer)
+            pairs = [(R,"eth0","192.0.2.2/30"), (J,"rs","192.0.2.1/30"),
+                     (J,"jm","198.19.0.1/30"), (M,"rs","198.19.0.2/30"),
+                     (M,"ml","198.18.3.1/30"), (L,"eth0","198.18.3.2/30")]
+            for ns, dev, ip in pairs:
+                cmd("ip", "-n", ns, "addr", "add", ip, "dev", dev)
+                cmd("ip", "-n", ns, "link", "set", dev, "mtu", "1500", "up")
+                if ns in (J, M):
+                    # Make the impairment router operate on individual wire packets.
+                    cmd("ip", "netns", "exec", ns, args.ethtool, "-K", dev, "tso", "off", "gso", "off", "gro", "off", "tx", "off")
+            for ns, dest, via in [(R,"198.18.3.0/30","192.0.2.1"), (J,"198.18.3.0/30","198.19.0.2"),
+                                  (M,"192.0.2.0/30","198.19.0.1"), (L,"192.0.2.0/30","198.18.3.1")]:
+                cmd("ip", "-n", ns, "route", "add", dest, "via", via)
+            for ns in (J, M):
+                cmd("ip", "netns", "exec", ns, "sysctl", "-qw", "net.ipv4.ip_forward=1")
+            for ns in (R,L):
+                cmd("ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", "eth0", "root", "fq")
+            cmd("ip","netns","exec",M,"tc","qdisc","add","dev","rs","root","netem","limit","100000","delay","150ms")
+            cmd("ip","netns","exec",J,"tc","qdisc","add","dev","jm","root","netem","limit","100000","delay","130ms","rate",f"{args.bottleneck}mbit")
+            impairment = ["delay","20ms"]
+            if jitter:
+                impairment += [f"{jitter}ms"]
+            impairment += ["loss",f"{loss}%","seed",str(seed)]
+            if reorder:
+                impairment += ["reorder",f"{reorder}%","0%"]
+            cmd("ip","netns","exec",M,"tc","qdisc","add","dev","ml","root","netem","limit","100000",*impairment)
+            offloads = {}
+            for role, ns, dev in [("sender",R,"eth0"),("receiver",L,"eth0"),("shaper",J,"jm"),("impairment",M,"ml")]:
+                features = cmd("ip","netns","exec",ns,args.ethtool,"-k",dev,capture=True)
+                offloads[role] = dict(re.findall(r"^(tx-checksumming|tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload): (on|off)", features,re.M))
+
+            for role in ("shaper","impairment"):
+                if any(offloads[role].get(k) != "off" for k in ("tcp-segmentation-offload","generic-segmentation-offload","generic-receive-offload")):
+                    raise RuntimeError(f"{role} did not disable aggregate offloads")
+            for side in ("server","client"):
+                (work / side).mkdir(mode=0o700)
+            base_env = {k:v for k,v in os.environ.items() if not k.startswith("QTCP_")}
+            base_env.update(XDG_STATE_HOME=str(work/"state"), QTCP_TX_STATS="1")
+            if args.native_gso:
+                hops = [json.loads(cmd("ip","-n",ns,"-j","link","show","dev",dev,capture=True))[0]["address"]
+                        for ns,dev in ((J,"rs"),(M,"ml"))]
+            else:
+                hops = [None,None]
+            def spawn(ns, argv, logfile, env):
+                with (work/logfile).open("w") as log:
+                    process = subprocess.Popen(["ip","netns","exec",ns,*map(str,argv)], stdout=log, stderr=subprocess.STDOUT, env=env)
+                procs.append(process)
+                return process
+            def env_for(hop):
+                env=base_env.copy()
+                if hop: env["QTCP_NATIVE_LINK_GSO_NEXT_HOP"]=hop
+                return env
+            size=args.size_mib*1024*1024
+            host_start=host_ticks()
+            if args.backend=="tunnel":
+                fp=[cmd(args.binary,"keygen",work/side/"qtcp.key",capture=True).strip() for side in ("server","client")]
+                configs(work,args,secrets.token_hex(32),*fp)
+                sender=spawn(R,[sys.executable,HERE,"_serve",size],"backend.log",base_env)
+                tunnels=[spawn(ns,[args.binary,"-c",work/side/"qtcp.toml"],side+".log",env_for(hop))
+                         for ns,side,hop in zip((R,L),("server","client"),hops)]
+                for _ in range(100):
+                    if any(p.poll() is not None for p in procs):
+                        raise RuntimeError("backend/tunnel exited before listener ready")
+                    if cmd("ip","netns","exec",L,"ss","-H","-ltn","sport = :10821",capture=True) and cmd("ip","netns","exec",R,"ss","-H","-ltn","sport = :18080",capture=True):
+                        break
+                    time.sleep(.1)
+                else:raise RuntimeError("listeners did not start")
+                receiver=spawn(L,[sys.executable,HERE,"_receive",size,*(p.pid for p in tunnels)],"result.log",base_env)
+            elif args.backend=="direct-qtcp":
+                direct_configs(work,args)
+                blob=direct_fixture(work)
+                sender=spawn(R,[args.binary,work/"server"/"qtcp.toml","server",blob,args.size_mib],"server.log",env_for(hops[0]))
+                time.sleep(1)
+                if sender.poll() is not None:raise RuntimeError("direct qtcp sender failed")
+                env=env_for(hops[1]);env.update(QTCP_BENCH_EXPECT_BLOB=str(blob),QTCP_BENCH_SERVER_PID=str(sender.pid))
+                receiver=spawn(L,[args.binary,work/"client"/"qtcp.toml","client","exact",size],"result.log",env)
+            else:
+                cc="bbr" if args.backend=="linux-bbr" else "brutal"
+                blob=direct_fixture(work)
+                for ns in (R,L):
+                    cmd("ip","netns","exec",ns,"sysctl","-qw","net.ipv4.tcp_rmem=4096 131072 134217728","net.ipv4.tcp_wmem=4096 65536 134217728")
+                sender=spawn(R,[sys.executable,HERE,"_kernel_serve",cc,args.rate,blob,size],"server.log",base_env)
+                for _ in range(100):
+                    if sender.poll() is not None:raise RuntimeError(f"{cc} sender failed; kernel module must be loaded before running")
+                    if cmd("ip","netns","exec",R,"ss","-H","-ltn","sport = :41000",capture=True):break
+                    time.sleep(.1)
+                else:raise RuntimeError("kernel listener did not start")
+                receiver=spawn(L,[sys.executable,HERE,"_kernel_receive",blob,size,sender.pid],"result.log",base_env)
+            receiver.wait(timeout=args.timeout)
+            if receiver.returncode:raise RuntimeError("payload transfer verification failed")
+            if args.backend!="direct-qtcp":
+                sender.wait(timeout=10)
+                if sender.returncode:raise RuntimeError("backend did not receive confirmation")
+            text=(work/"result.log").read_text()
+            result=next(json.loads(line) for line in text.splitlines() if line.startswith('{"verified_bytes"'))
+            if args.backend=="direct-qtcp":
+                tail=next(json.loads(line[5:]) for line in text.splitlines() if line.startswith("TAIL "))
+                result.update(p999_delivery_gap_ms=tail["p999_ms"],max_delivery_gap_ms=tail["max_ms"],
+                              delivery_gaps_ge_300ms=tail["counts_ge_ms"]["300"])
+                result["whole_vm_cpu_seconds_per_gib_full"]=(host_ticks()-host_start)/os.sysconf("SC_CLK_TCK")/(size/2**30)
+            if result["verified_bytes"]!=size or result["verification"]!="exact":raise RuntimeError("wrong verified byte count or mode")
+            # Make sure the optional device diagnostic sample has been emitted.
+            # This sleep is outside the measured application transfer.
+            time.sleep(1.1)
+            logs = [(work/"server.log").read_text(),(work/("client.log" if args.backend=="tunnel" else "result.log")).read_text()]
+            if args.backend in ("linux-bbr","tcp-brutal"):
+                result["tx_socket_buffer_bytes"]=next(json.loads(line[10:])["socket_buffer_bytes"] for line in logs[0].splitlines() if line.startswith("KERNEL_TX "))
+                if args.backend=="tcp-brutal": result["tcp_brutal_version"]="2.0.2"
+            if args.backend=="tunnel" and "authenticated qtcp client [benchmark]" not in logs[0]:
+                raise RuntimeError("mutual-authentication not observed")
+            counts = [max_stat(log,"native_gso_trains") for log in logs]
+            if args.native_gso and counts[0] == 0:
+                raise RuntimeError("requested Native GSO did not transmit any aggregate")
+            # The default profile inherits runtime defaults, including future GSO changes.
+            # Actual counters are recorded; never force a default feature off.
+            if args.keep_logs:
+                out = Path(args.keep_logs)
+                out.mkdir(exist_ok=True,parents=True)
+                for side in ("server","client","result"):
+                    if (work/(side+".log")).exists():
+                        shutil.copyfile(work/(side+".log"),out/f"{case}-{seed}-{side}.log")
+            result.update(case=case,seed=seed,loss_percent=loss,jitter_ms=jitter,reorder_percent=reorder,
+                          forward_shaper=netem_stats(qdisc(J,"jm")),
+                          forward_impairment=netem_stats(qdisc(M,"ml")),
+                          native_gso_trains={"tx":counts[0],"rx":counts[1]},
+                          packet_socket_drops={"tx":rx_drops(logs[0]),"rx":rx_drops(logs[1])},
+                          netdev_offloads=offloads)
+            return result
+        except BaseException:
+            for name in ("result","server","client","backend"):
+                log = work/(name+".log")
+                if log.exists():
+                    print(f"=== {name} ===", log.read_text()[-4000:],file=sys.stderr)
+            raise
+        finally:
+            for process in reversed(procs):
+                if process.poll() is None:
+                    process.terminate()
+            for process in reversed(procs):
+                try: process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            cleanup_errors = []
+            for ns in reversed(namespaces):
+                try:
+                    cmd("ip","netns","del",ns)
+                except subprocess.CalledProcessError as error:
+                    cleanup_errors.append(str(error))
+            if cleanup_errors:
+                raise RuntimeError("namespace cleanup failed: " + "; ".join(cleanup_errors))
+            # Check normal scope cleanup, not just successful transfer.
+            listing = cmd("ip","netns","list",capture=True)
+            if any(re.search(rf"^{re.escape(ns)}(?:\s|$)",listing,re.M) for ns in namespaces):
+                raise RuntimeError("test namespace leaked")
+
+
+def environment():
+    cpu = re.search(r"^(?:model name|Hardware)\s*:\s*(.+)$",Path("/proc/cpuinfo").read_text(),re.M)
+    return {"kernel":os.uname().release,"architecture":os.uname().machine,
+            "cpu":cpu[1] if cpu else "unknown", "logical_cpus":len(os.sched_getaffinity(0)),
+            "ram_kib":int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(),re.M)[1])}
+
+
+def reference_check(result, previous, maximum):
+    # Forbid silent mixing of profile, machine, topology, sizes or seeds.
+    for field in ("schema","settings","environment"):
+        if previous[field] != result[field]:
+            raise ValueError(f"reference {field} differs; comparisons require matching runs")
+    prior = {(x["case"],x["seed"]):x for x in previous["runs"]}
+    current = {(x["case"],x["seed"]):x for x in result["runs"]}
+    if previous.get("complete") is not True or prior.keys() != current.keys():
+        raise ValueError("reference is incomplete or test matrix differs")
+    checks = []
+    for key, sample in current.items():
+        old = prior[key]
+        if old["netdev_offloads"] != sample["netdev_offloads"]:
+            raise ValueError("reference netdev offloads differ")
+        delta = (sample["body"]["mbps"]/old["body"]["mbps"]-1)*100
+        checks.append({"case":key[0],"seed":key[1],"body_mbps_change_percent":delta,
+                       "pass":delta >= -maximum})
+    return checks
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--backend",choices=("tunnel","direct-qtcp","linux-bbr","tcp-brutal"),default="tunnel")
+    p.add_argument("--binary",type=lambda v:str(Path(v).resolve()),help="qtcp_tunnel or qtcp_stream_bench executable; not needed for kernel backends")
+    p.add_argument("--output",required=True,type=lambda v:str(Path(v).resolve()))
+    p.add_argument("--ethtool",default=shutil.which("ethtool") or "ethtool",help="ethtool executable (for isolated test links)")
+    p.add_argument("--source-commit",help="commit used to build the binary; otherwise current checkout HEAD")
+    p.add_argument("--size-mib",type=int,default=2048)
+    p.add_argument("--rate",default="1000",help="effective received Mbps, or auto")
+    p.add_argument("--bottleneck",type=int,default=2000)
+    p.add_argument("--cases",nargs="+",choices=CASES,default=list(CASES))
+    p.add_argument("--seeds",nargs="+",type=int,default=[9271,9272])
+    p.add_argument("--protocol",choices=("h2","tcp"),default="h2")
+    p.add_argument("--native-gso",action="store_true",help="explicit experimental profile, not production defaults")
+    p.add_argument("--timeout",type=int,default=300)
+    p.add_argument("--keep-logs",type=lambda v:str(Path(v).resolve()))
+    p.add_argument("--reference",type=lambda v:str(Path(v).resolve()))
+    p.add_argument("--max-regression-percent",type=float,default=10)
+    p.add_argument("--_isolated",action="store_true",help=argparse.SUPPRESS)
+    return p
+
+
+def main():
+    args = parser().parse_args()
+    if (args.size_mib <= 0 or args.timeout <= 0 or args.bottleneck <= 0 or
+        args.rate != "auto" and (not args.rate.isdecimal() or int(args.rate)<=0) or
+        len(set(args.seeds)) != len(args.seeds) or not all(0 < n < 2**32 for n in args.seeds) or
+        len(set(args.cases)) != len(args.cases) or not math.isfinite(args.max_regression_percent) or
+        not 0 <= args.max_regression_percent <= 100):
+        raise ValueError("invalid benchmark parameters")
+    if args.backend in ("tunnel","direct-qtcp") and not args.binary:
+        raise ValueError("--binary required for qtcp")
+    if args.backend=="linux-bbr" and args.rate!="auto":
+        raise ValueError("Linux BBR requires --rate auto")
+    if args.backend=="tcp-brutal" and args.rate=="auto":
+        raise ValueError("TCP Brutal requires a fixed effective receive rate")
+    if args.backend in ("linux-bbr","tcp-brutal") and sys.platform=="linux":
+        cc = "bbr" if args.backend=="linux-bbr" else "brutal"
+        available = Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split()
+        if cc not in available:
+            raise RuntimeError(f"{cc} is not loaded; this benchmark never loads host kernel modules")
+    if args.backend not in ("tunnel","direct-qtcp") and args.native_gso:
+        raise ValueError("--native-gso is only a qtcp variant")
+    if args.backend!="tunnel" and args.protocol!="h2":
+        raise ValueError("direct backends are bare; --protocol only selects tunnel protocol")
+    if not shutil.which(args.ethtool):
+        raise RuntimeError("ethtool is required (or specify --ethtool PATH)")
+    if os.geteuid() != 0 or sys.platform != "linux":
+        raise RuntimeError("benchmark requires isolated Linux root")
+    if not args._isolated:
+        # Create a dedicated network and mount namespace; never edit the host
+        # forwarding, firewall or qdisc. Explicit args replayed with absolute paths.
+        argv = ["unshare","--mount","--net","--propagation","private",sys.executable,str(HERE),*sys.argv[1:],"--_isolated"]
+        os.execvp(argv[0],argv)
+    if os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
+        raise RuntimeError("refusing to operate in the system network namespace")
+    if os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt"):
+        raise RuntimeError("refusing to operate in the system mount namespace")
+    Path("/run/netns").mkdir(exist_ok=True)
+    cmd("mount","-t","tmpfs","tmpfs","/run/netns")
+    cmd("ip","link","set","lo","up")
+    def interrupted(*_):
+        raise KeyboardInterrupt()
+    for sig in (signal.SIGTERM,signal.SIGINT):
+        signal.signal(sig, interrupted)
+    source = args.source_commit or cmd("git","-C",HERE.parents[2],"rev-parse","HEAD",capture=True).strip()
+    settings = {"topology":"3-veth / endpoint fq / per-packet netem","rtt_ms":300,"link_mtu":1500,
+                "bottleneck_mbps":args.bottleneck,"payload_mib":args.size_mib,
+                "rate_mbps":args.rate if args.rate=="auto" else int(args.rate),
+                "backend":args.backend,"protocol":args.protocol if args.backend=="tunnel" else "bare",
+                "tls":"TLS 1.3 mutually pinned raw public key" if args.backend=="tunnel" else "none",
+                "storage":"production defaults" if args.backend in ("tunnel","direct-qtcp") else "kernel socket",
+                "tuning":"production defaults except rate and FEC credential" if args.backend in ("tunnel","direct-qtcp") else "128 MiB TX / 256 MiB RX accounting; TCP Brutal 2.0.2 gain 2",
+                "profile":("experimental-native-gso" if args.native_gso else "production-defaults") if args.backend=="tunnel" else ("direct-native-gso" if args.native_gso else "direct-transport"),
+                "native_gso":args.native_gso,"diagnostics":"QTCP_TX_STATS=1",
+                "cases":list(args.cases),"seeds":list(args.seeds)}
+    result = {"schema":SCHEMA,"source_commit":source,"binary_sha256":hashlib.sha256(Path(args.binary).read_bytes()).hexdigest() if args.binary else None,
+              "environment":environment(),"settings":settings,"complete":False,"runs":[]}
+    out = Path(args.output)
+    out.parent.mkdir(exist_ok=True,parents=True)
+    def save():
+        temp=out.with_name(out.name+".tmp")
+        temp.write_text(json.dumps(result,indent=2)+"\n")
+        temp.replace(out)
+    save()
+    for case in args.cases:
+        for seed in args.seeds:
+            sample=run_case(args,case,seed)
+            result["runs"].append(sample)
+            print(f"{case} seed={seed}: {sample['body']['mbps']:.1f} Mbps, exact {sample['verified_bytes']} bytes",flush=True)
+            save()
+    result["summary"] = {case:{
+        key:statistics.mean(x["body"]["mbps"] if key=="body_mbps" else x[key] for x in result["runs"] if x["case"]==case)
+        for key in ("body_mbps","p999_delivery_gap_ms","max_delivery_gap_ms")}
+        for case in args.cases}
+    result["complete"]=True
+    if args.reference:
+        try:
+            result["regression_checks"]=reference_check(result,json.loads(Path(args.reference).read_text()),args.max_regression_percent)
+        except (ValueError, KeyError) as error:
+            result["reference_error"]=str(error)
+            save()
+            raise
+    save()
+    if not all(x["pass"] for x in result.get("regression_checks",[])):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv)>1 and sys.argv[1]=="_serve":
+        serve(int(sys.argv[2]))
+    elif len(sys.argv)>1 and sys.argv[1]=="_receive":
+        receive(*map(int,sys.argv[2:]))
+    elif len(sys.argv)>1 and sys.argv[1]=="_kernel_serve":
+        kernel_serve(*sys.argv[2:5],int(sys.argv[5]))
+    elif len(sys.argv)>1 and sys.argv[1]=="_kernel_receive":
+        kernel_receive(sys.argv[2],int(sys.argv[3]),int(sys.argv[4]))
+    else:
+        sys.exit(main())
