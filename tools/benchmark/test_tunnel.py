@@ -82,6 +82,14 @@ class PairTests(unittest.TestCase):
         y["settings"]["rate_mbps"]=1000
         y["settings"]["backend"]="tunnel"
         with self.assertRaises(ValueError):paired(x,y)
+        y["settings"]["backend"]="tcp-brutal"
+        x["schema"]=1
+        x["source_commit"]=y["source_commit"]="same"
+        y["environment"]["host_tcp_mem_pages"]=[21057,28079,42114]
+        y["settings"]["tuning"]="kernel default autotuning; TCP_NODELAY"
+        self.assertEqual(paired(x,y)[0]["reference_mbps"],700)
+        y["source_commit"]="different"
+        with self.assertRaises(ValueError):paired(x,y)
 
 
 if __name__=="__main__":

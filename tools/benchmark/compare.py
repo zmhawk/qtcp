@@ -9,8 +9,17 @@ from pathlib import Path
 
 
 def paired(a,b):
-    if not a.get("complete") or not b.get("complete") or a["schema"]!=b["schema"]:
-        raise ValueError("both results must be complete, with the same schema")
+    if not a.get("complete") or not b.get("complete") or a["schema"] not in (1,2) or b["schema"] not in (1,2):
+        raise ValueError("both results must be complete with a supported schema")
+    # Schema 2 removes artificial kernel buffer forcing and adds host TCP
+    # memory/netdev diagnostics. A schema-1 *qtcp* trial is unchanged by the
+    # removal; allow it to pair with schema 2's default kernel only after
+    # verifying the same fixture, topology, machine and source revision.
+    mixed = a["schema"] != b["schema"]
+    if mixed and not (a["schema"]==1 and b["schema"]==2 and
+                      b["settings"].get("tuning","").startswith("kernel default autotuning;") and
+                      a["source_commit"]==b["source_commit"]):
+        raise ValueError("incompatible comparison schemas")
     x,y=a["settings"],b["settings"]
     pair=(x["backend"],y["backend"])
     if pair not in (("direct-qtcp","tcp-brutal"),("direct-qtcp","linux-bbr")):
@@ -21,7 +30,12 @@ def paired(a,b):
             raise ValueError(f"mismatched {key}")
     if x["native_gso"] or y["native_gso"]:
         raise ValueError("experimental Native GSO is not the default comparator profile")
-    if a["environment"]!=b["environment"]:
+    ae,be=a["environment"],b["environment"]
+    if mixed:
+        # Schema-1 raw qtcp does not use kernel TCP sockets for the payload.
+        # Do not synthesize the host_tcp_mem_pages field for the old trial.
+        be={k:v for k,v in be.items() if k!="host_tcp_mem_pages"}
+    if ae!=be:
         raise ValueError("mismatched environment")
     if pair[1]=="linux-bbr" and x["rate_mbps"]!="auto":
         raise ValueError("BBR must be compared with automatic qtcp")

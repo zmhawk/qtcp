@@ -20,7 +20,7 @@ import time
 
 CHUNK = 64 * 1024
 CASES = {"clean": (0, 0, 0), "loss": (10, 0, 0), "harsh": (10, 5, 1)}
-SCHEMA = 1
+SCHEMA = 2
 HERE = Path(__file__).resolve()
 
 
@@ -142,7 +142,6 @@ def kernel_serve(cc, rate, blob_path, size):
     addr=("192.0.2.2",41000)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-        listener.setsockopt(socket.SOL_SOCKET,32,64*1024**2) # SO_SNDBUFFORCE
         listener.setsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,cc.encode())
         listener.bind(addr)
         listener.listen(1)
@@ -167,6 +166,7 @@ def kernel_serve(cc, rate, blob_path, size):
                 connection.sendall(i.to_bytes(8,"big")+blob[8:CHUNK])
                 for j in range(CHUNK,len(blob),CHUNK): connection.sendall(view[j:j+CHUNK])
             if connection.recv(1)!=b"\x02":raise RuntimeError("missing verification ack")
+            print("KERNEL_TX "+json.dumps({"socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF)}),flush=True)
 
 
 def kernel_receive(blob_path,size,tx):
@@ -177,8 +177,6 @@ def kernel_receive(blob_path,size,tx):
     with socket.socket() as connection:
         connection.settimeout(120)
         connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
-        connection.setsockopt(socket.SOL_SOCKET,33,128*1024**2) # SO_RCVBUFFORCE
-        connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP,128*1024**2)
         connection.connect(("192.0.2.2",41000))
         connection.sendall(b"\x01")
         for offset in range(0,size,CHUNK):
@@ -204,7 +202,8 @@ def kernel_receive(blob_path,size,tx):
                           "p999_delivery_gap_ms":quantile(gaps,.999),"max_delivery_gap_ms":gaps[-1],
                           "delivery_gaps_ge_300ms":sum(x>=300 for x in gaps),
                           "tx_peak_rss_kib":peak[0],"rx_peak_rss_kib":peak[1],
-                          "rx_socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF)}),flush=True)
+                          "rx_socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF),
+                          "rx_window_clamp_bytes":connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP)}),flush=True)
 
 
 def direct_configs(work,args):
@@ -398,8 +397,6 @@ def run_case(args, case, seed):
             else:
                 cc="bbr" if args.backend=="linux-bbr" else "brutal"
                 blob=direct_fixture(work)
-                for ns in (R,L):
-                    cmd("ip","netns","exec",ns,"sysctl","-qw","net.ipv4.tcp_rmem=4096 131072 134217728","net.ipv4.tcp_wmem=4096 65536 134217728")
                 sender=spawn(R,[sys.executable,HERE,"_kernel_serve",cc,args.rate,blob,size],"server.log",base_env)
                 for _ in range(100):
                     if sender.poll() is not None:raise RuntimeError(f"{cc} sender failed; kernel module must be loaded before running")
@@ -425,7 +422,8 @@ def run_case(args, case, seed):
             time.sleep(1.1)
             logs = [(work/"server.log").read_text(),(work/("client.log" if args.backend=="tunnel" else "result.log")).read_text()]
             if args.backend in ("linux-bbr","tcp-brutal"):
-                result["tx_socket_buffer_bytes"]=next(json.loads(line[10:])["socket_buffer_bytes"] for line in logs[0].splitlines() if line.startswith("KERNEL_TX "))
+                buffers=[json.loads(line[10:])["socket_buffer_bytes"] for line in logs[0].splitlines() if line.startswith("KERNEL_TX ")]
+                result["tx_socket_buffer_initial_bytes"],result["tx_socket_buffer_bytes"]=buffers[0],buffers[-1]
                 if args.backend=="tcp-brutal": result["tcp_brutal_version"]="2.0.2"
             if args.backend=="tunnel" and "authenticated qtcp client [benchmark]" not in logs[0]:
                 raise RuntimeError("mutual-authentication not observed")
@@ -440,12 +438,28 @@ def run_case(args, case, seed):
                 for side in ("server","client","result"):
                     if (work/(side+".log")).exists():
                         shutil.copyfile(work/(side+".log"),out/f"{case}-{seed}-{side}.log")
+            links={}
+            paths=[("sender",R,"eth0"),("router1_ingress",J,"rs"),("shaper",J,"jm"),
+                   ("router2_ingress",M,"rs"),("impairment",M,"ml"),("receiver",L,"eth0")]
+            for role,ns,dev in paths:
+                link=json.loads(cmd("ip","-n",ns,"-s","-j","link","show","dev",dev,capture=True))[0]
+                stats=link.get("stats64",link.get("stats"))
+                if stats is None:raise RuntimeError(f"ip link statistics unavailable: {role}")
+                links[role]={direction:{field:int(stats[direction].get(field,0)) for field in ("bytes","packets","errors","dropped")}
+                             for direction in ("rx","tx")}
+            if args.backend in ("linux-bbr","tcp-brutal"):
+                names=("TcpExtTCPMemoryPressures","TcpExtTCPMemoryPressuresChrono","TcpExtTCPAbortOnMemory",
+                       "TcpExtTCPRcvCollapsed","TcpExtTCPRcvQDrop","TcpExtTCPBacklogDrop","TcpExtTCPZeroWindowDrop")
+                result["kernel_tcp_counters"]={}
+                for role,ns in (("tx",R),("rx",L)):
+                    stats=cmd("ip","netns","exec",ns,"nstat","-az",capture=True)
+                    result["kernel_tcp_counters"][role]={k:int(v) for k,v in re.findall(r"^(TcpExt\w+)\s+(\d+)",stats,re.M) if k in names}
             result.update(case=case,seed=seed,loss_percent=loss,jitter_ms=jitter,reorder_percent=reorder,
                           forward_shaper=netem_stats(qdisc(J,"jm")),
                           forward_impairment=netem_stats(qdisc(M,"ml")),
                           native_gso_trains={"tx":counts[0],"rx":counts[1]},
                           packet_socket_drops={"tx":rx_drops(logs[0]),"rx":rx_drops(logs[1])},
-                          netdev_offloads=offloads)
+                          netdev_offloads=offloads,netdev_stats=links)
             return result
         except BaseException:
             for name in ("result","server","client","backend"):
@@ -522,6 +536,7 @@ def parser():
     p.add_argument("--reference",type=lambda v:str(Path(v).resolve()))
     p.add_argument("--max-regression-percent",type=float,default=10)
     p.add_argument("--_isolated",action="store_true",help=argparse.SUPPRESS)
+    p.add_argument("--_host-tcp-mem",help=argparse.SUPPRESS)
     return p
 
 
@@ -555,7 +570,8 @@ def main():
     if not args._isolated:
         # Create a dedicated network and mount namespace; never edit the host
         # forwarding, firewall or qdisc. Explicit args replayed with absolute paths.
-        argv = ["unshare","--mount","--net","--propagation","private",sys.executable,str(HERE),*sys.argv[1:],"--_isolated"]
+        tcp_mem=" ".join(Path("/proc/sys/net/ipv4/tcp_mem").read_text().split())
+        argv = ["unshare","--mount","--net","--propagation","private",sys.executable,str(HERE),*sys.argv[1:],"--_isolated","--_host-tcp-mem",tcp_mem]
         os.execvp(argv[0],argv)
     if os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
         raise RuntimeError("refusing to operate in the system network namespace")
@@ -575,12 +591,13 @@ def main():
                 "backend":args.backend,"protocol":args.protocol if args.backend=="tunnel" else "bare",
                 "tls":"TLS 1.3 mutually pinned raw public key" if args.backend=="tunnel" else "none",
                 "storage":"production defaults" if args.backend in ("tunnel","direct-qtcp") else "kernel socket",
-                "tuning":"production defaults except rate and FEC credential" if args.backend in ("tunnel","direct-qtcp") else "128 MiB TX / 256 MiB RX accounting; TCP Brutal 2.0.2 gain 2",
+                "tuning":"production defaults except rate and FEC credential" if args.backend in ("tunnel","direct-qtcp") else "kernel default autotuning; TCP_NODELAY; selected CC; TCP Brutal 2.0.2 gain 2 where applicable",
                 "profile":("experimental-native-gso" if args.native_gso else "production-defaults") if args.backend=="tunnel" else ("direct-native-gso" if args.native_gso else "direct-transport"),
                 "native_gso":args.native_gso,"diagnostics":"QTCP_TX_STATS=1",
                 "cases":list(args.cases),"seeds":list(args.seeds)}
     result = {"schema":SCHEMA,"source_commit":source,"binary_sha256":hashlib.sha256(Path(args.binary).read_bytes()).hexdigest() if args.binary else None,
-              "environment":environment(),"settings":settings,"complete":False,"runs":[]}
+              "environment":{**environment(),"host_tcp_mem_pages":[int(x) for x in args._host_tcp_mem.split()]},
+              "settings":settings,"complete":False,"runs":[]}
     out = Path(args.output)
     out.parent.mkdir(exist_ok=True,parents=True)
     def save():
