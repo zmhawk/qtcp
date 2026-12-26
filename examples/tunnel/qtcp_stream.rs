@@ -956,11 +956,15 @@ fn build_reactor(
     };
     if tuning.configured_fec() { dev.enable_ingress_sack_union(); }
     // Routed namespaces opt in automatically; the explicit environment switch is for labs.
+    let mut native_selected=false;
     if routed_transport
         || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1")
     {
         match dev.enable_native_link_gso_auto(interface) {
-            Ok(()) => eprintln!("qtcp native link GSO route monitor started"),
+            Ok(()) => {
+                native_selected=true;
+                eprintln!("qtcp native link GSO route monitor started");
+            }
             Err(e) => eprintln!("qtcp native GSO fallback to routed backend: {e}"),
         }
     } else if let Ok(mac) = std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP") {
@@ -977,9 +981,14 @@ fn build_reactor(
         };
         let local_mac = std::fs::read_to_string(format!("/sys/class/net/{interface}/address"))?;
         dev.enable_native_link_gso(interface, parse(&local_mac)?, parse(&mac)?)?;
+        native_selected=true;
         eprintln!("qtcp explicit native link GSO enabled");
     }
-    if std::env::var("QTCP_KERNEL_TXTIME").as_deref() == Ok("1") {
+    // When the actual egress supports fq and native IPv4 segmentation,
+    // use its existing bounded timed-GSO path. Do not create or replace
+    // qdiscs. IPv6 or unsupported queues use the user-space clock.
+    let requested=std::env::var("QTCP_KERNEL_TXTIME").ok();
+    if requested.as_deref()==Some("1") || (requested.is_none() && native_selected && local.is_ipv4()) {
         // An unconfigured or incompatible qdisc must not silently accept a
         // future pacing plan and transmit it immediately. Never modify qdisc.
         let fq = std::process::Command::new("tc")
@@ -997,7 +1006,7 @@ fn build_reactor(
             });
         if fq {
             match dev.enable_kernel_txtime(qtcp_now()) {
-                Ok(()) => eprintln!("qtcp experimental kernel pacing enabled"),
+                Ok(()) => eprintln!("qtcp kernel pacing enabled on verified fq"),
                 Err(e) => eprintln!("qtcp kernel pacing fallback: {e}"),
             }
         } else {
