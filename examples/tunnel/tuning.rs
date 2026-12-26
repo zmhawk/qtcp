@@ -55,6 +55,7 @@ pub struct TuningSpec {
     pub h2_receive_mib: Option<usize>,
     pub controlled_span_mib: Option<usize>,
     pub phase_pacing: Option<bool>,
+    pub native_gso: Option<bool>,
     pub experimental_traditional_sack: Option<bool>,
     pub repair_copies: Option<bool>,
     pub fec_enabled: Option<bool>,
@@ -70,6 +71,8 @@ pub struct TuningSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
     pub fixed_bps: Option<u64>,
+    /// Endpoint-wide automatic native link GSO; false retains IP routing.
+    pub native_gso: bool,
     pub buffers: HostedBufferConfig,
     pub h2_receive_bytes: Option<u32>,
     pub brutal: SmartBrutalConfig,
@@ -85,7 +88,7 @@ pub struct Tuning {
 }
 impl Default for Tuning {
     fn default() -> Self {
-        Self { fixed_bps: None, buffers: HostedBufferConfig::default(), h2_receive_bytes: None, brutal: SmartBrutalConfig { repair_copies: false, ..SmartBrutalConfig::default() },
+        Self { fixed_bps: None, native_gso: true, buffers: HostedBufferConfig::default(), h2_receive_bytes: None, brutal: SmartBrutalConfig { repair_copies: false, ..SmartBrutalConfig::default() },
             experimental_traditional_sack: true,
             fec_enabled: true, fec_key: None,
             fec_success_probability_bits: 0.9999_f64.to_bits(),
@@ -124,6 +127,7 @@ impl TuningSpec {
             base.h2_receive_bytes = Some(bytes as u32);
         }
         if let Some(n) = self.controlled_span_mib { base.brutal.controlled_send_span = Some(mib(n)?); }
+        if let Some(v) = self.native_gso { base.native_gso = v; }
         if let Some(v) = self.phase_pacing { base.brutal.phase_pacing = v; }
         if let Some(v) = self.experimental_traditional_sack { base.experimental_traditional_sack = v; }
         if let Some(v) = self.repair_copies { base.brutal.repair_copies = v; }

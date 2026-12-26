@@ -711,8 +711,8 @@ def run_case(args, case, seed):
             if args.backend=="tunnel" and "authenticated qtcp client [benchmark]" not in logs[0]:
                 raise RuntimeError("mutual-authentication not observed")
             counts = [max_stat(log,"native_gso_trains") for log in logs]
-            if args.native_gso and counts[0] == 0:
-                raise RuntimeError("requested Native GSO did not transmit any aggregate")
+            if args.backend in ("tunnel","direct-qtcp") and args.topology == "three-veth" and counts[0] == 0:
+                raise RuntimeError("default Native GSO did not transmit any aggregate")
             # The default profile inherits runtime defaults, including future GSO changes.
             # Actual counters are recorded; never force a default feature off.
             if args.keep_logs:
@@ -822,8 +822,8 @@ def parser():
     p.add_argument("--seeds",nargs="+",type=int,default=[9271,9272])
     p.add_argument("--protocol",choices=("h2","tcp"),default="h2")
     p.add_argument("--native-gso",action="store_true",help="explicit experimental profile, not production defaults")
-    p.add_argument("--topology",choices=("two-veth","three-veth"),default="two-veth",
-                   help="standard sender-side wire-packet netem, or separate forwarding hop experiment")
+    p.add_argument("--topology",choices=("two-veth","three-veth"),default="three-veth",
+                   help="standard wire-packet impairment after segmentation; legacy two-veth requires routed diagnostic")
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--keep-logs",type=lambda v:str(Path(v).resolve()))
     p.add_argument("--reference",type=lambda v:str(Path(v).resolve()))
@@ -863,6 +863,8 @@ def main():
         available = Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split()
         if cc not in available:
             raise RuntimeError(f"{cc} is not loaded; this benchmark never loads host kernel modules")
+    if args.backend in ("tunnel","direct-qtcp") and args.topology == "two-veth":
+        raise ValueError("production Native GSO requires separate wire-packet impairment hop")
     if args.native_gso and args.topology!="three-veth":
         raise ValueError("Native GSO experiment requires --topology three-veth")
     if args.backend not in ("tunnel","direct-qtcp") and args.native_gso:

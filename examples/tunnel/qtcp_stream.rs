@@ -955,40 +955,47 @@ fn build_reactor(
         None => LinuxTcpDevice::<MTU>::listen_ip(interface, local, port)?,
     };
     if tuning.configured_fec() { dev.enable_ingress_sack_union(); }
-    // Routed namespaces opt in automatically; the explicit environment switch is for labs.
-    let mut native_selected=false;
-    if routed_transport
-        || std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() == Ok("1")
-    {
-        match dev.enable_native_link_gso_auto(interface) {
-            Ok(()) => {
-                native_selected=true;
-                eprintln!("qtcp native link GSO route monitor started");
+    // All hosted entry points use the endpoint policy, including EasyTier.
+    // An unscoped listener keeps its original all-interface receive socket;
+    // try one transmit interface and route-check every concrete peer.
+    let mut native_selected = false;
+    let native_interface = if interface.is_empty() {
+        super::config::native_listener_interface(local)
+    } else { Some(interface.to_owned()) };
+    if tuning.native_gso && std::env::var("QTCP_NATIVE_LINK_GSO").as_deref() != Ok("0") {
+        if let (Some(interface), Ok(mac)) = (native_interface.as_deref(), std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP")) {
+            let parse = |text: &str| -> io::Result<[u8; 6]> {
+                let mut out = [0; 6];
+                let parts: Vec<_> = text.trim().split(':').collect();
+                if parts.len() != 6 {
+                    return Err(io::Error::other("invalid MAC"));
+                }
+                for (dst, part) in out.iter_mut().zip(parts) {
+                    *dst = u8::from_str_radix(part, 16).map_err(io::Error::other)?;
+                }
+                Ok(out)
+            };
+            let local_mac = std::fs::read_to_string(format!("/sys/class/net/{interface}/address"))?;
+            dev.enable_native_link_gso(interface, parse(&local_mac)?, parse(&mac)?)?;
+            native_selected=true;
+            eprintln!("qtcp explicit native link GSO enabled");
+        } else if let Some(interface) = native_interface.as_deref() {
+            match dev.enable_native_link_gso_auto(interface) {
+                Ok(()) => {
+                    native_selected = true;
+                    eprintln!("qtcp native link GSO route monitor started");
+                }
+                Err(e) => eprintln!("qtcp native GSO fallback to routed backend: {e}"),
             }
-            Err(e) => eprintln!("qtcp native GSO fallback to routed backend: {e}"),
+        } else {
+            eprintln!("qtcp native GSO fallback: no unambiguous Ethernet egress");
         }
-    } else if let Ok(mac) = std::env::var("QTCP_NATIVE_LINK_GSO_NEXT_HOP") {
-        let parse = |text: &str| -> io::Result<[u8; 6]> {
-            let mut out = [0; 6];
-            let parts: Vec<_> = text.trim().split(':').collect();
-            if parts.len() != 6 {
-                return Err(io::Error::other("invalid MAC"));
-            }
-            for (dst, part) in out.iter_mut().zip(parts) {
-                *dst = u8::from_str_radix(part, 16).map_err(io::Error::other)?;
-            }
-            Ok(out)
-        };
-        let local_mac = std::fs::read_to_string(format!("/sys/class/net/{interface}/address"))?;
-        dev.enable_native_link_gso(interface, parse(&local_mac)?, parse(&mac)?)?;
-        native_selected=true;
-        eprintln!("qtcp explicit native link GSO enabled");
     }
     // When the actual egress supports fq and native IPv4 segmentation,
     // use its existing bounded timed-GSO path. Do not create or replace
     // qdiscs. IPv6 or unsupported queues use the user-space clock.
     let requested=std::env::var("QTCP_KERNEL_TXTIME").ok();
-    if requested.as_deref()==Some("1") || (requested.is_none() && native_selected && local.is_ipv4()) {
+    if requested.as_deref()==Some("1") || (requested.is_none() && native_selected && local.is_ipv4() && !interface.is_empty()) {
         // An unconfigured or incompatible qdisc must not silently accept a
         // future pacing plan and transmit it immediately. Never modify qdisc.
         let fq = std::process::Command::new("tc")

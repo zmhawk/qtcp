@@ -60,3 +60,7 @@ EasyTier 上游目前未在通用 URL 校验器中开放任意自定义 scheme�
 ## 验收
 
 `cargo test --locked` 运行 Linux 单元测试。另有 `tests/nat-smoke.sh`，需在独立的、无外部网络的特权 Linux 容器中执行（容器预装 iproute2、iptables、iputils、Python 3，`QTCP_BIN` 指向 Linux 示例二进制）。分别执行 `direct`、`fallback` 两种模式，验证双 NAT 直连、中继断开后的数据完整性，以及打洞失败时的中继回退。脚本拒绝在已有网卡或网络命名空间的环境执行。
+
+### Linux 发送路径
+
+默认自动使用 Native GSO，按实际路由及邻居状态回退普通 IP 发送；无需额外配置。直接链路层发送绕过宿主 IP OUTPUT / POSTROUTING（含本机 NAT）。若依赖这些宿主规则，可在 qtcp 链路配置的 `[defaults]` 中设置 `native_gso = false`，也可按链路或打洞 tuning 覆盖。不会修改宿主路由或 qdisc。

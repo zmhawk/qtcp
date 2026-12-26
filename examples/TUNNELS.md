@@ -164,7 +164,8 @@ FEC 只保护已经正常发出的重传，不延迟或取消普通重传。成�
 | endpoint `max_connections` | 底层 qtcp 连接数，默认 8，不是 H2 CONNECT 流数 |
 | endpoint `interface` / `local_ip` | 主动端按路由识别；监听端默认 IPv4 + IPv6，指定 `0.0.0.0` 或 `::` 限定地址族 |
 | endpoint `send_cache` | 实验性 SSD 发送缓存；缺省关闭，接收端仍使用内存 |
-| endpoint `transport_namespace` | 可选，专用 veth 传输命名空间，启用原生链路 GSO，详见 [路由与防火墙部署](TUNNELS-ROUTER.md) |
+| `defaults.native_gso` / endpoint `tuning.native_gso` | 默认 true：自动尝试 Native GSO，不支持时回退普通 IP 收发；false 保留普通 IP 路由发送 |
+| endpoint `transport_namespace` | 可选，专用 veth 传输命名空间，详见 [路由与防火墙部署](TUNNELS-ROUTER.md) |
 | endpoint `manage_firewall` | 默认 true；false 表示自行隔离系统 TCP |
 | `services.NAME.target` | 发布本机固定后端 |
 | `services.NAME.peers` | 显式发布到指定主动连接远端；缺省不主动发布 |
@@ -175,6 +176,12 @@ FEC 只保护已经正常发出的重传，不延迟或取消普通重传。成�
 | `forwards.NAME.service` | 必填，对端发布的服务名 |
 | `forwards.NAME.dynamic` | true：H2 SOCKS5 CONNECT 任意目标（主动端） |
 | `clients.NAME.fingerprint` / `clients.NAME.services` | 客户端公钥指纹及明确允许访问的本地服务 |
+
+### Linux 发送路径
+
+默认通过内核路由及邻居表自动选择 Native GSO，不需要手填 MAC 或更改网卡设置。
+直接链路层发送绕过本机 IP OUTPUT / POSTROUTING（包括相应 NAT 规则），上游路由与防火墙仍按正常 IP 包处理。依赖本机 IP 层出口过滤、NAT 或复杂路由的部署请设置 `native_gso = false`；需要宿主转发策略时也可显式配置专用传输命名空间。
+监听全部地址的行为不变；若无法唯一选择加速接口或实际对端路径不匹配，保留普通路由发送。不会自动改动宿主机路由、防火墙或 qdisc。
 
 ## 实验与兼容
 

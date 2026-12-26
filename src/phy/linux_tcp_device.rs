@@ -1449,7 +1449,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         // The link socket is installed only after the monitor starts. Its
         // placeholder addresses are never used without a resolved route.
         let mut native = NativeGso::new(interface, [0; 6], [0; 6], self.local.is_ipv6())?;
-        self.check_native_rx(&native)?;
+        self.check_native_rx(&native, true)?;
         if self.tx.kernel_txtime_offset.is_some() {
             native.enable_txtime();
         }
@@ -1494,7 +1494,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
         {
             native.plain_pair=Some((local.octets(),peer.octets()));
         }
-        self.check_native_rx(&native)?;
+        self.check_native_rx(&native, false)?;
         if self.tx.kernel_txtime_offset.is_some() {
             native.enable_txtime();
         }
@@ -1504,7 +1504,7 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
     }
 
     #[cfg(feature = "segmentation-offload")]
-    fn check_native_rx(&self, native: &NativeGso) -> io::Result<()> {
+    fn check_native_rx(&self, native: &NativeGso, allow_unscoped: bool) -> io::Result<()> {
         let rx = self.rx.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1524,7 +1524,8 @@ impl<const MTU: usize> LinuxTcpDevice<MTU> {
             return Err(io::Error::last_os_error());
         }
         if bound.sll_family != libc::AF_PACKET as _
-            || bound.sll_ifindex != native.destination.sll_ifindex
+            || (bound.sll_ifindex != native.destination.sll_ifindex
+                && !(allow_unscoped && self.interface.is_empty() && bound.sll_ifindex == 0))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -272,6 +272,30 @@ fn route_in_namespace(peer: Option<IpAddr>, interface: Option<&str>, local: Opti
     unique_local_address(&String::from_utf8(result.stdout)?, interface, local)
 }
 
+/// Choose an optional transmit accelerator for an unscoped listener without
+/// changing its receive bind. RouteService independently checks every peer.
+pub(super) fn native_listener_interface(local: IpAddr) -> Option<String> {
+    let family = if local.is_ipv6() { "-6" } else { "-4" };
+    let output = Command::new("ip").args([family, "route", "show", "default"]).output().ok()?;
+    if !output.status.success() { return None; }
+    let routes = String::from_utf8_lossy(&output.stdout);
+    let words: Vec<_> = routes.split_whitespace().collect();
+    let devs: BTreeSet<_> = words.windows(2).filter(|pair| pair[0] == "dev").map(|pair| pair[1]).collect();
+    if devs.len() == 1 { return devs.first().map(|dev| (*dev).to_owned()); }
+    if !devs.is_empty() { return None; }
+    let output = Command::new("ip").args(["-o", family, "addr", "show", "scope", "global"]).output().ok()?;
+    if !output.status.success() { return None; }
+    let addrs = String::from_utf8_lossy(&output.stdout);
+    let devs: BTreeSet<_> = addrs.lines().filter_map(|line| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        if words.len() < 4 { return None; }
+        let ip = words[3].split('/').next()?.parse::<IpAddr>().ok()?;
+        if !local.is_unspecified() && local != ip { return None; }
+        words[1].split('@').next()
+    }).collect();
+    if devs.len() == 1 { devs.first().map(|dev| (*dev).to_owned()) } else { None }
+}
+
 fn unique_local_address(out: &str, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
     let mut candidates = Vec::new();
     for line in out.lines() {
@@ -513,8 +537,9 @@ impl Settings {
             }
             let effective = spec.unwrap_or_default().resolve(tuning).map_err(|e| format!("{path}.tuning: {e}"))?;
             if effective.fec_enabled != tuning.fec_enabled || effective.fec_key != tuning.fec_key
-                || effective.experimental_traditional_sack != tuning.experimental_traditional_sack {
-                return Err(format!("{path}.tuning: FEC key, enabled mode and SACK contract belong to the peer endpoint").into());
+                || effective.experimental_traditional_sack != tuning.experimental_traditional_sack
+                || effective.native_gso != tuning.native_gso {
+                return Err(format!("{path}.tuning: FEC key, enabled mode, SACK contract and native_gso belong to the peer endpoint").into());
             }
             effective.validate_endpoint()?;
             if let Some(cache) = &send_cache { cache.validate(effective)?; }
