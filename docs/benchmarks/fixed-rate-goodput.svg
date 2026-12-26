@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="930" height="346" viewBox="0 0 930 346" role="img" aria-labelledby="title desc">
+<title id="title">固定速率：qtcp vs TCP Brutal</title>
+<desc id="desc">有效实收吞吐（Mbps），每条柱为相同链路条件下两端协议的测量均值。</desc>
+<rect x="0.5" y="0.5" width="929" height="345" rx="12" fill="#ffffff" stroke="#d3dbe6"/>
+<g font-family="system-ui,-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif">
+<text x="24.00" y="35.00" font-size="23" fill="#243248" font-weight="700" text-anchor="start">固定速率：qtcp vs TCP Brutal</text>
+<text x="24.00" y="60.00" font-size="13" fill="#5c677a" font-weight="400" text-anchor="start">正向瓶颈 2000 Mbps · RTT 300 ms · 预热 10s + 测量 30s</text>
+<rect x="24.00" y="79.00" width="15.00" height="12.00" rx="2" fill="#1d64b5"/>
+<text x="47.00" y="90.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">qtcp</text>
+<rect x="234.00" y="79.00" width="15.00" height="12.00" rx="2" fill="#bb651b"/>
+<text x="257.00" y="90.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">TCP Brutal</text>
+<text x="901.00" y="90.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="end">每条柱：实收均值</text>
+<line x1="200.00" y1="111" x2="200.00" y2="299" stroke="#d6dee9"/>
+<text x="200.00" y="322.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">0</text>
+<line x1="352.50" y1="111" x2="352.50" y2="299" stroke="#d6dee9"/>
+<text x="352.50" y="322.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">250</text>
+<line x1="505.00" y1="111" x2="505.00" y2="299" stroke="#d6dee9"/>
+<text x="505.00" y="322.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">500</text>
+<line x1="657.50" y1="111" x2="657.50" y2="299" stroke="#d6dee9"/>
+<text x="657.50" y="322.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">750</text>
+<line x1="810.00" y1="111" x2="810.00" y2="299" stroke="#d6dee9"/>
+<text x="810.00" y="322.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">1000</text>
+<text x="24.00" y="140.00" font-size="15" fill="#243248" font-weight="600" text-anchor="start">无损伤</text>
+<rect x="200.00" y="116.00" width="511.55" height="21.00" rx="2" fill="#1d64b5"/>
+<text x="719.55" y="131.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">838.6</text>
+<rect x="200.00" y="141.00" width="603.05" height="21.00" rx="2" fill="#bb651b"/>
+<text x="811.05" y="156.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">988.6</text>
+<line x1="24" x2="906" y1="172" y2="172" stroke="#e9edf3"/>
+<text x="24.00" y="202.00" font-size="15" fill="#243248" font-weight="600" text-anchor="start">10% 丢包</text>
+<rect x="200.00" y="178.00" width="495.09" height="21.00" rx="2" fill="#1d64b5"/>
+<text x="703.09" y="193.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">811.6</text>
+<rect x="200.00" y="203.00" width="494.53" height="21.00" rx="2" fill="#bb651b"/>
+<text x="702.53" y="218.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">810.7</text>
+<line x1="24" x2="906" y1="234" y2="234" stroke="#e9edf3"/>
+<text x="24.00" y="256.00" font-size="15" fill="#243248" font-weight="600" text-anchor="start">10% 丢包</text>
+<text x="24.00" y="275.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="start">5 ms 抖动 · 1% 乱序</text>
+<rect x="200.00" y="240.00" width="414.12" height="21.00" rx="2" fill="#1d64b5"/>
+<text x="622.12" y="255.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">678.9</text>
+<rect x="200.00" y="265.00" width="193.20" height="21.00" rx="2" fill="#bb651b"/>
+<text x="401.20" y="280.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">316.7</text>
+<text x="906.00" y="322.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="end">实收 Mbps</text>
+</g>
+</svg>
