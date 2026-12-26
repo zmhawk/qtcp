@@ -89,6 +89,7 @@ struct Endpoint {
 impl LinkConfig {
     fn load(
         path: &Path,
+        config: &TomlConfig,
     ) -> Result<(
         Vec<Endpoint>,
         Option<crate::punch::PunchSettings>,
@@ -96,10 +97,21 @@ impl LinkConfig {
     )> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        Self::parse(&text)
+        Self::parse_with_et(&text, Some(config))
     }
+    #[cfg(test)]
     fn parse(
         text: &str,
+    ) -> Result<(
+        Vec<Endpoint>,
+        Option<crate::punch::PunchSettings>,
+        Option<SocketAddr>,
+    )> {
+        Self::parse_with_et(text, None)
+    }
+    fn parse_with_et(
+        text: &str,
+        config: Option<&TomlConfig>,
     ) -> Result<(
         Vec<Endpoint>,
         Option<crate::punch::PunchSettings>,
@@ -109,7 +121,10 @@ impl LinkConfig {
         let spec: Self =
             toml::from_str(text).map_err(|_| anyhow!("invalid qtcp link configuration"))?;
         let defaults = bridge(spec.defaults.resolve(Tuning::default()))?;
-        let punch = spec.punch.map(|p| p.resolve(defaults)).transpose()?;
+        let explicit_punch = spec.punch.map(|p| p.resolve(defaults)).transpose()?;
+        let explicitly_enabled = explicit_punch.is_some();
+        let punch = explicit_punch
+            .or_else(|| config.and_then(|et| crate::punch::PunchSettings::inherited(et, defaults)));
         let stun = spec.stun_listen;
         ensure!(
             stun.is_none_or(|a| a.port() != 0 && !a.ip().is_multicast()),
@@ -181,7 +196,12 @@ impl LinkConfig {
             }
         }
         ensure!(
-            !endpoints.is_empty() || punch.is_some(),
+            !endpoints.is_empty()
+                || explicitly_enabled
+                || config.is_some_and(|et| !et.get_peers().is_empty()
+                    || et
+                        .get_listeners()
+                        .is_some_and(|listeners| !listeners.is_empty())),
             "configure at least one [[listen]], [[peers]], or [punch] link"
         );
         Ok((endpoints, punch, stun))
@@ -379,7 +399,8 @@ fn open_links(endpoints: Vec<Endpoint>) -> Result<(Vec<Firewall>, Vec<RunningLin
         // The socket remains bounded by configured connection and memory limits.
         eprintln!(
             "QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}",
-            endpoint.tuning.buffers.tx_bytes(), endpoint.tuning.buffers.rx_bytes()
+            endpoint.tuning.buffers.tx_bytes(),
+            endpoint.tuning.buffers.rx_bytes()
         );
         let (dialer, accepted) = bridge(qtcp_stream::start_with_storage(
             endpoint.mode == Mode::Dial,
@@ -462,7 +483,8 @@ pub async fn run() -> Result<()> {
         let buffers = Tuning::default().buffers;
         println!(
             "{{\"tx_bytes\":{},\"rx_bytes\":{}}}",
-            buffers.tx_bytes(), buffers.rx_bytes()
+            buffers.tx_bytes(),
+            buffers.rx_bytes()
         );
         return Ok(());
     }
@@ -479,7 +501,7 @@ pub async fn run() -> Result<()> {
         );
         (Vec::new(), None, None)
     } else {
-        LinkConfig::load(Path::new(&args[1]))?
+        LinkConfig::load(Path::new(&args[1]), &config)?
     };
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -495,20 +517,28 @@ pub async fn run() -> Result<()> {
     let mut tasks = JoinSet::new();
     if std::env::var_os("QTCP_TX_STATS").is_some() {
         let stats = manager.stats_manager();
-        tasks.spawn_on(async move {
-            loop {
-                sleep(Duration::from_secs(1)).await;
-                // Export only this aggregate counter, not peer identities or
-                // the complete EasyTier metric registry.
-                let metrics = stats.export_prometheus();
-                let drops = metrics.lines().filter_map(|line| {
-                    let (name, value) = line.rsplit_once(' ')?;
-                    (name == "peer_send_queue_full" || name.starts_with("peer_send_queue_full{"))
-                        .then(|| value.parse::<u64>().ok()).flatten()
-                }).sum::<u64>();
-                eprintln!("ET-SEND-QUEUE-FULL {drops}");
-            }
-        }, &runtime);
+        tasks.spawn_on(
+            async move {
+                loop {
+                    sleep(Duration::from_secs(1)).await;
+                    // Export only this aggregate counter, not peer identities or
+                    // the complete EasyTier metric registry.
+                    let metrics = stats.export_prometheus();
+                    let drops = metrics
+                        .lines()
+                        .filter_map(|line| {
+                            let (name, value) = line.rsplit_once(' ')?;
+                            (name == "peer_send_queue_full"
+                                || name.starts_with("peer_send_queue_full{"))
+                            .then(|| value.parse::<u64>().ok())
+                            .flatten()
+                        })
+                        .sum::<u64>();
+                    eprintln!("ET-SEND-QUEUE-FULL {drops}");
+                }
+            },
+            &runtime,
+        );
     }
     for link in links {
         let manager = manager.clone();

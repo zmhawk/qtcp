@@ -62,6 +62,7 @@ for name,num in [('A',1),('B',2),('R',3)]:
  (d/f'{name}.toml').write_text(f'''hostname="{name}"
 ipv4="10.77.0.{num}/24"
 listeners=[]
+tcp_stun_servers=["198.51.100.1:3478"]
 [network_identity]
 network_name="qtcp-nat-test"
 network_secret="{secret}"
@@ -76,7 +77,7 @@ disable_upnp=true
 ''')
  link=f'[defaults]\nfec_key="{key}"\n'
  if name=='R':link='stun_listen="198.51.100.1:3478"\n'+link+'[[listen]]\nport=41000\nmax_connections=8\n'
- else:link+='[punch]\nstun_server="198.51.100.1:3478"\n[[peers]]\npeer="198.51.100.1"\nport=41000\n'
+ else:link+='[[peers]]\npeer="198.51.100.1"\nport=41000\n'
  (d/f'{name}-links.toml').write_text(link)
 PY
 ip netns exec R "$bin" "$d/R.toml" "$d/R-links.toml" >"$d/R.log" 2>&1 & pr=$!

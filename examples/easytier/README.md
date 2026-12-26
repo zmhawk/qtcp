@@ -51,28 +51,15 @@ port = 41000
 
 ## 自动 NAT 打洞
 
-两台 NAT 后节点都通过 `[[peers]]` 连接同一个可达的 qtcp 中继。各使用自己的 EasyTier 配置及相同网络身份，并在各自 qtcp TOML 增加：
+默认自动使用 EasyTier 自身的 TCP STUN 服务器列表（已有 `tcp_stun_servers` / `stun_servers` 配置优先，否则沿用 EasyTier 内置列表），无需额外填写 qtcp 打洞配置。NAT 后的节点连接同一个可达的中继后，示例自动发现间接可达的节点、交换 TCP 映射并尝试 qtcp 直连。成功后由 EasyTier 选择直连，失败保留中继。不会自动开放额外 STUN 监听端口。
 
-```toml
-[punch]
-stun_server = "192.0.2.1:3478"
-```
-
-若由中继提供 TCP STUN 反射服务，在中继 qtcp TOML 最前面（任何 TOML 表之前）增加：
-
-```toml
-stun_listen = "192.0.2.1:3478"
-```
-
-中继的 qtcp 端口和 TCP STUN 端口须可达。也可复用已有可达的 TCP STUN 服务。省略 `[punch]` 则不尝试打洞。
-
-示例通过 EasyTier 路由表发现仅经中继可达的节点，协商 TCP 映射并同时打开 qtcp 直连；成功后由 EasyTier 选择直连，失败则保留中继。无需逐个配置新节点地址。支持允许 TCP 同时打开、映射稳定的 NAT，不保证穿透所有 NAT 或防火墙。
+两端需使用相同 EasyTier 网络身份和 qtcp FEC 密钥。支持允许 TCP 同时打开、映射稳定的 NAT，不保证穿透所有 NAT 或防火墙。若已有自己的 TCP STUN 服务，直接沿用 EasyTier 的 `tcp_stun_servers`；设为空列表可关闭自动打洞。旧的 qtcp `[punch]` 显式 STUN 地址仍可兼容使用，但通常不需要。
 
 ## 当前边界
 
 EasyTier 上游目前未在通用 URL 校验器中开放任意自定义 scheme；这个示例通过公开的 `create_native_instance`、`TcpTunnelUpgrader`、`PeerManager::add_client_tunnel / add_tunnel_as_server` 接口显式注册连接，管理元数据标记为 `qtcp`。因此 qtcp 地址放在独立链路 TOML 中，而不是原生 EasyTier 的 `[[peer]]` 中。
 
-示例中的 qtcp 链路负责可靠传输；EasyTier 的 Noise 握手、认证、加密、路由与组网照常工作，不额外叠加 TLS。主动端断开后自动重连。仅使用 qtcp 链路时可关闭原生 UDP/TCP 打洞，通过 `[punch]` 启用 qtcp 自动直连。当前不注册 EasyTier CLI 的自定义 URL 协议。需要时仍可在 EasyTier 配置中显式使用它的原生传输。
+示例中的 qtcp 链路负责可靠传输；EasyTier 的 Noise 握手、认证、加密、路由与组网照常工作，不额外叠加 TLS。主动端断开后自动重连。仅使用 qtcp 链路时可关闭原生 UDP/TCP 打洞，qtcp 自身的打洞默认启用。当前不注册 EasyTier CLI 的自定义 URL 协议。需要时仍可在 EasyTier 配置中显式使用它的原生传输。
 
 ## 验收
 

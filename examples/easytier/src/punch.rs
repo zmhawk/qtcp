@@ -25,9 +25,12 @@ use easytier_proto::{
 };
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use stun_codec::{
@@ -59,7 +62,8 @@ pub(super) struct PunchSpec {
 }
 #[derive(Clone)]
 pub(super) struct PunchSettings {
-    stun_server: SocketAddr,
+    servers: Vec<String>,
+    cursor: Arc<AtomicUsize>,
     interface: Option<String>,
     local_ip: Option<IpAddr>,
     tuning: Tuning,
@@ -82,13 +86,120 @@ impl PunchSpec {
             "configure the shared qtcp FEC key"
         );
         Ok(PunchSettings {
-            stun_server: self.stun_server,
+            servers: vec![self.stun_server.to_string()],
+            cursor: Arc::new(AtomicUsize::new(0)),
             interface: self.interface,
             local_ip: self.local_ip,
             tuning,
         })
     }
 }
+impl PunchSettings {
+    /// Match EasyTier's TCP STUN override rules, including its explicitly
+    /// empty list. A separate qtcp STUN endpoint is not required.
+    pub(super) fn inherited(
+        config: &impl easytier_core::config::toml::ConfigLoader,
+        tuning: Tuning,
+    ) -> Option<Self> {
+        let defaults = easytier_core::connectivity::stun::StunServerConfig::default();
+        let configured = config
+            .get_tcp_stun_servers()
+            .or_else(|| config.get_stun_servers());
+        let servers = match configured {
+            Some(servers) => servers,
+            None => {
+                let mut servers = defaults.tcp_servers;
+                if config.get_stun_servers_v6().is_none() {
+                    servers.extend(defaults.tcp_v6_servers);
+                }
+                servers
+            }
+        };
+        if servers.is_empty() || (tuning.fec_enabled && !tuning.configured_fec()) {
+            return None;
+        }
+        Some(Self {
+            servers,
+            cursor: Arc::new(AtomicUsize::new(0)),
+            interface: None,
+            local_ip: None,
+            tuning,
+        })
+    }
+}
+
+async fn probe_candidates(settings: &PunchSettings, family: Option<bool>) -> Result<Probe> {
+    // Same host/port and TXT-list syntax as upstream STUN. Resolve only when
+    // a relayed peer needs a punch. Cap expansion to bound DNS work.
+    let mut pending: VecDeque<_> = settings.servers.iter().cloned().collect();
+    // Rotate on later attempts: an unavailable prefix must not starve
+    // the remaining providers under the overall probe timeout.
+    let start = settings.cursor.fetch_add(1, Ordering::Relaxed) % pending.len().max(1);
+    pending.rotate_left(start);
+    let mut seen = BTreeSet::new();
+    let mut attempted = BTreeSet::new();
+    for _ in 0..32 {
+        let Some(entry) = pending.pop_front() else {
+            break;
+        };
+        if !seen.insert(entry.clone()) {
+            continue;
+        }
+        if let Some(name) = entry.strip_prefix("txt:") {
+            if let Ok(builder) = hickory_resolver::TokioResolver::builder_tokio() {
+                let resolver = builder.build();
+                if let Ok(Ok(records)) =
+                    timeout(Duration::from_secs(2), resolver.txt_lookup(name)).await
+                {
+                    let entries = records
+                        .iter()
+                        .flat_map(|record| record.txt_data())
+                        .filter_map(|data| std::str::from_utf8(data).ok())
+                        .flat_map(str::split_whitespace)
+                        .take(16)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    for entry in entries.into_iter().rev() {
+                        pending.push_front(entry);
+                    }
+                }
+            }
+            continue;
+        }
+        let resolved = if let Ok(addr) = entry.parse::<SocketAddr>() {
+            vec![addr]
+        } else if let Ok(ip) = entry.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, 3478)]
+        } else {
+            let target = if entry.contains(':') {
+                entry
+            } else {
+                format!("{entry}:3478")
+            };
+            match timeout(Duration::from_secs(2), tokio::net::lookup_host(target)).await {
+                Ok(Ok(addrs)) => addrs.take(4).collect(),
+                _ => Vec::new(),
+            }
+        };
+        for addr in resolved {
+            if valid_endpoint(addr)
+                && family.is_none_or(|v4| addr.is_ipv4() == v4)
+                && settings
+                    .local_ip
+                    .is_none_or(|ip| ip.is_ipv4() == addr.is_ipv4())
+                && attempted.insert(addr)
+            {
+                if let Ok(Ok(probe)) =
+                    timeout(Duration::from_secs(2), probe_at(settings, addr)).await
+                {
+                    return Ok(probe);
+                }
+            }
+        }
+    }
+    Err(anyhow!("no reachable EasyTier TCP STUN server"))
+}
+
 fn valid_endpoint(addr: SocketAddr) -> bool {
     let ip = addr.ip();
     addr.port() != 0
@@ -102,6 +213,7 @@ struct Probe {
     local: SocketAddr,
     mapped: SocketAddr,
     interface: String,
+    server: SocketAddr,
 }
 pub(super) struct PunchGuard {
     _firewall: Firewall,
@@ -156,8 +268,21 @@ pub(super) async fn stun_server(address: SocketAddr) -> Result<()> {
     }
 }
 
-async fn probe(settings: &PunchSettings) -> Result<Probe> {
-    let server = settings.stun_server;
+async fn probe(settings: &PunchSettings, family: Option<bool>) -> Result<Probe> {
+    // Try candidates in order; limit the whole probe so a failed reflector
+    // never interrupts the already working relay path.
+    if let [server] = settings.servers.as_slice()
+        && let Ok(server) = server.parse::<SocketAddr>()
+    {
+        ensure!(
+            valid_endpoint(server) && family.is_none_or(|v4| server.is_ipv4() == v4),
+            "invalid STUN endpoint or address family mismatch"
+        );
+        return probe_at(settings, server).await;
+    }
+    timeout(Duration::from_secs(6), probe_candidates(settings, family)).await?
+}
+async fn probe_at(settings: &PunchSettings, server: SocketAddr) -> Result<Probe> {
     let (interface, local) = route(
         Some(server.ip()),
         settings.interface.as_deref(),
@@ -201,6 +326,7 @@ async fn probe(settings: &PunchSettings) -> Result<Probe> {
             local,
             mapped,
             interface,
+            server,
         })
     })
     .await?
@@ -214,7 +340,7 @@ async fn open(
         valid_endpoint(remote)
             && remote.is_ipv4() == probe.local.is_ipv4()
             && remote != probe.mapped
-            && remote != settings.stun_server,
+            && remote != probe.server,
         "invalid remote qtcp mapping"
     );
     // The remote mapping must route over the same interface and source IP
@@ -256,10 +382,7 @@ impl TcpHolePunchRpc for Service {
             .connector_mapped_addr
             .ok_or_else(|| anyhow!("missing remote mapping"))?
             .into();
-        if !valid_endpoint(remote)
-            || remote == self.settings.stun_server
-            || remote.is_ipv4() != self.settings.stun_server.is_ipv4()
-        {
+        if !valid_endpoint(remote) {
             return Err(anyhow!("invalid qtcp peer mapping").into());
         }
         let permit = self
@@ -267,7 +390,7 @@ impl TcpHolePunchRpc for Service {
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow!("qtcp punch capacity exhausted"))?;
-        let probe = probe(&self.settings).await?;
+        let probe = probe(&self.settings, Some(remote.is_ipv4())).await?;
         let local = probe.mapped;
         self.incoming
             .try_send((probe, remote, permit))
@@ -285,7 +408,7 @@ async fn initiate(
     peer: u32,
     _permit: OwnedSemaphorePermit,
 ) -> Result<()> {
-    let probe = probe(&settings).await?;
+    let probe = probe(&settings, None).await?;
     let stub = manager
         .get_peer_rpc_mgr()
         .rpc_client()
@@ -384,6 +507,32 @@ pub(super) async fn run(manager: Arc<PeerManagerCore>, settings: PunchSettings) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inherited_stun_uses_easytier_config_and_defaults() {
+        use easytier_core::config::toml::TomlConfig;
+        let tuning = Tuning {
+            fec_enabled: false,
+            ..Tuning::default()
+        };
+        let config = TomlConfig::new_from_str(r#"tcp_stun_servers = ["192.0.2.1:3478"]"#).unwrap();
+        assert_eq!(
+            PunchSettings::inherited(&config, tuning).unwrap().servers,
+            ["192.0.2.1:3478"]
+        );
+        let config = TomlConfig::new_from_str(r#"tcp_stun_servers = []"#).unwrap();
+        assert!(PunchSettings::inherited(&config, tuning).is_none());
+        let config = TomlConfig::new_from_str(r#"stun_servers = ["192.0.2.2"]"#).unwrap();
+        assert_eq!(
+            PunchSettings::inherited(&config, tuning).unwrap().servers,
+            ["192.0.2.2"]
+        );
+        let config = TomlConfig::new_from_str("").unwrap();
+        assert_eq!(
+            PunchSettings::inherited(&config, tuning).unwrap().servers[0],
+            easytier_core::connectivity::stun::StunServerConfig::default().tcp_servers[0]
+        );
+    }
+
     #[test]
     fn invalid_endpoint_rejected() {
         for addr in [

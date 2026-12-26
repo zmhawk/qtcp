@@ -21,6 +21,7 @@ stun_codec = "0.4"
 bytes = "1"
 base64 = "0.22"
 h2 = "0.4"
+hickory-resolver = { version = "0.25.2", default-features = false, features = ["tokio", "system-config"] }
 http = "1"
 libc = "0.2"
 log = "0.4"
