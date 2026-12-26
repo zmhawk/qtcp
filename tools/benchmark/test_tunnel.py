@@ -58,7 +58,8 @@ class BenchmarkProfileTests(unittest.TestCase):
 
 class PairTests(unittest.TestCase):
     def test_pair_only_identical_raw_profiles(self):
-        from compare import paired
+        from compare import paired, chart
+        import xml.etree.ElementTree as ET
         x={"schema":SCHEMA,"complete":True,"environment":{"cpu":"test"},
            "settings":{"backend":"direct-qtcp","topology":"one","rtt_ms":300,"link_mtu":1500,
                        "bottleneck_mbps":2000,"payload_mib":2048,"rate_mbps":1000,
@@ -70,7 +71,12 @@ class PairTests(unittest.TestCase):
         y=copy.deepcopy(x)
         y["settings"]["backend"]="tcp-brutal"
         y["runs"][0]["body"]["mbps"]=700
-        self.assertEqual(paired(x,y)[0]["reference_mbps"],700)
+        rows=paired(x,y)
+        self.assertEqual(rows[0]["reference_mbps"],700)
+        rendered=ET.fromstring(chart(rows,x["settings"],"tcp-brutal"))
+        ns={"svg":"http://www.w3.org/2000/svg"}
+        self.assertEqual(len(rendered.findall(".//svg:rect",ns)),5) # background, legend, two bars
+        self.assertIn("700.0",[e.text for e in rendered.findall(".//svg:text",ns)])
         y["settings"]["rate_mbps"]=900
         with self.assertRaises(ValueError):paired(x,y)
         y["settings"]["rate_mbps"]=1000

@@ -2,6 +2,8 @@
 """Compare matching bare-transport trials; never mix tunnel and raw scores."""
 import argparse
 import json
+import math
+from html import escape
 import statistics
 from pathlib import Path
 
@@ -40,9 +42,59 @@ def paired(a,b):
             for case in x["cases"]]
 
 
+def chart(rows,settings,reference):
+    """One bar per protocol and impairment, using the same paired means."""
+    labels={"clean":("无损伤",""),"loss":("10% 丢包",""),
+            "harsh":("10% 丢包","5 ms 抖动 · 1% 乱序")}
+    fixed=reference=="tcp-brutal"
+    title="固定速率：qtcp vs TCP Brutal" if fixed else "自动探速：qtcp Smart Brutal vs Linux BBR"
+    legends=("qtcp","TCP Brutal") if fixed else ("qtcp Smart Brutal","Linux BBR")
+    peak=max(max(r["qtcp_mbps"],r["reference_mbps"]) for r in rows)
+    nominal=settings["rate_mbps"] if fixed else settings["bottleneck_mbps"]
+    unit=250 if fixed else 125
+    scale=math.ceil(max(peak,nominal)/unit)*unit
+    height=160+62*len(rows)
+    out=[f'<svg xmlns="http://www.w3.org/2000/svg" width="930" height="{height}" viewBox="0 0 930 {height}" role="img" aria-labelledby="title desc">',
+         f'<title id="title">{escape(title)}</title>',
+         '<desc id="desc">有效实收吞吐（Mbps），每条柱为相同链路条件下两端协议的测量均值。</desc>',
+         f'<rect x="0.5" y="0.5" width="929" height="{height-1}" rx="12" fill="#ffffff" stroke="#d3dbe6"/>',
+         '<g font-family="system-ui,-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif">']
+    def txt(x,y,word,size=14,color="#243248",weight=400,align="start"):
+        out.append(f'<text x="{x:.2f}" y="{y:.2f}" font-size="{size}" fill="{color}" font-weight="{weight}" text-anchor="{align}">{escape(str(word))}</text>')
+    def rect(x,y,w,h,color):
+        out.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" rx="2" fill="{color}"/>')
+    colors=("#1d64b5","#bb651b")
+    txt(24,35,title,23,weight=700)
+    txt(24,60,f'正向瓶颈 {settings["bottleneck_mbps"]} Mbps · RTT {settings["rtt_ms"]} ms · 每轮 {settings["payload_mib"]/1024:g} GiB',13,"#5c677a")
+    for i,(label,color) in enumerate(zip(legends,colors)):
+        rect(24+210*i,79,15,12,color)
+        txt(47+210*i,90,label,14,weight=600)
+    txt(901,90,"每条柱：实收均值",12,"#5c677a",align="end")
+    for tick in range(0,scale+1,unit):
+        x=200+610*tick/scale
+        out.append(f'<line x1="{x:.2f}" y1="111" x2="{x:.2f}" y2="{height-47}" stroke="#d6dee9"/>')
+        txt(x,height-24,tick,12,"#5c677a",align="middle")
+    for i,row in enumerate(rows):
+        y=116+62*i
+        first,second=labels[row["case"]]
+        txt(24,y+24 if not second else y+16,first,15,weight=600)
+        if second:txt(24,y+35,second,12,"#5c677a")
+        for j,key in enumerate(("qtcp_mbps","reference_mbps")):
+            value=row[key]; width=610*value/scale
+            rect(200,y+25*j,width,21,colors[j])
+            txt(208+width,y+15+25*j,f"{value:.1f}",14,weight=600)
+        if i<len(rows)-1:out.append(f'<line x1="24" x2="906" y1="{y+56}" y2="{y+56}" stroke="#e9edf3"/>')
+    txt(906,height-24,"实收 Mbps",12,"#5c677a",align="end")
+    return "\n".join(out+["</g>","</svg>",""])
+
+
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("qtcp",type=Path)
     p.add_argument("reference",type=Path)
+    p.add_argument("--svg",type=Path,help="write a paired mean throughput chart")
     args=p.parse_args()
-    print(json.dumps(paired(json.loads(args.qtcp.read_text()),json.loads(args.reference.read_text())),indent=2))
+    a,b=json.loads(args.qtcp.read_text()),json.loads(args.reference.read_text())
+    rows=paired(a,b)
+    if args.svg:args.svg.write_text(chart(rows,a["settings"],b["settings"]["backend"]))
+    print(json.dumps(rows,indent=2))

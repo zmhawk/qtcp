@@ -40,6 +40,6 @@ sudo python3 tools/benchmark/tunnel.py --backend linux-bbr --rate auto --bottlen
 配对汇总（拒绝不同环境、链路条件、卸载设置和实验档混用）：
 
 ```bash
-python3 tools/benchmark/compare.py /tmp/qtcp-fixed.json /tmp/brutal-fixed.json
-python3 tools/benchmark/compare.py /tmp/qtcp-auto.json /tmp/bbr-auto.json
+python3 tools/benchmark/compare.py /tmp/qtcp-fixed.json /tmp/brutal-fixed.json --svg /tmp/fixed.svg
+python3 tools/benchmark/compare.py /tmp/qtcp-auto.json /tmp/bbr-auto.json --svg /tmp/auto.svg
 ```
