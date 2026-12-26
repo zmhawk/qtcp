@@ -43,11 +43,11 @@ class BenchmarkProfileTests(unittest.TestCase):
             qtcp=types.SimpleNamespace(backend="et-qtcp")
             easytier_configs(work,qtcp)
             q=[tomllib.loads((work/side/"et.toml").read_text()) for side in ("server","client")]
-            link=[tomllib.loads((work/side/"links.toml").read_text()) for side in ("server","client")]
-            self.assertEqual(link[0]["defaults"],link[1]["defaults"])
-            self.assertEqual(set(link[0]["defaults"]),{"fec_key"})
-            self.assertEqual(q[0]["listeners"],[])
+            self.assertEqual(q[0]["listeners"],["qtcp://192.0.2.2:41000"])
             self.assertEqual(q[1]["listeners"],[])
+            self.assertEqual(q[1]["peer"],[{"uri":"qtcp://192.0.2.2:41000"}])
+            self.assertEqual(q[0]["network_identity"],q[1]["network_identity"])
+            self.assertFalse((work/"server"/"links.toml").exists())
             easytier_configs(work,types.SimpleNamespace(backend="et-bbr"))
             k=[tomllib.loads((work/side/"et.toml").read_text()) for side in ("server","client")]
             self.assertEqual(k[0]["listeners"],["tcp://192.0.2.2:41000"])

@@ -504,9 +504,10 @@ listen = "127.0.0.1:10821"
 
 def easytier_configs(work, args):
     """Same pinned ET instance, TUN, security, and application for both transports."""
-    secret, key = secrets.token_hex(32), secrets.token_hex(32)
+    secret = secrets.token_hex(32)
+    scheme = "qtcp" if args.backend == "et-qtcp" else "tcp"
     for i, side in enumerate(("server", "client"), 1):
-        listen = '["tcp://192.0.2.2:41000"]' if i == 1 and args.backend != "et-qtcp" else "[]"
+        listen = f'["{scheme}://192.0.2.2:41000"]' if i == 1 else "[]"
         text = f'''hostname="{side}"
 ipv4="10.77.0.{i}/24"
 listeners={listen}
@@ -522,17 +523,11 @@ disable_tcp_hole_punching=true
 disable_udp_hole_punching=true
 disable_upnp=true
 '''
-        if i == 2 and args.backend != "et-qtcp":
-            text += '\n[[peer]]\nuri="tcp://192.0.2.2:41000"\n'
-        link = f'[defaults]\nfec_key="{key}"\n'
-        if i == 1:
-            link += '[[listen]]\nlocal_ip="192.0.2.2"\nport=41000\nmax_connections=1\n'
-        else:
-            link += '[[peers]]\npeer="192.0.2.2"\nport=41000\nmax_connections=1\n'
-        for name, value in (("et.toml", text), ("links.toml", link)):
-            path = work / side / name
-            path.write_text(value)
-            path.chmod(0o600)
+        if i == 2:
+            text += f'\n[[peer]]\nuri="{scheme}://192.0.2.2:41000"\n'
+        path = work / side / "et.toml"
+        path.write_text(text)
+        path.chmod(0o600)
 
 
 def et_kernel_state(ns, cc, tx_bytes, rx_bytes):
@@ -733,8 +728,7 @@ def run_case(args, case, seed):
                                       ("tcp_rmem",f"4096 {2*rxb} {2*rxb}"),
                                       ("tcp_congestion_control",et_cc)):
                         cmd("ip","netns","exec",ns,"sysctl","-qw",f"net.ipv4.{key}={value}")
-                tunnels=[spawn(ns,[args.binary,work/side/"et.toml",
-                                     work/side/"links.toml" if args.backend=="et-qtcp" else "--native-only"],
+                tunnels=[spawn(ns,[args.binary,work/side/"et.toml"],
                                side+".log",base_env) for ns,side in zip((R,L),("server","client"))]
                 for _ in range(60):
                     if any(p.poll() is not None for p in tunnels):

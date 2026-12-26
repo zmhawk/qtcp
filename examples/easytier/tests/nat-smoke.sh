@@ -8,7 +8,7 @@ test -z "$(ip netns list)"
 bin=${QTCP_BIN:-/qtcp}
 test -x "$bin"
 mode=${1:-direct}
-case "$mode" in direct|fallback) ;; *) echo 'usage: nat-smoke.sh [direct|fallback]' >&2; exit 2;; esac
+case "$mode" in direct|fallback|mixed) ;; *) echo 'usage: nat-smoke.sh [direct|fallback|mixed]' >&2; exit 2;; esac
 d=$(mktemp -d)
 pa= pb= pr= ps= ph=
 cleanup() {
@@ -55,36 +55,70 @@ lanlink() {
  ip netns exec "$rt" iptables -t nat -A POSTROUTING -o wan0 -s "$subnet.0/24" -j SNAT --to-source "$wanip"
 }
 lanlink A RA 192.168.101 198.51.100.11; lanlink B RB 192.168.102 198.51.100.12
-python3 - "$d" <<'PY'
+python3 - "$d" "$mode" <<'PY'
 import pathlib, secrets, sys
-d=pathlib.Path(sys.argv[1]);secret=secrets.token_hex(32);key=secrets.token_hex(32)
+d=pathlib.Path(sys.argv[1]);mode=sys.argv[2];secret=secrets.token_hex(32)
 for name,num in [('A',1),('B',2),('R',3)]:
- (d/f'{name}.toml').write_text(f'''hostname="{name}"
+ listeners='["qtcp://0.0.0.0:41000", "tcp://198.51.100.1:41001"]' if name=='R' and mode=='mixed' else ('["qtcp://198.51.100.1:41000"]' if name=='R' else '[]')
+ config=f'''hostname="{name}"
 ipv4="10.77.0.{num}/24"
-listeners=[]
+listeners={listeners}
 tcp_stun_servers=["198.51.100.1:3478"]
 [network_identity]
 network_name="qtcp-nat-test"
 network_secret="{secret}"
-[secure_mode]
-enabled=true
-[flags]
-enable_encryption=true
-disable_p2p=true
-disable_tcp_hole_punching=true
-disable_udp_hole_punching=true
-disable_upnp=true
-''')
- link=f'[defaults]\nfec_key="{key}"\n'
- if name=='R':link='stun_listen="198.51.100.1:3478"\n'+link+'[[listen]]\nport=41000\nmax_connections=8\n'
- else:link+='[[peers]]\npeer="198.51.100.1"\nport=41000\n'
- (d/f'{name}-links.toml').write_text(link)
+'''
+ if mode!='mixed':config+='\n[secure_mode]\nenabled=true\n'
+ if name!='R':
+  scheme,port=('tcp',41001) if name=='B' and mode=='mixed' else ('qtcp',41000)
+  config+=f'\n[[peer]]\nuri="{scheme}://198.51.100.1:{port}"\n'
+ (d/f'{name}.toml').write_text(config)
 PY
-ip netns exec R "$bin" "$d/R.toml" "$d/R-links.toml" >"$d/R.log" 2>&1 & pr=$!
-for i in $(seq 1 15); do grep -q "TCP STUN listening" "$d/R.log" && break; sleep 1; done
-grep -q "TCP STUN listening" "$d/R.log"
-ip netns exec A "$bin" "$d/A.toml" "$d/A-links.toml" >"$d/A.log" 2>&1 & pa=$!
-ip netns exec B "$bin" "$d/B.toml" "$d/B-links.toml" >"$d/B.log" 2>&1 & pb=$!
+# Local test-only TCP STUN service. No special qtcp configuration or public STUN.
+ip netns exec R python3 -u - >"$d/stun.log" 2>&1 <<'PY_STUN' &
+import socketserver, struct, ipaddress
+MAGIC=0x2112A442
+class Handler(socketserver.StreamRequestHandler):
+ def handle(self):
+  self.connection.settimeout(30)
+  header=self.rfile.read(20)
+  if len(header)!=20:return
+  typ,n,magic,tid=struct.unpack("!HHI12s",header)
+  if typ!=1 or magic!=MAGIC or n>4096 or n%4:return
+  if len(self.rfile.read(n))!=n:return
+  host,port=self.client_address
+  attr=struct.pack("!HHBBHI",0x0020,8,0,1,port^(MAGIC>>16),int(ipaddress.IPv4Address(host))^MAGIC)
+  self.wfile.write(struct.pack("!HHI12s",0x0101,len(attr),MAGIC,tid)+attr)
+  try:self.rfile.read(1)
+  except (TimeoutError,OSError):pass
+class Server(socketserver.ThreadingTCPServer):
+ daemon_threads=True
+ allow_reuse_address=True
+with Server(("198.51.100.1",3478),Handler) as server:
+ print("TCP STUN listening",flush=True)
+ server.serve_forever()
+PY_STUN
+ps=$!
+for i in $(seq 1 15); do grep -q "TCP STUN listening" "$d/stun.log" && break; sleep 1; done
+grep -q "TCP STUN listening" "$d/stun.log"
+ip netns exec R "$bin" "$d/R.toml" >"$d/R.log" 2>&1 & pr=$!
+for i in $(seq 1 15); do grep -q "qtcp listening" "$d/R.log" && break; sleep 1; done
+grep -q "qtcp listening" "$d/R.log"
+ip netns exec A "$bin" "$d/A.toml" >"$d/A.log" 2>&1 & pa=$!
+ip netns exec B "$bin" "$d/B.toml" >"$d/B.log" 2>&1 & pb=$!
+if [ "$mode" = mixed ]; then
+ for i in $(seq 1 30); do
+  kill -0 "$pa"; kill -0 "$pb"; kill -0 "$pr"
+  grep -q 'qtcp connected authenticated EasyTier peer' "$d/A.log" && ip netns exec R ss -Htn 'sport = :41001' | grep -q ESTAB && break
+  sleep 1
+ done
+ grep -q 'qtcp connected authenticated EasyTier peer' "$d/A.log"
+ ip netns exec R ss -Htn 'sport = :41001' | grep -q ESTAB
+ ip netns exec A ping -c 3 -W 2 10.77.0.2
+ ip netns exec B ping -c 3 -W 2 10.77.0.1
+ echo 'MIXED NATIVE AND QTCP SINGLE CONFIG PASS'
+ exit 0
+fi
 if [ "$mode" = fallback ]; then
  for i in $(seq 1 25); do
   kill -0 "$pa"; kill -0 "$pb"; kill -0 "$pr"

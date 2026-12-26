@@ -2,11 +2,7 @@
 //! overlay. Use the upstream TCP STUN codec and RPC schema, in a separate
 //! versioned RPC domain so native TCP peers never mistake this for kernel TCP.
 use crate::{
-    config::route,
-    firewall::Firewall,
-    node::tunnel_with_punch,
-    qtcp_stream,
-    tuning::{Tuning, TuningSpec},
+    config::route, firewall::Firewall, node::tunnel_with_punch, qtcp_stream, tuning::Tuning,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
@@ -23,7 +19,6 @@ use easytier_proto::{
     },
     rpc_types::{self, controller::BaseController},
 };
-use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, SocketAddr},
@@ -38,7 +33,7 @@ use stun_codec::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpSocket, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
     time::{Instant, timeout},
@@ -49,17 +44,6 @@ const RETRY: Duration = Duration::from_secs(30);
 const SCAN: Duration = Duration::from_secs(3);
 const CONCURRENT: usize = 4;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PunchSpec {
-    // An operator-configured TCP STUN service reachable from the physical network.
-    // There is no unsolicited probing of a third-party service.
-    stun_server: SocketAddr,
-    interface: Option<String>,
-    local_ip: Option<IpAddr>,
-    #[serde(default)]
-    tuning: TuningSpec,
-}
 #[derive(Clone)]
 pub(super) struct PunchSettings {
     servers: Vec<String>,
@@ -67,32 +51,6 @@ pub(super) struct PunchSettings {
     interface: Option<String>,
     local_ip: Option<IpAddr>,
     tuning: Tuning,
-}
-impl PunchSpec {
-    pub(super) fn resolve(self, defaults: Tuning) -> Result<PunchSettings> {
-        ensure!(
-            valid_endpoint(self.stun_server),
-            "invalid TCP STUN endpoint"
-        );
-        ensure!(self.local_ip.is_none_or(|ip| ip.is_ipv4()==self.stun_server.is_ipv4() && !ip.is_unspecified()),"STUN local and remote address families must match");
-        let tuning = self.tuning.resolve(defaults).map_err(|e| anyhow!("{e}"))?;
-        tuning.validate_endpoint().map_err(|e| anyhow!("{e}"))?;
-        ensure!(
-            tuning.experimental_traditional_sack,
-            "qtcp punching uses traditional SACK"
-        );
-        ensure!(
-            !tuning.fec_enabled || tuning.configured_fec(),
-            "configure the shared qtcp FEC key"
-        );
-        Ok(PunchSettings {
-            servers: vec![self.stun_server.to_string()],
-            cursor: Arc::new(AtomicUsize::new(0)),
-            interface: self.interface,
-            local_ip: self.local_ip,
-            tuning,
-        })
-    }
 }
 impl PunchSettings {
     /// Match EasyTier's TCP STUN override rules, including its explicitly
@@ -233,39 +191,6 @@ async fn read_message(stream: &mut TcpStream) -> Result<Message<Attribute>> {
     MessageDecoder::<Attribute>::new()
         .decode_from_bytes(&response)?
         .map_err(|_| anyhow!("invalid STUN packet"))
-}
-
-/// Optional, bounded TCP STUN reflector for a user-owned reachable relay.
-/// Only replies to the connected client with its observed endpoint.
-pub(super) async fn stun_server(address: SocketAddr) -> Result<()> {
-    use stun_codec::rfc5389::attributes::XorMappedAddress;
-    let listener = TcpListener::bind(address).await?;
-    eprintln!("TCP STUN listening on {address}");
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            result=listener.accept(),if tasks.len()<64=>{
-                let (mut stream,peer)=result?;
-                tasks.spawn(async move {
-                    let _=timeout(Duration::from_secs(30),async {
-                        let request=timeout(Duration::from_secs(3),read_message(&mut stream)).await??;
-                        ensure!(request.class()==MessageClass::Request && request.method()==BINDING,
-                            "not a STUN binding request");
-                        let mut response=Message::<Attribute>::new(MessageClass::SuccessResponse,BINDING,request.transaction_id());
-                        response.add_attribute(Attribute::XorMappedAddress(XorMappedAddress::new(peer)));
-                        let wire=MessageEncoder::new().encode_into_bytes(response)?;
-                        stream.write_all(&wire).await?;
-                        // Keep the NAT mapping alive through the simultaneous
-                        // open, but do not reserve a reflector task indefinitely.
-                        let mut byte=[0u8;1];
-                        let _=stream.read(&mut byte).await;
-                        Ok::<_,anyhow::Error>(())
-                    }).await;
-                });
-            }
-            Some(_)=tasks.join_next()=>{}
-        }
-    }
 }
 
 async fn probe(settings: &PunchSettings, family: Option<bool>) -> Result<Probe> {

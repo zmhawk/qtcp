@@ -13,7 +13,7 @@ use crate::{
     config::{Mode, route},
     firewall::Firewall,
     qtcp_stream::{self, Dialer, QStream},
-    tuning::{Tuning, TuningSpec},
+    tuning::{FecKey, Tuning},
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use easytier::instance::factory::create_native_instance;
@@ -24,7 +24,6 @@ use easytier_core::{
     tunnel::{Tunnel, tcp::TcpTunnelUpgrader},
 };
 use easytier_proto::common::TunnelInfo;
-use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc,
@@ -41,40 +40,7 @@ fn bridge<T>(r: std::result::Result<T, BoxError>) -> Result<T> {
     r.map_err(|error| anyhow!("{error}"))
 }
 
-fn default_connections() -> usize {
-    8
-}
-fn yes() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LinkSpec {
-    peer: Option<IpAddr>,
-    port: u16,
-    interface: Option<String>,
-    local_ip: Option<IpAddr>,
-    #[serde(default = "default_connections")]
-    max_connections: usize,
-    #[serde(default = "yes")]
-    manage_firewall: bool,
-    #[serde(default)]
-    tuning: TuningSpec,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LinkConfig {
-    punch: Option<crate::punch::PunchSpec>,
-    stun_listen: Option<SocketAddr>,
-    #[serde(default)]
-    defaults: TuningSpec,
-    #[serde(default)]
-    listen: Vec<LinkSpec>,
-    #[serde(default)]
-    peers: Vec<LinkSpec>,
-}
+const DEFAULT_CONNECTIONS: usize = 8;
 
 struct Endpoint {
     mode: Mode,
@@ -86,126 +52,185 @@ struct Endpoint {
     manage_firewall: bool,
     tuning: Tuning,
 }
-impl LinkConfig {
-    fn load(
-        path: &Path,
-        config: &TomlConfig,
-    ) -> Result<(
-        Vec<Endpoint>,
-        Option<crate::punch::PunchSettings>,
-        Option<SocketAddr>,
-    )> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        Self::parse_with_et(&text, Some(config))
+
+fn qtcp_tuning(config: &TomlConfig) -> Result<Tuning> {
+    let identity = config.get_network_identity();
+    let secret = identity
+        .network_secret
+        .as_deref()
+        .filter(|s| !s.is_empty() && !s.contains("CHANGE_ME"))
+        .context("qtcp requires the EasyTier shared network secret")?;
+    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"qtcp/easytier/fec/v1");
+    let prk = salt.extract(secret.as_bytes());
+    let info = [b"repair-fec:".as_slice(), identity.network_name.as_bytes()];
+    let mut key = [0u8; 32];
+    prk.expand(&info, ring::hkdf::HKDF_SHA256)
+        .map_err(|_| anyhow!("FEC key derivation failed"))?
+        .fill(&mut key)
+        .map_err(|_| anyhow!("FEC key derivation failed"))?;
+    let tuning = Tuning {
+        fec_key: Some(FecKey::from_bytes(key)),
+        ..Tuning::default()
+    };
+    bridge(tuning.validate_endpoint())?;
+    Ok(tuning)
+}
+
+fn qtcp_url(url: &url::Url) -> Result<(String, u16)> {
+    ensure!(
+        url.scheme() == "qtcp"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.path(), "" | "/")
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid qtcp endpoint URL"
+    );
+    let host = url
+        .host_str()
+        .context("qtcp endpoint missing host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = url.port().context("qtcp endpoint missing port")?;
+    ensure!(
+        port != 0 && !(qtcp_stream::FIRST..=qtcp_stream::LAST).contains(&port),
+        "qtcp endpoint port is outside the valid listener range"
+    );
+    Ok((host, port))
+}
+
+fn endpoint(mode: Mode, address: SocketAddr, tuning: Tuning) -> Result<Endpoint> {
+    let (peer, local) = if mode == Mode::Dial {
+        (Some(address.ip()), None)
+    } else {
+        (None, Some(address.ip()))
+    };
+    ensure!(
+        !address.ip().is_multicast() && (mode != Mode::Dial || !address.ip().is_unspecified()),
+        "invalid qtcp endpoint address"
+    );
+    let (interface, local) = bridge(route(peer, None, local))?;
+    ensure!(
+        mode != Mode::Dial || (!local.is_unspecified() && local != address.ip()),
+        "qtcp dial requires a distinct source address"
+    );
+    Ok(Endpoint {
+        mode,
+        interface,
+        local,
+        peer,
+        port: address.port(),
+        max_connections: if mode == Mode::Dial {
+            1
+        } else {
+            DEFAULT_CONNECTIONS
+        },
+        manage_firewall: true,
+        tuning,
+    })
+}
+
+/// Read the original EasyTier configuration and hand only its native URLs to
+/// upstream. QTCP endpoints are managed in-process, from the same TOML.
+async fn extract_qtcp(
+    config: &TomlConfig,
+) -> Result<(Vec<Endpoint>, Option<crate::punch::PunchSettings>)> {
+    let (qtcp_listeners, native_listeners): (Vec<_>, Vec<_>) = config
+        .get_listeners()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|uri| uri.scheme() == "qtcp");
+    let (qtcp_peers, native_peers): (Vec<_>, Vec<_>) = config
+        .get_peers()
+        .into_iter()
+        .partition(|peer| peer.uri.scheme() == "qtcp");
+    if qtcp_listeners.is_empty() && qtcp_peers.is_empty() {
+        // Use the same entry point for native-only comparisons and mixed networks.
+        return Ok((Vec::new(), None));
     }
-    #[cfg(test)]
-    fn parse(
-        text: &str,
-    ) -> Result<(
-        Vec<Endpoint>,
-        Option<crate::punch::PunchSettings>,
-        Option<SocketAddr>,
-    )> {
-        Self::parse_with_et(text, None)
-    }
-    fn parse_with_et(
-        text: &str,
-        config: Option<&TomlConfig>,
-    ) -> Result<(
-        Vec<Endpoint>,
-        Option<crate::punch::PunchSettings>,
-        Option<SocketAddr>,
-    )> {
-        // The parse error may include the FEC key in the source snippet.
-        let spec: Self =
-            toml::from_str(text).map_err(|_| anyhow!("invalid qtcp link configuration"))?;
-        let defaults = bridge(spec.defaults.resolve(Tuning::default()))?;
-        let explicit_punch = spec.punch.map(|p| p.resolve(defaults)).transpose()?;
-        let explicitly_enabled = explicit_punch.is_some();
-        let punch = explicit_punch
-            .or_else(|| config.and_then(|et| crate::punch::PunchSettings::inherited(et, defaults)));
-        let stun = spec.stun_listen;
-        ensure!(
-            stun.is_none_or(|a| a.port() != 0 && !a.ip().is_multicast()),
-            "invalid TCP STUN listener"
-        );
-        let mut endpoints = Vec::new();
-        let mut keys = BTreeSet::new();
-        for (mode, links) in [(Mode::Accept, spec.listen), (Mode::Dial, spec.peers)] {
-            for link in links {
-                ensure!(
-                    link.port != 0
-                        && !(qtcp_stream::FIRST..=qtcp_stream::LAST).contains(&link.port),
-                    "qtcp link port must be nonzero and outside its reserved dial port range"
-                );
-                ensure!(
-                    link.max_connections > 0
-                        && link.max_connections <= tokio::sync::Semaphore::MAX_PERMITS,
-                    "invalid link connection limit"
-                );
-                ensure!(
-                    mode == Mode::Accept || link.peer.is_some(),
-                    "dial link requires peer IP"
-                );
-                ensure!(
-                    link.peer
-                        .is_none_or(|ip| !ip.is_unspecified() && !ip.is_multicast()),
-                    "peer must be a unicast IP address"
-                );
-                let (interface, local) =
-                    bridge(route(link.peer, link.interface.as_deref(), link.local_ip))?;
-                ensure!(
-                    mode == Mode::Accept || !local.is_unspecified(),
-                    "dial route must have a source IP"
-                );
-                ensure!(
-                    link.peer
-                        .is_none_or(|ip| ip.is_ipv4() == local.is_ipv4() && ip != local),
-                    "local and peer must be distinct addresses in the same family"
-                );
-                // A listener owns its local address and port; separate listener
-                // entries with different peer restrictions cannot safely share it.
-                let key = (
-                    mode == Mode::Dial,
-                    local,
-                    if mode == Mode::Dial { link.peer } else { None },
-                    link.port,
-                );
-                ensure!(keys.insert(key), "duplicate qtcp link endpoint");
-                let tuning = bridge(link.tuning.resolve(defaults))?;
-                bridge(tuning.validate_endpoint())?;
-                ensure!(
-                    tuning.experimental_traditional_sack,
-                    "this example uses traditional SACK"
-                );
-                ensure!(
-                    !tuning.fec_enabled || tuning.configured_fec(),
-                    "configure an explicit FEC key shared by the two endpoints"
-                );
-                endpoints.push(Endpoint {
-                    mode,
-                    interface,
-                    local,
-                    peer: link.peer,
-                    port: link.port,
-                    max_connections: link.max_connections,
-                    manage_firewall: link.manage_firewall,
-                    tuning,
-                });
+    let tuning = qtcp_tuning(config)?;
+    let mut flags = config.get_flags();
+    // The transport switch must not alter EasyTier's network identity or
+    // its existing authentication and encryption mode.
+    let punch = if flags.disable_p2p || flags.disable_tcp_hole_punching {
+        None
+    } else {
+        crate::punch::PunchSettings::inherited(config, tuning)
+    };
+    let mut endpoints = Vec::new();
+    let mut keys = BTreeSet::new();
+    for uri in qtcp_listeners {
+        let (host, port) = qtcp_url(&uri)?;
+        let ip: IpAddr = host
+            .parse()
+            .context("qtcp listener must use a local IP address")?;
+        let mut ips = vec![ip];
+        if ip == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) && flags.enable_ipv6 {
+            ips.push(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+        }
+        for ip in ips {
+            let conflict = native_listeners
+                .iter()
+                .any(|uri| uri.scheme() == "tcp" && uri.port() == Some(port));
+            ensure!(
+                !conflict,
+                "qtcp and native TCP cannot share a listener port"
+            );
+            if keys.insert((false, ip, port)) {
+                endpoints.push(endpoint(Mode::Accept, SocketAddr::new(ip, port), tuning)?);
             }
         }
-        ensure!(
-            !endpoints.is_empty()
-                || explicitly_enabled
-                || config.is_some_and(|et| !et.get_peers().is_empty()
-                    || et
-                        .get_listeners()
-                        .is_some_and(|listeners| !listeners.is_empty())),
-            "configure at least one [[listen]], [[peers]], or [punch] link"
-        );
-        Ok((endpoints, punch, stun))
     }
+    for peer in qtcp_peers {
+        // Do not silently downgrade an explicitly configured identity pin.
+        ensure!(
+            peer.peer_public_key.is_none(),
+            "qtcp peer public-key pin is not supported by this upstream adapter"
+        );
+        let (host, port) = qtcp_url(&peer.uri)?;
+        let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            .context("qtcp peer DNS lookup timed out")??
+            .collect()
+        };
+        let mut last_error = None;
+        let mut selected = None;
+        for address in addresses {
+            if !flags.enable_ipv6 && address.is_ipv6() {
+                continue;
+            }
+            match endpoint(Mode::Dial, address, tuning) {
+                Ok(e) => {
+                    selected = Some((address, e));
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let (address, e) = selected.ok_or_else(|| {
+            last_error.unwrap_or_else(|| anyhow!("no routable qtcp peer address"))
+        })?;
+        if keys.insert((true, address.ip(), port)) {
+            endpoints.push(e);
+        }
+    }
+    // Native transport discovery must not open links that were not requested.
+    // Preserve upstream behavior in a mixed network.
+    if native_listeners.is_empty() && native_peers.is_empty() {
+        flags.disable_tcp_hole_punching = true;
+        flags.disable_udp_hole_punching = true;
+        config.set_flags(flags);
+    }
+    config.set_listeners(native_listeners);
+    config.set_peers(native_peers);
+    Ok((endpoints, punch))
 }
 
 /// Preserve the actual per-connection endpoints. EasyTier's own raw TCP
@@ -445,30 +470,6 @@ fn parse_easytier(text: &str) -> Result<TomlConfig> {
         config.get_netns().is_none_or(|name| name.is_empty()),
         "run the whole example inside the intended network namespace; do not set EasyTier netns separately"
     );
-    let identity = config.get_network_identity();
-    ensure!(
-        identity
-            .network_secret
-            .as_deref()
-            .is_some_and(|s| !s.is_empty() && !s.contains("CHANGE_ME")),
-        "set a shared nonempty EasyTier network secret"
-    );
-    ensure!(
-        config
-            .get_secure_mode()
-            .is_some_and(|secure| secure.enabled),
-        "enable EasyTier [secure_mode] for authenticated qtcp peers"
-    );
-    ensure!(
-        config.get_flags().enable_encryption,
-        "do not disable EasyTier encryption"
-    );
-    for peer in config.get_peers() {
-        ensure!(
-            peer.uri.scheme() != "qtcp",
-            "put qtcp peers in the qtcp link TOML, not EasyTier's [[peer]]"
-        );
-    }
     // Upstream otherwise synthesizes its normal default listeners. Native
     // transports may coexist only when explicitly configured by the caller.
     if config.get_listeners().is_none() {
@@ -488,21 +489,11 @@ pub async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    if args.len() != 2 {
-        bail!("usage: qtcp-easytier <easytier.toml> <qtcp-links.toml|--native-only>");
+    if args.len() != 1 {
+        bail!("usage: qtcp-easytier <easytier.toml>");
     }
     let config = load_easytier(Path::new(&args[0]))?;
-    // Native-only leaves the upstream EasyTier transports in charge. Both
-    // modes instantiate exactly the same overlay, authentication and TUN.
-    let (endpoints, punch, stun) = if args[1] == "--native-only" {
-        ensure!(
-            config.get_listeners().is_some_and(|v| !v.is_empty()) || !config.get_peers().is_empty(),
-            "native-only requires explicit EasyTier listeners or peers"
-        );
-        (Vec::new(), None, None)
-    } else {
-        LinkConfig::load(Path::new(&args[1]), &config)?
-    };
+    let (endpoints, punch) = extract_qtcp(&config).await?;
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Resolve and open physical routes before EasyTier installs virtual ones.
@@ -562,9 +553,6 @@ pub async fn run() -> Result<()> {
             }
         }
     }
-    if let Some(stun) = stun {
-        tasks.spawn_on(crate::punch::stun_server(stun), &runtime);
-    }
     if let Some(punch) = punch {
         let manager = manager.clone();
         tasks.spawn_on(crate::punch::run(manager, punch), &runtime);
@@ -590,83 +578,98 @@ pub async fn run() -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn link_defaults_and_override_are_strictly_scoped() {
-        let key = "ab".repeat(32);
-        let config = format!(
-            r#"
-[defaults]
-fec_key="{key}"
-send_mib=32
-receive_mib=64
-[[listen]]
-interface="eth0"
-local_ip="192.0.2.1"
-port=41000
-[[peers]]
-interface="eth0"
-local_ip="192.0.2.1"
-peer="192.0.2.2"
-port=41001
-[peers.tuning]
-rate_mbps=200
-"#
-        );
-        let (links, _, _) = LinkConfig::parse(&config).unwrap();
-        assert_eq!(links.len(), 2);
-        assert!(
-            links
-                .iter()
-                .all(|link| link.tuning.configured_fec()
-                    && link.tuning.experimental_traditional_sack)
-        );
-        assert_eq!(links[0].tuning.fixed_bps, None);
-        assert_eq!(links[1].tuning.fixed_bps, Some(200_000_000));
-        assert_eq!(links[0].tuning.buffers.tx_bytes(), 32 * 1024 * 1024);
-        assert!(LinkConfig::parse(&config.replace("41001", "24000")).is_err());
-        assert!(
-            LinkConfig::parse(&config.replace(r#"peer="192.0.2.2""#, r#"peer="192.0.2.1""#))
-                .is_err()
-        );
-        assert!(LinkConfig::parse(&config.replace(&key, "bad")).is_err());
-    }
-
-    #[test]
-    fn punch_configuration_inherits_tuning_and_validates_stun_endpoint() {
-        let key = "ab".repeat(32);
-        let config = format!(
-            r#"
-[defaults]
-fec_key="{key}"
-[punch]
-stun_server="192.0.2.1:3478"
-"#
-        );
-        let (links, punch, stun) = LinkConfig::parse(&config).unwrap();
-        assert!(links.is_empty() && punch.is_some() && stun.is_none());
-        assert!(LinkConfig::parse(&config.replace("192.0.2.1:3478", "0.0.0.0:3478")).is_err());
-        assert!(LinkConfig::parse(&config.replace("192.0.2.1:3478", "192.0.2.1:0")).is_err());
-    }
-
-    #[test]
-    fn easytier_authentication_and_explicit_listener_defaults() {
-        let valid = r#"
+    const IDENTITY: &str = r#"
 [network_identity]
 network_name="example"
 network_secret="a-test-shared-secret"
-[secure_mode]
-enabled=true
-[flags]
-enable_encryption=true
 "#;
-        let config = parse_easytier(valid).unwrap();
-        assert_eq!(config.get_listeners(), Some(Vec::new()));
-        assert!(parse_easytier(&valid.replace("enabled=true", "enabled=false")).is_err());
-        assert!(parse_easytier(&valid.replace("a-test-shared-secret", "CHANGE_ME")).is_err());
-        assert!(parse_easytier(&valid.replace("a-test-shared-secret", "")).is_err());
+
+    #[test]
+    fn derived_key_is_stable_and_domain_separated() {
+        let config = parse_easytier(IDENTITY).unwrap();
+        let first = qtcp_tuning(&config).unwrap().fec_key;
+        assert!(first.is_some());
+        assert_eq!(
+            first,
+            qtcp_tuning(&parse_easytier(IDENTITY).unwrap())
+                .unwrap()
+                .fec_key
+        );
+        assert_ne!(
+            first,
+            qtcp_tuning(&parse_easytier(&IDENTITY.replace("example", "other")).unwrap())
+                .unwrap()
+                .fec_key
+        );
+        assert_ne!(
+            first,
+            qtcp_tuning(
+                &parse_easytier(&IDENTITY.replace("a-test-shared-secret", "another-secret"))
+                    .unwrap()
+            )
+            .unwrap()
+            .fec_key
+        );
         assert!(
-            parse_easytier(&valid.replace("enable_encryption=true", "enable_encryption=false"))
+            qtcp_tuning(&parse_easytier(&IDENTITY.replace("a-test-shared-secret", "")).unwrap())
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn qtcp_listener_is_removed_from_native_config_and_uses_defaults() {
+        let config = parse_easytier(&format!(
+            r#"listeners=["qtcp://0.0.0.0:41000"]
+{IDENTITY}"#
+        ))
+        .unwrap();
+        let (endpoints, punch) = extract_qtcp(&config).await.unwrap();
+        assert_eq!(endpoints.len(), 2);
+        assert!(endpoints.iter().all(|e| e.mode == Mode::Accept
+            && e.tuning.configured_fec()
+            && e.tuning.fixed_bps.is_none()
+            && e.tuning.native_gso));
+        assert!(punch.is_some());
+        assert!(config.get_listeners().unwrap().is_empty());
+        assert!(config.get_flags().disable_tcp_hole_punching);
+        assert!(config.get_secure_mode().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_transport_and_mixed_config_preserve_native_settings() {
+        let config = parse_easytier(&format!(
+            r#"listeners=["qtcp://[::]:41000", "tcp://0.0.0.0:41001"]
+{IDENTITY}"#
+        ))
+        .unwrap();
+        let (endpoints, _) = extract_qtcp(&config).await.unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(config.get_listeners().unwrap()[0].scheme(), "tcp");
+        assert!(!config.get_flags().disable_tcp_hole_punching);
+        assert!(config.get_secure_mode().is_none());
+        let native = parse_easytier(&format!(
+            r#"listeners=["tcp://0.0.0.0:41001"]
+{IDENTITY}"#
+        ))
+        .unwrap();
+        assert!(extract_qtcp(&native).await.unwrap().0.is_empty());
+        assert!(native.get_secure_mode().is_none());
+    }
+
+    #[test]
+    fn invalid_endpoint_urls_fail_closed() {
+        for uri in [
+            "qtcp://192.0.2.1",
+            "qtcp://192.0.2.1:24000",
+            "qtcp://192.0.2.1:0",
+            "qtcp://user:password@192.0.2.1:41000",
+            "qtcp://192.0.2.1:41000/?x=1",
+        ] {
+            assert!(qtcp_url(&url::Url::parse(uri).unwrap()).is_err(), "{uri}");
+        }
+        assert_eq!(
+            qtcp_url(&url::Url::parse("qtcp://[2001:db8::1]:41000").unwrap()).unwrap(),
+            ("2001:db8::1".into(), 41000)
         );
     }
 }

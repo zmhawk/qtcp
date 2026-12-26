@@ -15,6 +15,7 @@ impl core::fmt::Debug for FecKey {
     }
 }
 impl FecKey {
+    pub(super) fn from_bytes(bytes: [u8; 32]) -> Self { Self(bytes) }
     fn parse(hex: &str) -> Result<Self, &'static str> {
         if hex.len() != 64 || !hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
             return Err("fec_key must contain exactly 64 hexadecimal digits");
