@@ -57,6 +57,11 @@ def paired(a,b):
     for key in aa:
         duration=x.get("measurement")=="duration"
         if a["schema"]==3:
+            for run in (aa[key],bb[key]):
+                links=run.get("netdev_stats",{})
+                if not links or any(stats[direction]["dropped"] or stats[direction]["errors"]
+                                    for stats in links.values() for direction in ("rx","tx")):
+                    raise ValueError(f"unexpected test device loss or missing counters in {key}")
             if not aa[key].get("matched_buffers_verified") or not bb[key].get("matched_buffers_verified"):
                 raise ValueError(f"actual buffers not verified in {key}")
             if bb[key].get("comparison_memory_pressure",True):
