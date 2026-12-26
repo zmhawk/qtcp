@@ -74,6 +74,21 @@ class PairTests(unittest.TestCase):
         new["benchmark_harness_sha256"]="changed-script"
         self.assertFalse(compatible_reference_provenance(old,new))
 
+    def test_audited_historical_reference_bound_to_exact_record(self):
+        import json
+        from compare import compatible_reference_provenance, paired
+        base=Path(__file__).resolve().parents[2]/"docs"/"benchmarks"
+        new=json.loads((base/"fec-send-cohort"/"fixed.json").read_text())
+        old=json.loads((base/"2026-12-26-tcp-brutal-fixed.json").read_text())
+        self.assertTrue(compatible_reference_provenance(new,old))
+        self.assertEqual(len(paired(new,old)),3)
+        changed=copy.deepcopy(old)
+        changed["runs"][0]["body"]["mbps"]+=1
+        self.assertFalse(compatible_reference_provenance(new,changed))
+        changed=copy.deepcopy(new)
+        changed["benchmark_harness_sha256"]="unknown"
+        self.assertFalse(compatible_reference_provenance(changed,old))
+
     def test_pair_only_identical_raw_profiles(self):
         from compare import paired, chart
         import xml.etree.ElementTree as ET

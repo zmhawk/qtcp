@@ -711,7 +711,7 @@ def run_case(args, case, seed):
             if args.backend=="tunnel" and "authenticated qtcp client [benchmark]" not in logs[0]:
                 raise RuntimeError("mutual-authentication not observed")
             counts = [max_stat(log,"native_gso_trains") for log in logs]
-            if args.backend in ("tunnel","direct-qtcp") and args.topology == "three-veth" and counts[0] == 0:
+            if args.backend in ("tunnel","direct-qtcp") and counts[0] == 0:
                 raise RuntimeError("default Native GSO did not transmit any aggregate")
             # The default profile inherits runtime defaults, including future GSO changes.
             # Actual counters are recorded; never force a default feature off.
@@ -747,6 +747,16 @@ def run_case(args, case, seed):
                           native_gso_trains={"tx":counts[0],"rx":counts[1]},
                           packet_socket_drops={"tx":rx_drops(logs[0]),"rx":rx_drops(logs[1])},
                           netdev_offloads=offloads,netdev_stats=links)
+            wire=result["forward_impairment"]
+            offered=wire["packets"]+wire["drops"]
+            result["observed_forward_drop_percent"]=100*wire["drops"]/max(1,offered)
+            result["observed_forward_mean_packet_bytes"]=wire["bytes"]/max(1,wire["packets"])
+            if args.topology=="two-veth" and offered>=10000:
+                tolerance=max(0.35,100*5*math.sqrt((loss/100)*(1-loss/100)/offered))
+                if abs(result["observed_forward_drop_percent"]-loss)>tolerance:
+                    raise RuntimeError("observed wire loss does not match configured packet loss")
+                if result["observed_forward_mean_packet_bytes"]>1500:
+                    raise RuntimeError("impairment appears to operate on aggregated packets")
             return result
         except BaseException:
             for name in ("result","server","client","backend"):
@@ -822,8 +832,8 @@ def parser():
     p.add_argument("--seeds",nargs="+",type=int,default=[9271,9272])
     p.add_argument("--protocol",choices=("h2","tcp"),default="h2")
     p.add_argument("--native-gso",action="store_true",help="explicit experimental profile, not production defaults")
-    p.add_argument("--topology",choices=("two-veth","three-veth"),default="three-veth",
-                   help="standard wire-packet impairment after segmentation; legacy two-veth requires routed diagnostic")
+    p.add_argument("--topology",choices=("two-veth","three-veth"),default="two-veth",
+                   help="wire-packet impairment after software segmentation; three-veth diagnostic")
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--keep-logs",type=lambda v:str(Path(v).resolve()))
     p.add_argument("--reference",type=lambda v:str(Path(v).resolve()))
@@ -863,8 +873,6 @@ def main():
         available = Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split()
         if cc not in available:
             raise RuntimeError(f"{cc} is not loaded; this benchmark never loads host kernel modules")
-    if args.backend in ("tunnel","direct-qtcp") and args.topology == "two-veth":
-        raise ValueError("production Native GSO requires separate wire-packet impairment hop")
     if args.native_gso and args.topology!="three-veth":
         raise ValueError("Native GSO experiment requires --topology three-veth")
     if args.backend not in ("tunnel","direct-qtcp") and args.native_gso:

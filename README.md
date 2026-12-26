@@ -29,7 +29,19 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 [统一性能基准与回归入口](tools/benchmark/README.md)直接使用隧道及裸协议的生产默认调优。Linux Native GSO 自动选择，无需额外开启；测试链路在分段后施加逐包损伤。
 
-固定速率与 TCP Brutal 均按 1,000 Mbps 有效实收目标配置，自动探速与 Linux BBR 在 1,000 Mbps 瓶颈下测量。相同缓冲区、链路条件和测量窗口才计入对照。当前三 veth 拓扑的公平对照尚待验收。
+### 裸协议固定速率：qtcp 与 TCP Brutal
+
+双方有效实收目标均为 1,000 Mbps。2 Gbps 正向瓶颈，300 ms RTT，MTU 1500；2 vCPU i3-8100，同样的发送 128 MiB / 接收 256 MiB 名义缓冲区。每个条件两轮，10 秒预热 + 30 秒测量，全部数据逐字节校验。
+
+![固定速率实收吞吐对照](docs/benchmarks/fec-send-cohort/fixed-rate-goodput.svg)
+
+| 链路条件 | qtcp (Mbps) | TCP Brutal (Mbps) |
+| --- | ---: | ---: |
+| 无损伤 | 994.9 | 985.4 |
+| 10% 丢包 | 969.1 | 801.6 |
+| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 758.9 | 379.3 |
+
+[测试配置与逐轮数据](docs/benchmarks/fec-send-cohort/README.md)。自动探速对照将在同一 EasyTier 组网实例中使用 qtcp 与 Linux TCP BBR，暂不列出裸协议的自动探速成绩。
 
 ## 使用
 

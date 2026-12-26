@@ -1,0 +1,1068 @@
+{
+  "schema": 3,
+  "source_commit": "29727aec56194b11e14f46cb68a190a034178b48",
+  "binary_sha256": "8e3d6dceb5f751052003aee6e85a4bb1eb6e58218319813d0ada69e52c6b8f17",
+  "benchmark_harness_sha256": "24683e5e84e88d67875326180705a23dfc0a28e082f6905e20e84a5f33ee7d0a",
+  "environment": {
+    "kernel": "7.3.10-070310-generic",
+    "architecture": "x86_64",
+    "cpu": "Intel(R) Core(TM) i3-8100 CPU @ 3.60GHz",
+    "logical_cpus": 2,
+    "ram_kib": 1938312,
+    "host_tcp_mem_pages": [
+      65536,
+      131072,
+      196608
+    ]
+  },
+  "settings": {
+    "topology": "2-veth / sender netem / per-packet (GRO cap 64)",
+    "rtt_ms": 300,
+    "link_mtu": 1500,
+    "bottleneck_mbps": 1000,
+    "payload_mib": null,
+    "rate_mbps": "auto",
+    "backend": "direct-qtcp",
+    "protocol": "bare",
+    "tls": "none",
+    "storage": "production defaults",
+    "tuning": "production defaults",
+    "profile": "direct-transport",
+    "native_gso": false,
+    "native_gso_policy": "auto",
+    "diagnostics": "QTCP_TX_STATS=1",
+    "cases": [
+      "clean",
+      "loss",
+      "harsh"
+    ],
+    "seeds": [
+      9271,
+      9272
+    ],
+    "measurement": "duration",
+    "warmup_seconds": 10,
+    "measure_seconds": 30,
+    "matched_buffers": {
+      "tx_bytes": 134217728,
+      "rx_bytes": 268435456,
+      "linux_accounting_factor": 2
+    }
+  },
+  "complete": true,
+  "runs": [
+    {
+      "verified_bytes": 4782489600,
+      "verification": "exact",
+      "full": {
+        "seconds": 42.021450859,
+        "bytes": 4782489600,
+        "mbps": 910.4853834861257,
+        "tx_cpu_pct_one_core": 54.49597653550642,
+        "tx_cpu_seconds_per_gib": 5.141399109284001,
+        "rx_cpu_pct_one_core": 57.208876677448664,
+        "rx_cpu_seconds_per_gib": 5.397346488523467,
+        "tx_user_seconds_per_gib": 1.728767386091127,
+        "tx_system_seconds_per_gib": 3.4126317231928742,
+        "rx_user_seconds_per_gib": 2.222700924974306,
+        "rx_system_seconds_per_gib": 3.1746455635491606,
+        "whole_vm_cpu_seconds_per_gib": 11.683773347036656
+      },
+      "body": {
+        "seconds": 29.999872819,
+        "bytes": 3605245296,
+        "mbps": 961.402821339074,
+        "tx_cpu_pct_one_core": 58.033579358955215,
+        "tx_cpu_seconds_per_gib": 5.185179820241558,
+        "rx_cpu_pct_one_core": 58.96691664904753,
+        "rx_cpu_seconds_per_gib": 5.268571569217297,
+        "tx_user_seconds_per_gib": 1.7482484517414099,
+        "tx_system_seconds_per_gib": 3.4369313685001477,
+        "rx_user_seconds_per_gib": 2.2039247943588474,
+        "rx_system_seconds_per_gib": 3.0646467748584505,
+        "whole_vm_cpu_seconds_per_gib": 11.448495823669468
+      },
+      "measurement_window_complete": true,
+      "duration": {
+        "warmup_seconds": 10,
+        "measure_seconds": 30,
+        "actual_measure_seconds": 29.999872819,
+        "first_payload_seconds": 0.903106637,
+        "warmup_bytes": 1042969776,
+        "measured_bytes": 3605245296,
+        "drain_bytes": 134274528,
+        "actual_total_seconds": 42.021450859
+      },
+      "p999_delivery_gap_ms": 6.584382,
+      "max_delivery_gap_ms": 21.464798000000002,
+      "delivery_gaps_ge_300ms": 0,
+      "tx_peak_rss_kib": 166100,
+      "rx_peak_rss_kib": 270964,
+      "qtcp_buffers": {
+        "tx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        },
+        "rx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        }
+      },
+      "matched_buffers_verified": true,
+      "case": "clean",
+      "seed": 9271,
+      "loss_percent": 0,
+      "jitter_ms": 0,
+      "reorder_percent": 0,
+      "forward_shaper": {
+        "bytes": 4972468303,
+        "packets": 3516907,
+        "drops": 0
+      },
+      "forward_impairment": {
+        "bytes": 4972468303,
+        "packets": 3516907,
+        "drops": 0
+      },
+      "native_gso_trains": {
+        "tx": 390357,
+        "rx": 0
+      },
+      "packet_socket_drops": {
+        "tx": 0,
+        "rx": 0
+      },
+      "netdev_offloads": {
+        "sender": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "receiver": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "shaper": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "impairment": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        }
+      },
+      "netdev_stats": {
+        "sender": {
+          "rx": {
+            "bytes": 9048443,
+            "packets": 194895,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4923231695,
+            "packets": 3516908,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router2_ingress": {
+          "rx": {
+            "bytes": 4923231695,
+            "packets": 3516908,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 9048443,
+            "packets": 194895,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "impairment": {
+          "rx": {
+            "bytes": 9048457,
+            "packets": 194895,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4923231695,
+            "packets": 3516908,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "receiver": {
+          "rx": {
+            "bytes": 4923231695,
+            "packets": 3516908,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 9048457,
+            "packets": 194895,
+            "errors": 0,
+            "dropped": 0
+          }
+        }
+      }
+    },
+    {
+      "verified_bytes": 4788387840,
+      "verification": "exact",
+      "full": {
+        "seconds": 42.018972766,
+        "bytes": 4788387840,
+        "mbps": 911.6620468884121,
+        "tx_cpu_pct_one_core": 54.9751659295478,
+        "tx_cpu_seconds_per_gib": 5.179913775405461,
+        "rx_cpu_pct_one_core": 56.26029967855022,
+        "rx_cpu_seconds_per_gib": 5.301002668856498,
+        "tx_user_seconds_per_gib": 1.8006366933552314,
+        "tx_system_seconds_per_gib": 3.379277082050229,
+        "rx_user_seconds_per_gib": 2.22669020734962,
+        "rx_system_seconds_per_gib": 3.0743124615068775,
+        "whole_vm_cpu_seconds_per_gib": 11.427203722712653
+      },
+      "body": {
+        "seconds": 30.000009366,
+        "bytes": 3607002048,
+        "mbps": 961.8669125051499,
+        "tx_cpu_pct_one_core": 59.499981424105805,
+        "tx_cpu_seconds_per_gib": 5.313634786824496,
+        "rx_cpu_pct_one_core": 57.4999820485056,
+        "rx_cpu_seconds_per_gib": 5.135025214158126,
+        "tx_user_seconds_per_gib": 1.8158639887747574,
+        "tx_system_seconds_per_gib": 3.497770798049738,
+        "rx_user_seconds_per_gib": 2.161175829263072,
+        "rx_system_seconds_per_gib": 2.973849384895054,
+        "whole_vm_cpu_seconds_per_gib": 11.579853961202963
+      },
+      "measurement_window_complete": true,
+      "duration": {
+        "warmup_seconds": 10,
+        "measure_seconds": 30,
+        "actual_measure_seconds": 30.000009366,
+        "first_payload_seconds": 0.902402856,
+        "warmup_bytes": 1047199744,
+        "measured_bytes": 3607002048,
+        "drain_bytes": 134186048,
+        "actual_total_seconds": 42.018972766
+      },
+      "p999_delivery_gap_ms": 4.880452,
+      "max_delivery_gap_ms": 11.501539999999999,
+      "delivery_gaps_ge_300ms": 0,
+      "tx_peak_rss_kib": 164724,
+      "rx_peak_rss_kib": 270732,
+      "qtcp_buffers": {
+        "tx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        },
+        "rx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        }
+      },
+      "matched_buffers_verified": true,
+      "case": "clean",
+      "seed": 9272,
+      "loss_percent": 0,
+      "jitter_ms": 0,
+      "reorder_percent": 0,
+      "forward_shaper": {
+        "bytes": 4978606117,
+        "packets": 3521344,
+        "drops": 0
+      },
+      "forward_impairment": {
+        "bytes": 4978606033,
+        "packets": 3521342,
+        "drops": 0
+      },
+      "native_gso_trains": {
+        "tx": 387479,
+        "rx": 0
+      },
+      "packet_socket_drops": {
+        "tx": 0,
+        "rx": 0
+      },
+      "netdev_offloads": {
+        "sender": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "receiver": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "shaper": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "impairment": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        }
+      },
+      "netdev_stats": {
+        "sender": {
+          "rx": {
+            "bytes": 9209111,
+            "packets": 198024,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4929307391,
+            "packets": 3521345,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router2_ingress": {
+          "rx": {
+            "bytes": 4929307391,
+            "packets": 3521345,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 9209111,
+            "packets": 198024,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "impairment": {
+          "rx": {
+            "bytes": 9209069,
+            "packets": 198022,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4929307335,
+            "packets": 3521343,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "receiver": {
+          "rx": {
+            "bytes": 4929307335,
+            "packets": 3521343,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 9209069,
+            "packets": 198022,
+            "errors": 0,
+            "dropped": 0
+          }
+        }
+      }
+    },
+    {
+      "verified_bytes": 3866886144,
+      "verification": "exact",
+      "full": {
+        "seconds": 41.916524725,
+        "bytes": 3866886144,
+        "mbps": 738.0165544485034,
+        "tx_cpu_pct_one_core": 66.41771993897092,
+        "tx_cpu_seconds_per_gib": 7.730502338824486,
+        "rx_cpu_pct_one_core": 67.39585446393421,
+        "rx_cpu_seconds_per_gib": 7.844349535624703,
+        "tx_user_seconds_per_gib": 3.0238926174496648,
+        "tx_system_seconds_per_gib": 4.7066097213748215,
+        "rx_user_seconds_per_gib": 4.176248389939665,
+        "rx_system_seconds_per_gib": 3.6681011456850383,
+        "whole_vm_cpu_seconds_per_gib": 15.952491356518204
+      },
+      "body": {
+        "seconds": 29.99959345,
+        "bytes": 2929063552,
+        "mbps": 781.0941989948867,
+        "tx_cpu_pct_one_core": 69.33427292828864,
+        "tx_cpu_seconds_per_gib": 7.624904527575099,
+        "rx_cpu_pct_one_core": 70.40095405026229,
+        "rx_cpu_seconds_per_gib": 7.742210751076254,
+        "tx_user_seconds_per_gib": 3.0096377967015178,
+        "tx_system_seconds_per_gib": 4.615266730873581,
+        "rx_user_seconds_per_gib": 4.160705114806604,
+        "rx_system_seconds_per_gib": 3.58150563626965,
+        "whole_vm_cpu_seconds_per_gib": 15.737363046576874
+      },
+      "measurement_window_complete": true,
+      "duration": {
+        "warmup_seconds": 10,
+        "measure_seconds": 30,
+        "actual_measure_seconds": 29.99959345,
+        "first_payload_seconds": 0.906126855,
+        "warmup_bytes": 803300944,
+        "measured_bytes": 2929063552,
+        "drain_bytes": 134521648,
+        "actual_total_seconds": 41.916524725
+      },
+      "p999_delivery_gap_ms": 94.682941,
+      "max_delivery_gap_ms": 815.163373,
+      "delivery_gaps_ge_300ms": 10,
+      "tx_peak_rss_kib": 166024,
+      "rx_peak_rss_kib": 277524,
+      "qtcp_buffers": {
+        "tx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        },
+        "rx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        }
+      },
+      "matched_buffers_verified": true,
+      "case": "loss",
+      "seed": 9271,
+      "loss_percent": 10,
+      "jitter_ms": 0,
+      "reorder_percent": 0,
+      "forward_shaper": {
+        "bytes": 4774451591,
+        "packets": 3514736,
+        "drops": 0
+      },
+      "forward_impairment": {
+        "bytes": 4296689695,
+        "packets": 3163018,
+        "drops": 351717
+      },
+      "native_gso_trains": {
+        "tx": 174675,
+        "rx": 0
+      },
+      "packet_socket_drops": {
+        "tx": 0,
+        "rx": 0
+      },
+      "netdev_offloads": {
+        "sender": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "receiver": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "shaper": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "impairment": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        }
+      },
+      "netdev_stats": {
+        "sender": {
+          "rx": {
+            "bytes": 26019943,
+            "packets": 468970,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4725245377,
+            "packets": 3514737,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router2_ingress": {
+          "rx": {
+            "bytes": 4725245377,
+            "packets": 3514737,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 26019943,
+            "packets": 468970,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "impairment": {
+          "rx": {
+            "bytes": 26019929,
+            "packets": 468969,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4252407533,
+            "packets": 3163019,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "receiver": {
+          "rx": {
+            "bytes": 4252407533,
+            "packets": 3163019,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 26019929,
+            "packets": 468969,
+            "errors": 0,
+            "dropped": 0
+          }
+        }
+      }
+    },
+    {
+      "verified_bytes": 3848732672,
+      "verification": "exact",
+      "full": {
+        "seconds": 44.376006908,
+        "bytes": 3848732672,
+        "mbps": 693.8402871586285,
+        "tx_cpu_pct_one_core": 63.0971598189296,
+        "tx_cpu_seconds_per_gib": 7.811602840260868,
+        "rx_cpu_pct_one_core": 62.5337923205463,
+        "rx_cpu_seconds_per_gib": 7.741856386329967,
+        "tx_user_seconds_per_gib": 3.146960001362235,
+        "tx_system_seconds_per_gib": 4.664642838898632,
+        "rx_user_seconds_per_gib": 4.128990072709316,
+        "rx_system_seconds_per_gib": 3.612866313620651,
+        "whole_vm_cpu_seconds_per_gib": 16.18954688644065
+      },
+      "body": {
+        "seconds": 29.99984985,
+        "bytes": 2969507136,
+        "mbps": 791.8725329220272,
+        "tx_cpu_pct_one_core": 70.10035085225601,
+        "tx_cpu_seconds_per_gib": 7.604221685466932,
+        "rx_cpu_pct_one_core": 70.70035385527105,
+        "rx_cpu_seconds_per_gib": 7.669307748395322,
+        "tx_user_seconds_per_gib": 3.0481972804796116,
+        "tx_system_seconds_per_gib": 4.55602440498732,
+        "rx_user_seconds_per_gib": 4.078726610179124,
+        "rx_system_seconds_per_gib": 3.590581138216197,
+        "whole_vm_cpu_seconds_per_gib": 15.584496178964562
+      },
+      "measurement_window_complete": true,
+      "duration": {
+        "warmup_seconds": 10,
+        "measure_seconds": 30,
+        "actual_measure_seconds": 29.99984985,
+        "first_payload_seconds": 3.345150556,
+        "warmup_bytes": 745634320,
+        "measured_bytes": 2969507136,
+        "drain_bytes": 133591216,
+        "actual_total_seconds": 44.376006908
+      },
+      "p999_delivery_gap_ms": 118.309065,
+      "max_delivery_gap_ms": 515.248828,
+      "delivery_gaps_ge_300ms": 9,
+      "tx_peak_rss_kib": 166788,
+      "rx_peak_rss_kib": 277460,
+      "qtcp_buffers": {
+        "tx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        },
+        "rx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        }
+      },
+      "matched_buffers_verified": true,
+      "case": "loss",
+      "seed": 9272,
+      "loss_percent": 10,
+      "jitter_ms": 0,
+      "reorder_percent": 0,
+      "forward_shaper": {
+        "bytes": 4775460397,
+        "packets": 3519487,
+        "drops": 0
+      },
+      "forward_impairment": {
+        "bytes": 4297916086,
+        "packets": 3167598,
+        "drops": 351891
+      },
+      "native_gso_trains": {
+        "tx": 170761,
+        "rx": 0
+      },
+      "packet_socket_drops": {
+        "tx": 0,
+        "rx": 0
+      },
+      "netdev_offloads": {
+        "sender": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "receiver": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "shaper": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "impairment": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        }
+      },
+      "netdev_stats": {
+        "sender": {
+          "rx": {
+            "bytes": 25332995,
+            "packets": 456237,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4726187669,
+            "packets": 3519488,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router2_ingress": {
+          "rx": {
+            "bytes": 4726187669,
+            "packets": 3519488,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 25332995,
+            "packets": 456237,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "impairment": {
+          "rx": {
+            "bytes": 25333065,
+            "packets": 456239,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 4253569804,
+            "packets": 3167599,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "receiver": {
+          "rx": {
+            "bytes": 4253569804,
+            "packets": 3167599,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 25333065,
+            "packets": 456239,
+            "errors": 0,
+            "dropped": 0
+          }
+        }
+      }
+    },
+    {
+      "verified_bytes": 3031826432,
+      "verification": "exact",
+      "full": {
+        "seconds": 43.428392934,
+        "bytes": 3031826432,
+        "mbps": 558.4966381984426,
+        "tx_cpu_pct_one_core": 71.15160822773262,
+        "tx_cpu_seconds_per_gib": 10.943443863213869,
+        "rx_cpu_pct_one_core": 67.92791076757646,
+        "rx_cpu_seconds_per_gib": 10.447624400155636,
+        "tx_user_seconds_per_gib": 4.104676840603519,
+        "tx_system_seconds_per_gib": 6.838767022610349,
+        "rx_user_seconds_per_gib": 4.763408412952315,
+        "rx_system_seconds_per_gib": 5.68421598720332,
+        "whole_vm_cpu_seconds_per_gib": 22.23041978297523
+      },
+      "body": {
+        "seconds": 30.000132781,
+        "bytes": 2268018416,
+        "mbps": 604.8022340584853,
+        "tx_cpu_pct_one_core": 75.6996649507596,
+        "tx_cpu_seconds_per_gib": 10.751533872483336,
+        "rx_cpu_pct_one_core": 72.46634592820403,
+        "rx_cpu_seconds_per_gib": 10.292309396203773,
+        "tx_user_seconds_per_gib": 4.080943284051358,
+        "tx_system_seconds_per_gib": 6.670590588431977,
+        "rx_user_seconds_per_gib": 4.710601586579004,
+        "rx_system_seconds_per_gib": 5.581707809624769,
+        "whole_vm_cpu_seconds_per_gib": 21.787124122046812
+      },
+      "measurement_window_complete": true,
+      "duration": {
+        "warmup_seconds": 10,
+        "measure_seconds": 30,
+        "actual_measure_seconds": 30.000132781,
+        "first_payload_seconds": 1.901106887,
+        "warmup_bytes": 629527712,
+        "measured_bytes": 2268018416,
+        "drain_bytes": 134280304,
+        "actual_total_seconds": 43.428392934
+      },
+      "p999_delivery_gap_ms": 187.51432100000002,
+      "max_delivery_gap_ms": 964.510675,
+      "delivery_gaps_ge_300ms": 26,
+      "tx_peak_rss_kib": 165092,
+      "rx_peak_rss_kib": 276584,
+      "qtcp_buffers": {
+        "tx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        },
+        "rx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        }
+      },
+      "matched_buffers_verified": true,
+      "case": "harsh",
+      "seed": 9271,
+      "loss_percent": 10,
+      "jitter_ms": 5,
+      "reorder_percent": 1,
+      "forward_shaper": {
+        "bytes": 3778564017,
+        "packets": 2781729,
+        "drops": 0
+      },
+      "forward_impairment": {
+        "bytes": 3400323665,
+        "packets": 2503152,
+        "drops": 278576
+      },
+      "native_gso_trains": {
+        "tx": 98899,
+        "rx": 0
+      },
+      "packet_socket_drops": {
+        "tx": 0,
+        "rx": 0
+      },
+      "netdev_offloads": {
+        "sender": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "receiver": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "shaper": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "impairment": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        }
+      },
+      "netdev_stats": {
+        "sender": {
+          "rx": {
+            "bytes": 59512255,
+            "packets": 949935,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 3739619901,
+            "packets": 2781730,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router2_ingress": {
+          "rx": {
+            "bytes": 3739619901,
+            "packets": 2781730,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 59512255,
+            "packets": 949935,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "impairment": {
+          "rx": {
+            "bytes": 59512241,
+            "packets": 949934,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 3365279627,
+            "packets": 2503153,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "receiver": {
+          "rx": {
+            "bytes": 3365279627,
+            "packets": 2503153,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 59512241,
+            "packets": 949934,
+            "errors": 0,
+            "dropped": 0
+          }
+        }
+      }
+    },
+    {
+      "verified_bytes": 2950430720,
+      "verification": "exact",
+      "full": {
+        "seconds": 42.144582879,
+        "bytes": 2950430720,
+        "mbps": 560.0588295716941,
+        "tx_cpu_pct_one_core": 72.25127862203323,
+        "tx_cpu_seconds_per_gib": 11.081581519324745,
+        "rx_cpu_pct_one_core": 69.47512111832948,
+        "rx_cpu_seconds_per_gib": 10.655786761439362,
+        "tx_user_seconds_per_gib": 4.217915593069747,
+        "tx_system_seconds_per_gib": 6.863665926254998,
+        "rx_user_seconds_per_gib": 4.82931319413594,
+        "rx_system_seconds_per_gib": 5.826473567303422,
+        "whole_vm_cpu_seconds_per_gib": 22.756364282541092
+      },
+      "body": {
+        "seconds": 29.99820172,
+        "bytes": 2243671408,
+        "mbps": 598.3482420558908,
+        "tx_cpu_pct_one_core": 77.57131649823441,
+        "tx_cpu_seconds_per_gib": 11.136199425366122,
+        "rx_cpu_pct_one_core": 72.50434610385038,
+        "rx_cpu_seconds_per_gib": 10.408781156068464,
+        "tx_user_seconds_per_gib": 4.144369876393237,
+        "tx_system_seconds_per_gib": 6.991829548972886,
+        "rx_user_seconds_per_gib": 4.795217801554299,
+        "rx_system_seconds_per_gib": 5.613563354514166,
+        "whole_vm_cpu_seconds_per_gib": 22.861033371282325
+      },
+      "measurement_window_complete": true,
+      "duration": {
+        "warmup_seconds": 10,
+        "measure_seconds": 30,
+        "actual_measure_seconds": 29.99820172,
+        "first_payload_seconds": 0.899646374,
+        "warmup_bytes": 572508352,
+        "measured_bytes": 2243671408,
+        "drain_bytes": 134250960,
+        "actual_total_seconds": 42.144582879
+      },
+      "p999_delivery_gap_ms": 191.50083800000002,
+      "max_delivery_gap_ms": 1033.001003,
+      "delivery_gaps_ge_300ms": 28,
+      "tx_peak_rss_kib": 165204,
+      "rx_peak_rss_kib": 277852,
+      "qtcp_buffers": {
+        "tx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        },
+        "rx": {
+          "tx_bytes": 134217728,
+          "rx_bytes": 268435456
+        }
+      },
+      "matched_buffers_verified": true,
+      "case": "harsh",
+      "seed": 9272,
+      "loss_percent": 10,
+      "jitter_ms": 5,
+      "reorder_percent": 1,
+      "forward_shaper": {
+        "bytes": 3729090551,
+        "packets": 2752440,
+        "drops": 0
+      },
+      "forward_impairment": {
+        "bytes": 3357441601,
+        "packets": 2477857,
+        "drops": 274585
+      },
+      "native_gso_trains": {
+        "tx": 105351,
+        "rx": 0
+      },
+      "packet_socket_drops": {
+        "tx": 0,
+        "rx": 0
+      },
+      "netdev_offloads": {
+        "sender": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "receiver": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "shaper": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "impairment": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        }
+      },
+      "netdev_stats": {
+        "sender": {
+          "rx": {
+            "bytes": 59476871,
+            "packets": 955892,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 3690556481,
+            "packets": 2752441,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router2_ingress": {
+          "rx": {
+            "bytes": 3690556481,
+            "packets": 2752441,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 59476871,
+            "packets": 955892,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "impairment": {
+          "rx": {
+            "bytes": 59476941,
+            "packets": 955894,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 3322751693,
+            "packets": 2477858,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "receiver": {
+          "rx": {
+            "bytes": 3322751693,
+            "packets": 2477858,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 59476941,
+            "packets": 955894,
+            "errors": 0,
+            "dropped": 0
+          }
+        }
+      }
+    }
+  ],
+  "summary": {
+    "clean": {
+      "body_mbps": 961.634866922112,
+      "p999_delivery_gap_ms": 5.732417,
+      "max_delivery_gap_ms": 16.483169
+    },
+    "loss": {
+      "body_mbps": 786.483365958457,
+      "p999_delivery_gap_ms": 106.496003,
+      "max_delivery_gap_ms": 665.2061005
+    },
+    "harsh": {
+      "body_mbps": 601.575238057188,
+      "p999_delivery_gap_ms": 189.50757950000002,
+      "max_delivery_gap_ms": 998.755839
+    }
+  }
+}
