@@ -10,7 +10,7 @@ sudo python3 tools/benchmark/tunnel.py \
   --binary target/release/examples/qtcp_tunnel --output /tmp/qtcp-default.json
 ```
 
-默认每轮首个有效载荷后预热 10 秒、测量 30 秒，2 种子 × 3 工况，300 ms RTT，MTU 1500，2 Gbps 正向瓶颈。测量截止用独立 STOP/END/ACK 握手，继续排空并校验全部已收数据（含边界半块），仅统计测量窗收到的字节；强制中止不是成功。输出逐轮 JSON（有效实收、P99.9、最长交付停顿、CPU 秒/GiB、峰值内存、实际链路包数/丢包、GSO 计数），不是仅记录均值。可用 `--warmup-seconds 1 --measure-seconds 3 --cases harsh --seeds 9271` 进行短时验收，或 `--size-mib 64` 运行旧的固定大小校验模式；不得混用短测与正式持续吞吐成绩。独立实验档通过 `--native-gso` 指定。自动探速通过 `--rate auto` 指定，TCP+TLS 隧道通过 `--protocol tcp` 指定。
+默认每轮首个有效载荷后预热 10 秒、测量 30 秒，2 种子 × 3 工况，300 ms RTT，MTU 1500，2 Gbps 正向瓶颈。测量截止用独立 STOP/END/ACK 握手，继续排空并校验全部已收数据（含边界半块），仅统计测量窗收到的字节；强制中止不是成功。输出逐轮 JSON（有效实收、P99.9、最长交付停顿、CPU 秒/GiB、峰值内存、实际链路包数/丢包、GSO 计数），不是仅记录均值。可用 `--warmup-seconds 1 --measure-seconds 3 --cases harsh --seeds 9271` 进行短时验收，或 `--size-mib 64` 运行旧的固定大小校验模式；不得混用短测与正式持续吞吐成绩。标准拓扑为双 veth、发送端逐包 netem（GRO cap 64）；独立 Native GSO 实验档通过 `--topology three-veth --native-gso` 指定。自动探速通过 `--rate auto` 指定，TCP+TLS 隧道通过 `--protocol tcp` 指定。
 
 回归测试复用完全相同的入口，以此前同环境、同配置、同工况及同种子 JSON 为基线；默认任一轮有效实收下降超过 10% 时返回非零状态。不同拓扑、后端、网卡卸载设置和机器不可直接作为性能回归基线。
 
@@ -22,7 +22,7 @@ sudo python3 tools/benchmark/tunnel.py \
 
 ## 裸协议对照（不是默认隧道成绩）
 
-同一拓扑、相同测试数据、无 TLS，1000 Mbps 有效实收目标，或在 500 Mbps 瓶颈上自动探速。Linux BBR / TCP Brutal v2.0.2 必须已由操作者加载。TCP Brutal 使用 gain 2。裸 qtcp 继承实际生产默认缓冲区；Linux 使用同一 qtcp 二进制报告的名义发送/接收容量，并核验 Linux 双倍内存计账值和实际接收窗口上限。运行器不修改全局 `tcp_mem`；结果记录全局阈值、内核内存压力与各虚拟网卡丢包。出现内存压力或缓冲区不匹配的结果不得计入配对。
+同一拓扑、相同测试数据、无 TLS，1000 Mbps 有效实收目标，或在 500 Mbps 瓶颈上自动探速。Linux BBR / TCP Brutal v2.0.2 必须已由操作者加载。TCP Brutal 使用 gain 2。裸 qtcp 继承实际生产默认缓冲区；Linux 使用同一 qtcp 二进制报告的名义发送/接收容量，并核验 Linux 双倍内存计账值和实际接收窗口上限。运行器不修改全局 `tcp_mem`；结果记录全局阈值、内核内存压力与各虚拟网卡丢包。出现内核内存压力、缓冲区不匹配或实验虚拟网卡明显额外丢包（单方向 >0.1% 且 >10 包）的结果不得计入配对；实际协议接收队列丢包则独立报告。
 
 ```bash
 sudo python3 tools/benchmark/tunnel.py --backend direct-qtcp \

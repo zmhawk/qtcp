@@ -8,6 +8,16 @@ import statistics
 from pathlib import Path
 
 
+def device_loss_ok(run):
+    """Reject lab-device loss above 0.1% per direction (or >10 for tiny samples).
+    Keep protocol-local receive queue drops as measured implementation behavior.
+    """
+    links=run.get("netdev_stats",{})
+    return bool(links) and all(not stats[d]["errors"] and
+                               stats[d]["dropped"]<=max(10,(stats[d]["packets"]+stats[d]["dropped"])*.001)
+                               for stats in links.values() for d in ("rx","tx"))
+
+
 def paired(a,b):
     if not a.get("complete") or not b.get("complete") or a["schema"] not in (1,2,3) or b["schema"] not in (1,2,3):
         raise ValueError("both results must be complete with a supported schema")
@@ -58,10 +68,8 @@ def paired(a,b):
         duration=x.get("measurement")=="duration"
         if a["schema"]==3:
             for run in (aa[key],bb[key]):
-                links=run.get("netdev_stats",{})
-                if not links or any(stats[direction]["dropped"] or stats[direction]["errors"]
-                                    for stats in links.values() for direction in ("rx","tx")):
-                    raise ValueError(f"unexpected test device loss or missing counters in {key}")
+                if not device_loss_ok(run):
+                    raise ValueError(f"material test-device loss or missing counters in {key}")
             if not aa[key].get("matched_buffers_verified") or not bb[key].get("matched_buffers_verified"):
                 raise ValueError(f"actual buffers not verified in {key}")
             if bb[key].get("comparison_memory_pressure",True):
