@@ -37,13 +37,6 @@ server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替�
 # rate_mbps = 250
 # fec_key = "<与 aws 入口一致的 64 位十六进制密钥>"
 
-# 可选：这个 peer 的发送端 SSD 缓存，接收端仍使用内存。
-# [peers.aws.send_cache]
-# directory = "/var/cache/qtcp"
-# hot_mib = 16
-# block_kib = 1024
-# delay_ms = 10
-
 # 第二个远端。亦可复用同一客户端私钥，但远端须信任并授权对应公钥指纹。
 [peers.gcp]
 protocol = "h2"

@@ -588,7 +588,10 @@ mod tests {
         for (example, expected_endpoints) in [(server, 1), (client, 2)] {
             let (_, endpoints) = example.partition().unwrap();
             assert_eq!(endpoints.len(), expected_endpoints);
-            for (_, endpoint) in endpoints { assert!(endpoint.validate().is_ok()); }
+            for (_, endpoint) in endpoints {
+                assert!(endpoint.validate().is_ok());
+                assert!(endpoint.send_cache.is_none(), "shipped endpoints must default to RAM");
+            }
         }
     }
 
@@ -661,6 +664,7 @@ listen="127.0.0.1:8081"
 "#);
         let configs = Settings::from_root(parsed, Path::new(".")).unwrap();
         assert_eq!(configs.len(), 3);
+        assert!(configs.iter().all(|(_, endpoint)| endpoint.send_cache.is_none()));
         assert_eq!(configs[0].0, "listen");
         assert_eq!(configs[0].1.mode, Mode::Accept);
         assert_eq!(configs[1].0, "peers.one");
@@ -763,6 +767,7 @@ target="127.0.0.1:8080"
         let valid=format!("[defaults]\nfec_key=\"{}\"\n{config}","ab".repeat(32));
         let groups=Settings::from_root(root(&valid),Path::new(".")).unwrap();
         assert!(groups[0].1.tuning.configured_fec());
+        assert!(groups[0].1.send_cache.is_none(), "FEC must not implicitly select disk storage");
         assert_eq!(groups[0].1.tuning.fec_success_probability(),0.9999);
     }
 

@@ -33,13 +33,6 @@ port = 41000    # 必填；对端 peers.port 必须与此一致
 # rate_mbps = 250
 # fec_key = "<本入口的 64 位十六进制密钥>"
 
-# 可选：发送端 SSD 缓存，接收端仍使用内存。目录须已存在。
-# [listen.send_cache]
-# directory = "/var/cache/qtcp"
-# hot_mib = 16               # 热数据缓存
-# block_kib = 1024            # 最小缓存块，4 KiB 对齐
-# delay_ms = 10               # 延迟阈值
-
 # TCP 和 H2 均默认 TLS 1.3。反向注册和任意 TCP 目标要求 mTLS。
 [listen.tls]
 # key = "qtcp.key"          # 默认自动生成并复用配置目录的 qtcp.key，可选覆盖

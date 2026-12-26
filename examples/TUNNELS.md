@@ -152,17 +152,7 @@ FEC 只保护已经正常发出的重传，不延迟或取消普通重传。成�
 
 ### 发送缓存
 
-默认双端均使用内存。如果需要减少高 RTT 链路下的发送缓存占用，可为某个端点配置异步 SSD 发送缓存，接收仍在内存中：
-
-```toml
-[listen.send_cache] # 主动端使用 [peers.NAME.send_cache]
-directory = "/var/cache/qtcp" # 已存在的专用目录
-hot_mib = 16
-block_kib = 1024
-delay_ms = 10
-```
-
-缓存块须 4 KiB 对齐，热缓存须包含完整块且不超过 `send_mib`。SSD 使用 direct I/O；请使用支持该模式的本地文件系统。文件是连接生命周期内的临时缓存，不是持久化数据。省略整张表即使用纯内存。
+默认双端均使用内存，不创建 SSD 缓存文件。异步 SSD 缓存作为[独立实验](https://github.com/zmhawk/qtcp/tree/experiments/ssd-cache)保留；已有明确配置的 `send_cache` 仍可使用，但不作为默认部署方案。
 
 ## 配置参考
 
@@ -173,7 +163,7 @@ delay_ms = 10
 | listen `peer` | 可选，限定来访来源 IP |
 | endpoint `max_connections` | 底层 qtcp 连接数，默认 8，不是 H2 CONNECT 流数 |
 | endpoint `interface` / `local_ip` | 主动端按路由识别；监听端默认 IPv4 + IPv6，指定 `0.0.0.0` 或 `::` 限定地址族 |
-| endpoint `send_cache` | 可选的异步 SSD 发送缓存配置，接收端仍使用内存 |
+| endpoint `send_cache` | 实验性 SSD 发送缓存；缺省关闭，接收端仍使用内存 |
 | endpoint `manage_firewall` | 默认 true；false 表示自行隔离系统 TCP |
 | `services.NAME.target` | 发布本机固定后端 |
 | `services.NAME.peers` | 显式发布到指定主动连接远端；缺省不主动发布 |
