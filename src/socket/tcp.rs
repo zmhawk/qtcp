@@ -5874,14 +5874,14 @@ impl<'a> Socket<'a> {
             return Some(reply);
         }
 
-        // In a controlled Brutal connection, a contiguous data-only batch
-        // may carry a cumulative ACK for the whole sub-millisecond interval.
+        // In a Brutal connection, a contiguous data-only batch may carry a
+        // cumulative ACK for the whole sub-millisecond interval. Cumulative ACK
+        // scheduling is independent of whether selective ACKs may be revoked.
         // Never delay a gap, a gap fill, a control packet or a window update.
         // Derive the interval from measured RTT, at most 500 us, so short
         // paths do not inherit a WAN batching delay.
         #[cfg(feature = "alloc")]
-        let ack_batch = (self.controlled_peer_sack_active()
-            && self.lab_brutal.is_some()
+        let ack_batch = (self.lab_brutal.is_some()
             && self.rtte.have_measurement
             && assembler_was_empty && self.assembler.is_empty()
             && matches!(repr.control, TcpControl::None | TcpControl::Psh)
@@ -14448,32 +14448,46 @@ mod test {
 
     #[cfg(feature = "alloc")]
     #[test]
-    fn controlled_ack_batch_never_delays_gap_feedback() {
-        let mut s = socket_established_with_buffer_sizes(4096, 4096);
-        s.state = State::Closed;
-        assert!(s.set_fixed_brutal(500_000_000, SmartBrutalConfig::default()));
-        s.state = State::Established;
-        s.remote_has_sack = true;
-        s.remote_mss = 1000;
-        assert!({let budget=s.send_capacity();s.lab_confirm_irrevocable_sack(budget,8192,true)});
-        s.rtte.sample(300);
-        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
-        let payload = [7; 1000];
-        let repr = TcpRepr {
-            seq_number: REMOTE_SEQ + 1, ack_number: Some(LOCAL_SEQ + 1),
-            payload: &payload, ..SEND_TEMPL
-        };
-        assert!(send(&mut s, Instant::from_micros(0), &repr).is_none());
-        assert!(send(&mut s, Instant::from_micros(100), &TcpRepr {
-            seq_number: repr.seq_number + 1000, ..repr
-        }).is_none());
-        assert!(!s.delayed_ack_expired(Instant::from_micros(499)));
-        assert!(s.delayed_ack_expired(Instant::from_micros(500)));
-        let gap = send(&mut s, Instant::from_micros(200), &TcpRepr {
-            seq_number: repr.seq_number + 3000, ..repr
-        }).unwrap();
-        assert_eq!(gap.ack_number, Some(repr.seq_number + 2000));
-        assert!(gap.sack_ranges[0].is_some());
+    fn brutal_ack_batch_never_delays_gap_feedback() {
+        for irrevocable in [false, true] {
+            let mut s = socket_established_with_buffer_sizes(4096, 4096);
+            s.state = State::Closed;
+            assert!(s.set_fixed_brutal(500_000_000, SmartBrutalConfig::default()));
+            s.state = State::Established;
+            s.remote_has_sack = true;
+            s.remote_mss = 1000;
+            if irrevocable {
+                let budget = s.send_capacity();
+                assert!(s.lab_confirm_irrevocable_sack(budget,8192,true));
+            }
+            assert_eq!(s.controlled_peer_sack_active(), irrevocable);
+            s.rtte.sample(300);
+            s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+            let payload = [7; 1000];
+            let repr = TcpRepr {
+                seq_number: REMOTE_SEQ + 1, ack_number: Some(LOCAL_SEQ + 1),
+                payload: &payload, ..SEND_TEMPL
+            };
+            assert!(send(&mut s, Instant::from_micros(0), &repr).is_none());
+            assert!(send(&mut s, Instant::from_micros(100), &TcpRepr {
+                seq_number: repr.seq_number + 1000, ..repr
+            }).is_none());
+            assert!(!s.delayed_ack_expired(Instant::from_micros(499)));
+            assert!(s.delayed_ack_expired(Instant::from_micros(500)));
+            let gap = send(&mut s, Instant::from_micros(200), &TcpRepr {
+                seq_number: repr.seq_number + 3000, ..repr
+            }).unwrap();
+            assert_eq!(gap.ack_number, Some(repr.seq_number + 2000));
+            assert!(gap.sack_ranges[0].is_some());
+            let fill = send(&mut s, Instant::from_micros(250), &TcpRepr {
+                seq_number: repr.seq_number + 2000, ..repr
+            }).unwrap();
+            assert_eq!(fill.ack_number, Some(repr.seq_number + 4000));
+            assert!(!s.recovery_work_pending());
+            let mut data = [0; 4000];
+            assert_eq!(s.recv_slice(&mut data), Ok(4000));
+            assert_eq!(data, [7; 4000]);
+        }
     }
 
     #[cfg(feature = "alloc")]
