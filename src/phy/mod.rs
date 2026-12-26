@@ -460,6 +460,11 @@ pub trait Device {
     /// receive polling. The default avoids imposing polling on other devices.
     fn poll_rx_ready(&self) -> bool { false }
 
+    /// True only for ingress records already buffered in user space.
+    /// Cooperative polling may finish this finite batch before yielding to
+    /// an application waiter; it must never imply waiting for new input.
+    fn poll_rx_buffered(&self) -> bool { false }
+
     /// Optional live monotonic clock for devices that receive real traffic.
     /// Interface::poll maps elapsed clock time to the caller's timestamp
     /// domain, so draining a busy RX queue cannot freeze TCP's ACK clock.

@@ -356,6 +356,42 @@ fn cooperative_poll_yields_without_dropping_buffered_ingress() {
 
 #[test]
 #[cfg(feature = "medium-ip")]
+fn cooperative_buffered_ingress_finishes_ready_batch_but_respects_hard_yield() {
+    struct Buffered(crate::tests::TestingDevice, usize, usize);
+    impl Device for Buffered {
+        type RxToken<'a>=<crate::tests::TestingDevice as Device>::RxToken<'a>;
+        type TxToken<'a>=<crate::tests::TestingDevice as Device>::TxToken<'a>;
+        fn receive(&mut self,t:Instant)->Option<(Self::RxToken<'_>,Self::TxToken<'_>)> {
+            self.1+=1;
+            self.0.receive(t)
+        }
+        fn transmit(&mut self,t:Instant)->Option<Self::TxToken<'_>>{self.0.transmit(t)}
+        fn capabilities(&self)->DeviceCapabilities{self.0.capabilities()}
+        fn poll_rx_buffered(&self)->bool {self.1 < self.2}
+    }
+    let (mut iface, mut sockets, mut device)=setup(Medium::Ip);
+    for _ in 0..5 {device.rx_queue.push_back(vec![]);}
+    let mut device=Buffered(device,0,3);
+    // Soft app wake: only finish the already-buffered three records.
+    iface.poll_cooperative_buffered_ingress(Instant::ZERO,&mut device,&mut sockets,
+        |buffered|!buffered,true,None);
+    assert_eq!(device.1,3);
+    assert_eq!(device.0.rx_queue.len(),2);
+    // A hard deadline always wins, even when more records are buffered.
+    device.2=5;
+    iface.poll_cooperative_buffered_ingress(Instant::ZERO,&mut device,&mut sockets,
+        |_|true,true,None);
+    assert_eq!(device.1,4);
+    assert_eq!(device.0.rx_queue.len(),1);
+    // The retained suffix is admitted exactly once on the next poll.
+    iface.poll_cooperative_buffered_ingress(Instant::ZERO,&mut device,&mut sockets,
+        |buffered|!buffered,true,None);
+    assert_eq!(device.1,5);
+    assert!(device.0.rx_queue.is_empty());
+}
+
+#[test]
+#[cfg(feature = "medium-ip")]
 fn ingress_first_policy_does_not_start_egress_when_receive_yields() {
     struct Counting(crate::tests::TestingDevice,usize);
     impl Device for Counting {

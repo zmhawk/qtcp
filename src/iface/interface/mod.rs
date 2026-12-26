@@ -637,6 +637,24 @@ impl Interface {
         ingress_yield_skips_egress: bool,
         probe_interval: Option<Duration>,
     ) -> (PollResult, bool) {
+        self.poll_cooperative_buffered_ingress(timestamp, device, sockets,
+            |_| should_yield(), ingress_yield_skips_egress, probe_interval)
+    }
+
+    /// Cooperative poll that distinguishes ingress already in a userspace
+    /// receive batch from a fresh receive syscall. The caller can defer a
+    /// soft application wake only while that finite batch remains, while
+    /// still yielding immediately on its own hard deadline. Egress always
+    /// passes false: it must not delay the application to drain ingress.
+    pub fn poll_cooperative_buffered_ingress(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_>,
+        mut should_yield: impl FnMut(bool) -> bool,
+        ingress_yield_skips_egress: bool,
+        probe_interval: Option<Duration>,
+    ) -> (PollResult, bool) {
         let clock = PollClock::new(timestamp, device.poll_clock());
         self.inner.now = timestamp;
 
@@ -651,7 +669,7 @@ impl Interface {
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
-            if should_yield() {
+            if should_yield(device.poll_rx_buffered()) {
                 if ingress_yield_skips_egress {return (res, false);}
                 break;
             }
@@ -665,7 +683,7 @@ impl Interface {
                 PollResult::None => break,
                 PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
-            if should_yield() { break; }
+            if should_yield(false) { break; }
             if let Some(interval) = probe_interval {
                 let now = clock.now().max(last_probe);
                 if now - last_probe >= interval {

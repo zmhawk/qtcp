@@ -1840,6 +1840,7 @@ impl<const MTU: usize> Device for LinuxTcpDevice<MTU> {
     fn poll_tx(&mut self) -> bool {
         self.tx.flush_pending(self.fd.as_raw_fd())
     }
+    fn poll_rx_buffered(&self) -> bool { self.rx_buffered() }
     fn poll_rx_ready(&self) -> bool {
         if self.rx_buffered() { return true; }
         let mut fd = libc::pollfd { fd: self.rx_fd(), events: libc::POLLIN, revents: 0 };
