@@ -244,11 +244,21 @@ with socket.create_connection(("127.0.0.1", 18080), timeout=5) as conn:
             raise TimeoutError("firewall test coordination timed out")
         time.sleep(0.02)
     conn.settimeout(3)
+    # Small TCP ACKs and H2 control records must still be allowed, or
+    # HTTP/2 flow control can prevent large test data from reaching the
+    # FORWARD hook in the direction being tested. Success is impossible
+    # while large packets are blocked, even if a short fragment arrives.
+    echoed = 0
     try:
         conn.sendall(b"b" * 1048576)
-        assert not conn.recv(4096), "blocked payload was echoed"
+        while echoed < 1048576:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            echoed += len(chunk)
     except TimeoutError:
         pass
+    assert echoed < 1048576, "entire blocked payload was echoed"
 PYBLOCK
 for direction in 'iifname "qc-host"' 'oifname "qc-host"'; do
     rm -f -- "$work/ready" "$work/go"
@@ -266,7 +276,6 @@ table inet qtcp_block {
     chain forward {
         type filter hook forward priority -10; policy accept;
         $direction meta l4proto tcp meta length > 1000 counter name blocked_payload drop
-        $direction meta l4proto tcp drop
     }
 }
 NFT

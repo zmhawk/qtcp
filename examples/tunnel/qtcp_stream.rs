@@ -1513,7 +1513,7 @@ mod stream_tests {
             ..Tuning::default()
         };
         for dial in [true,false] {
-            let (_guard,dialer,inbound)=start(dial,"lo","127.0.0.1".parse().unwrap(),
+            let (dialer,inbound)=start(dial,"lo","127.0.0.1".parse().unwrap(),
                 dial.then(||"127.0.0.2".parse().unwrap()),36500,1,tuning,false).unwrap();
             let weak=Arc::downgrade(&dialer.notify);
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1536,8 +1536,8 @@ mod stream_tests {
         };
         let a="127.0.0.1".parse().unwrap();
         let b="127.0.0.2".parse().unwrap();
-        let (_client_guard,client,unused)=start(true,"lo",a,Some(b),36500,1,tuning,false).unwrap();
-        let (_server_guard,server,mut incoming)=start(false,"lo",b,Some(a),36500,1,tuning,false).unwrap();
+        let (client,unused)=start(true,"lo",a,Some(b),36500,1,tuning,false).unwrap();
+        let (server,mut incoming)=start(false,"lo",b,Some(a),36500,1,tuning,false).unwrap();
         let weak_client=Arc::downgrade(&client.notify);
         let weak_server=Arc::downgrade(&server.notify);
         let limit=std::time::Duration::from_secs(5);
