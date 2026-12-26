@@ -109,8 +109,88 @@ impl Segment {
     // Resolve each of the first two ordinary attempts at most once. Those
     // attempts have no proactive duplicates, so no copy can masquerade as
     // their first successful receipt. Later retries are deliberately excluded.
-    fn sample_feedback(&mut self, totals: &mut [u64; 4], missed: Option<bool>) {
+    fn sample_feedback(&mut self, totals: &mut [u64; 4], missed: Option<bool>,
+        #[cfg(feature = "repair-fec-experiment")] cohorts: Option<&mut OriginalLossCohorts>,
+    ) {
+        #[cfg(feature = "repair-fec-experiment")]
+        if self.retries == 0 && self.feedback_sampled & 1 == 0
+            && let Some(cohorts) = cohorts
+        {
+            cohorts.resolve(self.first_sent, missed);
+        }
         rack_record::sample_feedback(self.retries, &mut self.feedback_sampled, totals, missed);
+    }
+}
+
+/// FEC estimates loss over resolved original *send* cohorts. Resolution-time
+/// bins can be badly biased by ACK compression, repair bursts or a draining
+/// flight. Track send denominators explicitly and don't use an incomplete
+/// cohort as if its still-in-flight packets had succeeded.
+#[cfg(feature = "repair-fec-experiment")]
+const ORIGINAL_COHORT_BINS: usize = 16;
+#[cfg(feature = "repair-fec-experiment")]
+#[derive(Debug, Default, Clone, Copy)]
+struct OriginalLossCohort {
+    tick: Option<i64>,
+    sent: u64,
+    resolved: u64,
+    good: u64,
+    missed: u64,
+}
+#[cfg(feature = "repair-fec-experiment")]
+#[derive(Debug, Default)]
+struct OriginalLossCohorts {
+    bins: [OriginalLossCohort; ORIGINAL_COHORT_BINS],
+    newest: Option<i64>,
+}
+#[cfg(feature = "repair-fec-experiment")]
+impl OriginalLossCohorts {
+    fn slot(tick: i64) -> usize {
+        tick.rem_euclid(ORIGINAL_COHORT_BINS as i64) as usize
+    }
+    fn note_sent(&mut self, now: Instant) {
+        let tick = copy_feedback::tick(now.total_micros());
+        if self.newest.is_some_and(|newest| tick < newest) { return; }
+        self.newest = Some(tick);
+        let bin = &mut self.bins[Self::slot(tick)];
+        if bin.tick != Some(tick) {
+            *bin = OriginalLossCohort { tick: Some(tick), ..Default::default() };
+        }
+        bin.sent = bin.sent.saturating_add(1);
+    }
+    fn resolve(&mut self, first_sent: Instant, evidence: Option<bool>) {
+        let tick = copy_feedback::tick(first_sent.total_micros());
+        let bin = &mut self.bins[Self::slot(tick)];
+        if bin.tick != Some(tick) || bin.resolved >= bin.sent { return; }
+        bin.resolved += 1;
+        match evidence {
+            Some(false) => bin.good += 1,
+            Some(true) => bin.missed += 1,
+            None => {}, // ambiguous retries resolve the cohort but aren't evidence
+        }
+    }
+    fn estimate(&self, now: Instant) -> Option<u32> {
+        let tick = copy_feedback::tick(now.total_micros());
+        if self.newest.is_some_and(|newest| tick < newest) { return None; }
+        let live = |bin: &OriginalLossCohort| bin.tick.is_some_and(|t|
+            t < tick && tick.saturating_sub(t) < ORIGINAL_COHORT_BINS as i64);
+        // Do not cherry-pick later cohorts across an unresolved older one.
+        let first_unresolved = self.bins.iter().filter(|b| live(b) && b.resolved != b.sent)
+            .filter_map(|b| b.tick).min().unwrap_or(tick);
+        let mut used = 0;
+        let mut good = 0u128;
+        let mut missed = 0u128;
+        for t in (tick.saturating_sub(ORIGINAL_COHORT_BINS as i64 - 1)..first_unresolved).rev() {
+            let bin = &self.bins[Self::slot(t)];
+            if bin.tick != Some(t) || bin.sent == 0 { continue; }
+            if bin.resolved != bin.sent { break; }
+            good += u128::from(bin.good);
+            missed += u128::from(bin.missed);
+            used += 1;
+            if used == 4 { break; }
+        }
+        let count = good + missed;
+        if count < 128 { None } else { Some(((missed * 1_000_000 + count/2) / count) as u32) }
     }
 }
 
@@ -119,6 +199,8 @@ impl Segment {
 #[derive(Debug, Default)]
 pub(super) struct CopyLossFeedback {
     window: copy_feedback::FeedbackWindow,
+    #[cfg(feature = "repair-fec-experiment")]
+    cohorts: OriginalLossCohorts,
 }
 
 impl CopyLossFeedback {
@@ -130,6 +212,11 @@ impl CopyLossFeedback {
     pub(super) fn snapshot(&self, now: Instant) -> (Option<u32>, [u64; 4], [u64; 4]) {
         copy_feedback::snapshot_tick(&self.window,copy_feedback::tick(now.total_micros()))
     }
+    #[cfg(feature = "repair-fec-experiment")]
+    pub(super) fn original_cohort_loss(&self, now: Instant) -> Option<u32> {
+        self.cohorts.estimate(now)
+    }
+
 }
 
 #[derive(Debug)]
@@ -902,6 +989,10 @@ impl Engine {
             if (hi.0 as u32)>>16 != (lo.0 as u32)>>16 && crate::rx_trace::phases_enabled() {
                 crate::rx_trace::phase_event('S',hi.0 as u32,hi-lo,0);
             }
+            #[cfg(feature = "repair-fec-experiment")]
+            if let Some(feedback) = self.copy_loss_feedback.as_mut() {
+                feedback.cohorts.note_sent(now);
+            }
             self.tx.push_back(Segment {
                 lo,
                 hi,
@@ -961,7 +1052,8 @@ impl Engine {
             }
             if let Some(feedback) = self.copy_loss_feedback.as_mut() {
                 let mut sample = [0; 4];
-                tx.sample_feedback(&mut sample, tx.lost.then_some(true));
+                tx.sample_feedback(&mut sample, tx.lost.then_some(true),
+                    #[cfg(feature = "repair-fec-experiment")] Some(&mut feedback.cohorts));
                 feedback.add(now, sample);
             }
             self.scan_time_invalid = rack_timing::invalidated(self.scan_time_invalid,
@@ -1124,7 +1216,8 @@ impl Engine {
             if let Some(index)=self.rto_time_index.as_mut() { index.remove(&x); }
             self.repair_floor = self.repair_floor.saturating_sub(1);
             if tracking_feedback && !x.sacked {
-                x.sample_feedback(&mut feedback_sample, Some(false));
+                x.sample_feedback(&mut feedback_sample, Some(false),
+                    #[cfg(feature = "repair-fec-experiment")] self.copy_loss_feedback.as_mut().map(|f| &mut f.cohorts));
             }
             if let Some(bits) = self.unsacked_bits.as_mut() { bits.pop(self.tx.len() + 1); }
             if let Some(index) = self.unsacked_index.as_mut() {
@@ -1171,6 +1264,8 @@ impl Engine {
                 direct
             };
             let mut cursor = 0;
+            #[cfg(feature = "repair-fec-experiment")]
+            let mut cohorts = self.copy_loss_feedback.as_mut().map(|f| &mut f.cohorts);
             let mut observe = |x: &mut Segment| {
                 if x.sacked || x.lo <= ack { return false; }
                 let (a, b) = ((x.lo - ack) as u32, (x.hi - ack) as u32);
@@ -1195,7 +1290,8 @@ impl Engine {
                     },
                 );
                 if delivered {
-                    if tracking_feedback { x.sample_feedback(&mut feedback_sample, Some(false)); }
+                    if tracking_feedback { x.sample_feedback(&mut feedback_sample, Some(false),
+                    #[cfg(feature = "repair-fec-experiment")] cohorts.as_deref_mut()); }
                     fresh_sack = true;
                     if let Some(index)=self.rto_time_index.as_mut() { index.remove(x); }
                     bytes += x.mark_received(&mut self.pipe_bytes, self.cache_pipe);
@@ -1643,6 +1739,45 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn original_loss_cohorts_wait_for_resolved_older_transmissions() {
+        let mut cohorts = OriginalLossCohorts::default();
+        let older = Instant::from_millis(0);
+        let newer = Instant::from_millis(500);
+        for _ in 0..1000 { cohorts.note_sent(older); }
+        for _ in 0..1000 { cohorts.note_sent(newer); }
+        for _ in 0..900 { cohorts.resolve(older, Some(false)); }
+        for _ in 0..900 { cohorts.resolve(newer, Some(false)); }
+        for _ in 0..100 { cohorts.resolve(newer, Some(true)); }
+        // Instantaneous resolution-order samples undercount the earlier
+        // lost packets. No falsely low estimate from the newer cohort.
+        assert_eq!(cohorts.estimate(Instant::from_millis(1000)), None);
+        for _ in 0..100 { cohorts.resolve(older, Some(true)); }
+        assert_eq!(cohorts.estimate(Instant::from_millis(1000)), Some(100_000));
+        // Duplicate or late resolutions must not inflate the cohort.
+        cohorts.resolve(older, Some(true));
+        assert_eq!(cohorts.estimate(Instant::from_millis(1000)), Some(100_000));
+        assert_eq!(cohorts.estimate(Instant::from_millis(10_000)), None);
+    }
+
+    #[cfg(feature = "repair-fec-experiment")]
+    #[test]
+    fn original_loss_cohorts_exclude_ambiguous_attempts_and_open_bin() {
+        let mut cohorts = OriginalLossCohorts::default();
+        let now = Instant::from_millis(100);
+        for _ in 0..300 { cohorts.note_sent(now); }
+        for _ in 0..180 { cohorts.resolve(now, Some(false)); }
+        for _ in 0..20 { cohorts.resolve(now, Some(true)); }
+        for _ in 0..100 { cohorts.resolve(now, None); }
+        assert_eq!(cohorts.estimate(Instant::from_millis(499)), None);
+        assert_eq!(cohorts.estimate(Instant::from_millis(500)), Some(100_000));
+        // A newer still-open cohort cannot corrupt old resolved estimates.
+        cohorts.note_sent(Instant::from_millis(600));
+        assert_eq!(cohorts.estimate(Instant::from_millis(700)), Some(100_000));
+        assert_eq!(cohorts.estimate(Instant::from_millis(100)), None);
+    }
 
     fn ms(n: i64) -> Instant {
         Instant::from_millis(n)

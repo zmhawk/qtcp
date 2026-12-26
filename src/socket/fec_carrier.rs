@@ -509,7 +509,7 @@ impl Socket<'_> {
         let Some(a)=c.auto_loss.as_mut() else { return; };
         if !a.due(now) || c.origin.is_none() { return; }
         let estimate=self.lab_mature.as_ref().and_then(|m|m.copy_loss_feedback.as_ref())
-            .and_then(|f|f.snapshot(now).0);
+            .and_then(|f|f.original_cohort_loss(now));
         a.refresh(now,estimate);
     }
     /// The experiment uses normal TCP MSS; only optional parity frames
