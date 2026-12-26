@@ -189,6 +189,7 @@ def duration_serve(connection, blob):
     recv_exact(connection, memoryview(reply))
     if reply != DURATION_ACK + total.to_bytes(8, "big"):
         raise RuntimeError("duration verification ACK mismatch")
+    connection.sendall(reply)
     print(f"DURATION_VERIFIED {total}", flush=True)
 
 
@@ -290,7 +291,12 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
         raise RuntimeError("duration delivery accounting mismatch")
     finish = snap(total,tx,rx)
     peak=[rss(tx),rss(rx)]
-    connection.sendall(DURATION_ACK+total.to_bytes(8,"big"))
+    confirmation = DURATION_ACK+total.to_bytes(8,"big")
+    connection.sendall(confirmation)
+    echoed = bytearray(len(confirmation))
+    recv_exact(connection, memoryview(echoed))
+    if echoed != confirmation:
+        raise RuntimeError("duration sender confirmation mismatch")
     gaps.sort()
     result={"verified_bytes":total,"verification":"exact","full":duration_metric(begin,finish),
             "body":duration_metric(start,end),"measurement_window_complete":True,

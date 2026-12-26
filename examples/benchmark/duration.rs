@@ -61,6 +61,10 @@ pub(super) async fn serve(mut wire:impl AsyncRead+AsyncWrite+Unpin,blob:&[u8])->
     if reply[0]!=ACK || reply[1..]!=u64::try_from(total)?.to_be_bytes(){
         return Err("duration verification ACK mismatch".into());
     }
+    // The verifier must not exit while its final ACK only resides in its
+    // user-space send buffer. Echo the verified count after receiving it.
+    writer.write_all(&reply).await?;
+    writer.flush().await?;
     println!("DURATION_VERIFIED {total}");
     // Keep the qtcp device alive for the isolated harness to collect stats.
     std::future::pending::<()>().await;
@@ -206,6 +210,12 @@ pub(super) async fn receive(mut wire:impl AsyncRead+AsyncWrite+Unpin,blob:&[u8],
     wire.write_u8(ACK).await?;
     wire.write_u64(total.try_into()?).await?;
     wire.flush().await?;
+    let mut confirmation=[0u8;9];
+    tokio::time::timeout(Duration::from_secs(30),wire.read_exact(&mut confirmation)).await??;
+    if confirmation[0]!=ACK || confirmation[1..]!=u64::try_from(total)?.to_be_bytes(){
+        return Err("duration sender confirmation mismatch".into());
+    }
+    // The measurement and CPU snapshots were closed before this handshake.
     let mut gaps=window.gaps;
     gaps.sort_by(f64::total_cmp);
     let p999=gaps[(0.999*gaps.len() as f64).ceil().max(1.) as usize-1];
@@ -261,6 +271,8 @@ mod tests{
         }
         client.write_u8(ACK).await.unwrap();
         client.write_u64(count*CHUNK as u64).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(),ACK);
+        assert_eq!(client.read_u64().await.unwrap(),count*CHUNK as u64);
         tokio::task::yield_now().await;
         task.abort();
     }
