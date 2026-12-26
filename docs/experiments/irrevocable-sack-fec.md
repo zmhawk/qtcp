@@ -100,3 +100,112 @@ versus 54.46% before. The remainder was distributed across kernel/network
 processing, copying, sparse and delivery metadata lookup and cryptography;
 the largest single symbol was kernel spin unlock at 9.38%. This is not
 evidence of one dominant remaining planning bottleneck.
+
+## Avoiding short, unemitted sparse allocations
+
+The sparse sender originally ended an allocation run at each application
+write, even if its last block was shorter than the effective MSS and had not
+yet been emitted. This prevented the next write from filling that short
+block, creating extra small packets and breaking adjacent software-GSO
+trains. The new path fills such a tail only if **none** of its old bytes
+have ever been transmitted. It uses the highest emission frontier,
+including the saved frontier after a retransmission cursor rewind. An
+emitted block is never extended, moved across a recovery-record boundary,
+or resurrected after selective release. FEC source ownership and ordinary
+retransmission are not changed.
+
+The executable allowance calculation is verified by Verus; the actual
+append code reuses the existing verified gather, admission, and accounting
+primitives. Targeted tests cover partial emission, selective reclamation,
+iterator admission, coordinate exhaustion and saved emission frontiers,
+plus 48 × 600 randomized mixed-lifetime cases. The complete verifier passed
+632 proofs in 35 modules without errors. This does not imply that all
+socket/allocator interactions are formally verified.
+
+A separate exact control for shared-journal receipt scanning did not
+improve this tunnel's performance: the production profile already uses
+the non-shared incremental receipt path. Turning off the general
+incremental cursor was not a valid control for that proposed optimization;
+it is not included in the retained change.
+
+Using the same 800 µs experimental sparse-GSO quantum, two 1 GiB runs at
+the lossy 1,000 Mbps target averaged 505.45 → 552.49 Mbps and sender CPU
+13.03 → 11.21 s/GiB with short-tail packing. Diagnostic counters fell
+from 49,136 to 35,582 batch calls and 232,779 to 180,289 single calls.
+Approximately 11.7 MB of payload per GiB was packed into previously
+short, unemitted tails. The 800 µs quantum separately compared favorably
+to 1,600 µs in the screening runs. It is a software-train grouping
+interval, not a change to the requested wire or useful-payload rate.
+
+### Larger transfer and physical cache budget comparison
+
+Same H2/RPK topology and settings as the earlier test, with a constant
+128 MiB controlled sequence span and 128 MiB receiver/H2 window. The
+physical sender budget varies independently. All 14 lossy gigabit runs
+(2 GiB each) passed SHA verification, with both seeds represented in
+each row. The optimized mode uses the 800 µs train quantum and packing;
+the original combined control uses 1,600 µs and no packing.
+
+| TX budget MiB | Mode | Goodput Mbps | TX CPU s/GiB | RX CPU s/GiB | TX RSS MiB | RX RSS MiB | Gap P99.9 ms | Max gap ms |
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | original combined | 511.94 | 13.36 | 8.23 | 153.32 | 145.78 | 141.02 | 416.80 |
+| 128 | traditional + FEC | 555.01 | 11.40 | 7.97 | 154.38 | 148.75 | 147.38 | 427.54 |
+| 128 | optimized combined | 537.53 | 12.14 | 8.21 | 144.76 | 148.46 | 133.91 | 461.91 |
+| 64 | traditional + FEC | 536.23 | 12.36 | 8.10 | 87.60 | 148.14 | 115.57 | 428.89 |
+| 64 | optimized combined | 515.28 | 12.95 | 8.49 | 98.45 | 147.16 | 122.50 | 346.01 |
+| 32 | traditional + FEC | 376.36 | 15.21 | 11.68 | 50.85 | 142.36 | 113.31 | 223.61 |
+| 32 | optimized combined | 387.27 | 15.02 | 11.04 | 57.10 | 142.46 | 120.47 | 278.05 |
+
+At 128 MiB the optimized combined mode is about 3% slower than traditional
+FEC and uses about 10 MiB less median sender RSS, but its mean sender
+peak RSS is higher (174 versus 158 MiB). At the smaller physical budgets
+the traditional mode uses less RSS, and both modes are substantially slower
+at 32 MiB than at 64 or 128 MiB. In this topology an earlier logical SACK
+release does not establish an overall physical memory advantage. Retaining
+the experimental combined mode is useful; switching the default receipt
+contract is not justified by these results.
+
+The remaining controls also passed two 1 GiB runs per mode at 200 Mbps
+and two 2 GiB runs per mode without loss, making 22 verified transfers
+in this second long-flow matrix.
+
+| Target Mbps | Loss | Mode (128 MiB TX) | Goodput Mbps | TX CPU s/GiB | RX CPU s/GiB | TX RSS MiB | RX RSS MiB | Gap P99.9 ms | Max gap ms |
+|---:|---:|:---|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 10% | traditional + FEC | 198.67 | 22.79 | 20.07 | 144.25 | 140.70 | 23.33 | 54.48 |
+| 200 | 10% | optimized combined | 199.19 | 18.32 | 20.95 | 154.62 | 140.95 | 25.24 | 164.74 |
+| 1000 | 0% | traditional + FEC | 506.77 | 10.61 | 11.90 | 159.76 | 142.97 | 46.94 | 313.82 |
+| 1000 | 0% | optimized combined | 612.89 | 8.29 | 9.20 | 147.70 | 163.30 | 57.40 | 335.98 |
+
+The 200 Mbps target remains achievable with either mode. The controlled
+combined mode uses less sender CPU at this rate, but not less sender RSS.
+The clean control has greater throughput with the optimized combination;
+neither mode reaches the gigabit target in the dual-vCPU H2 topology.
+
+### Actual default path confirmation
+
+The final binary enables packing and the 800 µs grouping interval only
+for the explicitly configured irrevocable-SACK + FEC mode; the shorter
+interval is applied only when the device supports sparse aggregate
+transmission. Traditional SACK remains the default, and a non-FEC
+controlled socket retains its original behavior. No lab overrides were
+set for this six-transfer verification. All six SHA checks passed.
+
+| Target Mbps | Loss | Mode (128 MiB TX) | Seeds | Goodput Mbps | TX CPU s/GiB | TX RSS MiB | Gap P99.9 ms | Max gap ms |
+|---:|---:|:---|---:|---:|---:|---:|---:|---:|
+| 1000 | 10% | traditional + FEC | 2 | 563.56 | 11.48 | 151.15 | 142.59 | 472.96 |
+| 1000 | 10% | optimized combined | 2 | 530.77 | 12.43 | 155.73 | 121.51 | 459.99 |
+| 200 | 10% | optimized combined | 1 | 199.14 | 18.18 | 154.65 | 20.62 | 44.08 |
+| 1000 | 0% | optimized combined | 1 | 569.12 | 9.24 | 142.73 | 72.54 | 330.83 |
+
+The final confirmation reinforces the earlier conclusion: packing
+improves the experimental mode and the performance gap is much smaller,
+but there is no reliable physical RSS advantage over traditional SACK/FEC
+at comparable useful throughput. This experiment remains on its own
+branch, not the main receipt contract. SSD caching is likewise a separate
+experiment; RAM remains the normal default.
+
+Final source verification: 1,157 core tests (three ignored), seven
+integration tests, 70 Linux tunnel tests (two ignored), no_std builds with
+and without alloc, and 632 Verus proofs across 35 modules. The full second
+optimization effort completed 26 screening, 22 long-flow matrix, and six
+actual-default transfers with successful SHA checks (54 transfers total).
