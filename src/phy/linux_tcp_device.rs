@@ -2777,6 +2777,16 @@ mod tx_tests {
     #[test]
     #[ignore = "requires an isolated network namespace and CAP_NET_ADMIN"]
     fn wildcard_native_gso_selects_each_peers_route() {
+        wildcard_native_gso_routes("qtcp-test");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated network namespace and CAP_NET_ADMIN"]
+    fn unscoped_wildcard_native_gso_keeps_other_interfaces_routed() {
+        wildcard_native_gso_routes("");
+    }
+
+    fn wildcard_native_gso_routes(receive_interface: &str) {
         use super::super::linux_link_route::RouteKey;
         use std::process::Command;
         use std::time::{Duration, Instant};
@@ -2808,7 +2818,7 @@ mod tx_tests {
         ip(&["link", "set", "qtcp-test", "up"]);
         ip(&["link", "set", "qtcp-peer", "up"]);
         let mut device =
-            LinuxTcpDevice::<1200>::listen("qtcp-test", Ipv4Addr::UNSPECIFIED, 12345).unwrap();
+            LinuxTcpDevice::<1200>::listen(receive_interface, Ipv4Addr::UNSPECIFIED, 12345).unwrap();
         device.enable_native_link_gso_auto("qtcp-test").unwrap();
         let first = RouteKey {
             local: Ipv4Addr::new(192, 0, 2, 1).into(),
@@ -2927,6 +2937,26 @@ mod tx_tests {
             &device.tx.native_gso.as_ref().unwrap().ethernet[..6],
             &second_mac
         );
+        if receive_interface.is_empty() {
+            // A listener may receive and answer through another NIC. Never
+            // transmit those packets on the first interface's GSO socket.
+            ip(&["link","add","qtcp-other","type","veth","peer","name","qtcp-other-peer"]);
+            ip(&["addr","add","198.51.100.1/24","dev","qtcp-other"]);
+            ip(&["link","set","qtcp-other","up"]);
+            ip(&["link","set","qtcp-other-peer","up"]);
+            ip(&["neigh","replace","198.51.100.2","lladdr","02:00:00:00:00:04","nud","permanent","dev","qtcp-other"]);
+            let other = RouteKey {
+                local: Ipv4Addr::new(198, 51, 100, 1).into(),
+                peer: Ipv4Addr::new(198, 51, 100, 2).into(),
+            };
+            wait_route(&device, other, None);
+            send_train(&mut device, other);
+            assert_eq!(device.tx_stats().native_gso_trains, 5);
+            assert_eq!(device.tx_stats().native_gso_route_fallbacks, 4);
+            wait_route(&device, first, Some(first_mac));
+            send_train(&mut device, first);
+            assert_eq!(device.tx_stats().native_gso_trains, 6);
+        }
     }
 
     #[test]

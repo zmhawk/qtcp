@@ -336,6 +336,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_gso_defaults_on_but_can_be_disabled_at_endpoint() {
+        let default = Tuning::default();
+        assert!(default.native_gso);
+        let off: TuningSpec = toml::from_str("native_gso = false").unwrap();
+        let off = off.resolve(default).unwrap();
+        assert!(!off.native_gso);
+        assert!(!TuningSpec::default().resolve(off).unwrap().native_gso);
+        let on: TuningSpec = toml::from_str("native_gso = true").unwrap();
+        assert!(on.resolve(off).unwrap().native_gso);
+    }
+
+    #[test]
     fn traditional_sack_is_the_tunnel_default() {
         assert!(Tuning::default().experimental_traditional_sack);
         assert!(!Tuning::default().brutal.repair_copies);
