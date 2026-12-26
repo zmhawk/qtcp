@@ -147,8 +147,13 @@ class DurationTests(unittest.TestCase):
         verify_matched_buffers(q,tx,rx)
         self.assertTrue(q["matched_buffers_verified"])
         k={role:{"tx_accounted_bytes":2*tx,"rx_accounted_bytes":2*rx,"rx_window_clamp_bytes":rx}
-           for role in ("kernel_tx_buffers","kernel_tx_buffers_initial","kernel_rx_buffers")}
+           for role in ("kernel_tx_buffers","kernel_tx_buffers_initial","kernel_rx_buffers","kernel_rx_buffers_initial")}
         verify_matched_buffers(k,tx,rx)
+        k["kernel_rx_buffers"]["rx_window_clamp_bytes"]=rx+rx//4
+        verify_matched_buffers(k,tx,rx) # Linux can evolve its clamp after establishment.
+        k["kernel_rx_buffers_initial"]["rx_window_clamp_bytes"]+=1
+        with self.assertRaises(RuntimeError):verify_matched_buffers(k,tx,rx)
+        k["kernel_rx_buffers_initial"]["rx_window_clamp_bytes"]=rx
         k["kernel_rx_buffers"]["rx_accounted_bytes"]//=2
         with self.assertRaises(RuntimeError):verify_matched_buffers(k,tx,rx)
 

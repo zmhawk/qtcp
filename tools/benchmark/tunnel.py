@@ -212,7 +212,7 @@ def duration_metric(a, b):
             **{f"{name}_cpu_seconds_per_gib": None for name in ("tx","rx","whole_vm")}}
 
 
-def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=False):
+def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=False,kernel_initial=None):
     """Verify all delivered data, including partial boundary blocks and drain.
 
     Actual user-space read completion timestamps define delivery, not packet
@@ -304,7 +304,7 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
     if kernel:
         result.update(rx_socket_buffer_bytes=connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF),
                       rx_window_clamp_bytes=connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP),
-                      kernel_rx_buffers=kernel_buffer_state(connection))
+                      kernel_rx_buffers=kernel_buffer_state(connection),kernel_rx_buffers_initial=kernel_initial)
     print(json.dumps(result),flush=True)
     return result
 
@@ -320,7 +320,8 @@ def duration_client(blob_path,warmup,measure,tx,rx,kernel=False,send_bytes=0,rec
             kernel_buffers(connection,send_bytes,receive_bytes)
         connection.connect(address)
         if kernel:kernel_buffers(connection,send_bytes,receive_bytes)
-        duration_receive(connection,blob,warmup,measure,tx,rx,begin,kernel)
+        initial=kernel_buffer_state(connection) if kernel else None
+        duration_receive(connection,blob,warmup,measure,tx,rx,begin,kernel,initial)
 
 
 def kernel_buffers(connection, send_bytes, receive_bytes):
@@ -387,6 +388,7 @@ def kernel_receive(blob_path,size,tx,send_bytes=0,receive_bytes=0):
         kernel_buffers(connection,send_bytes,receive_bytes)
         connection.connect(("192.0.2.2",41000))
         kernel_buffers(connection,send_bytes,receive_bytes)
+        initial=kernel_buffer_state(connection)
         connection.sendall(b"\x01")
         for offset in range(0,size,CHUNK):
             recv_exact(connection,view)
@@ -413,7 +415,7 @@ def kernel_receive(blob_path,size,tx,send_bytes=0,receive_bytes=0):
                           "tx_peak_rss_kib":peak[0],"rx_peak_rss_kib":peak[1],
                           "rx_socket_buffer_bytes":connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF),
                           "rx_window_clamp_bytes":connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP),
-                          "kernel_rx_buffers":kernel_buffer_state(connection)}),flush=True)
+                          "kernel_rx_buffers":kernel_buffer_state(connection),"kernel_rx_buffers_initial":initial}),flush=True)
 
 
 def verify_duration_result(result,warmup,measure):
@@ -436,12 +438,19 @@ def verify_matched_buffers(result,tx_bytes,rx_bytes):
         if any(result["qtcp_buffers"][role]!=expected for role in ("tx","rx")):
             raise RuntimeError("actual qtcp buffers differ from compiled defaults")
     else:
-        for role in ("kernel_tx_buffers","kernel_tx_buffers_initial","kernel_rx_buffers"):
+        for role in ("kernel_tx_buffers","kernel_tx_buffers_initial","kernel_rx_buffers","kernel_rx_buffers_initial"):
             actual=result[role]
             if actual["tx_accounted_bytes"]!=2*tx_bytes or actual["rx_accounted_bytes"]!=2*rx_bytes:
                 raise RuntimeError(f"{role}: kernel socket buffer does not match qtcp default (double accounting)")
-            if not 0<actual["rx_window_clamp_bytes"]<=rx_bytes:
+            # The two endpoints request the same nominal receive capacity.
+            # Linux may evolve window_clamp as the receive queue autotunes
+            # (including when SO_RCVBUF was explicitly set). Record this
+            # behavior rather than forcing the congestion/window machinery.
+            clamp=actual["rx_window_clamp_bytes"]
+            if not 0<clamp<=actual["rx_accounted_bytes"]:
                 raise RuntimeError(f"{role}: unexpected receive window clamp")
+            if role.endswith("_initial") and clamp!=rx_bytes:
+                raise RuntimeError(f"{role}: initial nominal window request not applied")
     result["matched_buffers_verified"]=True
 
 
