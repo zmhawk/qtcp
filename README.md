@@ -43,6 +43,22 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 [测试配置与逐轮数据](docs/benchmarks/fec-send-cohort/README.md)。
 
+### EasyTier 自动探速：qtcp 与 Linux BBR
+
+同一 EasyTier 构建与安全模式，仅切换外层传输，内层 TCP 使用 CUBIC。1 Gbps 正向瓶颈，300 ms RTT，MTU 1500（虚拟网卡 MTU 1352）；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。每个条件两轮，60 秒预热 + 60 秒测量，全部数据逐字节校验。
+
+![EasyTier 自动探速实收吞吐对照](docs/benchmarks/easytier-patch-long/auto-rate-goodput.svg)
+
+| 链路条件 | qtcp (Mbps) | Linux BBR (Mbps) |
+| --- | ---: | ---: |
+| 无损伤 | 574.7 | 40.2 |
+| 10% 丢包 | 380.6 | 12.4 |
+| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 321.8 | 12.0 |
+
+无损伤时 qtcp 两轮波动较大；这里测量的是组网内实际 TCP 吞吐，而非裸传输协议的性能上限。
+
+[测试配置与逐轮数据](docs/benchmarks/easytier-patch-long/README.md)。
+
 ## 使用
 
 - [Rust 库接入与配置](CONFIGURATION.md)
