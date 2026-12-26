@@ -18942,12 +18942,19 @@ mod test {
         send!(s, TcpRepr {
             seq_number: base + 3, ack_number: Some(LOCAL_SEQ + 1),
             payload: b"def", ..SEND_TEMPL
-        });
+        }, Some(TcpRepr {
+            seq_number: LOCAL_SEQ + 1, ack_number: Some(base),
+            sack_ranges: [Some(((base + 3).0 as u32, (base + 6).0 as u32)), None, None],
+            ..RECV_TEMPL
+        }));
         assert!(s.recovery_work_pending());
         send!(s, time 1, TcpRepr {
             seq_number: base, ack_number: Some(LOCAL_SEQ + 1),
             payload: b"abc", ..SEND_TEMPL
-        });
+        }, Some(TcpRepr {
+            seq_number: LOCAL_SEQ + 1, ack_number: Some(base + 6),
+            window_len: 58, ..RECV_TEMPL
+        }));
         assert!(!s.recovery_work_pending());
         let mut received = [0; 6];
         assert_eq!(s.recv_slice(&mut received), Ok(6));
