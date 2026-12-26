@@ -561,30 +561,41 @@ def run_case(args, case, seed):
     with tempfile.TemporaryDirectory(prefix="qtcp-benchmark-") as directory:
         work = Path(directory)
         try:
-            for ns in (R, J, M, L):
+            two = args.topology == "two-veth"
+            ns_list = (R,M,L) if two else (R,J,M,L)
+            for ns in ns_list:
                 cmd("ip", "netns", "add", ns)
                 namespaces.append(ns)
                 cmd("ip", "-n", ns, "link", "set", "lo", "up")
-            for ns, a, peer, b in [(R, "eth0", J, "rs"), (J, "jm", M, "rs"), (M, "ml", L, "eth0")]:
+            edges = [(R,"eth0",M,"rs"),(M,"ml",L,"eth0")] if two else [(R,"eth0",J,"rs"),(J,"jm",M,"rs"),(M,"ml",L,"eth0")]
+            for ns, a, peer, b in edges:
                 cmd("ip", "-n", ns, "link", "add", a, "type", "veth", "peer", "name", b, "netns", peer)
-            pairs = [(R,"eth0","192.0.2.2/30"), (J,"rs","192.0.2.1/30"),
-                     (J,"jm","198.19.0.1/30"), (M,"rs","198.19.0.2/30"),
-                     (M,"ml","198.18.3.1/30"), (L,"eth0","198.18.3.2/30")]
+            pairs = [(R,"eth0","192.0.2.2/30"),(M,"rs","192.0.2.1/30"),(M,"ml","198.18.3.1/30"),(L,"eth0","198.18.3.2/30")] if two else [
+                     (R,"eth0","192.0.2.2/30"),(J,"rs","192.0.2.1/30"),(J,"jm","198.19.0.1/30"),
+                     (M,"rs","198.19.0.2/30"),(M,"ml","198.18.3.1/30"),(L,"eth0","198.18.3.2/30")]
             for ns, dev, ip in pairs:
                 cmd("ip", "-n", ns, "addr", "add", ip, "dev", dev)
                 cmd("ip", "-n", ns, "link", "set", dev, "mtu", "1500", "up")
-                if ns in (J, M):
-                    # Make the impairment router operate on individual wire packets.
-                    cmd("ip", "netns", "exec", ns, args.ethtool, "-K", dev, "tso", "off", "gso", "off", "gro", "off", "tx", "off")
-            for ns, dest, via in [(R,"198.18.3.0/30","192.0.2.1"), (J,"198.18.3.0/30","198.19.0.2"),
-                                  (M,"192.0.2.0/30","198.19.0.1"), (L,"192.0.2.0/30","198.18.3.1")]:
-                cmd("ip", "-n", ns, "route", "add", dest, "via", via)
-            for ns in (J, M):
-                cmd("ip", "netns", "exec", ns, "sysctl", "-qw", "net.ipv4.ip_forward=1")
-            for ns in (R,L):
-                cmd("ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", "eth0", "root", "fq")
+                if two or ns in (J, M):
+                    # Wire-packet impairment; two-veth avoids the surplus
+                    # forwarding/segmentation bursts of the experimental
+                    # three-veth lab. The same settings apply to both stacks.
+                    cmd("ip","netns","exec",ns,args.ethtool,"-K",dev,"tso","off","gso","off","gro","off","tx","off")
+                    if two:
+                        cmd("ip","netns","exec",ns,args.ethtool,"-K",dev,"gro","on")
+                        cmd("ip","-n",ns,"link","set",dev,"gro_max_size","64","gro_ipv4_max_size","64")
+            routes = [(R,"198.18.3.0/30","192.0.2.1"),(L,"192.0.2.0/30","198.18.3.1")] if two else [
+                      (R,"198.18.3.0/30","192.0.2.1"),(J,"198.18.3.0/30","198.19.0.2"),
+                      (M,"192.0.2.0/30","198.19.0.1"),(L,"192.0.2.0/30","198.18.3.1")]
+            for ns,dest,via in routes:
+                cmd("ip","-n",ns,"route","add",dest,"via",via)
+            for ns in ((M,) if two else (J,M)):
+                cmd("ip","netns","exec",ns,"sysctl","-qw","net.ipv4.ip_forward=1")
+            for ns in ((L,) if two else (R,L)):
+                cmd("ip","netns","exec",ns,"tc","qdisc","add","dev","eth0","root","fq")
+            shaper_ns,shaper_dev=(R,"eth0") if two else (J,"jm")
             cmd("ip","netns","exec",M,"tc","qdisc","add","dev","rs","root","netem","limit","100000","delay","150ms")
-            cmd("ip","netns","exec",J,"tc","qdisc","add","dev","jm","root","netem","limit","100000","delay","130ms","rate",f"{args.bottleneck}mbit")
+            cmd("ip","netns","exec",shaper_ns,"tc","qdisc","add","dev",shaper_dev,"root","netem","limit","100000","delay","130ms","rate",f"{args.bottleneck}mbit")
             impairment = ["delay","20ms"]
             if jitter:
                 impairment += [f"{jitter}ms"]
@@ -593,12 +604,13 @@ def run_case(args, case, seed):
                 impairment += ["reorder",f"{reorder}%","0%"]
             cmd("ip","netns","exec",M,"tc","qdisc","add","dev","ml","root","netem","limit","100000",*impairment)
             offloads = {}
-            for role, ns, dev in [("sender",R,"eth0"),("receiver",L,"eth0"),("shaper",J,"jm"),("impairment",M,"ml")]:
+            for role, ns, dev in [("sender",R,"eth0"),("receiver",L,"eth0"),("shaper",shaper_ns,shaper_dev),("impairment",M,"ml")]:
                 features = cmd("ip","netns","exec",ns,args.ethtool,"-k",dev,capture=True)
                 offloads[role] = dict(re.findall(r"^(tx-checksumming|tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload): (on|off)", features,re.M))
 
             for role in ("shaper","impairment"):
-                if any(offloads[role].get(k) != "off" for k in ("tcp-segmentation-offload","generic-segmentation-offload","generic-receive-offload")):
+                keys=("tcp-segmentation-offload","generic-segmentation-offload") if two else ("tcp-segmentation-offload","generic-segmentation-offload","generic-receive-offload")
+                if any(offloads[role].get(k) != "off" for k in keys):
                     raise RuntimeError(f"{role} did not disable aggregate offloads")
             for side in ("server","client"):
                 (work / side).mkdir(mode=0o700)
@@ -704,8 +716,8 @@ def run_case(args, case, seed):
                     if (work/(side+".log")).exists():
                         shutil.copyfile(work/(side+".log"),out/f"{case}-{seed}-{side}.log")
             links={}
-            paths=[("sender",R,"eth0"),("router1_ingress",J,"rs"),("shaper",J,"jm"),
-                   ("router2_ingress",M,"rs"),("impairment",M,"ml"),("receiver",L,"eth0")]
+            paths=[("sender",R,"eth0"),("router2_ingress",M,"rs"),("impairment",M,"ml"),("receiver",L,"eth0")]
+            if not two:paths.extend([("router1_ingress",J,"rs"),("shaper",J,"jm")])
             for role,ns,dev in paths:
                 link=json.loads(cmd("ip","-n",ns,"-s","-j","link","show","dev",dev,capture=True))[0]
                 stats=link.get("stats64",link.get("stats"))
@@ -724,7 +736,7 @@ def run_case(args, case, seed):
                     raise RuntimeError("kernel memory pressure counters unavailable")
                 result["comparison_memory_pressure"]=any(v["TcpExtTCPMemoryPressures"]>0 or v["TcpExtTCPAbortOnMemory"]>0 for v in result["kernel_tcp_counters"].values())
             result.update(case=case,seed=seed,loss_percent=loss,jitter_ms=jitter,reorder_percent=reorder,
-                          forward_shaper=netem_stats(qdisc(J,"jm")),
+                          forward_shaper=netem_stats(qdisc(shaper_ns,shaper_dev)),
                           forward_impairment=netem_stats(qdisc(M,"ml")),
                           native_gso_trains={"tx":counts[0],"rx":counts[1]},
                           packet_socket_drops={"tx":rx_drops(logs[0]),"rx":rx_drops(logs[1])},
@@ -804,6 +816,8 @@ def parser():
     p.add_argument("--seeds",nargs="+",type=int,default=[9271,9272])
     p.add_argument("--protocol",choices=("h2","tcp"),default="h2")
     p.add_argument("--native-gso",action="store_true",help="explicit experimental profile, not production defaults")
+    p.add_argument("--topology",choices=("two-veth","three-veth"),default="two-veth",
+                   help="standard sender-side wire-packet netem, or separate forwarding hop experiment")
     p.add_argument("--timeout",type=int,default=300)
     p.add_argument("--keep-logs",type=lambda v:str(Path(v).resolve()))
     p.add_argument("--reference",type=lambda v:str(Path(v).resolve()))
@@ -843,6 +857,8 @@ def main():
         available = Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split()
         if cc not in available:
             raise RuntimeError(f"{cc} is not loaded; this benchmark never loads host kernel modules")
+    if args.native_gso and args.topology!="three-veth":
+        raise ValueError("Native GSO experiment requires --topology three-veth")
     if args.backend not in ("tunnel","direct-qtcp") and args.native_gso:
         raise ValueError("--native-gso is only a qtcp variant")
     if args.backend!="tunnel" and args.protocol!="h2":
@@ -879,6 +895,8 @@ def main():
                 "profile":("experimental-native-gso" if args.native_gso else "production-defaults") if args.backend=="tunnel" else ("direct-native-gso" if args.native_gso else "direct-transport"),
                 "native_gso":args.native_gso,"diagnostics":"QTCP_TX_STATS=1",
                 "cases":list(args.cases),"seeds":list(args.seeds)}
+    if args.topology=="two-veth":
+        settings["topology"]="2-veth / sender netem / per-packet (GRO cap 64)"
     settings.update(measurement="duration" if args.size_mib is None else "fixed-size")
     if args.size_mib is None:
         settings.update(warmup_seconds=args.warmup_seconds,measure_seconds=args.measure_seconds)
