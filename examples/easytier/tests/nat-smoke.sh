@@ -75,7 +75,7 @@ disable_udp_hole_punching=true
 disable_upnp=true
 ''')
  link=f'[defaults]\nfec_key="{key}"\n'
- if name=='R':link='stun_listen="198.51.100.1:3478"\n'+link+'[[listen]]\nlocal_ip="198.51.100.1"\ninterface="wan0"\nport=41000\nmax_connections=8\n'
+ if name=='R':link='stun_listen="198.51.100.1:3478"\n'+link+'[[listen]]\nport=41000\nmax_connections=8\n'
  else:link+='[punch]\nstun_server="198.51.100.1:3478"\n[[peers]]\npeer="198.51.100.1"\nport=41000\n'
  (d/f'{name}-links.toml').write_text(link)
 PY
@@ -116,7 +116,7 @@ ip netns exec A ping -c 3 -W 2 10.77.0.2
 ip netns exec B ping -c 3 -W 2 10.77.0.1
 python3 - "$d" <<'PY2'
 import os,pathlib,sys
-(pathlib.Path(sys.argv[1])/'payload').write_bytes(os.urandom(1024*1024))
+(pathlib.Path(sys.argv[1])/'payload').write_bytes(os.urandom(16*1024*1024))
 PY2
 ip netns exec A python3 -m http.server 8080 --bind 10.77.0.1 --directory "$d" >"$d/http.log" 2>&1 & ph=$!
 for i in $(seq 1 10); do ip netns exec A ss -lnt | grep -q ":8080 " && break; sleep 1; done
@@ -126,4 +126,18 @@ actual=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http:/
 assert actual==(pathlib.Path(sys.argv[1])/'payload').read_bytes()
 print('direct NAT SHA256',hashlib.sha256(actual).hexdigest())
 PY2
+# Diagnostics are optional; no GSO capability or route override is injected.
+if [ "${QTCP_TX_STATS:-}" = 1 ]; then
+ sleep 2
+ python3 - "$d" <<'PY3'
+import pathlib,re,sys
+root=pathlib.Path(sys.argv[1])
+for name in ('A','B','R'):
+ text=(root/f'{name}.log').read_text()
+ trains=max([int(x) for x in re.findall(r'native_gso_trains: (\d+)',text)] or [0])
+ print(name, 'native route starts',text.count('native link GSO route monitor started'),'native trains',trains)
+ assert 'native link GSO route monitor started' in text
+ if name=='A': assert trains>0
+PY3
+fi
 echo 'NAT DIRECT PUNCH PASS (relay blocked)'
