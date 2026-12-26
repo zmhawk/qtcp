@@ -1,9 +1,0 @@
-[defaults]
-fec_key = "CHANGE_ME"
-# rate_mbps = "auto"
-
-[[peers]]
-peer = "192.0.2.1" # replace with node A's physical-interface address
-port = 41000
-# local_ip = "192.0.2.2"
-# interface = "eth0"

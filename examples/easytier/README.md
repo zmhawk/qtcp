@@ -13,49 +13,66 @@ cd examples/easytier
 cargo build --release --locked
 ```
 
-## 两节点组网
+## 使用 qtcp 链路
 
-从 `config/` 复制各自的 EasyTier 配置和 qtcp 链路配置。在两台设备的配置中：
-
-- 将 `network_secret` 替换为同一高熵私密值，用于 EasyTier 的认证。启用 `secure_mode` 和加密。
-- 将 `fec_key` 替换为两端相同的独立 32 字节密钥（`openssl rand -hex 32`）。默认使用传统 SACK、重传 FEC 和纯内存；也可两端显式设 `fec_enabled = false`。
-- 将示例中的 `192.0.2.1` 替换为 A 的实际底层 IP（不是虚拟网 IP）。B 主动连接 A 的 qtcp 端口。
-- EasyTier 虚拟网 IP 使用不同地址，例中为 `10.77.0.1/24`、`10.77.0.2/24`。
-
-在 A 上运行：
+复用各节点现有的 EasyTier TOML（虚拟地址、网络身份、认证等保持原有配置）。本示例额外接收一份 qtcp 链路 TOML，启动命令如下：
 
 ```bash
-sudo ./target/release/qtcp-easytier config/node-a.toml config/links-a.toml
+sudo ./target/release/qtcp-easytier /path/to/easytier.toml /path/to/qtcp.toml
 ```
 
-在 B 上运行：
+若只使用 qtcp 组网，移除原生 TCP/UDP 链路，并关闭 EasyTier 原生打洞；EasyTier 的安全模式与加密仍应启用。qtcp 端口不可与现有内核 TCP 服务冲突。
 
-```bash
-sudo ./target/release/qtcp-easytier config/node-b.toml config/links-b.toml
-ping 10.77.0.1
+**监听端的 qtcp.toml：**
+
+```toml
+[defaults]
+fec_key = "<openssl rand -hex 32 生成的密钥>"
+
+[[listen]]
+local_ip = "192.0.2.1"
+port = 41000
 ```
 
-如果项目的 Cargo 配置指定了外部 target-dir，请使用 Cargo 输出的实际二进制路径，或构建时指定 `--target-dir target`。
+**连接端的 qtcp.toml：**
 
-`[[listen]]` 和 `[[peers]]` 支持多条链路，可各自设置接口、源 IP、端口、连接数和 `[...tuning]` 覆盖。源地址与接口缺省使用 Linux 路由查询；IPv4、IPv6 可分别指定监听地址。程序管理限定 qtcp 元组的 INPUT 规则，正常退出时清理。请勿在已有内核 TCP 服务的相同端口上同时运行。
+```toml
+[defaults]
+fec_key = "<与监听端相同的密钥>"
 
-## 自动 NAT 打洞与中继回退
+[[peers]]
+peer = "192.0.2.1"
+port = 41000
+```
 
-若 A、B 都在 NAT 后面，先运行一台两端均可访问的 qtcp 中继。三台使用同一 EasyTier 网络身份及 FEC 密钥：
+地址须替换为实际底层网络地址，而非 EasyTier 虚拟 IP。两端使用相同的 FEC 密钥（独立于 EasyTier 网络密码）。默认自动探速、传统 SACK、重传 FEC 和纯内存；不需要额外调优。启动后使用原有 EasyTier 虚拟 IP 通信。
 
-- 中继：`node-relay.toml` + `links-punch-relay.toml`。
-- A、B：分别使用 `node-a.toml` / `node-b.toml`，链路配置均使用 `links-punch-client.toml`。
-- 将示例中的 `192.0.2.1` 换成中继真实底层地址；中继需要可达的 TCP 41000（qtcp）及 3478（TCP STUN）端口。也可使用已有可达的 TCP STUN 服务，省略中继配置中的 `stun_listen`。
+`[[listen]]` 与 `[[peers]]` 可以配置多条链路。可指定 `interface`、`local_ip`、`max_connections`，或通过 `tuning` 覆盖默认 qtcp 参数；连接端源地址与接口缺省按 Linux 路由选择。配置参数见 [qtcp 配置说明](../../CONFIGURATION.md)。程序管理限定 qtcp 元组的 INPUT 规则，正常退出时清理。
 
-示例从 EasyTier 路由表自动发现仅通过中继可达的节点，通过现有认证组网交换 TCP STUN 映射地址，两端在固定源端口上同时打开 qtcp。成功后由 EasyTier 路由选择直连；失败时保留原中继，不影响已有连接。打洞设置在 `[punch]`，未配置则不尝试。无需为每个新节点手动配置对端地址。
+## 自动 NAT 打洞
 
-支持允许 TCP 同时打开且映射稳定的 NAT，不保证穿透对称 NAT、禁止 TCP 打洞的防火墙或所有运营商网络。自动发现和协调不要求修改 EasyTier 上游；独立 RPC 域避免与其原生 TCP 打洞混淆。
+两台 NAT 后节点都通过 `[[peers]]` 连接同一个可达的 qtcp 中继。各使用自己的 EasyTier 配置及相同网络身份，并在各自 qtcp TOML 增加：
+
+```toml
+[punch]
+stun_server = "192.0.2.1:3478"
+```
+
+若由中继提供 TCP STUN 反射服务，在中继 qtcp TOML 最前面（任何 TOML 表之前）增加：
+
+```toml
+stun_listen = "192.0.2.1:3478"
+```
+
+中继的 qtcp 端口和 TCP STUN 端口须可达。也可复用已有可达的 TCP STUN 服务。省略 `[punch]` 则不尝试打洞。
+
+示例通过 EasyTier 路由表发现仅经中继可达的节点，协商 TCP 映射并同时打开 qtcp 直连；成功后由 EasyTier 选择直连，失败则保留中继。无需逐个配置新节点地址。支持允许 TCP 同时打开、映射稳定的 NAT，不保证穿透所有 NAT 或防火墙。
 
 ## 当前边界
 
 EasyTier 上游目前未在通用 URL 校验器中开放任意自定义 scheme；这个示例通过公开的 `create_native_instance`、`TcpTunnelUpgrader`、`PeerManager::add_client_tunnel / add_tunnel_as_server` 接口显式注册连接，管理元数据标记为 `qtcp`。因此 qtcp 地址放在独立链路 TOML 中，而不是原生 EasyTier 的 `[[peer]]` 中。
 
-示例中的 qtcp 链路负责可靠传输；EasyTier 的 Noise 握手、认证、加密、路由与组网照常工作，不额外叠加 TLS。主动端断开后自动重连。示例配置关闭原生 UDP/TCP 打洞，以便组网链路只使用 qtcp；需要时可通过 `[punch]` 启用 qtcp 自动直连。当前不注册 EasyTier CLI 的自定义 URL 协议。需要时仍可在 EasyTier 配置中显式使用它的原生传输。
+示例中的 qtcp 链路负责可靠传输；EasyTier 的 Noise 握手、认证、加密、路由与组网照常工作，不额外叠加 TLS。主动端断开后自动重连。仅使用 qtcp 链路时可关闭原生 UDP/TCP 打洞，通过 `[punch]` 启用 qtcp 自动直连。当前不注册 EasyTier CLI 的自定义 URL 协议。需要时仍可在 EasyTier 配置中显式使用它的原生传输。
 
 ## 验收
 
