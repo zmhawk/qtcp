@@ -209,6 +209,26 @@ impl Tuning {
         }
         if self.experimental_traditional_sack {
             assert!(s.set_experimental_traditional_sack());
+        } else {
+            // Adopt packing and the shorter train quantum only for the
+            // explicitly configured irrevocable-SACK + FEC combination.
+            // Lab overrides reproduce the original A/B controls; no public
+            // configuration is needed and traditional SACK is untouched.
+            #[cfg(feature = "repair-fec-experiment")]
+            let combined=production_fec;
+            #[cfg(not(feature = "repair-fec-experiment"))]
+            let combined=false;
+            let pack=match std::env::var("QTCP_LAB_SPARSE_PACK_TAIL").as_deref() {
+                Ok("1")=>true,
+                Ok("0")=>false,
+                Ok(_)=>panic!("invalid sparse tail packing override"),
+                Err(_)=>combined,
+            };
+            if pack { assert!(s.set_lab_sparse_pack_tail(true)); }
+            let quantum=std::env::var("QTCP_LAB_SPARSE_QUANTUM_US").ok()
+                .map(|value|value.parse::<u16>().expect("invalid sparse pacing quantum"))
+                .or(combined.then_some(800));
+            if let Some(quantum)=quantum { assert!(s.set_lab_sparse_pacing_quantum(quantum)); }
         }
         #[cfg(feature = "repair-fec-experiment")]
         if let Some(key) = key {

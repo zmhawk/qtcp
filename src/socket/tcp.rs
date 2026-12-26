@@ -1270,6 +1270,10 @@ pub struct Socket<'a> {
     lab_owned_tx: Option<LabOwnedTx>,
     #[cfg(feature = "alloc")]
     lab_sparse_tx: Option<lab_sparse_tx::Queue>,
+    #[cfg(feature = "alloc")]
+    lab_sparse_pack_tail: bool,
+    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+    lab_sparse_quantum_us: u16,
     #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
     lab_sparse_gso_train: bool,
     #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
@@ -1453,6 +1457,10 @@ impl<'a> Socket<'a> {
             lab_owned_tx: None,
             #[cfg(feature = "alloc")]
             lab_sparse_tx: None,
+            #[cfg(feature = "alloc")]
+            lab_sparse_pack_tail: false,
+            #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+            lab_sparse_quantum_us: 1600,
             #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
             lab_sparse_gso_train: false,
             #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
@@ -2665,7 +2673,7 @@ impl<'a> Socket<'a> {
                 };
                 if capable && self.set_lab_sparse_gso_train(true) {
                     self.lab_pacer.kernel_timing = self.lab_pacer.elapsed_credit && caps.kernel_txtime;
-                    self.set_lab_pacing_quantum(1600);
+                    self.set_lab_pacing_quantum(self.lab_sparse_quantum_us);
                     if !self.lab_pacer.elapsed_credit {
                         self.set_lab_pacing_debt_cap(3200);
                     }
@@ -2712,6 +2720,28 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     pub fn lab_sparse_summary(&self) -> Option<(bool, usize, usize)> {
         self.lab_sparse_tx.as_ref().map(|q| (q.enabled, q.peak, q.early))
+    }
+
+    /// Lab-only packing of an entirely unemitted final sparse allocation.
+    #[cfg(feature = "alloc")]
+    pub fn set_lab_sparse_pack_tail(&mut self, enabled: bool) -> bool {
+        if self.state != State::Closed { return false; }
+        self.lab_sparse_pack_tail=enabled;
+        true
+    }
+
+    /// Lab-only sparse train pacing quantum. Apply it at device-capability
+    /// activation, leaving non-offload devices and ordinary sockets unchanged.
+    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+    pub fn set_lab_sparse_pacing_quantum(&mut self, micros: u16) -> bool {
+        if self.state != State::Closed || !(1..=2500).contains(&micros) { return false; }
+        self.lab_sparse_quantum_us=micros;
+        true
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn lab_sparse_tail_packed(&self) -> Option<usize> {
+        self.lab_sparse_tx.as_ref().map(|q|q.tail_packed)
     }
 
     /// Build GSO trains from small, individually reclaimable sparse blocks.
@@ -2834,7 +2864,8 @@ impl<'a> Socket<'a> {
         if self.lab_sparse_tx.is_some() {
             if !self.may_send() { return Err(SendError::InvalidState); }
             let old_length = self.tx_queued();
-            let n = self.lab_sparse_tx.as_mut().unwrap().append(data);
+            let emitted=self.lab_sparse_pack_tail.then(|| self.tx_sent_frontier()-self.local_seq_no);
+            let n = self.lab_sparse_tx.as_mut().unwrap().append_with_tail(data,emitted);
             if n != 0 {
                 Self::on_enqueued(old_length, self.remote_win_len, &self.rtte, &mut self.remote_last_ts, &mut self.timer);
             }
@@ -2870,7 +2901,8 @@ impl<'a> Socket<'a> {
         if self.lab_sparse_tx.is_some() {
             if !self.may_send() { return Err(SendError::InvalidState); }
             let old_length = self.tx_queued();
-            let n = self.lab_sparse_tx.as_mut().unwrap().append_slices(slices);
+            let emitted=self.lab_sparse_pack_tail.then(|| self.tx_sent_frontier()-self.local_seq_no);
+            let n = self.lab_sparse_tx.as_mut().unwrap().append_slices_with_tail(slices,emitted);
             if n != 0 {
                 Self::on_enqueued(old_length, self.remote_win_len, &self.rtte, &mut self.remote_last_ts, &mut self.timer);
             }
@@ -11093,6 +11125,55 @@ mod test {
         assert!(s.lab_sparse_summary().is_none());
         assert_eq!(s.send_capacity(), cap);
         assert_eq!(s.send_queue(), 0);
+    }
+
+    #[cfg(all(feature = "alloc", feature = "segmentation-offload"))]
+    #[test]
+    fn sparse_train_quantum_is_bounded_and_survives_handshake_reset() {
+        let mut s=socket();
+        assert_eq!(s.lab_sparse_quantum_us,1600);
+        assert!(!s.set_lab_sparse_pacing_quantum(0));
+        assert!(!s.set_lab_sparse_pacing_quantum(2501));
+        assert!(s.set_lab_sparse_pacing_quantum(800));
+        assert!(s.set_lab_sparse_pack_tail(true));
+        s.reset();
+        assert_eq!(s.lab_sparse_quantum_us,800);
+        assert!(s.lab_sparse_pack_tail);
+        s.state=State::Established;
+        assert!(!s.set_lab_sparse_pacing_quantum(1600));
+        assert!(!s.set_lab_sparse_pack_tail(false));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn sparse_tail_packing_uses_saved_emission_frontier_after_rewind() {
+        let mut s=socket_established();
+        let base=s.local_seq_no;
+        let cap=s.send_capacity();
+        s.state=State::Closed;
+        s.set_lab_brutal(80_000_000,15);
+        s.set_lab_brutal_rack_rto(true);
+        s.set_lab_pacing(LabPacing::Disabled);
+        assert!(s.set_lab_sparse_pack_tail(true));
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        s.remote_mss=4;
+        assert!(s.lab_confirm_irrevocable_sack(cap,cap*2,true));
+        s.lab_sparse_tx.as_mut().unwrap().set_block_size(4);
+        assert_eq!(s.send_slice(b"abc"),Ok(3));
+        assert_eq!(s.send_slice(b"def"),Ok(3));
+        assert_eq!(lab_tx_payload!(s,0,4),b"abcd");
+        assert_eq!(lab_tx_payload!(s,4,4),b"ef");
+        assert_eq!(s.lab_sparse_tail_packed(),Some(1));
+        // Simulate the real frontier-preserving send-cursor rewind: the
+        // two-byte tail was emitted before the cursor moved back.
+        s.remote_last_seq=base;
+        s.tx_saved_high=Some(base+6);
+        assert_eq!(s.tx_sent_frontier(),base+6);
+        assert_eq!(s.send_slices([b"gh".as_slice(),b"ij"]),Ok(4));
+        assert_eq!(lab_tx_payload!(s,4,4),b"ef");
+        assert_eq!(lab_tx_payload!(s,6,4),b"ghij");
+        assert_eq!(s.lab_sparse_tail_packed(),Some(1));
     }
 
     #[cfg(feature = "alloc")]

@@ -67,12 +67,13 @@ pub(super) struct Queue {
     resident: usize,
     pub(super) peak: usize,
     pub(super) early: usize,
+    pub(super) tail_packed: usize,
 }
 
 impl Queue {
     pub(super) fn new(budget: usize, span_limit: usize) -> Self {
         Self { runs: BTreeMap::new(), recycled: Vec::new(), recycle_budget: 0, release_cursors: Box::new(Default::default()), budget, block_size: BLOCK_BYTES, span_limit, enabled: false, base: 0, receipt_base:None,
-            end: 0, freed_end: 0, resident: 0, peak: 0, early: 0 }
+            end: 0, freed_end: 0, resident: 0, peak: 0, early: 0, tail_packed: 0 }
     }
 
     pub(super) fn bind_receipt_base(&mut self,ack:TcpSeqNumber) {
@@ -145,12 +146,42 @@ impl Queue {
         block
     }
 
-    pub(super) fn append(&mut self, data: &[u8]) -> usize {
+    /// Fill the last short allocation only if its entire old contents
+    /// are strictly at or beyond the highest emitted payload coordinate.
+    /// Once any byte has been sent, retain its original allocation shape:
+    /// a recovery record and an irrevocable receipt may depend on it.
+    fn extend_unsent_tail(&mut self, data: &[u8], emitted: usize) -> usize {
+        let Some((&key,run))=self.runs.last_key_value() else { return 0; };
+        let Some(Some(block))=run.slots.last() else { return 0; };
+        let allowance=sparse_layout::unsent_tail_allowance(self.base,self.end,run.end,
+            block.len(),self.block_size,emitted);
+        let n=data.len().min(allowance).min(self.room());
+        if n==0 { return 0; }
+        self.trim_recycled(n);
+        let run=self.runs.get_mut(&key).unwrap();
+        let slot=run.slots.last_mut().unwrap();
+        let mut bytes=Vec::from(slot.take().unwrap());
+        let added=sparse_memory::gather_piece(&mut bytes,&data[..n],self.block_size);
+        debug_assert_eq!(added,n);
+        *slot=Some(bytes.into_boxed_slice());
+        run.end+=n as u64;
+        self.end+=n as u64;
+        sparse_memory::admit(&self.recycled,&mut self.resident,self.block_size,self.budget,
+            self.recycle_budget,n,n);
+        self.tail_packed=self.tail_packed.saturating_add(n);
+        n
+    }
+
+    #[cfg(test)]
+    pub(super) fn append(&mut self, data: &[u8]) -> usize { self.append_with_tail(data,None) }
+
+    pub(super) fn append_with_tail(&mut self, data: &[u8], emitted: Option<usize>) -> usize {
         let n = data.len().min(self.room());
         self.set_recycle_budget(n);
+        let packed=emitted.map_or(0,|frontier|self.extend_unsent_tail(&data[..n],frontier));
         let start = self.end;
-        let mut slots = Vec::with_capacity(n.div_ceil(self.block_size));
-        for chunk in data[..n].chunks(self.block_size) {
+        let mut slots = Vec::with_capacity((n-packed).div_ceil(self.block_size));
+        for chunk in data[packed..n].chunks(self.block_size) {
             let block = self.copy_block(chunk);
             sparse_layout::append_slot(&mut slots, &mut self.end, start, self.block_size, block);
         }
@@ -164,7 +195,13 @@ impl Queue {
     /// Append a scatter/gather write in wire-sized blocks across slice
     /// boundaries. No temporary concatenation and no short TCP segment just
     /// because a TLS record or HTTP frame ended within this write.
+    #[cfg(test)]
     pub(super) fn append_slices<'b>(&mut self, slices: impl IntoIterator<Item = &'b [u8]>) -> usize {
+        self.append_slices_with_tail(slices,None)
+    }
+
+    pub(super) fn append_slices_with_tail<'b>(&mut self, slices: impl IntoIterator<Item = &'b [u8]>,
+        emitted: Option<usize>) -> usize {
         let mut remaining = self.room();
         if remaining==0 {
             self.set_recycle_budget(0);
@@ -173,6 +210,15 @@ impl Queue {
         let mut it = slices.into_iter().filter(|s| !s.is_empty());
         let mut current = it.next().unwrap_or(&[]);
         let admitted=remaining;
+        if let Some(frontier)=emitted {
+            while remaining!=0 && !current.is_empty() {
+                let n=self.extend_unsent_tail(&current[..current.len().min(remaining)],frontier);
+                if n==0 { break; }
+                current=&current[n..];
+                remaining=tx_admission::commit_prefix(remaining,n);
+                if remaining!=0 && current.is_empty() { current=it.next().unwrap_or(&[]); }
+            }
+        }
         let start = self.end;
         let mut slots = Vec::new();
         while remaining != 0 && !current.is_empty() {
@@ -459,6 +505,55 @@ mod tests {
     }
 
     #[test]
+    fn only_wholly_unsent_short_tail_can_be_packed() {
+        let mut q=Queue::new(20,40);
+        q.set_block_size(4);
+        q.enabled=true;
+        assert_eq!(q.append(b"abcdef"),6);
+        // The first block has been emitted; the short second block has not.
+        assert_eq!(q.append_slices_with_tail([b"g".as_slice(), b"hijk"],Some(4)),5);
+        assert_eq!(q.bytes(4,99),b"efgh");
+        assert_eq!(q.bytes(8,99),b"ijk");
+        assert_eq!(q.tail_packed,2);
+        // One byte of the short third block has been emitted.
+        assert_eq!(q.append_with_tail(b"lmn",Some(9)),3);
+        assert_eq!(q.bytes(8,99),b"ijk");
+        assert_eq!(q.bytes(11,99),b"lmn");
+        assert_eq!(q.tail_packed,2);
+        // Confirm and release the original whole second allocation. Its
+        // reclaimed bytes are never resurrected by later enqueues.
+        let mut board=LabSackBoard::default();
+        board.len=1; board.spans[0]=(4,8);
+        assert!(q.selective_release(&board));
+        assert!(q.bytes(4,99).is_empty());
+        assert_eq!(q.append_with_tail(b"op",Some(14)),2);
+        assert_eq!(q.bytes(11,99),b"lmn");
+        assert_eq!(q.bytes(14,99),b"op");
+        assert_eq!(q.resident,12);
+        q.release(q.len());
+        assert_eq!(q.resident,0);
+    }
+
+    #[test]
+    fn packed_tail_does_not_consume_unadmitted_iterator_or_wrap() {
+        let mut q=Queue::new(7,16);
+        q.set_block_size(4);
+        q.base=u64::MAX-7; q.end=q.base;
+        assert_eq!(q.append(b"abc"),3);
+        let mut input=[b"d".as_slice(),b"efg",b"h"].into_iter();
+        assert_eq!(q.append_slices_with_tail(&mut input,Some(0)),4);
+        assert_eq!(q.bytes(0,99),b"abcd");
+        assert_eq!(q.bytes(4,99),b"efg");
+        assert_eq!(q.end,u64::MAX);
+        assert_eq!(q.room(),0);
+        assert_eq!(input.next(),Some(b"h".as_slice()));
+        assert_eq!(q.append_with_tail(b"x",Some(usize::MAX)),0);
+        assert_eq!(q.tail_packed,1);
+        q.release(7);
+        assert_eq!(q.room(),7);
+    }
+
+    #[test]
     fn invalid_logical_offset_cannot_wrap_into_a_live_run() {
         let mut q = Queue::new(32,64);
         q.set_block_size(4);
@@ -513,9 +608,20 @@ mod tests {
             for step in 0..600 {
                 let data:Vec<u8>=(0..(1+draw()%(size*40))).map(|i|(i as u64^step^seed) as u8).collect();
                 let start=q.end;
-                let accepted=if step%2==0 {q.append(&data)} else {q.append_slices(data.chunks(1+draw()%size))};
-                let mut pos=start;
-                for chunk in data[..accepted].chunks(size) {
+                let emitted=if seed%2==0 {Some(draw()%(q.len()+1))} else {None};
+                let accepted=if step%2==0 {q.append_with_tail(&data,emitted)}
+                    else {q.append_slices_with_tail(data.chunks(1+draw()%size),emitted)};
+                let mut packed=0;
+                if let Some(frontier)=emitted && let Some(mut tail)=reference.last_entry() {
+                    let lo=*tail.key();
+                    let bytes=tail.get_mut();
+                    if lo+bytes.len() as u64==start && lo>=q.base+frontier as u64 {
+                        packed=accepted.min(size-bytes.len());
+                        bytes.extend_from_slice(&data[..packed]);
+                    }
+                }
+                let mut pos=start+packed as u64;
+                for chunk in data[packed..accepted].chunks(size) {
                     reference.insert(pos,chunk.to_vec());
                     pos+=chunk.len() as u64;
                 }

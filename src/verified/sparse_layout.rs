@@ -90,6 +90,27 @@ pub fn append_slot(slots:&mut Vec<Option<Box<[u8]>>>,end:&mut u64,start:u64,size
     }
 }
 
+// A short final allocation can grow only if none of its old bytes have
+// ever been emitted. Absolute coordinates cannot wrap even when a caller
+// supplies an invalid emission offset. A positive result bounds the added
+// bytes to the remaining MSS allocation; the caller also applies its
+// physical and logical admission budget.
+#[inline]
+#[cfg_attr(qtcp_verus, verus_spec(n =>
+    ensures n as int == if 0<block_len<size && run_end==end
+        && block_len as int<=run_end as int
+        && base as int+emitted as int<=run_end as int-block_len as int
+        { size as int-block_len as int } else {0int},
+        n>0 ==> base as int+emitted as int<=run_end as int-block_len as int,
+        n>0 ==> block_len+n==size,
+))]
+pub fn unsent_tail_allowance(base:u64,end:u64,run_end:u64,block_len:usize,size:usize,emitted:usize)->usize {
+    let Some(frontier)=base.checked_add(emitted as u64) else { return 0; };
+    if run_end!=end || block_len==0 || block_len>=size || block_len as u64>run_end
+        || frontier>run_end-block_len as u64 { return 0; }
+    size-block_len
+}
+
 // Validate the logical offset before adding it: an invalid argument must
 // never wrap around and alias an earlier live byte.
 #[inline]
