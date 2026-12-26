@@ -63,6 +63,17 @@ class BenchmarkProfileTests(unittest.TestCase):
 
 
 class PairTests(unittest.TestCase):
+    def test_reference_provenance_reuses_unchanged_runner_across_qtcp_versions(self):
+        from compare import compatible_reference_provenance
+        old={"source_commit":"old","binary_sha256":"old-bin"}
+        new={"source_commit":"new","binary_sha256":"new-bin"}
+        self.assertFalse(compatible_reference_provenance(old,new))
+        self.assertTrue(compatible_reference_provenance(old,old))
+        old["benchmark_harness_sha256"]=new["benchmark_harness_sha256"]="same-script"
+        self.assertTrue(compatible_reference_provenance(old,new))
+        new["benchmark_harness_sha256"]="changed-script"
+        self.assertFalse(compatible_reference_provenance(old,new))
+
     def test_pair_only_identical_raw_profiles(self):
         from compare import paired, chart
         import xml.etree.ElementTree as ET

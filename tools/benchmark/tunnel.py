@@ -901,7 +901,9 @@ def main():
                 "storage":"production defaults" if args.backend in ("tunnel","direct-qtcp") else "kernel socket",
                 "tuning":"production defaults except rate and FEC credential" if args.backend in ("tunnel","direct-qtcp") else "kernel default autotuning; TCP_NODELAY; selected CC; TCP Brutal 2.0.2 gain 2 where applicable",
                 "profile":("experimental-native-gso" if args.native_gso else "production-defaults") if args.backend=="tunnel" else ("direct-native-gso" if args.native_gso else "direct-transport"),
-                "native_gso":args.native_gso,"diagnostics":"QTCP_TX_STATS=1",
+                "native_gso":args.native_gso, # explicit manual-MAC override, not observed capability
+                "native_gso_policy":("manual-mac" if args.native_gso else "auto") if args.backend in ("tunnel","direct-qtcp") else "kernel",
+                "diagnostics":"QTCP_TX_STATS=1",
                 "cases":list(args.cases),"seeds":list(args.seeds)}
     if args.topology=="two-veth":
         settings["topology"]="2-veth / sender netem / per-packet (GRO cap 64)"
@@ -912,6 +914,7 @@ def main():
         settings["matched_buffers"]={**args.matched_buffers,"linux_accounting_factor":2}
         settings["tuning"]="production defaults" if args.backend=="direct-qtcp" else "matched qtcp default nominal buffers; Linux double accounting; TCP_NODELAY; requested CC"
     result = {"schema":SCHEMA,"source_commit":source,"binary_sha256":hashlib.sha256(Path(args.binary).read_bytes()).hexdigest() if args.binary else None,
+              "benchmark_harness_sha256":hashlib.sha256(HERE.read_bytes()).hexdigest(),
               "environment":{**environment(),"host_tcp_mem_pages":[int(x) for x in args._host_tcp_mem.split()]},
               "settings":settings,"complete":False,"runs":[]}
     out = Path(args.output)

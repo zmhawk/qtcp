@@ -1,0 +1,223 @@
+{
+  "schema": 3,
+  "source_commit": "0d45e427bd42442e8496b04555b857dcbc7d2a8d",
+  "binary_sha256": "9c70571773a180e41398425bdb00cf6a25889b2dc58c2f80101dd7dab3bfe189",
+  "environment": {
+    "kernel": "7.3.10-070310-generic",
+    "architecture": "x86_64",
+    "cpu": "Intel(R) Core(TM) i3-8100 CPU @ 3.60GHz",
+    "logical_cpus": 2,
+    "ram_kib": 1938312,
+    "host_tcp_mem_pages": [
+      65536,
+      131072,
+      196608
+    ]
+  },
+  "settings": {
+    "topology": "3-veth GRO cap 64 / endpoint fq / per-packet netem",
+    "rtt_ms": 300,
+    "link_mtu": 1500,
+    "bottleneck_mbps": 2000,
+    "payload_mib": null,
+    "rate_mbps": 1000,
+    "backend": "tunnel",
+    "protocol": "h2",
+    "tls": "TLS 1.3 mutually pinned raw public key",
+    "storage": "production defaults",
+    "tuning": "production defaults except rate and FEC credential",
+    "profile": "production-defaults",
+    "native_gso": false,
+    "diagnostics": "QTCP_TX_STATS=1",
+    "cases": [
+      "harsh"
+    ],
+    "seeds": [
+      9271
+    ],
+    "measurement": "duration",
+    "warmup_seconds": 10,
+    "measure_seconds": 30
+  },
+  "complete": true,
+  "runs": [
+    {
+      "verified_bytes": 2834825216,
+      "verification": "exact",
+      "full": {
+        "seconds": 44.95757267501904,
+        "bytes": 2834825216,
+        "mbps": 504.4445324469555,
+        "tx_cpu_seconds_per_gib": 12.798579619012392,
+        "rx_cpu_seconds_per_gib": 10.859286110597374,
+        "whole_vm_cpu_seconds_per_gib": 26.39257259108563
+      },
+      "body": {
+        "seconds": 30.001412977988366,
+        "bytes": 2129461248,
+        "mbps": 567.829588443013,
+        "tx_cpu_seconds_per_gib": 12.187279721786231,
+        "rx_cpu_seconds_per_gib": 10.119929831040531,
+        "whole_vm_cpu_seconds_per_gib": 24.863664173822055
+      },
+      "measurement_window_complete": true,
+      "duration": {
+        "warmup_seconds": 10.0,
+        "measure_seconds": 30.0,
+        "actual_measure_seconds": 30.001412977988366,
+        "first_payload_seconds": 3.247928900003899,
+        "warmup_bytes": 507445248,
+        "measured_bytes": 2129461248,
+        "drain_bytes": 197918720,
+        "actual_total_seconds": 44.95757267501904
+      },
+      "p999_delivery_gap_ms": 194.91324000409804,
+      "max_delivery_gap_ms": 755.2647189877462,
+      "delivery_gaps_ge_300ms": 14,
+      "tx_peak_rss_kib": 174332,
+      "rx_peak_rss_kib": 324272,
+      "case": "harsh",
+      "seed": 9271,
+      "loss_percent": 10,
+      "jitter_ms": 5,
+      "reorder_percent": 1,
+      "forward_shaper": {
+        "bytes": 3819284203,
+        "packets": 2844861,
+        "drops": 0
+      },
+      "forward_impairment": {
+        "bytes": 3436781994,
+        "packets": 2559871,
+        "drops": 284990
+      },
+      "native_gso_trains": {
+        "tx": 62884,
+        "rx": 0
+      },
+      "packet_socket_drops": {
+        "tx": 0,
+        "rx": 9486
+      },
+      "netdev_offloads": {
+        "sender": {
+          "tx-checksumming": "on",
+          "tcp-segmentation-offload": "on",
+          "generic-segmentation-offload": "on",
+          "generic-receive-offload": "off"
+        },
+        "receiver": {
+          "tx-checksumming": "on",
+          "tcp-segmentation-offload": "on",
+          "generic-segmentation-offload": "on",
+          "generic-receive-offload": "off"
+        },
+        "shaper": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        },
+        "impairment": {
+          "tx-checksumming": "off",
+          "tcp-segmentation-offload": "off",
+          "generic-segmentation-offload": "off",
+          "generic-receive-offload": "on"
+        }
+      },
+      "netdev_stats": {
+        "sender": {
+          "rx": {
+            "bytes": 65417424,
+            "packets": 836809,
+            "errors": 0,
+            "dropped": 184
+          },
+          "tx": {
+            "bytes": 3711038851,
+            "packets": 840317,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router2_ingress": {
+          "rx": {
+            "bytes": 3779456239,
+            "packets": 2844862,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 53713388,
+            "packets": 836992,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "impairment": {
+          "rx": {
+            "bytes": 65431262,
+            "packets": 836992,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 3401974240,
+            "packets": 2535083,
+            "errors": 0,
+            "dropped": 24789
+          }
+        },
+        "receiver": {
+          "rx": {
+            "bytes": 3401974240,
+            "packets": 2535083,
+            "errors": 0,
+            "dropped": 24789
+          },
+          "tx": {
+            "bytes": 65431262,
+            "packets": 836992,
+            "errors": 0,
+            "dropped": 0
+          }
+        },
+        "router1_ingress": {
+          "rx": {
+            "bytes": 3711038851,
+            "packets": 840317,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 65417424,
+            "packets": 836809,
+            "errors": 0,
+            "dropped": 184
+          }
+        },
+        "shaper": {
+          "rx": {
+            "bytes": 53713388,
+            "packets": 836992,
+            "errors": 0,
+            "dropped": 0
+          },
+          "tx": {
+            "bytes": 3779456239,
+            "packets": 2844862,
+            "errors": 0,
+            "dropped": 0
+          }
+        }
+      }
+    }
+  ],
+  "summary": {
+    "harsh": {
+      "body_mbps": 567.829588443013,
+      "p999_delivery_gap_ms": 194.91324000409804,
+      "max_delivery_gap_ms": 755.2647189877462
+    }
+  }
+}

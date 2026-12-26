@@ -18,6 +18,19 @@ def device_loss_ok(run):
                                for stats in links.values() for d in ("rx","tx"))
 
 
+def compatible_reference_provenance(a, b):
+    """A kernel payload run only uses qtcp's binary to read default capacities.
+    Identical runner code permits reuse across qtcp revisions; paired() still
+    verifies the environment, topology, actual buffers, settings and run data.
+    Older records without a runner digest require identical source/binary.
+    """
+    left, right = a.get("benchmark_harness_sha256"), b.get("benchmark_harness_sha256")
+    if left and right:
+        return left == right
+    return (a["source_commit"] == b["source_commit"] and
+            a["binary_sha256"] == b["binary_sha256"])
+
+
 def paired(a,b):
     if not a.get("complete") or not b.get("complete") or a["schema"] not in (1,2,3) or b["schema"] not in (1,2,3):
         raise ValueError("both results must be complete with a supported schema")
@@ -41,8 +54,8 @@ def paired(a,b):
             x.get("warmup_seconds")!=y.get("warmup_seconds") or
             x.get("measure_seconds")!=y.get("measure_seconds") or
             not x.get("matched_buffers") or x["matched_buffers"]!=y.get("matched_buffers") or
-            a["source_commit"]!=b["source_commit"] or a["binary_sha256"]!=b["binary_sha256"]):
-            raise ValueError("measurement mode, buffers or qtcp binary differ")
+            not compatible_reference_provenance(a,b)):
+            raise ValueError("measurement mode, buffers or benchmark runner differ")
     for key in ("topology","rtt_ms","link_mtu","bottleneck_mbps","payload_mib",
                 "rate_mbps","protocol","tls","cases","seeds"):
         if x[key]!=y[key]:
