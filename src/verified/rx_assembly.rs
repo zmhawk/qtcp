@@ -439,7 +439,11 @@ pub(crate) fn insert(
         return None;
     }
     let n=used-p.last+p.first+1;
-    slots.copy_within(p.last..used,p.first+1);
+    // Extending one existing range leaves the following ranges in place.
+    // Do not invoke memmove for identical source and destination slices.
+    if p.last != p.first + 1 {
+        slots.copy_within(p.last..used,p.first+1);
+    }
     slots[p.first]=p.merged;
     if p.last<used {
         slots[p.first+1].hole_size=p.next_hole;

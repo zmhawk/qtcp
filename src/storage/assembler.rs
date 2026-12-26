@@ -321,6 +321,23 @@ mod test {
     }
 
     #[test]
+    fn extending_one_range_preserves_suffix_with_no_splice() {
+        let mut a = Assembler::new();
+        a.add(8, 8).unwrap();
+        a.add(32, 8).unwrap();
+        a.add(48, 8).unwrap();
+
+        a.add(16, 4).unwrap();
+        assert_eq!(a.iter_data().collect::<Vec<_>>(), vec![(8, 20), (32, 40), (48, 56)]);
+        a.add(4, 4).unwrap();
+        assert_eq!(a.iter_data().collect::<Vec<_>>(), vec![(4, 20), (32, 40), (48, 56)]);
+        a.add(34, 2).unwrap();
+        assert_eq!(a.iter_data().collect::<Vec<_>>(), vec![(4, 20), (32, 40), (48, 56)]);
+        assert_eq!(a.add_then_remove_front(0, 4).unwrap(), 20);
+        assert_eq!(a.iter_data().collect::<Vec<_>>(), vec![(12, 20), (28, 36)]);
+    }
+
+    #[test]
     fn overflowing_receive_range_is_rejected_transactionally() {
         let mut a = Assembler::new();
         assert_eq!(a.add(usize::MAX, 1), Err(TooManyHolesError));
