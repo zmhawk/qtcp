@@ -130,6 +130,12 @@ class PairTests(unittest.TestCase):
         for r in k["runs"]:
             r.update(et_tcp_initial=[state,state],et_tcp_final=[state,state],et_tcp_cc="bbr")
         self.assertEqual(len(paired(q,k)),3)
+        q["settings"]["easytier_patch_sha256"]="a"*64
+        with self.assertRaises(ValueError):paired(q,k)
+        k["settings"]["easytier_patch_sha256"]="b"*64
+        with self.assertRaises(ValueError):paired(q,k)
+        k["settings"]["easytier_patch_sha256"]="a"*64
+        self.assertEqual(len(paired(q,k)),3)
         k["runs"][0]["et_virtual_links"][0]["txqlen"]=4096
         with self.assertRaises(ValueError):paired(q,k)
         k=copy.deepcopy(q)

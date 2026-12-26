@@ -1,0 +1,678 @@
+diff --git a/easytier-core/src/host/packet.rs b/easytier-core/src/host/packet.rs
+index a4e3efa2c9811306343909200a1c6973254ae05d..8fcbb937a6fe090c6bf9237db3525a5222d6c375 100644
+--- a/easytier-core/src/host/packet.rs
++++ b/easytier-core/src/host/packet.rs
+@@ -39,6 +39,11 @@ impl HostPacketReceiver {
+     pub async fn recv(&mut self) -> Option<HostPacket> {
+         self.receiver.recv().await
+     }
++
++    /// Drain currently ready packets without waiting for a batch to fill.
++    pub async fn recv_many(&mut self, packets: &mut Vec<HostPacket>, limit: usize) -> usize {
++        self.receiver.recv_many(packets, limit).await
++    }
+ }
+ 
+ pub(crate) fn host_packet_channel() -> (HostPacketSender, HostPacketReceiver) {
+diff --git a/easytier-core/src/peers/conn/peer_conn.rs b/easytier-core/src/peers/conn/peer_conn.rs
+index ad307ebc6ca96898126132df1e9e2bf71febc6c0..ea25324697e8976039ec02415175788bc22bd7f9 100644
+--- a/easytier-core/src/peers/conn/peer_conn.rs
++++ b/easytier-core/src/peers/conn/peer_conn.rs
+@@ -43,7 +43,7 @@ use crate::peers::{
+ use crate::{
+     config::PeerId,
+     foundation::stats::CounterHandle,
+-    packet::{PacketType, ZCPacket},
++    packet::{PacketType, PeerManagerHeader, ZCPacket},
+     peers::conn::peer_session::{PeerSessionStore, PendingSession, SessionKey},
+     peers::error::Error,
+     proto::{
+@@ -64,6 +64,23 @@ use crate::{
+ 
+ pub type PeerConnId = uuid::Uuid;
+ 
++// Only a direct same-network qtcp data frame destined to this host may enter
++// the reliable local lane. Relayed data stays ordered with relay handshakes
++// and foreign/control traffic retains the existing dispatcher semantics.
++fn reliable_local_data_lane(
++    header: &PeerManagerHeader,
++    qtcp: bool,
++    same_network: bool,
++    source_peer: PeerId,
++    local_peer: PeerId,
++) -> bool {
++    qtcp && same_network
++        && header.packet_type == PacketType::Data as u8
++        && header.from_peer_id.get() == source_peer
++        && header.to_peer_id.get() == local_peer
++        && !header.is_not_send_to_tun()
++}
++
+ const MAGIC: u32 = 0xd1e1a5e1;
+ const VERSION: u32 = 1;
+ const ROOT_FEATURE: &str = "encrypted-root-v1";
+@@ -1676,6 +1693,12 @@ impl PeerConn {
+             origin: self.origin,
+         };
+         let control_network_name = conn_info_for_instrument.network_name.clone();
++        let reliable_local_peer = conn_info_for_instrument
++            .tunnel
++            .as_ref()
++            .is_some_and(|info| info.tunnel_type == "qtcp");
++        let my_peer_id = self.my_peer_id;
++        let source_peer_id = self.get_peer_id();
+ 
+         let is_foreign_network =
+             conn_info_for_instrument.network_name != self.context.network_identity().network_name;
+@@ -1723,11 +1746,25 @@ impl PeerConn {
+                         if let Err(e) = ctrl_sender.send(zc_packet) {
+                             tracing::error!(?e, "peer conn send ctrl resp error");
+                         }
+-                    } else if send_peer_packet_to_chan(&sender, zc_packet, ingress)
++                    } else {
++                        let reliable_local_data = reliable_local_data_lane(
++                            peer_mgr_hdr,
++                            reliable_local_peer,
++                            !is_foreign_network,
++                            source_peer_id,
++                            my_peer_id,
++                        );
++                        if send_peer_packet_to_chan(
++                            &sender,
++                            zc_packet,
++                            ingress,
++                            reliable_local_data,
++                        )
+                         .await
+                         .is_err()
+-                    {
+-                        break;
++                        {
++                            break;
++                        }
+                     }
+                 }
+ 
+@@ -1972,6 +2009,23 @@ mod fec_tests;
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn reliable_lane_does_not_reorder_relay_foreign_or_control_traffic() {
++        let mut packet = crate::packet::ZCPacket::new_with_payload(b"data");
++        packet.fill_peer_manager_hdr(1, 2, crate::packet::PacketType::Data as u8);
++        let hdr = packet.mut_peer_manager_header().unwrap();
++        assert!(super::reliable_local_data_lane(hdr, true, true, 1, 2));
++        assert!(!super::reliable_local_data_lane(hdr, false, true, 1, 2));
++        assert!(!super::reliable_local_data_lane(hdr, true, false, 1, 2));
++        assert!(!super::reliable_local_data_lane(hdr, true, true, 3, 2));
++        assert!(!super::reliable_local_data_lane(hdr, true, true, 1, 3));
++        hdr.set_not_send_to_tun(true);
++        assert!(!super::reliable_local_data_lane(hdr, true, true, 1, 2));
++        hdr.set_not_send_to_tun(false);
++        hdr.packet_type = crate::packet::PacketType::RpcReq as u8;
++        assert!(!super::reliable_local_data_lane(hdr, true, true, 1, 2));
++    }
++
+     use super::*;
+     use crate::{
+         foundation::stats::{LabelSet, MetricName, StatsManager},
+diff --git a/easytier-core/src/peers/mod.rs b/easytier-core/src/peers/mod.rs
+index 91397e91c1911c600fb80c076d949bf936ef3e95..1c832a6837368f2723994d2bd2421b5eb5b38ca4 100644
+--- a/easytier-core/src/peers/mod.rs
++++ b/easytier-core/src/peers/mod.rs
+@@ -94,7 +94,10 @@ impl PeerPacketEnvelope {
+ }
+ 
+ #[derive(Clone)]
+-pub struct PacketRecvChan(tokio::sync::mpsc::Sender<PeerPacketEnvelope>);
++pub struct PacketRecvChan(
++    tokio::sync::mpsc::Sender<PeerPacketEnvelope>,
++    Option<tokio::sync::mpsc::Sender<PeerPacketEnvelope>>,
++);
+ 
+ impl PacketRecvChan {
+     #[cfg(feature = "proxy-packet")]
+@@ -112,9 +115,16 @@ impl PacketRecvChan {
+     }
+ }
+ 
+-pub struct PacketRecvChanReceiver(tokio::sync::mpsc::Receiver<PeerPacketEnvelope>);
++pub struct PacketRecvChanReceiver(
++    tokio::sync::mpsc::Receiver<PeerPacketEnvelope>,
++    Option<tokio::sync::mpsc::Receiver<PeerPacketEnvelope>>,
++);
+ 
+ impl PacketRecvChanReceiver {
++    pub(crate) fn take_reliable_data_lane(&mut self) -> Option<Self> {
++        self.1.take().map(|receiver| Self(receiver, None))
++    }
++
+     pub async fn recv(&mut self) -> Option<ZCPacket> {
+         self.0.recv().await.map(|envelope| envelope.packet)
+     }
+@@ -122,19 +132,39 @@ impl PacketRecvChanReceiver {
+ 
+ pub fn create_packet_recv_chan() -> (PacketRecvChan, PacketRecvChanReceiver) {
+     let (sender, receiver) = tokio::sync::mpsc::channel(128);
+-    (PacketRecvChan(sender), PacketRecvChanReceiver(receiver))
++    (
++        PacketRecvChan(sender, None),
++        PacketRecvChanReceiver(receiver, None),
++    )
++}
++
++/// Separate locally delivered reliable data from the shared router. The
++/// stream reader waits when this bounded lane fills; other peers and control
++/// packets retain their original independently serviced lane.
++pub(crate) fn create_packet_recv_chan_with_reliable_data()
++-> (PacketRecvChan, PacketRecvChanReceiver) {
++    let (mut sender, mut receiver) = create_packet_recv_chan();
++    let (data_tx, data_rx) = tokio::sync::mpsc::channel(128);
++    sender.1 = Some(data_tx);
++    receiver.1 = Some(data_rx);
++    (sender, receiver)
+ }
+ 
+ pub(crate) async fn send_peer_packet_to_chan(
+     sender: &PacketRecvChan,
+     packet: ZCPacket,
+     ingress: PeerPacketIngress,
++    reliable_local_data: bool,
+ ) -> Result<(), SendError<ZCPacket>> {
+     let envelope = PeerPacketEnvelope::from_peer(packet, ingress);
+-    match sender.0.try_send(envelope) {
++    let lane = if reliable_local_data {
++        sender.1.as_ref().unwrap_or(&sender.0)
++    } else {
++        &sender.0
++    };
++    match lane.try_send(envelope) {
+         Ok(()) => Ok(()),
+-        Err(TrySendError::Full(envelope)) => sender
+-            .0
++        Err(TrySendError::Full(envelope)) => lane
+             .send(envelope)
+             .await
+             .map_err(|error| SendError(error.0.packet)),
+@@ -184,6 +214,12 @@ impl From<Option<ZCPacket>> for PeerPacketFilterResult {
+ #[async_trait::async_trait]
+ #[auto_impl::auto_impl(Arc)]
+ pub trait PeerPacketFilter {
++    /// Only the independently serviced reliable local data lane can wait for
++    /// downstream capacity. Existing filters preserve their normal behavior.
++    async fn process_reliable_local_data(&self, packet: ZCPacket) -> PeerPacketFilterResult {
++        self.try_process_packet_from_peer(packet).await
++    }
++
+     async fn try_process_packet_from_peer(&self, zc_packet: ZCPacket) -> PeerPacketFilterResult {
+         PeerPacketFilterResult::Pass(zc_packet)
+     }
+@@ -202,3 +238,42 @@ pub trait NicPacketFilter {
+ 
+ pub type BoxPeerPacketFilter = Box<dyn PeerPacketFilter + Send + Sync>;
+ pub type BoxNicPacketFilter = Box<dyn NicPacketFilter + Send + Sync>;
++
++#[cfg(test)]
++mod reliable_data_lane_tests {
++    use super::*;
++    use crate::packet::PacketType;
++
++    #[tokio::test]
++    async fn full_reliable_data_lane_does_not_fill_control_lane() {
++        let (sender, mut ordinary) = create_packet_recv_chan_with_reliable_data();
++        let mut reliable = ordinary.take_reliable_data_lane().unwrap();
++        let ingress = PeerPacketIngress::Peer {
++            peer_id: 1,
++            conn_id: uuid::Uuid::new_v4(),
++            origin: PeerConnectionOrigin::Direct,
++        };
++        for n in 0..128u8 {
++            let mut packet = ZCPacket::new_with_payload(&[n]);
++            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
++            send_peer_packet_to_chan(&sender, packet, ingress, true)
++                .await
++                .unwrap();
++        }
++        let mut extra = ZCPacket::new_with_payload(&[128]);
++        extra.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
++        let mut blocked = Box::pin(send_peer_packet_to_chan(&sender, extra, ingress, true));
++        assert!(futures::poll!(blocked.as_mut()).is_pending());
++        let mut control = ZCPacket::new_with_payload(b"control");
++        control.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
++        send_peer_packet_to_chan(&sender, control, ingress, false)
++            .await
++            .unwrap();
++        assert_eq!(ordinary.recv().await.unwrap().payload(), b"control");
++        assert_eq!(reliable.recv().await.unwrap().payload(), &[0]);
++        blocked.await.unwrap();
++        for n in 1..=128u8 {
++            assert_eq!(reliable.recv().await.unwrap().payload(), &[n]);
++        }
++    }
++}
+diff --git a/easytier-core/src/peers/peer_manager.rs b/easytier-core/src/peers/peer_manager.rs
+index 3a9ce4944901cdae123aaafca1ac76d8ab65e23e..679eb3a653cc7c354683fc277fd2eda0cdfd421a 100644
+--- a/easytier-core/src/peers/peer_manager.rs
++++ b/easytier-core/src/peers/peer_manager.rs
+@@ -456,6 +456,22 @@ struct NicPacketProcessor {
+ 
+ #[async_trait::async_trait]
+ impl PeerPacketFilter for NicPacketProcessor {
++    async fn process_reliable_local_data(&self, packet: ZCPacket) -> PeerPacketFilterResult {
++        let hdr = packet.peer_manager_header().unwrap();
++        if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
++            if hdr.is_encrypted() || hdr.is_compressed() {
++                return PeerPacketFilterResult::Consumed;
++            }
++            let _ = self
++                .nic_channel
++                .send(HostPacket::from_core_packet(packet))
++                .await;
++            PeerPacketFilterResult::Consumed
++        } else {
++            PeerPacketFilterResult::Pass(packet)
++        }
++    }
++
+     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+         let hdr = packet.peer_manager_header().unwrap();
+         if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
+@@ -470,10 +486,20 @@ impl PeerPacketFilter for NicPacketProcessor {
+                 return PeerPacketFilterResult::Consumed;
+             }
+             tracing::trace!(?packet, "send packet to nic channel");
+-            if let Err(error) = self
++            let result = match self
+                 .nic_channel
+                 .try_send(HostPacket::from_core_packet(packet))
+             {
++                Err(tokio::sync::mpsc::error::TrySendError::Full(packet)) => {
++                    // A ready reliable stream can fill this queue in one
++                    // executor turn. Give the host writer a chance to drain
++                    // it, but never wait for a stalled host or block control.
++                    tokio::task::yield_now().await;
++                    self.nic_channel.try_send(packet)
++                }
++                result => result,
++            };
++            if let Err(error) = result {
+                 tracing::trace!(
+                     ?error,
+                     "dropping packet because nic channel cannot accept it"
+@@ -965,7 +991,7 @@ impl PeerManagerCore {
+         let stats_manager = core_context.stats_manager();
+         let acl_filter = Arc::new(AclFilter::new());
+         let context: ArcPeerContext = core_context.clone();
+-        let (packet_send, packet_recv) = super::create_packet_recv_chan();
++        let (packet_send, packet_recv) = super::create_packet_recv_chan_with_reliable_data();
+         let peers = Arc::new(PeerMap::new(
+             packet_send.clone(),
+             context.clone(),
+@@ -2978,7 +3004,7 @@ struct PeerPacketRouterCounters {
+ }
+ 
+ pub(crate) struct PeerPacketRouter {
+-    packet_recv: PacketRecvChanReceiver,
++    packet_recv: Option<PacketRecvChanReceiver>,
+     my_peer_id: PeerId,
+     peers: Arc<PeerMap>,
+     peer_packet_process_pipeline: PeerPacketPipeline,
+@@ -3024,7 +3050,7 @@ impl PeerPacketRouter {
+     ) -> Self {
+         let label_set = LabelSet::new().with_label_type(LabelType::NetworkName(network_name));
+         Self {
+-            packet_recv,
++            packet_recv: Some(packet_recv),
+             my_peer_id,
+             peers,
+             peer_packet_process_pipeline,
+@@ -3068,8 +3094,21 @@ impl PeerPacketRouter {
+     }
+ 
+     pub async fn run(mut self) {
++        let mut ordinary = self.packet_recv.take().unwrap();
++        if let Some(reliable) = ordinary.take_reliable_data_lane() {
++            tokio::join!(
++                self.run_lane(ordinary, false),
++                self.run_lane(reliable, true)
++            );
++        } else {
++            self.run_lane(ordinary, false).await;
++        }
++    }
++
++    async fn run_lane(&self, mut packet_recv: PacketRecvChanReceiver, reliable_local_data: bool) {
+         tracing::trace!("start_peer_recv");
+-        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut self.packet_recv).await {
++        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
++            tokio::task::consume_budget().await;
+             let (ret, ingress) = envelope.into_parts();
+             let disable_relay_data = self.context.disable_relay_data();
+             let destination_is_attached = ret
+@@ -3092,7 +3131,8 @@ impl PeerPacketRouter {
+                 continue;
+             };
+ 
+-            self.handle_packet(ret, disable_relay_data, ingress).await;
++            self.handle_packet(ret, disable_relay_data, ingress, reliable_local_data)
++                .await;
+         }
+         panic!("done_peer_recv");
+     }
+@@ -3102,6 +3142,7 @@ impl PeerPacketRouter {
+         mut ret: ZCPacket,
+         disable_relay_data: bool,
+         ingress: PeerPacketIngress,
++        reliable_local_data: bool,
+     ) {
+         let buf_len = ret.batch_buf_len();
+         let destination_is_attached = ret
+@@ -3225,12 +3266,12 @@ impl PeerPacketRouter {
+             }
+         } else {
+             for packet in ret.into_batch() {
+-                self.handle_local_packet(packet).await;
++                self.handle_local_packet(packet, reliable_local_data).await;
+             }
+         }
+     }
+ 
+-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
++    async fn handle_local_packet(&self, mut ret: ZCPacket, reliable_local_data: bool) {
+         let buf_len = ret.buf_len();
+         let header = ret.peer_manager_header().unwrap();
+         let packet_type = header.packet_type;
+@@ -3290,11 +3331,20 @@ impl PeerPacketRouter {
+ 
+         tracing::trace!(?ret, "try_process_packet_from_peer");
+         let pipelines = self.peer_packet_process_pipeline.load_full();
+-        process_peer_packet(&pipelines, ret).await;
++        process_peer_packet_with_admission(&pipelines, ret, reliable_local_data).await;
+     }
+ }
+ 
++#[cfg(test)]
+ async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
++    process_peer_packet_with_admission(pipelines, packet, false).await;
++}
++
++async fn process_peer_packet_with_admission(
++    pipelines: &[PeerPipelineEntry],
++    packet: ZCPacket,
++    reliable_local_data: bool,
++) {
+     let mut first = Some((packet, pipelines.len()));
+     // The ordinary single-packet path does not allocate this queue.
+     let mut pending = Vec::new();
+@@ -3303,7 +3353,12 @@ async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket)
+             let Some(filter) = pipeline.filter_if_active() else {
+                 continue;
+             };
+-            match filter.try_process_packet_from_peer(packet).await {
++            let result = if reliable_local_data {
++                filter.process_reliable_local_data(packet).await
++            } else {
++                filter.try_process_packet_from_peer(packet).await
++            };
++            match result {
+                 PeerPacketFilterResult::Consumed => continue 'packets,
+                 PeerPacketFilterResult::Pass(next) => packet = next,
+                 PeerPacketFilterResult::PassBatch(packets) => {
+@@ -3783,6 +3838,29 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn reliable_data_waits_for_capacity_without_blocking_ordinary_pipeline() {
++        let (nic_channel, mut nic_receiver) = mpsc::channel(1);
++        nic_channel
++            .send(HostPacket::copy_from_payload(b"queued"))
++            .await
++            .unwrap();
++        let processor = NicPacketProcessor { nic_channel };
++        let mut data = ZCPacket::new_with_payload(b"reliable");
++        data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
++        let mut control = ZCPacket::new_with_payload(b"control");
++        control.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
++        let mut delivery = Box::pin(processor.process_reliable_local_data(data));
++        assert!(futures::poll!(delivery.as_mut()).is_pending());
++        assert!(matches!(
++            processor.try_process_packet_from_peer(control).await,
++            PeerPacketFilterResult::Pass(_)
++        ));
++        assert_eq!(nic_receiver.recv().await.unwrap().payload(), b"queued");
++        assert!(matches!(delivery.await, PeerPacketFilterResult::Consumed));
++        assert_eq!(nic_receiver.recv().await.unwrap().payload(), b"reliable");
++    }
++
+     #[tokio::test]
+     async fn full_host_packet_queue_does_not_block_peer_packet_processing() {
+         let (nic_channel, mut nic_receiver) = mpsc::channel(1);
+@@ -3805,6 +3883,28 @@ mod tests {
+         assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
+     }
+ 
++    #[tokio::test]
++    async fn full_host_packet_queue_retries_when_writer_can_drain() {
++        let (nic_channel, mut nic_receiver) = mpsc::channel(1);
++        nic_channel
++            .send(HostPacket::copy_from_payload(b"queued"))
++            .await
++            .unwrap();
++        let processor = NicPacketProcessor { nic_channel };
++        let mut packet = ZCPacket::new_with_payload(b"next");
++        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
++
++        let (result, first) = tokio::join!(
++            biased;
++            processor.try_process_packet_from_peer(packet),
++            async { nic_receiver.recv().await.unwrap() },
++        );
++        assert!(matches!(result, PeerPacketFilterResult::Consumed));
++        assert_eq!(first.payload(), b"queued");
++        assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"next");
++        assert!(nic_receiver.try_recv().is_err());
++    }
++
+     #[test]
+     fn managed_nic_pipeline_removal_preserves_in_flight_snapshot() {
+         let drops = Arc::new(AtomicUsize::new(0));
+diff --git a/easytier/Cargo.toml b/easytier/Cargo.toml
+index ac4efa47aeac2a31d67a3c852c2d6caba99e6a30..a6184325cadf71014be3d49e88862c5ef40aafb6 100644
+--- a/easytier/Cargo.toml
++++ b/easytier/Cargo.toml
+@@ -238,6 +238,7 @@ xmltree = { version = "0.12", optional = true }
+ machine-uid = "0.6.0"
+ 
+ [target.'cfg(any(target_os = "linux"))'.dependencies]
++tun-rs = { version = "=2.8.21", features = ["async_tokio"], optional = true }
+ netlink-sys = { version = "0.9.0", optional = true }
+ zbus = { version = "5.19.0", default-features = false, features = ["tokio", "blocking-api"], optional = true }
+ [target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
+@@ -376,7 +377,7 @@ mimalloc = ["dep:mimalloc"]
+ aes-gcm = ["easytier-core/aes-gcm"]
+ openssl-crypto = ["easytier-core/openssl-crypto"]
+ ring-crypto = ["easytier-core/ring-crypto"]
+-tun = ["dep:tun", "dep:smoltcp", "linux-netlink", "tokio/rt-multi-thread"]
++tun = ["dep:tun", "dep:tun-rs", "dep:smoltcp", "linux-netlink", "tokio/rt-multi-thread"]
+ linux-netlink = ["dep:netlink-sys"]
+ proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
+ websocket = [
+diff --git a/easytier/src/instance/virtual_nic.rs b/easytier/src/instance/virtual_nic.rs
+index 07ff92dbee1e10d4ea48d8e6f616d120376ffa3b..9edb8160b156834b61f42dec8ac8d98aebe932ba 100644
+--- a/easytier/src/instance/virtual_nic.rs
++++ b/easytier/src/instance/virtual_nic.rs
+@@ -239,7 +239,124 @@ impl AsyncWrite for TunAsyncWrite {
+     }
+ 
+     fn is_write_vectored(&self) -> bool {
+-        true
++        false
++    }
++}
++
++#[cfg(target_os = "linux")]
++mod linux_offload {
++    use super::*;
++    use std::{collections::VecDeque, future::Future};
++    use futures::Sink;
++    use tun_rs::{AsyncDevice as OffloadDevice, DeviceBuilder, GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
++
++    struct ReaderState {
++        device: Arc<OffloadDevice>,
++        raw: Vec<u8>,
++        buffers: Vec<BytesMut>,
++        sizes: Vec<usize>,
++        ready: VecDeque<ZCPacket>,
++        offset: usize,
++        capacity: usize,
++    }
++
++    fn new_buffer(capacity: usize) -> BytesMut {
++        let mut b = BytesMut::with_capacity(capacity + TAIL_RESERVED_SIZE);
++        b.resize(capacity, 0);
++        b
++    }
++
++    type WriteResult = (GROTable, Vec<BytesMut>, io::Result<usize>);
++    struct Writer {
++        device: Arc<OffloadDevice>,
++        gro: Option<GROTable>,
++        packets: Vec<BytesMut>,
++        pending: Option<Pin<Box<dyn Future<Output = WriteResult> + Send>>>,
++    }
++
++    impl Sink<ZCPacket> for Writer {
++        type Error = TunnelError;
++
++        fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++            if self.pending.is_some() || self.packets.len() >= IDEAL_BATCH_SIZE {
++                ready!(self.as_mut().poll_flush(cx))?;
++            }
++            Poll::Ready(Ok(()))
++        }
++
++        fn start_send(mut self: Pin<&mut Self>, packet: ZCPacket) -> Result<(), Self::Error> {
++            let offset = packet.payload_offset();
++            let mut bytes = packet.inner();
++            if offset < VIRTIO_NET_HDR_LEN {
++                return Err(TunnelError::IOError(io::Error::other("missing TUN virtio headroom")));
++            }
++            bytes.advance(offset - VIRTIO_NET_HDR_LEN);
++            self.packets.push(bytes);
++            Ok(())
++        }
++
++        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++            loop {
++                if let Some(future) = &mut self.pending {
++                    let (gro, mut packets, result) = ready!(future.as_mut().poll(cx));
++                    self.pending = None;
++                    self.gro = Some(gro);
++                    packets.clear();
++                    self.packets = packets;
++                    result.map_err(TunnelError::IOError)?;
++                }
++                if self.packets.is_empty() { return Poll::Ready(Ok(())); }
++                let device = self.device.clone();
++                let mut gro = self.gro.take().expect("one in-flight TUN batch");
++                let mut packets = std::mem::take(&mut self.packets);
++                self.pending = Some(Box::pin(async move {
++                    let result = device.send_multiple(&mut gro, &mut packets, VIRTIO_NET_HDR_LEN).await;
++                    (gro, packets, result)
++                }));
++            }
++        }
++
++        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++            self.poll_flush(cx)
++        }
++    }
++
++    pub(super) fn open(config: &VirtualNicConfig) -> io::Result<(String, Box<dyn Tunnel>)> {
++        let _g = config.net_ns.guard();
++        let mut builder = DeviceBuilder::new().mtu(config.mtu.try_into().map_err(|_| io::Error::other("TUN MTU exceeds u16"))?)
++            .offload(true).backpressure(true).enable(true);
++        if !config.dev_name.is_empty() { builder = builder.name(&config.dev_name); }
++        let device = Arc::new(builder.build_async()?);
++        let name = device.name()?;
++        tracing::info!(%name, tcp_gso=device.tcp_gso(), udp_gso=device.udp_gso(), "Linux TUN offload enabled");
++        let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
++        let capacity = offset + (config.mtu as usize).max(2500);
++        let state = ReaderState {
++            device: device.clone(),
++            raw: vec![0; VIRTIO_NET_HDR_LEN + 65535],
++            buffers: (0..IDEAL_BATCH_SIZE).map(|_| new_buffer(capacity)).collect(),
++            sizes: vec![0; IDEAL_BATCH_SIZE],
++            ready: VecDeque::new(),
++            offset,
++            capacity,
++        };
++        let reader = futures::stream::unfold(state, |mut state| async move {
++            if state.ready.is_empty() {
++                let result = state.device.recv_multiple(&mut state.raw, &mut state.buffers, &mut state.sizes, state.offset).await;
++                match result {
++                    Ok(0) => return None,
++                    Err(error) => return Some((Err(TunnelError::IOError(error)), state)),
++                    Ok(n) => for i in 0..n {
++                        let mut buf = std::mem::replace(&mut state.buffers[i], new_buffer(state.capacity));
++                        buf.truncate(state.offset + state.sizes[i]);
++                        state.ready.push_back(ZCPacket::new_from_buf(buf, ZCPacketType::NIC));
++                    },
++                }
++            }
++            state.ready.pop_front().map(|packet| (Ok(packet),state))
++        });
++        let writer = Writer { device, gro: Some(GROTable::default()), packets: Vec::with_capacity(IDEAL_BATCH_SIZE), pending: None };
++        Ok((name, Box::new(TunnelWrapper::new(reader,writer,None))))
+     }
+ }
+ 
+@@ -642,6 +759,18 @@ impl VirtualNic {
+     }
+ 
+     pub async fn create_dev(&mut self) -> Result<Box<dyn Tunnel>, Error> {
++        #[cfg(target_os = "linux")]
++        {
++            Self::ensure_tun_device_node().await;
++            match linux_offload::open(&self.config) {
++                Ok((name, tunnel)) => {
++                    self.ifcfg.wait_interface_show(name.as_str()).await?;
++                    self.ifname = Some(name);
++                    return Ok(tunnel);
++                }
++                Err(error) => tracing::warn!(?error, "Linux TUN offload unavailable; using ordinary TUN"),
++            }
++        }
+         let dev = self.create_tun().await?;
+ 
+         #[cfg(not(target_os = "freebsd"))]
+@@ -1290,14 +1419,19 @@ impl NicCtx {
+         self.tasks.spawn(async move {
+             // unlock until coroutine finished
+             let mut channel = channel.lock().await;
+-            while let Some(packet) = channel.recv().await {
+-                tracing::trace!(
+-                    "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
+-                    packet
+-                );
+-                let ret = sink.send(packet.into_tun_packet()).await;
+-                if ret.is_err() {
+-                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
++            const WRITE_BATCH: usize = 32;
++            let mut packets = Vec::with_capacity(WRITE_BATCH);
++            'forward: while channel.recv_many(&mut packets, WRITE_BATCH).await != 0 {
++                for packet in packets.drain(..) {
++                    tracing::trace!(?packet, "[USER_PACKET] forward packet from peers to nic");
++                    if let Err(error) = sink.feed(packet.into_tun_packet()).await {
++                        tracing::error!(?error, "do_forward_tunnel_to_nic sink error");
++                        break 'forward;
++                    }
++                }
++                if let Err(error) = sink.flush().await {
++                    tracing::error!(?error, "do_forward_tunnel_to_nic flush error");
++                    break;
+                 }
+             }
+             close_notifier.notify_one();

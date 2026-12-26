@@ -4,8 +4,10 @@
 
 ```bash
 cd examples/easytier
-cargo build --release --locked --target-dir target
+./build.sh
 ```
+
+构建时自动检出固定版本的 EasyTier 并应用本例补丁。
 
 ## 使用
 

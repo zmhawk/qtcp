@@ -480,6 +480,17 @@ fn parse_easytier(text: &str) -> Result<TomlConfig> {
 
 pub async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--print-easytier-patch-sha256" {
+        let patch = ring::digest::digest(
+            &ring::digest::SHA256,
+            include_bytes!("../patches/easytier-qtcp.patch"),
+        );
+        for byte in patch.as_ref() {
+            print!("{byte:02x}");
+        }
+        println!();
+        return Ok(());
+    }
     if args.len() == 1 && args[0] == "--print-default-buffers" {
         let buffers = Tuning::default().buffers;
         println!(

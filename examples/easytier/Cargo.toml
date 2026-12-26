@@ -7,6 +7,7 @@ publish = false
 
 # Standalone example: EasyTier is not a dependency of the qtcp library.
 [workspace]
+exclude = [".upstream/easytier-f22589b5", ".upstream/easytier-f22589b5/*"]
 
 [features]
 default = ["async", "repair-fec-experiment"]
@@ -36,11 +37,11 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 toml = "0.8"
 url = "2"
 
-# Pin both packages to the same upstream Git revision. EasyTier retains its
-# own registry smoltcp dependency; only the explicitly attached QStream uses qtcp.
-easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = ["tun", "aes-gcm"] }
-easytier-core = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false }
-easytier-proto = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = ["core"] }
+# Prepared by build.sh from the pinned upstream Git revision and checked patch.
+# Missing preparation deliberately fails rather than building the unoptimized dependency.
+easytier = { path = ".upstream/easytier-f22589b5/easytier", default-features = false, features = ["tun", "aes-gcm"] }
+easytier-core = { path = ".upstream/easytier-f22589b5/easytier-core", default-features = false }
+easytier-proto = { path = ".upstream/easytier-f22589b5/easytier-proto", default-features = false, features = ["core"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 tikv-jemallocator = { version = "0.8", default-features = false }

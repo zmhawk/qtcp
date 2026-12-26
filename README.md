@@ -43,25 +43,11 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 [测试配置与逐轮数据](docs/benchmarks/fec-send-cohort/README.md)。
 
-### EasyTier 自动探速：qtcp 与 Linux BBR
-
-通过同版本 EasyTier 实际组网传输，外层分别采用默认 qtcp 与 Linux TCP BBR，内层 TCP 均为 CUBIC。1 Gbps 正向瓶颈，其余 RTT、损伤、宿主、缓冲区与测量时长同上；使用 EasyTier 默认虚拟网卡配置和安全模式。
-
-![EasyTier 自动探速实收吞吐对照](docs/benchmarks/easytier-default/auto-rate-goodput.svg)
-
-| 链路条件 | qtcp (Mbps) | Linux BBR (Mbps) |
-| --- | ---: | ---: |
-| 无损伤 | 117.9 | 59.8 |
-| 10% 丢包 | 55.8 | 7.9 |
-| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 66.2 | 5.6 |
-
-两种传输均观察到虚拟网卡丢包；这是实际组网端到端成绩，不代表裸协议吞吐上限。[测试配置与逐轮数据](docs/benchmarks/easytier-default/README.md)。
-
 ## 使用
 
 - [Rust 库接入与配置](CONFIGURATION.md)
 - [qtcp Tunnel 示例](examples/TUNNELS.md)：透明 TCP 与 HTTP/2 CONNECT 固定目标转发，默认启用 TLS 1.3。
-- [EasyTier 组网示例](examples/easytier/README.md)：通过 Git 依赖直接接入 qtcp，无需 fork。
+- [EasyTier 组网示例](examples/easytier/README.md)：无需 fork。
 - [实验工具与复测](tools/rust-tcp-sender/README.md)
 
 ## 形式化验证

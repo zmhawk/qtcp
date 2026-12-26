@@ -548,13 +548,18 @@ def verify_et_kernel_state(state, cc, tx_bytes, rx_bytes):
     return state.strip()
 
 
-def et_virtual_link(ns, address):
+def et_virtual_link(ns, address, ethtool):
     interfaces = json.loads(cmd("ip","-n",ns,"-j","addr","show",capture=True))
     matching = [i for i in interfaces if any(a.get("local")==address for a in i.get("addr_info",[]))]
     if len(matching)!=1 or matching[0]["ifname"] in ("lo","eth0"):
         raise RuntimeError("EasyTier virtual interface missing")
     link=matching[0]
-    return {k:link[k] for k in ("mtu","txqlen","qdisc")}
+    result={k:link[k] for k in ("mtu","txqlen","qdisc")}
+    features=cmd("ip","netns","exec",ns,ethtool,"-k",link["ifname"],capture=True)
+    result["tun_offload"]=dict(re.findall(
+        r"^(tx-checksumming|tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|tx-tcp-segmentation|tx-tcp6-segmentation): (on|off)",
+        features,re.M))
+    return result
 
 
 def qdisc(netns, dev):
@@ -738,7 +743,7 @@ def run_case(args, case, seed):
                     if ready:break
                     time.sleep(.2)
                 else:raise RuntimeError("EasyTier virtual-IP peer not reachable")
-                et_links=[et_virtual_link(ns,f"10.77.0.{i}") for i,ns in enumerate((R,L),1)]
+                et_links=[et_virtual_link(ns,f"10.77.0.{i}",args.ethtool) for i,ns in enumerate((R,L),1)]
                 if et_links[0]!=et_links[1]:raise RuntimeError("virtual link configuration differs")
                 et_mtu=[link["mtu"] for link in et_links]
                 if args.backend!="et-qtcp":
@@ -804,7 +809,7 @@ def run_case(args, case, seed):
             if args.backend in ET_BACKENDS:
                 result["et_virtual_mtu"]=et_mtu
                 result["et_virtual_links"]=et_links
-                if et_links!=[et_virtual_link(ns,f"10.77.0.{i}") for i,ns in enumerate((R,L),1)]:
+                if et_links!=[et_virtual_link(ns,f"10.77.0.{i}",args.ethtool) for i,ns in enumerate((R,L),1)]:
                     raise RuntimeError("virtual link configuration changed during trial")
                 result["et_send_queue_full_drops"]={role:max([int(n) for n in re.findall(r"ET-SEND-QUEUE-FULL (\d+)",log)] or [0])
                                                      for role,log in zip(("tx","rx"),logs)}
@@ -983,6 +988,13 @@ def main():
         for field in ("tx_bytes","rx_bytes"):
             n=args.matched_buffers[field]
             if not isinstance(n,int) or not 0<n<2**30:raise ValueError("invalid qtcp default buffer capacity")
+    if args.backend in ET_BACKENDS:
+        args.easytier_patch_sha256=cmd(args.binary,"--print-easytier-patch-sha256",capture=True).strip()
+        if not re.fullmatch(r"[0-9a-f]{64}",args.easytier_patch_sha256):
+            raise ValueError("EasyTier binary must report its applied patch digest")
+        patch=HERE.parents[2]/"examples"/"easytier"/"patches"/"easytier-qtcp.patch"
+        if patch.is_file() and hashlib.sha256(patch.read_bytes()).hexdigest()!=args.easytier_patch_sha256:
+            raise ValueError("EasyTier binary was not built with the current example patch")
     if args.backend in ET_BACKENDS and (args.rate!="auto" or args.size_mib is not None or args.native_gso):
         raise ValueError("EasyTier requires automatic bandwidth and duration test with default GSO")
     if args.backend=="linux-bbr" and args.rate!="auto":
@@ -1044,7 +1056,7 @@ def main():
         settings["tuning"]="production defaults" if args.backend=="direct-qtcp" else "matched qtcp default nominal buffers; Linux double accounting; TCP_NODELAY; requested CC"
     if args.backend in ET_BACKENDS:
         settings.update(protocol="EasyTier virtual IPv4 TCP",tls="EasyTier secure mode and encryption",
-                        easytier_upstream=ET_UPSTREAM,inner_tcp_cc="cubic",
+                        easytier_upstream=ET_UPSTREAM,easytier_patch_sha256=args.easytier_patch_sha256,inner_tcp_cc="cubic",
                         storage="production defaults" if args.backend=="et-qtcp" else "kernel socket",
                         tuning="production defaults" if args.backend=="et-qtcp" else "matched qtcp nominal buffers; Linux double accounting; selected outer CC",
                         native_gso_policy="auto" if args.backend=="et-qtcp" else "kernel",

@@ -67,6 +67,10 @@ def paired(a,b):
         for key in ("easytier_upstream","inner_tcp_cc","profile","diagnostics"):
             if x.get(key) is None or x.get(key)!=y.get(key):
                 raise ValueError(f"mismatched EasyTier {key}")
+        # Historical pairs with neither field remain renderable, but cannot
+        # mix with the patched runtime or a different patch.
+        if x.get("easytier_patch_sha256")!=y.get("easytier_patch_sha256"):
+            raise ValueError("mismatched EasyTier patch")
         if x.get("profile")!="easytier-auto" or x.get("measurement")!="duration":
             raise ValueError("unexpected EasyTier profile")
     if a["schema"]==3 or b["schema"]==3:
