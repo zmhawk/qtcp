@@ -67,17 +67,17 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 #### 自动探速：qtcp vs Linux BBR
 
-正向瓶颈 500 Mbps，双方自动探测可用带宽。
+正向瓶颈 1,000 Mbps，双方自动探测可用带宽。
 
 ![自动探速有效吞吐对照](docs/benchmarks/auto-rate-goodput.svg)
 
 | 链路条件 | qtcp Smart Brutal 实收 (Mbps) | Linux BBR 实收 (Mbps) | qtcp Smart Brutal P99.9 (ms) | Linux BBR P99.9 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| 无损伤 | 479.1 | 447.3 | 11.9 | 3.5 |
-| 10% 丢包 | 406.4 | 358.6 | 107.6 | 330.3 |
-| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 398.1 | 316.2 | 155.9 | 435.6 |
+| 无损伤 | 661.6 | 893.5 | 16.6 | 3.2 |
+| 10% 丢包 | 567.8 | 666.9 | 250.6 | 306.9 |
+| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 514.5 | 419.8 | 147.7 | 427.1 |
 
-全部 24 轮计时与字节校验通过，外部链路损伤、实验设备丢包及协议接收队列计数分别记录。内核 TCP 未发生内存压力；qtcp 无损伤固定档存在本机 packet socket 接收队列丢包，成绩保留实际影响。
+全部 24 轮计时与字节校验通过，外部链路损伤、实验设备丢包及协议接收队列计数分别记录。内核 TCP 未发生内存压力；qtcp 无损伤固定与自动档存在本机 packet socket 接收队列丢包，成绩保留实际影响。
 
 [固定 qtcp](docs/benchmarks/2026-12-26-qtcp-fixed.json) · [TCP Brutal](docs/benchmarks/2026-12-26-tcp-brutal-fixed.json) · [自动 qtcp](docs/benchmarks/2026-12-26-qtcp-auto.json) · [Linux BBR](docs/benchmarks/2026-12-26-linux-bbr-auto.json)
 

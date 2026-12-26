@@ -22,16 +22,16 @@ sudo python3 tools/benchmark/tunnel.py \
 
 ## 裸协议对照（不是默认隧道成绩）
 
-同一拓扑、相同测试数据、无 TLS，1000 Mbps 有效实收目标，或在 500 Mbps 瓶颈上自动探速。Linux BBR / TCP Brutal v2.0.2 必须已由操作者加载。TCP Brutal 使用 gain 2。裸 qtcp 继承实际生产默认缓冲区；Linux 使用同一 qtcp 二进制报告的名义发送/接收容量，并核验 Linux 双倍内存计账值和实际接收窗口上限。运行器不修改全局 `tcp_mem`；结果记录全局阈值、内核内存压力与各虚拟网卡丢包。出现内核内存压力、缓冲区不匹配或实验虚拟网卡明显额外丢包（单方向 >0.1% 且 >10 包）的结果不得计入配对；实际协议接收队列丢包则独立报告。
+同一拓扑、相同测试数据、无 TLS，1000 Mbps 有效实收目标，或在 1000 Mbps 瓶颈上自动探速。Linux BBR / TCP Brutal v2.0.2 必须已由操作者加载。TCP Brutal 使用 gain 2。裸 qtcp 继承实际生产默认缓冲区；Linux 使用同一 qtcp 二进制报告的名义发送/接收容量，并核验 Linux 双倍内存计账值和实际接收窗口上限。运行器不修改全局 `tcp_mem`；结果记录全局阈值、内核内存压力与各虚拟网卡丢包。出现内核内存压力、缓冲区不匹配或实验虚拟网卡明显额外丢包（单方向 >0.1% 且 >10 包）的结果不得计入配对；实际协议接收队列丢包则独立报告。
 
 ```bash
 sudo python3 tools/benchmark/tunnel.py --backend direct-qtcp \
   --binary target/release/examples/qtcp_stream_bench --output /tmp/qtcp-fixed.json
 sudo python3 tools/benchmark/tunnel.py --backend tcp-brutal \
   --binary target/release/examples/qtcp_stream_bench --output /tmp/brutal-fixed.json
-sudo python3 tools/benchmark/tunnel.py --backend direct-qtcp --rate auto --bottleneck 500 \
+sudo python3 tools/benchmark/tunnel.py --backend direct-qtcp --rate auto --bottleneck 1000 \
   --binary target/release/examples/qtcp_stream_bench --output /tmp/qtcp-auto.json
-sudo python3 tools/benchmark/tunnel.py --backend linux-bbr --rate auto --bottleneck 500 \
+sudo python3 tools/benchmark/tunnel.py --backend linux-bbr --rate auto --bottleneck 1000 \
   --binary target/release/examples/qtcp_stream_bench --output /tmp/bbr-auto.json
 ```
 
