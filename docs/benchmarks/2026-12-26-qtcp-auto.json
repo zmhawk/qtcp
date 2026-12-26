@@ -1,7 +1,7 @@
 {
   "schema": 3,
-  "source_commit": "dde4ece8820ab385cfc77fc4cf39d454703ed18f",
-  "binary_sha256": "ad9be4e143378265174d547358219820d9474e80d8a3fbcf5dad30f6659b55a3",
+  "source_commit": "69718f6ddc1f90f8e55a83c46c443b85e7a89cbb",
+  "binary_sha256": "22d20cdb5979dfbff1521bd7a2f89ffad012f01ac08090e5ba144540738172ed",
   "environment": {
     "kernel": "7.3.10-070310-generic",
     "architecture": "x86_64",
@@ -50,52 +50,52 @@
   "complete": true,
   "runs": [
     {
-      "verified_bytes": 3258384384,
+      "verified_bytes": 3841327104,
       "verification": "exact",
       "full": {
-        "seconds": 42.133401889,
-        "bytes": 3258384384,
-        "mbps": 618.6795725793382,
-        "tx_cpu_pct_one_core": 73.12488101760361,
-        "tx_cpu_seconds_per_gib": 10.152879985518615,
-        "rx_cpu_pct_one_core": 87.15175692847791,
-        "rx_cpu_seconds_per_gib": 12.100413926265613,
-        "tx_user_seconds_per_gib": 1.7498147589452724,
-        "tx_system_seconds_per_gib": 8.403065226573343,
-        "rx_user_seconds_per_gib": 4.534359902652909,
-        "rx_system_seconds_per_gib": 7.566054023612704,
-        "whole_vm_cpu_seconds_per_gib": 22.44771777388926
+        "seconds": 42.240400556,
+        "bytes": 3841327104,
+        "mbps": 727.5171737838764,
+        "tx_cpu_pct_one_core": 89.44043972763316,
+        "tx_cpu_seconds_per_gib": 10.560403999044597,
+        "rx_cpu_pct_one_core": 65.12722331675988,
+        "rx_cpu_seconds_per_gib": 7.689695977070324,
+        "tx_user_seconds_per_gib": 1.484270652062647,
+        "tx_system_seconds_per_gib": 9.07613334698195,
+        "rx_user_seconds_per_gib": 3.2312935476166103,
+        "rx_system_seconds_per_gib": 4.458402429453714,
+        "whole_vm_cpu_seconds_per_gib": 18.823123485856623
       },
       "body": {
-        "seconds": 29.999994433,
-        "bytes": 2489605952,
-        "mbps": 663.8950437301237,
-        "tx_cpu_pct_one_core": 75.70001404739926,
-        "tx_cpu_seconds_per_gib": 9.794592916783001,
-        "rx_cpu_pct_one_core": 90.633350151862,
-        "rx_cpu_seconds_per_gib": 11.726771528284006,
-        "tx_user_seconds_per_gib": 1.6259628047675876,
-        "tx_system_seconds_per_gib": 8.168630112015414,
-        "rx_user_seconds_per_gib": 4.455224343036917,
-        "rx_system_seconds_per_gib": 7.271547185247089,
-        "whole_vm_cpu_seconds_per_gib": 21.620561114853892
+        "seconds": 30.000023029,
+        "bytes": 2878061408,
+        "mbps": 767.4824529882196,
+        "tx_cpu_pct_one_core": 93.63326145732073,
+        "tx_cpu_seconds_per_gib": 10.479765217073506,
+        "rx_cpu_pct_one_core": 66.03328264398445,
+        "rx_cpu_seconds_per_gib": 7.390678139915491,
+        "tx_user_seconds_per_gib": 1.4512740012252026,
+        "tx_system_seconds_per_gib": 9.028491215848303,
+        "rx_user_seconds_per_gib": 3.1525103625586017,
+        "rx_system_seconds_per_gib": 4.23816777735689,
+        "whole_vm_cpu_seconds_per_gib": 18.385291203182
       },
       "measurement_window_complete": true,
       "duration": {
         "warmup_seconds": 10,
         "measure_seconds": 30,
-        "actual_measure_seconds": 29.999994433,
-        "first_payload_seconds": 0.903112232,
-        "warmup_bytes": 652844224,
-        "measured_bytes": 2489605952,
-        "drain_bytes": 115934208,
-        "actual_total_seconds": 42.133401889
+        "actual_measure_seconds": 30.000023029,
+        "first_payload_seconds": 0.902479534,
+        "warmup_bytes": 829813568,
+        "measured_bytes": 2878061408,
+        "drain_bytes": 133452128,
+        "actual_total_seconds": 42.240400556
       },
-      "p999_delivery_gap_ms": 17.630872999999998,
-      "max_delivery_gap_ms": 305.511172,
-      "delivery_gaps_ge_300ms": 1,
-      "tx_peak_rss_kib": 164800,
-      "rx_peak_rss_kib": 271064,
+      "p999_delivery_gap_ms": 15.678559000000002,
+      "max_delivery_gap_ms": 54.258511000000006,
+      "delivery_gaps_ge_300ms": 0,
+      "tx_peak_rss_kib": 152792,
+      "rx_peak_rss_kib": 271180,
       "qtcp_buffers": {
         "tx": {
           "tx_bytes": 134217728,
@@ -113,13 +113,13 @@
       "jitter_ms": 0,
       "reorder_percent": 0,
       "forward_shaper": {
-        "bytes": 3465089064,
-        "packets": 2450592,
+        "bytes": 3993920236,
+        "packets": 2824582,
         "drops": 0
       },
       "forward_impairment": {
-        "bytes": 3465089064,
-        "packets": 2450592,
+        "bytes": 3993920278,
+        "packets": 2824583,
         "drops": 0
       },
       "native_gso_trains": {
@@ -128,7 +128,7 @@
       },
       "packet_socket_drops": {
         "tx": 0,
-        "rx": 2216
+        "rx": 0
       },
       "netdev_offloads": {
         "sender": {
@@ -159,56 +159,56 @@
       "netdev_stats": {
         "sender": {
           "rx": {
-            "bytes": 3917135,
-            "packets": 83721,
+            "bytes": 2066495,
+            "packets": 51657,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3430780866,
-            "packets": 2450593,
+            "bytes": 3954376178,
+            "packets": 2824583,
             "errors": 0,
             "dropped": 0
           }
         },
         "router2_ingress": {
           "rx": {
-            "bytes": 3430780866,
-            "packets": 2450593,
+            "bytes": 3954376178,
+            "packets": 2824583,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3917135,
-            "packets": 83721,
+            "bytes": 2066495,
+            "packets": 51657,
             "errors": 0,
             "dropped": 0
           }
         },
         "impairment": {
           "rx": {
-            "bytes": 3917149,
-            "packets": 83721,
+            "bytes": 2066537,
+            "packets": 51658,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3430780866,
-            "packets": 2450593,
+            "bytes": 3954376206,
+            "packets": 2824584,
             "errors": 0,
             "dropped": 0
           }
         },
         "receiver": {
           "rx": {
-            "bytes": 3430780866,
-            "packets": 2450593,
+            "bytes": 3954376206,
+            "packets": 2824584,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3917149,
-            "packets": 83721,
+            "bytes": 2066537,
+            "packets": 51658,
             "errors": 0,
             "dropped": 0
           }
@@ -216,52 +216,52 @@
       }
     },
     {
-      "verified_bytes": 3189833728,
+      "verified_bytes": 3862429696,
       "verification": "exact",
       "full": {
-        "seconds": 42.418257388,
-        "bytes": 3189833728,
-        "mbps": 601.596373716643,
-        "tx_cpu_pct_one_core": 70.48851565613495,
-        "tx_cpu_seconds_per_gib": 10.064750477677562,
-        "rx_cpu_pct_one_core": 86.28360110416519,
-        "rx_cpu_seconds_per_gib": 12.320062457625378,
-        "tx_user_seconds_per_gib": 1.8412770940767982,
-        "tx_system_seconds_per_gib": 8.223473383600764,
-        "rx_user_seconds_per_gib": 4.561116019148193,
-        "rx_system_seconds_per_gib": 7.758946438477184,
-        "whole_vm_cpu_seconds_per_gib": 23.01091447003472
+        "seconds": 42.319804657,
+        "bytes": 3862429696,
+        "mbps": 730.1413089790577,
+        "tx_cpu_pct_one_core": 89.65069736852968,
+        "tx_cpu_seconds_per_gib": 10.54718610017646,
+        "rx_cpu_pct_one_core": 65.99746909602092,
+        "rx_cpu_seconds_per_gib": 7.764441427989683,
+        "tx_user_seconds_per_gib": 1.4900610832089045,
+        "tx_system_seconds_per_gib": 9.057125016967557,
+        "rx_user_seconds_per_gib": 3.235878919505905,
+        "rx_system_seconds_per_gib": 4.528562508483779,
+        "whole_vm_cpu_seconds_per_gib": 19.017738563865887
       },
       "body": {
-        "seconds": 29.993102436,
-        "bytes": 2471455392,
-        "mbps": 659.2063351295253,
-        "tx_cpu_pct_one_core": 73.38353892187534,
-        "tx_cpu_seconds_per_gib": 9.56240506008696,
-        "rx_cpu_pct_one_core": 91.35433741296612,
-        "rx_cpu_seconds_per_gib": 11.904129879435832,
-        "tx_user_seconds_per_gib": 1.6509377205056994,
-        "tx_system_seconds_per_gib": 7.91146733958126,
-        "rx_user_seconds_per_gib": 4.431464407673193,
-        "rx_system_seconds_per_gib": 7.47266547176264,
-        "whole_vm_cpu_seconds_per_gib": 22.20076776785296
+        "seconds": 29.999490898,
+        "bytes": 2897158528,
+        "mbps": 772.588718348723,
+        "tx_cpu_pct_one_core": 94.4016020014794,
+        "tx_cpu_seconds_per_gib": 10.49592839390527,
+        "rx_cpu_pct_one_core": 68.30115907522291,
+        "rx_cpu_seconds_per_gib": 7.593982090081885,
+        "tx_user_seconds_per_gib": 1.4417076784001237,
+        "tx_system_seconds_per_gib": 9.054220715505148,
+        "rx_user_seconds_per_gib": 3.1947352667889626,
+        "rx_system_seconds_per_gib": 4.3992468232929225,
+        "whole_vm_cpu_seconds_per_gib": 18.853385501340433
       },
       "measurement_window_complete": true,
       "duration": {
         "warmup_seconds": 10,
         "measure_seconds": 30,
-        "actual_measure_seconds": 29.993102436,
-        "first_payload_seconds": 0.902266395,
-        "warmup_bytes": 605557024,
-        "measured_bytes": 2471455392,
-        "drain_bytes": 112821312,
-        "actual_total_seconds": 42.418257388
+        "actual_measure_seconds": 29.999490898,
+        "first_payload_seconds": 0.903379828,
+        "warmup_bytes": 831081088,
+        "measured_bytes": 2897158528,
+        "drain_bytes": 134190080,
+        "actual_total_seconds": 42.319804657
       },
-      "p999_delivery_gap_ms": 15.603372,
-      "max_delivery_gap_ms": 353.006327,
-      "delivery_gaps_ge_300ms": 2,
-      "tx_peak_rss_kib": 164308,
-      "rx_peak_rss_kib": 271104,
+      "p999_delivery_gap_ms": 10.672767,
+      "max_delivery_gap_ms": 33.901534999999996,
+      "delivery_gaps_ge_300ms": 0,
+      "tx_peak_rss_kib": 152716,
+      "rx_peak_rss_kib": 271180,
       "qtcp_buffers": {
         "tx": {
           "tx_bytes": 134217728,
@@ -279,13 +279,13 @@
       "jitter_ms": 0,
       "reorder_percent": 0,
       "forward_shaper": {
-        "bytes": 3428031892,
-        "packets": 2424386,
+        "bytes": 4015860704,
+        "packets": 2840098,
         "drops": 0
       },
       "forward_impairment": {
-        "bytes": 3428031850,
-        "packets": 2424385,
+        "bytes": 4015860746,
+        "packets": 2840099,
         "drops": 0
       },
       "native_gso_trains": {
@@ -294,7 +294,7 @@
       },
       "packet_socket_drops": {
         "tx": 0,
-        "rx": 15997
+        "rx": 0
       },
       "netdev_offloads": {
         "sender": {
@@ -325,56 +325,56 @@
       "netdev_stats": {
         "sender": {
           "rx": {
-            "bytes": 5106835,
-            "packets": 113091,
+            "bytes": 2151507,
+            "packets": 53782,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3394090578,
-            "packets": 2424387,
+            "bytes": 3976099422,
+            "packets": 2840099,
             "errors": 0,
             "dropped": 0
           }
         },
         "router2_ingress": {
           "rx": {
-            "bytes": 3394090578,
-            "packets": 2424387,
+            "bytes": 3976099422,
+            "packets": 2840099,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 5106835,
-            "packets": 113091,
+            "bytes": 2151507,
+            "packets": 53782,
             "errors": 0,
             "dropped": 0
           }
         },
         "impairment": {
           "rx": {
-            "bytes": 5106821,
-            "packets": 113090,
+            "bytes": 2151549,
+            "packets": 53783,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3394090550,
-            "packets": 2424386,
+            "bytes": 3976099450,
+            "packets": 2840100,
             "errors": 0,
             "dropped": 0
           }
         },
         "receiver": {
           "rx": {
-            "bytes": 3394090550,
-            "packets": 2424386,
+            "bytes": 3976099450,
+            "packets": 2840100,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 5106821,
-            "packets": 113090,
+            "bytes": 2151549,
+            "packets": 53783,
             "errors": 0,
             "dropped": 0
           }
@@ -382,52 +382,52 @@
       }
     },
     {
-      "verified_bytes": 2827812864,
+      "verified_bytes": 2827550720,
       "verification": "exact",
       "full": {
-        "seconds": 42.457375485,
-        "bytes": 2827812864,
-        "mbps": 532.8285758028644,
-        "tx_cpu_pct_one_core": 84.76736865827965,
-        "tx_cpu_seconds_per_gib": 13.665673827898678,
-        "rx_cpu_pct_one_core": 52.97077302374853,
-        "rx_cpu_seconds_per_gib": 8.539622239217596,
-        "tx_user_seconds_per_gib": 3.6300039398363815,
-        "tx_system_seconds_per_gib": 10.035669888062296,
-        "rx_user_seconds_per_gib": 4.5337078495446015,
-        "rx_system_seconds_per_gib": 4.005914389672994,
-        "whole_vm_cpu_seconds_per_gib": 22.922943289531624
+        "seconds": 42.498439703,
+        "bytes": 2827550720,
+        "mbps": 532.2643823651532,
+        "tx_cpu_pct_one_core": 84.35603812878175,
+        "tx_cpu_seconds_per_gib": 13.613776799165604,
+        "rx_cpu_pct_one_core": 54.919663317315646,
+        "rx_cpu_seconds_per_gib": 8.863195271758025,
+        "tx_user_seconds_per_gib": 3.5847713524162703,
+        "tx_system_seconds_per_gib": 10.029005446749332,
+        "rx_user_seconds_per_gib": 4.46577448139993,
+        "rx_system_seconds_per_gib": 4.397420790358095,
+        "whole_vm_cpu_seconds_per_gib": 23.468100591030247
       },
       "body": {
-        "seconds": 30.00237751,
-        "bytes": 2130725728,
-        "mbps": 568.1485015085393,
-        "tx_cpu_pct_one_core": 89.39291558164253,
-        "tx_cpu_seconds_per_gib": 13.515468153055503,
-        "rx_cpu_pct_one_core": 54.76232673401889,
-        "rx_cpu_seconds_per_gib": 8.279610057968005,
-        "tx_user_seconds_per_gib": 3.552723731507878,
-        "tx_system_seconds_per_gib": 9.962744421547624,
-        "rx_user_seconds_per_gib": 4.474920104367371,
-        "rx_system_seconds_per_gib": 3.8046899536006356,
-        "whole_vm_cpu_seconds_per_gib": 22.63160606837146
+        "seconds": 29.99997976,
+        "bytes": 2125386368,
+        "mbps": 566.7700805142144,
+        "tx_cpu_pct_one_core": 88.46672635221805,
+        "tx_cpu_seconds_per_gib": 13.407965929402254,
+        "rx_cpu_pct_one_core": 56.63337154198135,
+        "rx_cpu_seconds_per_gib": 8.583321067842665,
+        "tx_user_seconds_per_gib": 3.5363889037609564,
+        "tx_system_seconds_per_gib": 9.871577025641297,
+        "rx_user_seconds_per_gib": 4.3699662882188965,
+        "rx_system_seconds_per_gib": 4.213354779623768,
+        "whole_vm_cpu_seconds_per_gib": 22.880436207333386
       },
       "measurement_window_complete": true,
       "duration": {
         "warmup_seconds": 10,
         "measure_seconds": 30,
-        "actual_measure_seconds": 30.00237751,
-        "first_payload_seconds": 0.904742728,
-        "warmup_bytes": 562848272,
-        "measured_bytes": 2130725728,
-        "drain_bytes": 134238864,
-        "actual_total_seconds": 42.457375485
+        "actual_measure_seconds": 29.99997976,
+        "first_payload_seconds": 0.902454817,
+        "warmup_bytes": 567934672,
+        "measured_bytes": 2125386368,
+        "drain_bytes": 134229680,
+        "actual_total_seconds": 42.498439703
       },
-      "p999_delivery_gap_ms": 253.852729,
-      "max_delivery_gap_ms": 466.69755699999996,
+      "p999_delivery_gap_ms": 234.794392,
+      "max_delivery_gap_ms": 765.920714,
       "delivery_gaps_ge_300ms": 18,
-      "tx_peak_rss_kib": 163988,
-      "rx_peak_rss_kib": 277840,
+      "tx_peak_rss_kib": 165080,
+      "rx_peak_rss_kib": 278504,
       "qtcp_buffers": {
         "tx": {
           "tx_bytes": 134217728,
@@ -445,14 +445,14 @@
       "jitter_ms": 0,
       "reorder_percent": 0,
       "forward_shaper": {
-        "bytes": 3496076777,
-        "packets": 2575723,
+        "bytes": 3492248337,
+        "packets": 2571920,
         "drops": 0
       },
       "forward_impairment": {
-        "bytes": 3145699498,
-        "packets": 2317699,
-        "drops": 258024
+        "bytes": 3142543031,
+        "packets": 2314313,
+        "drops": 257608
       },
       "native_gso_trains": {
         "tx": 0,
@@ -491,56 +491,56 @@
       "netdev_stats": {
         "sender": {
           "rx": {
-            "bytes": 26566339,
-            "packets": 494189,
+            "bytes": 31057371,
+            "packets": 582340,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3460016745,
-            "packets": 2575724,
+            "bytes": 3456241547,
+            "packets": 2571921,
             "errors": 0,
             "dropped": 0
           }
         },
         "router2_ingress": {
           "rx": {
-            "bytes": 3460016745,
-            "packets": 2575724,
+            "bytes": 3456241547,
+            "packets": 2571921,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 26566339,
-            "packets": 494189,
+            "bytes": 31057371,
+            "packets": 582340,
             "errors": 0,
             "dropped": 0
           }
         },
         "impairment": {
           "rx": {
-            "bytes": 26566339,
-            "packets": 494189,
+            "bytes": 31057413,
+            "packets": 582341,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3113251802,
-            "packets": 2317700,
+            "bytes": 3110142739,
+            "packets": 2314314,
             "errors": 0,
             "dropped": 0
           }
         },
         "receiver": {
           "rx": {
-            "bytes": 3113251802,
-            "packets": 2317700,
+            "bytes": 3110142739,
+            "packets": 2314314,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 26566339,
-            "packets": 494189,
+            "bytes": 31057413,
+            "packets": 582341,
             "errors": 0,
             "dropped": 0
           }
@@ -548,52 +548,52 @@
       }
     },
     {
-      "verified_bytes": 2808676352,
+      "verified_bytes": 2861432832,
       "verification": "exact",
       "full": {
-        "seconds": 43.390978525,
-        "bytes": 2808676352,
-        "mbps": 517.8360013949466,
-        "tx_cpu_pct_one_core": 81.72205653202654,
-        "tx_cpu_seconds_per_gib": 13.556166787222624,
-        "rx_cpu_pct_one_core": 52.47634594569218,
-        "rx_cpu_seconds_per_gib": 8.704848216160721,
-        "tx_user_seconds_per_gib": 3.662382341274471,
-        "tx_system_seconds_per_gib": 9.893784445948153,
-        "rx_user_seconds_per_gib": 4.576066453554845,
-        "rx_system_seconds_per_gib": 4.128781762605875,
-        "whole_vm_cpu_seconds_per_gib": 22.7121226404088
+        "seconds": 44.693134808,
+        "bytes": 2861432832,
+        "mbps": 512.1919228611026,
+        "tx_cpu_pct_one_core": 80.66115781510833,
+        "tx_cpu_seconds_per_gib": 13.52762585314461,
+        "rx_cpu_pct_one_core": 52.64790689013867,
+        "rx_cpu_seconds_per_gib": 8.829543309972058,
+        "tx_user_seconds_per_gib": 3.602363611378315,
+        "tx_system_seconds_per_gib": 9.925262241766296,
+        "rx_user_seconds_per_gib": 4.566746369841052,
+        "rx_system_seconds_per_gib": 4.262796940131007,
+        "whole_vm_cpu_seconds_per_gib": 23.058879574916403
       },
       "body": {
-        "seconds": 29.999560471,
-        "bytes": 2127952000,
-        "mbps": 567.4621805361584,
-        "tx_cpu_pct_one_core": 88.33462752101666,
-        "tx_cpu_seconds_per_gib": 13.371616622931343,
-        "rx_cpu_pct_one_core": 55.66748224909352,
-        "rx_cpu_seconds_per_gib": 8.426641418979376,
-        "tx_user_seconds_per_gib": 3.552308717941006,
-        "tx_system_seconds_per_gib": 9.819307904990339,
-        "rx_user_seconds_per_gib": 4.485798935013572,
-        "rx_system_seconds_per_gib": 3.9408424839658034,
-        "whole_vm_cpu_seconds_per_gib": 22.33312270682797
+        "seconds": 29.998266823,
+        "bytes": 2132888128,
+        "mbps": 568.8030286775612,
+        "tx_cpu_pct_one_core": 89.37182990666807,
+        "tx_cpu_seconds_per_gib": 13.496731461688737,
+        "rx_cpu_pct_one_core": 56.60327011619633,
+        "rx_cpu_seconds_per_gib": 8.54809773291588,
+        "tx_user_seconds_per_gib": 3.5340192040676963,
+        "tx_system_seconds_per_gib": 9.96271225762104,
+        "rx_user_seconds_per_gib": 4.505622774416792,
+        "rx_system_seconds_per_gib": 4.0424749584990884,
+        "whole_vm_cpu_seconds_per_gib": 22.759687780042817
       },
       "measurement_window_complete": true,
       "duration": {
         "warmup_seconds": 10,
         "measure_seconds": 30,
-        "actual_measure_seconds": 29.999560471,
-        "first_payload_seconds": 1.93817595,
-        "warmup_bytes": 546479312,
-        "measured_bytes": 2127952000,
-        "drain_bytes": 134245040,
-        "actual_total_seconds": 43.390978525
+        "actual_measure_seconds": 29.998266823,
+        "first_payload_seconds": 3.328087657,
+        "warmup_bytes": 594325472,
+        "measured_bytes": 2132888128,
+        "drain_bytes": 134219232,
+        "actual_total_seconds": 44.693134808
       },
-      "p999_delivery_gap_ms": 247.270031,
-      "max_delivery_gap_ms": 468.200285,
+      "p999_delivery_gap_ms": 239.05169700000002,
+      "max_delivery_gap_ms": 650.8439940000001,
       "delivery_gaps_ge_300ms": 17,
-      "tx_peak_rss_kib": 163772,
-      "rx_peak_rss_kib": 277728,
+      "tx_peak_rss_kib": 164192,
+      "rx_peak_rss_kib": 278092,
       "qtcp_buffers": {
         "tx": {
           "tx_bytes": 134217728,
@@ -611,14 +611,14 @@
       "jitter_ms": 0,
       "reorder_percent": 0,
       "forward_shaper": {
-        "bytes": 3464684838,
-        "packets": 2550501,
+        "bytes": 3531996643,
+        "packets": 2600882,
         "drops": 0
       },
       "forward_impairment": {
-        "bytes": 3119032784,
-        "packets": 2295983,
-        "drops": 254518
+        "bytes": 3179483295,
+        "packets": 2341373,
+        "drops": 259510
       },
       "native_gso_trains": {
         "tx": 0,
@@ -657,56 +657,56 @@
       "netdev_stats": {
         "sender": {
           "rx": {
-            "bytes": 25751791,
-            "packets": 478432,
+            "bytes": 28472935,
+            "packets": 531362,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3428977914,
-            "packets": 2550502,
+            "bytes": 3495584385,
+            "packets": 2600883,
             "errors": 0,
             "dropped": 0
           }
         },
         "router2_ingress": {
           "rx": {
-            "bytes": 3428977914,
-            "packets": 2550502,
+            "bytes": 3495584385,
+            "packets": 2600883,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 25751791,
-            "packets": 478432,
+            "bytes": 28472935,
+            "packets": 531362,
             "errors": 0,
             "dropped": 0
           }
         },
         "impairment": {
           "rx": {
-            "bytes": 25751805,
-            "packets": 478432,
+            "bytes": 28472977,
+            "packets": 531363,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3086889112,
-            "packets": 2295984,
+            "bytes": 3146704163,
+            "packets": 2341374,
             "errors": 0,
             "dropped": 0
           }
         },
         "receiver": {
           "rx": {
-            "bytes": 3086889112,
-            "packets": 2295984,
+            "bytes": 3146704163,
+            "packets": 2341374,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 25751805,
-            "packets": 478432,
+            "bytes": 28472977,
+            "packets": 531363,
             "errors": 0,
             "dropped": 0
           }
@@ -714,52 +714,52 @@
       }
     },
     {
-      "verified_bytes": 2581200896,
+      "verified_bytes": 2559967232,
       "verification": "exact",
       "full": {
-        "seconds": 42.691935092,
-        "bytes": 2581200896,
-        "mbps": 483.68871365283957,
-        "tx_cpu_pct_one_core": 83.78631683693087,
-        "tx_cpu_seconds_per_gib": 14.879796882140862,
-        "rx_cpu_pct_one_core": 58.488798753652894,
-        "rx_cpu_seconds_per_gib": 10.387154826588128,
-        "tx_user_seconds_per_gib": 4.446883664246179,
-        "tx_system_seconds_per_gib": 10.432913217894683,
-        "rx_user_seconds_per_gib": 5.220616462702484,
-        "rx_system_seconds_per_gib": 5.166538363885645,
-        "whole_vm_cpu_seconds_per_gib": 26.24035748743208
+        "seconds": 42.744521215,
+        "bytes": 2559967232,
+        "mbps": 479.11959881336105,
+        "tx_cpu_pct_one_core": 83.68323935617629,
+        "tx_cpu_seconds_per_gib": 15.00321744918335,
+        "rx_cpu_pct_one_core": 58.814555141578744,
+        "rx_cpu_seconds_per_gib": 10.544615227074907,
+        "tx_user_seconds_per_gib": 4.408269929855102,
+        "tx_system_seconds_per_gib": 10.594947519328247,
+        "rx_user_seconds_per_gib": 5.242947109723004,
+        "rx_system_seconds_per_gib": 5.301668117351902,
+        "whole_vm_cpu_seconds_per_gib": 26.395092929189495
       },
       "body": {
-        "seconds": 30.000176048,
-        "bytes": 1924547680,
-        "mbps": 513.2097030152735,
-        "tx_cpu_pct_one_core": 87.53281966740543,
-        "tx_cpu_seconds_per_gib": 14.65095439892661,
-        "rx_cpu_pct_one_core": 59.899648492889405,
-        "rx_cpu_seconds_per_gib": 10.025805428359146,
-        "tx_user_seconds_per_gib": 4.374085395566817,
-        "tx_system_seconds_per_gib": 10.276869003359792,
-        "rx_user_seconds_per_gib": 5.1663304544577455,
-        "rx_system_seconds_per_gib": 4.8594749739014,
-        "whole_vm_cpu_seconds_per_gib": 25.59174707839922
+        "seconds": 30.002323454,
+        "bytes": 1921861680,
+        "mbps": 512.4567590097818,
+        "tx_cpu_pct_one_core": 87.82653130315126,
+        "tx_cpu_seconds_per_gib": 14.721713511869389,
+        "rx_cpu_pct_one_core": 60.79529149789295,
+        "rx_cpu_seconds_per_gib": 10.190666203282644,
+        "tx_user_seconds_per_gib": 4.396959595385658,
+        "tx_system_seconds_per_gib": 10.324753916483731,
+        "rx_user_seconds_per_gib": 5.15678997019182,
+        "rx_system_seconds_per_gib": 5.033876233090822,
+        "whole_vm_cpu_seconds_per_gib": 25.63868816165792
       },
       "measurement_window_complete": true,
       "duration": {
         "warmup_seconds": 10,
         "measure_seconds": 30,
-        "actual_measure_seconds": 30.000176048,
-        "first_payload_seconds": 0.895521715,
-        "warmup_bytes": 524763504,
-        "measured_bytes": 1924547680,
-        "drain_bytes": 131889712,
-        "actual_total_seconds": 42.691935092
+        "actual_measure_seconds": 30.002323454,
+        "first_payload_seconds": 0.893334447,
+        "warmup_bytes": 503876624,
+        "measured_bytes": 1921861680,
+        "drain_bytes": 134228928,
+        "actual_total_seconds": 42.744521215
       },
-      "p999_delivery_gap_ms": 142.615206,
-      "max_delivery_gap_ms": 463.138543,
-      "delivery_gaps_ge_300ms": 8,
-      "tx_peak_rss_kib": 164208,
-      "rx_peak_rss_kib": 278244,
+      "p999_delivery_gap_ms": 137.889434,
+      "max_delivery_gap_ms": 369.93611,
+      "delivery_gaps_ge_300ms": 4,
+      "tx_peak_rss_kib": 162676,
+      "rx_peak_rss_kib": 277768,
       "qtcp_buffers": {
         "tx": {
           "tx_bytes": 134217728,
@@ -777,14 +777,14 @@
       "jitter_ms": 5,
       "reorder_percent": 1,
       "forward_shaper": {
-        "bytes": 3225825304,
-        "packets": 2381965,
+        "bytes": 3198210918,
+        "packets": 2361433,
         "drops": 0
       },
       "forward_impairment": {
-        "bytes": 2902942221,
-        "packets": 2143426,
-        "drops": 238540
+        "bytes": 2878110853,
+        "packets": 2124948,
+        "drops": 236488
       },
       "native_gso_trains": {
         "tx": 0,
@@ -823,56 +823,56 @@
       "netdev_stats": {
         "sender": {
           "rx": {
-            "bytes": 50665083,
-            "packets": 809857,
+            "bytes": 50584967,
+            "packets": 810873,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3192477884,
-            "packets": 2381966,
+            "bytes": 3165150946,
+            "packets": 2361434,
             "errors": 0,
             "dropped": 0
           }
         },
         "router2_ingress": {
           "rx": {
-            "bytes": 3192477884,
-            "packets": 2381966,
+            "bytes": 3165150946,
+            "packets": 2361434,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 50665083,
-            "packets": 809857,
+            "bytes": 50584967,
+            "packets": 810873,
             "errors": 0,
             "dropped": 0
           }
         },
         "impairment": {
           "rx": {
-            "bytes": 50665097,
-            "packets": 809857,
+            "bytes": 50585037,
+            "packets": 810875,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 2872934347,
-            "packets": 2143427,
+            "bytes": 2848361671,
+            "packets": 2124949,
             "errors": 0,
             "dropped": 0
           }
         },
         "receiver": {
           "rx": {
-            "bytes": 2872934347,
-            "packets": 2143427,
+            "bytes": 2848361671,
+            "packets": 2124949,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 50665097,
-            "packets": 809857,
+            "bytes": 50585037,
+            "packets": 810875,
             "errors": 0,
             "dropped": 0
           }
@@ -880,52 +880,52 @@
       }
     },
     {
-      "verified_bytes": 2576482304,
+      "verified_bytes": 2573139968,
       "verification": "exact",
       "full": {
-        "seconds": 42.871746355,
-        "bytes": 2576482304,
-        "mbps": 480.7795386108899,
-        "tx_cpu_pct_one_core": 83.10834763987772,
-        "tx_cpu_seconds_per_gib": 14.84870326092486,
-        "rx_cpu_pct_one_core": 59.922914703015955,
-        "rx_cpu_seconds_per_gib": 10.706235946482169,
-        "tx_user_seconds_per_gib": 4.409185531871597,
-        "tx_system_seconds_per_gib": 10.439517729053263,
-        "rx_user_seconds_per_gib": 5.2343450170422745,
-        "rx_system_seconds_per_gib": 5.471890929439894,
-        "whole_vm_cpu_seconds_per_gib": 26.90936765528819
+        "seconds": 42.68921045,
+        "bytes": 2573139968,
+        "mbps": 482.2089592898526,
+        "tx_cpu_pct_one_core": 83.5339881532056,
+        "tx_cpu_seconds_per_gib": 14.880509385426485,
+        "rx_cpu_pct_one_core": 59.546662334674316,
+        "rx_cpu_seconds_per_gib": 10.607474721748211,
+        "tx_user_seconds_per_gib": 4.473333163538192,
+        "tx_system_seconds_per_gib": 10.407176221888292,
+        "rx_user_seconds_per_gib": 5.312083131701603,
+        "rx_system_seconds_per_gib": 5.295391590046608,
+        "whole_vm_cpu_seconds_per_gib": 26.180683085856913
       },
       "body": {
-        "seconds": 30.001945166,
-        "bytes": 1934585137,
-        "mbps": 515.855922353298,
-        "tx_cpu_pct_one_core": 87.16101524522065,
-        "tx_cpu_seconds_per_gib": 14.513886290443468,
-        "rx_cpu_pct_one_core": 61.995980250902655,
-        "rx_cpu_seconds_per_gib": 10.323452581347937,
-        "tx_user_seconds_per_gib": 4.30143857556164,
-        "tx_system_seconds_per_gib": 10.212447714881828,
-        "rx_user_seconds_per_gib": 5.095123370794304,
-        "rx_system_seconds_per_gib": 5.228329210553632,
-        "whole_vm_cpu_seconds_per_gib": 26.44135919222665
+        "seconds": 29.995708921,
+        "bytes": 1901301200,
+        "mbps": 507.08618489597325,
+        "tx_cpu_pct_one_core": 88.17927947514637,
+        "tx_cpu_seconds_per_gib": 14.937386693281422,
+        "rx_cpu_pct_one_core": 61.00872644216176,
+        "rx_cpu_seconds_per_gib": 10.334751473990549,
+        "tx_user_seconds_per_gib": 4.427565658802508,
+        "tx_system_seconds_per_gib": 10.509821034478913,
+        "rx_user_seconds_per_gib": 5.3085608664213755,
+        "rx_system_seconds_per_gib": 5.026190607569174,
+        "whole_vm_cpu_seconds_per_gib": 25.88770533156977
       },
       "measurement_window_complete": true,
       "duration": {
         "warmup_seconds": 10,
         "measure_seconds": 30,
-        "actual_measure_seconds": 30.001945166,
-        "first_payload_seconds": 0.896315612,
-        "warmup_bytes": 507614607,
-        "measured_bytes": 1934585137,
-        "drain_bytes": 134282560,
-        "actual_total_seconds": 42.871746355
+        "actual_measure_seconds": 29.995708921,
+        "first_payload_seconds": 0.897533385,
+        "warmup_bytes": 526254064,
+        "measured_bytes": 1901301200,
+        "drain_bytes": 145584704,
+        "actual_total_seconds": 42.68921045
       },
-      "p999_delivery_gap_ms": 152.73559,
-      "max_delivery_gap_ms": 483.749128,
-      "delivery_gaps_ge_300ms": 3,
-      "tx_peak_rss_kib": 163528,
-      "rx_peak_rss_kib": 277860,
+      "p999_delivery_gap_ms": 149.79698299999998,
+      "max_delivery_gap_ms": 437.19420799999995,
+      "delivery_gaps_ge_300ms": 6,
+      "tx_peak_rss_kib": 164308,
+      "rx_peak_rss_kib": 278144,
       "qtcp_buffers": {
         "tx": {
           "tx_bytes": 134217728,
@@ -943,14 +943,14 @@
       "jitter_ms": 5,
       "reorder_percent": 1,
       "forward_shaper": {
-        "bytes": 3226765761,
-        "packets": 2384372,
+        "bytes": 3212095074,
+        "packets": 2371518,
         "drops": 0
       },
       "forward_impairment": {
-        "bytes": 2904660151,
-        "packets": 2146377,
-        "drops": 237995
+        "bytes": 2891297121,
+        "packets": 2134790,
+        "drops": 236726
       },
       "native_gso_trains": {
         "tx": 0,
@@ -989,56 +989,56 @@
       "netdev_stats": {
         "sender": {
           "rx": {
-            "bytes": 52411151,
-            "packets": 849581,
+            "bytes": 50389199,
+            "packets": 804888,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 3193384643,
-            "packets": 2384373,
+            "bytes": 3178893912,
+            "packets": 2371519,
             "errors": 0,
             "dropped": 0
           }
         },
         "router2_ingress": {
           "rx": {
-            "bytes": 3193384643,
-            "packets": 2384373,
+            "bytes": 3178893912,
+            "packets": 2371519,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 52411151,
-            "packets": 849581,
+            "bytes": 50389199,
+            "packets": 804888,
             "errors": 0,
             "dropped": 0
           }
         },
         "impairment": {
           "rx": {
-            "bytes": 52411165,
-            "packets": 849581,
+            "bytes": 50389157,
+            "packets": 804886,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 2874610963,
-            "packets": 2146378,
+            "bytes": 2861410151,
+            "packets": 2134791,
             "errors": 0,
             "dropped": 0
           }
         },
         "receiver": {
           "rx": {
-            "bytes": 2874610963,
-            "packets": 2146378,
+            "bytes": 2861410151,
+            "packets": 2134791,
             "errors": 0,
             "dropped": 0
           },
           "tx": {
-            "bytes": 52411165,
-            "packets": 849581,
+            "bytes": 50389157,
+            "packets": 804886,
             "errors": 0,
             "dropped": 0
           }
@@ -1048,19 +1048,19 @@
   ],
   "summary": {
     "clean": {
-      "body_mbps": 661.5506894298245,
-      "p999_delivery_gap_ms": 16.6171225,
-      "max_delivery_gap_ms": 329.2587495
+      "body_mbps": 770.0355856684713,
+      "p999_delivery_gap_ms": 13.175663,
+      "max_delivery_gap_ms": 44.080023
     },
     "loss": {
-      "body_mbps": 567.8053410223488,
-      "p999_delivery_gap_ms": 250.56137999999999,
-      "max_delivery_gap_ms": 467.448921
+      "body_mbps": 567.7865545958878,
+      "p999_delivery_gap_ms": 236.9230445,
+      "max_delivery_gap_ms": 708.3823540000001
     },
     "harsh": {
-      "body_mbps": 514.5328126842858,
-      "p999_delivery_gap_ms": 147.675398,
-      "max_delivery_gap_ms": 473.4438355
+      "body_mbps": 509.7714719528775,
+      "p999_delivery_gap_ms": 143.8432085,
+      "max_delivery_gap_ms": 403.565159
     }
   }
 }

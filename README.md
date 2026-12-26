@@ -61,9 +61,9 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 | 链路条件 | qtcp 实收 (Mbps) | TCP Brutal 实收 (Mbps) | qtcp P99.9 (ms) | TCP Brutal P99.9 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| 无损伤 | 838.6 | 988.6 | 20.6 | 4.0 |
-| 10% 丢包 | 811.6 | 810.7 | 120.9 | 204.4 |
-| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 678.9 | 316.7 | 111.0 | 632.8 |
+| 无损伤 | 996.9 | 985.4 | 47.9 | 4.0 |
+| 10% 丢包 | 823.5 | 801.6 | 129.2 | 225.5 |
+| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 707.3 | 379.3 | 110.1 | 552.9 |
 
 #### 自动探速：qtcp vs Linux BBR
 
@@ -73,11 +73,11 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 | 链路条件 | qtcp Smart Brutal 实收 (Mbps) | Linux BBR 实收 (Mbps) | qtcp Smart Brutal P99.9 (ms) | Linux BBR P99.9 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| 无损伤 | 661.6 | 893.5 | 16.6 | 3.2 |
-| 10% 丢包 | 567.8 | 666.9 | 250.6 | 306.9 |
-| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 514.5 | 419.8 | 147.7 | 427.1 |
+| 无损伤 | 770.0 | 872.0 | 13.2 | 5.8 |
+| 10% 丢包 | 567.8 | 658.1 | 236.9 | 300.0 |
+| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 509.8 | 324.3 | 143.8 | 502.7 |
 
-全部 24 轮计时与字节校验通过，外部链路损伤、实验设备丢包及协议接收队列计数分别记录。内核 TCP 未发生内存压力；qtcp 无损伤固定与自动档存在本机 packet socket 接收队列丢包，成绩保留实际影响。
+全部 24 轮计时与字节校验通过，累计校验 78.60 GiB。内核 TCP 未发生内存压力，qtcp 本机 packet socket 接收队列丢包为零。
 
 [固定 qtcp](docs/benchmarks/2026-12-26-qtcp-fixed.json) · [TCP Brutal](docs/benchmarks/2026-12-26-tcp-brutal-fixed.json) · [自动 qtcp](docs/benchmarks/2026-12-26-qtcp-auto.json) · [Linux BBR](docs/benchmarks/2026-12-26-linux-bbr-auto.json)
 
