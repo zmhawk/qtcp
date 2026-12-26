@@ -54,29 +54,32 @@ impl Firewall {
     pub fn install(config: &Settings) -> io::Result<Vec<Self>> {
         if !config.manage_firewall { return Ok(vec![]); }
         // A partial installation is rolled back by the existing RAII guards.
-        config.local_ips().map(|ip| Self::install_one(config,ip)).collect()
+        config.local_ips().map(|ip| Self::install_endpoint(config.mode,&config.interface,ip,
+            config.peer_ip,config.wire_port)).collect()
     }
-    fn install_one(config: &Settings, local_ip: IpAddr) -> io::Result<Self> {
+    /// Scoped raw TCP ownership shared by the tunnel and embedded examples.
+    pub(super) fn install_endpoint(mode:Mode,interface:&str,local_ip:IpAddr,
+        peer_ip:Option<IpAddr>,wire_port:u16) -> io::Result<Self> {
         // Abstract Unix socket ownership is scoped by Linux network namespace
         // and automatically released even on SIGKILL. Refuse duplicate owners
         // of this tuple rather than letting two packet sockets race.
-        let lock_name = match config.mode {
-            Mode::Accept => format!("qtcp-tunnel-accept-{}-{}", local_ip, config.wire_port),
+        let lock_name = match mode {
+            Mode::Accept => format!("qtcp-tunnel-accept-{}-{}", local_ip, wire_port),
             Mode::Dial => format!("qtcp-tunnel-dial-{}-{}-{}", local_ip,
-                config.peer_ip.ok_or_else(|| io::Error::other("dial requires peer"))?, config.wire_port),
+                peer_ip.ok_or_else(|| io::Error::other("dial requires peer"))?, wire_port),
         };
         let lock = UnixListener::bind_addr(&SocketAddr::from_abstract_name(lock_name.as_bytes())?)
             .map_err(|e| io::Error::other(format!("qtcp tuple is already in use or cannot be reserved: {e}")))?;
         // Never suppress a regular TCP listener occupying the accept port.
-        let port = if config.mode == Mode::Accept {
-            Some(reserve(local_ip, config.wire_port)
+        let port = if mode == Mode::Accept {
+            Some(reserve(local_ip, wire_port)
                 .map_err(|e| io::Error::other(format!("qtcp wire port is not free: {e}")))?)
         } else { None };
         let program = if local_ip.is_ipv6() { "ip6tables" } else { "iptables" };
         let prefix = if local_ip.is_ipv6() { 128 } else { 32 };
         let mut rule = vec![];
-        if !config.interface.is_empty() {
-            rule.extend(["-i".into(), config.interface.clone()]);
+        if !interface.is_empty() {
+            rule.extend(["-i".into(), interface.to_owned()]);
         }
         if local_ip.is_unspecified() {
             // Do not suppress forwarded, non-local TCP packets.
@@ -85,14 +88,14 @@ impl Firewall {
             rule.extend(["-d".into(), format!("{}/{prefix}", local_ip)]);
         }
         rule.extend(["-p".into(), "tcp".into()]);
-        if let Some(peer) = config.peer_ip {
+        if let Some(peer) = peer_ip {
             rule.extend(["-s".into(), format!("{peer}/{prefix}")]);
         }
-        if config.mode == Mode::Dial {
-            rule.extend(["--sport".into(), config.wire_port.to_string(),
+        if mode == Mode::Dial {
+            rule.extend(["--sport".into(), wire_port.to_string(),
                 "--dport".into(), format!("{}:{}", qtcp_stream::FIRST, qtcp_stream::LAST)]);
         } else {
-            rule.extend(["--dport".into(), config.wire_port.to_string()]);
+            rule.extend(["--dport".into(), wire_port.to_string()]);
         }
         rule.extend(["-m".into(), "comment".into(), "--comment".into(),
             format!("qtcp-tunnel-{}", std::process::id()), "-j".into(), "DROP".into()]);

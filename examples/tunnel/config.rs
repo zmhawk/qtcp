@@ -232,7 +232,7 @@ impl TlsSpec {
 
 /// Use the OS's actual route lookup; overrides are useful for multihomed hosts.
 /// No route, address, or interface is changed.
-fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
+pub(super) fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
     if peer.is_none() && local.is_none_or(|ip| ip.is_unspecified()) {
         return Ok((interface.unwrap_or("").to_owned(), local.unwrap_or(Ipv4Addr::UNSPECIFIED.into())));
     }

@@ -420,6 +420,17 @@ impl QStream {
         Ok(activity)
     }
 
+    /// Capture the actual endpoints while this stream still owns its
+    /// socket. Embedded transports must not infer the dialer's source port
+    /// or a wildcard listener's accepted destination address.
+    pub(super) fn addresses(&self) -> io::Result<(std::net::SocketAddr,std::net::SocketAddr)> {
+        let shared=self.lock_shared()?;
+        let socket=shared.sockets.get::<Socket>(self.handle);
+        let local=socket.local_endpoint().ok_or_else(reset)?;
+        let remote=socket.remote_endpoint().ok_or_else(reset)?;
+        Ok((local.into(),remote.into()))
+    }
+
     pub fn keep_alive(&self, seconds: u64) -> io::Result<()> {
         let mut shared = self.lock_shared()?;
         if !shared.active.contains_key(&self.handle) { return Err(reset()); }
