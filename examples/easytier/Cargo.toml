@@ -39,7 +39,7 @@ url = "2"
 
 # Prepared by build.sh from the pinned upstream Git revision and checked patch.
 # Missing preparation deliberately fails rather than building the unoptimized dependency.
-easytier = { path = ".upstream/easytier-f22589b5/easytier", default-features = false, features = ["tun", "aes-gcm"] }
+easytier = { path = ".upstream/easytier-f22589b5/easytier", default-features = false, features = ["tun", "aes-gcm", "ring-crypto"] }
 easytier-core = { path = ".upstream/easytier-f22589b5/easytier-core", default-features = false }
 easytier-proto = { path = ".upstream/easytier-f22589b5/easytier-proto", default-features = false, features = ["core"] }
 

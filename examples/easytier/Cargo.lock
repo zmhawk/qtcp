@@ -1179,6 +1179,7 @@ dependencies = [
  "quanta",
  "rand 0.8.8",
  "reed-solomon-erasure",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
